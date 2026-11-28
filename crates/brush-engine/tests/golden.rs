@@ -35,6 +35,7 @@ fn stroke_matches_golden() {
         opacity: 0.9,
         spacing: 0.15,
         color: Rgba::rgb(0.85, 0.1, 0.1),
+        ..Default::default()
     });
     for i in 0..=100 {
         let t = i as f32 / 100.0;

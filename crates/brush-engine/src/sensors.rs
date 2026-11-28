@@ -1,0 +1,902 @@
+//! Sensores dinâmicos e curve options — port de
+//! plugins/paintops/libpaintop (KisDynamicSensor*, KisCurveOption,
+//! KisSensorData; Krita: Cyrille Berger, Lukáš Tvrdý, Dmitry Kazakov,
+//! Boudewijn Rempt, Silvio Heinrich) e das fórmulas de tilt de
+//! libs/image/brushengine/kis_paint_information.cc (tiltDirection/
+//! tiltElevation). Original GPL-2.0-or-later; o projeto é GPL-3.0-or-later.
+//!
+//! Sensores são infraestrutura COMUM a todas as engines — nenhuma paint op
+//! implementa pressure/tilt/rotation por conta própria. Cada parâmetro
+//! dinâmico de um preset (Size, Opacity, Flow...) é um `CurveOption`:
+//! strength escalar + sensores ativos, cada um com sua curva (ou uma curva
+//! comum), combinados pelo `CurveMode` — o "Enable Pen Settings" do brush
+//! editor do Krita.
+//!
+//! Divergências conscientes nesta etapa (entradas sem fonte retornam None
+//! e o sensor é IGNORADO na combinação — no Krita elas sempre existem no
+//! KisPaintInformation):
+//! - `Speed`/`Time`: PenSample não carrega timestamp — chegam com
+//!   crates/input (ADR-0003);
+//! - `TangentialPressure`: roda de airbrush, sem fonte de input ainda;
+//! - `Perspective`: depende da grade de perspectiva do documento;
+//! - hovering mode não existe no core (`hovering` vem sempre false);
+//! - DrawingAngle: `lockedAngleMode`/`fanCorners` ficam para a UI do sensor.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use crate::curve::{interpolate_linear, CubicCurve};
+use crate::pen::PenSample;
+
+/// Sensores do Krita (KisDynamicSensorIds). As strings são os ids usados
+/// nos presets .kpp — incluindo os legados "ascension"/"declination" para
+/// tilt direction/elevation (compatibilidade com presets antigos).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SensorId {
+    Pressure,
+    PressureIn,
+    TangentialPressure,
+    DrawingAngle,
+    XTilt,
+    YTilt,
+    TiltDirection,
+    TiltElevation,
+    Rotation,
+    FuzzyPerDab,
+    FuzzyPerStroke,
+    Speed,
+    Fade,
+    Distance,
+    Time,
+    Perspective,
+}
+
+impl SensorId {
+    /// Id usado na serialização .kpp (Krita: KoID).
+    pub fn krita_id(&self) -> &'static str {
+        match self {
+            SensorId::Pressure => "pressure",
+            SensorId::PressureIn => "pressurein",
+            SensorId::TangentialPressure => "tangentialpressure",
+            SensorId::DrawingAngle => "drawingangle",
+            SensorId::XTilt => "xtilt",
+            SensorId::YTilt => "ytilt",
+            SensorId::TiltDirection => "ascension",
+            SensorId::TiltElevation => "declination",
+            SensorId::Rotation => "rotation",
+            SensorId::FuzzyPerDab => "fuzzy",
+            SensorId::FuzzyPerStroke => "fuzzystroke",
+            SensorId::Speed => "speed",
+            SensorId::Fade => "fade",
+            SensorId::Distance => "distance",
+            SensorId::Time => "time",
+            SensorId::Perspective => "perspective",
+        }
+    }
+
+    /// Sensores aditivos trabalham no domínio -1..1 e SOMAM no resultado
+    /// (Krita: KisDynamicSensor::isAdditive).
+    pub fn is_additive(&self) -> bool {
+        matches!(
+            self,
+            SensorId::Rotation | SensorId::TiltDirection | SensorId::FuzzyPerDab | SensorId::FuzzyPerStroke
+        )
+    }
+
+    /// Sensor de rotação absoluta: substitui o ângulo base em vez de
+    /// escalar (Krita: KisDynamicSensor::isAbsoluteRotation — só o
+    /// drawingangle).
+    pub fn is_absolute_rotation(&self) -> bool {
+        matches!(self, SensorId::DrawingAngle)
+    }
+}
+
+/// Dados de um sensor num preset (Krita: KisSensorData /
+/// KisSensorWithLengthData / KisDrawingAngleSensorData). `length`/
+/// `is_periodic` só valem para Fade/Distance/Time; `angle_offset` só para
+/// DrawingAngle — o Krita modela isso com subclasses; aqui é um struct só.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SensorData {
+    pub id: SensorId,
+    /// Curva própria do sensor (usada quando a opção não compartilha uma
+    /// curva comum — Krita: useSameCurve = false).
+    pub curve: CubicCurve,
+    pub is_active: bool,
+    /// Comprimento do domínio (Krita: length = 30). Fade: em dabs;
+    /// Distance: em px; Time: em ms.
+    pub length: i32,
+    /// Reinicia o domínio ao completar `length` (Krita: isPeriodic).
+    pub is_periodic: bool,
+    /// Offset do DrawingAngle, em graus (Krita: angleOffset).
+    pub angle_offset: f64,
+}
+
+impl SensorData {
+    pub fn new(id: SensorId) -> SensorData {
+        SensorData {
+            id,
+            curve: CubicCurve::default(),
+            is_active: false,
+            length: 30,
+            is_periodic: false,
+            angle_offset: 0.0,
+        }
+    }
+}
+
+/// Como os valores de múltiplos sensores escalares combinam (Krita:
+/// curveMode; multiply = 0 é o default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CurveMode {
+    #[default]
+    Multiply,
+    Add,
+    Max,
+    Min,
+    Difference,
+}
+
+impl CurveMode {
+    /// Krita: `<id>curveMode` inteiro no preset.
+    pub fn from_int(v: i32) -> CurveMode {
+        match v {
+            1 => CurveMode::Add,
+            2 => CurveMode::Max,
+            3 => CurveMode::Min,
+            4 => CurveMode::Difference,
+            _ => CurveMode::Multiply,
+        }
+    }
+}
+
+/// Entradas dos sensores para UM dab — o que o KisPaintInformation fornece
+/// no Krita, derivado de PenSample + acumulados do traço (StrokeMetrics).
+/// Campos temporais (speed/time) não existem até PenSample carregar
+/// timestamp; os sensores correspondentes são ignorados até lá.
+#[derive(Clone, Copy, Debug)]
+pub struct SensorInput {
+    pub sample: PenSample,
+    /// Krita: isHoveringMode (sem hover no core ainda — sempre false).
+    pub hovering: bool,
+    /// Maior pressão do traço até aqui (Krita: maxPressure — usada pelo
+    /// PressureIn).
+    pub max_pressure: f32,
+    /// Direção do traço em radianos, atan2(dy, dx) com y para baixo
+    /// (Krita: drawingAngle). 0 no primeiro dab (fallback do Krita).
+    pub drawing_angle: f64,
+    /// Comprimento do traço em px ANTES deste dab (Krita:
+    /// totalStrokeLength).
+    pub stroke_length: f64,
+    /// Dabs pintados antes deste (Krita: currentDabSeqNo — usado pelo Fade).
+    pub dab_seq_no: u32,
+    /// Sorteio 0..1 deste dab (Krita: randomSource->generateNormalized).
+    pub fuzzy_dab: f64,
+}
+
+/// Acumulados do traço que alimentam os sensores (Krita:
+/// KisDistanceInformation + KisRandomSource/KisPerStrokeRandomSource).
+/// Compartilhado por todas as engines; um por traço. Clone permite "espiar"
+/// o valor dos sensores sem registrar o dab (usado no cálculo do spacing).
+#[derive(Clone)]
+pub struct StrokeMetrics {
+    rng_dab: u64,
+    seed_stroke: u64,
+    per_stroke: RefCell<HashMap<String, f64>>,
+    max_pressure: f32,
+    total_length: f64,
+    dab_count: u32,
+    last_pos: Option<(f32, f32)>,
+    last_angle: f64,
+}
+
+impl StrokeMetrics {
+    /// `seed` inicializa o RNG do traço (Krita: o stroke semeia o
+    /// KisRandomSource). Determinístico: mesma seed, mesma sequência.
+    pub fn new(seed: u64) -> StrokeMetrics {
+        StrokeMetrics {
+            rng_dab: seed | 1, // xorshift não pode partir de 0
+            seed_stroke: seed,
+            per_stroke: RefCell::new(HashMap::new()),
+            max_pressure: 0.0,
+            total_length: 0.0,
+            dab_count: 0,
+            last_pos: None,
+            last_angle: 0.0,
+        }
+    }
+
+    pub fn total_length(&self) -> f64 {
+        self.total_length
+    }
+
+    pub fn dab_count(&self) -> u32 {
+        self.dab_count
+    }
+
+    /// Registra um dab e produz as entradas dos sensores para ele. Chamado
+    /// uma vez por dab pela engine (Krita: registerPaintedDab).
+    pub fn register_dab(&mut self, sample: &PenSample) -> SensorInput {
+        let (x, y) = sample.pos;
+        let mut drawing_angle = self.last_angle;
+        let stroke_length = self.total_length;
+        if let Some((lx, ly)) = self.last_pos {
+            let dx = (x - lx) as f64;
+            let dy = (y - ly) as f64;
+            let dist = (dx * dx + dy * dy).sqrt();
+            // Krita: directionBetweenPoints cai no ângulo anterior quando
+            // os pontos coincidem
+            if dist >= 1e-6 {
+                drawing_angle = dy.atan2(dx);
+                self.total_length += dist;
+            }
+        }
+        self.last_pos = Some((x, y));
+        self.last_angle = drawing_angle;
+        self.max_pressure = self.max_pressure.max(sample.pressure);
+        let dab_seq_no = self.dab_count;
+        self.dab_count += 1;
+
+        SensorInput {
+            sample: *sample,
+            hovering: false,
+            max_pressure: self.max_pressure,
+            drawing_angle,
+            stroke_length,
+            dab_seq_no,
+            fuzzy_dab: self.next_random(),
+        }
+    }
+
+    /// Valor aleatório fixo do traço para a chave (Krita:
+    /// KisPerStrokeRandomSource::generateNormalized(key) — mesmo valor em
+    /// todos os dabs do traço, distinto por chave e por traço).
+    pub fn per_stroke_random(&self, key: &str) -> f64 {
+        if let Some(v) = self.per_stroke.borrow().get(key) {
+            return *v;
+        }
+        // FNV-1a da chave, combinada com a seed do traço via splitmix64
+        let mut h = 0xcbf29ce484222325u64;
+        for b in key.as_bytes() {
+            h = (h ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+        }
+        let v = to_unit(splitmix64(h ^ self.seed_stroke));
+        self.per_stroke.borrow_mut().insert(key.to_string(), v);
+        v
+    }
+
+    fn next_random(&mut self) -> f64 {
+        // xorshift64* — determinístico por traço
+        let mut x = self.rng_dab;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_dab = x;
+        to_unit(x.wrapping_mul(0x2545F4914F6CDD1D))
+    }
+}
+
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E3779B97F4A7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+fn to_unit(u: u64) -> f64 {
+    (u >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+}
+
+/// Krita: KisDynamicSensor::scalingToAdditive.
+pub fn scaling_to_additive(x: f64) -> f64 {
+    -1.0 + 2.0 * x
+}
+
+/// Krita: KisDynamicSensor::additiveToScaling.
+pub fn additive_to_scaling(x: f64) -> f64 {
+    0.5 * (1.0 + x)
+}
+
+/// Krita: KisAlgebra2D::wrapValue — envolve value em [min, max).
+pub fn wrap_value(value: f64, min: f64, max: f64) -> f64 {
+    min + (value - min).rem_euclid(max - min)
+}
+
+/// Krita: KisAlgebra2D::signPZ (zero conta como positivo).
+fn sign_pz(v: f64) -> f64 {
+    if v < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+/// Tilt do sample em graus no domínio do Krita (-60..60 por eixo).
+/// PenSample carrega tilt normalizado -1..1; a conversão para o domínio
+/// .kpp/Krita é ×60 na fronteira (ADR-0003).
+fn tilt_degrees(sample: &PenSample) -> (f64, f64) {
+    (f64::from(sample.tilt.0) * 60.0, f64::from(sample.tilt.1) * 60.0)
+}
+
+/// Port de KisPaintInformation::tiltDirection(info, normalize = true),
+/// sem o tiltDirectionOffset de canvas (não existe no core ainda).
+fn tilt_direction(sample: &PenSample) -> f64 {
+    let (xt, yt) = tilt_degrees(sample);
+    let dir = if xt.abs() < 1e-6 && yt.abs() < 1e-6 {
+        // caneta vertical: posição neutra "3 horas" (doc do Krita)
+        -sign_pz(xt) * sign_pz(yt) * std::f64::consts::FRAC_PI_2
+    } else {
+        f64::atan2(-xt, yt)
+    };
+    dir / (2.0 * std::f64::consts::PI) + 0.5
+}
+
+/// Port de KisPaintInformation::tiltElevation(info, 60, 60, normalize).
+fn tilt_elevation(sample: &PenSample) -> f64 {
+    let (xt, yt) = tilt_degrees(sample);
+    let xt = (xt / 60.0).clamp(-1.0, 1.0);
+    let yt = (yt / 60.0).clamp(-1.0, 1.0);
+    let e = if xt.abs() > yt.abs() {
+        (1.0 + yt * yt).sqrt()
+    } else {
+        (1.0 + xt * xt).sqrt()
+    };
+    let cos_alpha = (xt * xt + yt * yt).sqrt() / e;
+    cos_alpha.acos() / (std::f64::consts::PI * 0.5)
+}
+
+impl SensorData {
+    /// Valor bruto do sensor (Krita: KisDynamicSensor::value). None =
+    /// entrada ainda sem fonte no core (ver cabeçalho do módulo).
+    fn raw_value(&self, input: &SensorInput, metrics: &StrokeMetrics, option_id: &str) -> Option<f64> {
+        let sample = &input.sample;
+        match self.id {
+            SensorId::Pressure => Some(f64::from(sample.pressure)),
+            SensorId::PressureIn => Some(if !input.hovering {
+                f64::from(input.max_pressure)
+            } else {
+                0.0
+            }),
+            SensorId::XTilt => {
+                let (xt, _) = tilt_degrees(sample);
+                Some(1.0 - xt.abs() / 60.0)
+            }
+            SensorId::YTilt => {
+                let (_, yt) = tilt_degrees(sample);
+                Some(1.0 - yt.abs() / 60.0)
+            }
+            SensorId::TiltDirection => Some(scaling_to_additive(tilt_direction(sample))),
+            SensorId::TiltElevation => Some(tilt_elevation(sample)),
+            SensorId::Rotation => Some(f64::from(sample.rotation.to_degrees()) / 180.0),
+            SensorId::DrawingAngle => {
+                let mut v = 0.5 + input.drawing_angle / (2.0 * std::f64::consts::PI)
+                    + self.angle_offset / 360.0;
+                if v > 1.0 {
+                    v -= 1.0;
+                }
+                Some(v)
+            }
+            SensorId::FuzzyPerDab => Some(if input.hovering {
+                0.0
+            } else {
+                2.0 * input.fuzzy_dab - 1.0
+            }),
+            SensorId::FuzzyPerStroke => Some(if input.hovering {
+                0.0
+            } else {
+                let key = format!("{}FuzzyStroke", option_id);
+                2.0 * metrics.per_stroke_random(&key) - 1.0
+            }),
+            SensorId::Fade => {
+                if input.hovering {
+                    return Some(1.0);
+                }
+                let length = self.length.max(1) as u32;
+                let current = if self.is_periodic {
+                    input.dab_seq_no % length
+                } else {
+                    input.dab_seq_no.min(length)
+                };
+                Some(f64::from(current) / f64::from(length))
+            }
+            SensorId::Distance => {
+                if input.hovering {
+                    return Some(1.0);
+                }
+                let length = f64::from(self.length.max(1));
+                let distance = if self.is_periodic {
+                    input.stroke_length % length
+                } else {
+                    input.stroke_length.min(length)
+                };
+                Some(distance / length)
+            }
+            // Sem fonte de dados no core ainda (timestamp, airbrush,
+            // grade de perspectiva) — sensor ignorado na combinação.
+            SensorId::Speed | SensorId::Time | SensorId::TangentialPressure | SensorId::Perspective => None,
+        }
+    }
+
+    /// Valor com a curva aplicada (Krita: KisDynamicSensor::parameter).
+    /// `common` é a curva comum da opção quando useSameCurve está ligado.
+    fn parameter(&self, common: Option<&CubicCurve>, input: &SensorInput, metrics: &StrokeMetrics, option_id: &str) -> Option<f64> {
+        let raw = self.raw_value(input, metrics, option_id)?;
+        let curve = common.unwrap_or(&self.curve);
+        // Krita: curva identidade é pulada (valor cru)
+        if curve.is_identity() {
+            return Some(raw);
+        }
+        let scaled = if self.id.is_additive() {
+            additive_to_scaling(raw)
+        } else if self.id.is_absolute_rotation() {
+            wrap_value(raw + 0.5, 0.0, 1.0)
+        } else {
+            raw
+        };
+        let y = interpolate_linear(scaled, &curve.float_transfer(256));
+        Some(if self.id.is_additive() {
+            scaling_to_additive(y)
+        } else if self.id.is_absolute_rotation() {
+            wrap_value(y + 0.5, 0.0, 1.0)
+        } else {
+            y
+        })
+    }
+}
+
+/// Componentes do valor de uma opção dinâmica (Krita:
+/// KisCurveOption::ValueComponents).
+#[derive(Clone, Copy, Debug)]
+pub struct ValueComponents {
+    /// Soma dos sensores aditivos, no domínio -1..1.
+    pub additive: f64,
+    pub has_additive: bool,
+    /// Offset absoluto (sensores de rotação absoluta, ex: DrawingAngle).
+    pub absolute_offset: f64,
+    pub has_absolute_offset: bool,
+    /// Fator multiplicativo combinado dos demais sensores.
+    pub scaling: f64,
+    pub has_scaling: bool,
+    /// Strength da opção (ou 1.0 quando não aplicada).
+    pub constant: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl Default for ValueComponents {
+    fn default() -> Self {
+        ValueComponents {
+            additive: 0.0,
+            has_additive: false,
+            absolute_offset: 0.0,
+            has_absolute_offset: false,
+            scaling: 1.0,
+            has_scaling: false,
+            constant: 1.0,
+            min: 0.0,
+            max: 1.0,
+        }
+    }
+}
+
+impl ValueComponents {
+    /// Valor final para opções "de tamanho" (Size, Opacity, Flow...):
+    /// strength × offset × scaling × parte aditiva, limitado a [min, max]
+    /// (Krita: ValueComponents::sizeLikeValue).
+    pub fn size_like_value(&self) -> f64 {
+        let offset = if self.has_absolute_offset { self.absolute_offset } else { 1.0 };
+        let scaling = if self.has_scaling { self.scaling } else { 1.0 };
+        let additive = if self.has_additive { additive_to_scaling(self.additive) } else { 1.0 };
+        (self.constant * offset * scaling * additive).clamp(self.min, self.max)
+    }
+
+    /// Valor final para opções de rotação (Rotation do brush tip):
+    /// resultado no domínio -1..1, onde 1 = meia volta (Krita:
+    /// ValueComponents::rotationLikeValue).
+    pub fn rotation_like_value(
+        &self,
+        normalized_base_angle: f64,
+        absolute_axes_flipped: bool,
+        scaling_part_coeff: f64,
+        disable_scaling_part: bool,
+    ) -> f64 {
+        let offset = if !self.has_absolute_offset {
+            normalized_base_angle
+        } else if absolute_axes_flipped {
+            0.5 - self.absolute_offset
+        } else {
+            self.absolute_offset
+        };
+        let scaling = if self.has_scaling && !disable_scaling_part {
+            scaling_to_additive(self.scaling)
+        } else {
+            0.0
+        };
+        let additive = if self.has_additive { self.additive } else { 0.0 };
+        let value = wrap_value(2.0 * offset + self.constant * (scaling_part_coeff * scaling + additive), -1.0, 1.0);
+        if value.is_nan() {
+            0.0
+        } else {
+            value
+        }
+    }
+}
+
+/// Opção dinâmica de um preset: strength + sensores com curvas (Krita:
+/// KisCurveOption). Uma por parâmetro dinâmico da engine (Size, Opacity...).
+#[derive(Clone, Debug)]
+pub struct CurveOption {
+    /// Id da opção ("Size", "Opacity"...) — prefixo das chaves no .kpp e
+    /// chave do FuzzyPerStroke.
+    pub id: String,
+    /// Opção habilitada no preset (Krita: isChecked). A engine decide o
+    /// que fazer quando false (normalmente: usa só a strength... ou nem
+    /// aplica a opção — semântica da opção específica).
+    pub is_checked: bool,
+    /// Krita: useCurve ("Enable Pen Settings" do brush editor).
+    pub use_curve: bool,
+    /// Todos os sensores usam `common_curve` (Krita: useSameCurve, o
+    /// "Share curve across all settings" do editor).
+    pub use_same_curve: bool,
+    pub curve_mode: CurveMode,
+    pub common_curve: CubicCurve,
+    /// Valor escalar da opção (Krita: strengthValue — o slider
+    /// "Strength" do editor).
+    pub strength: f64,
+    pub strength_min: f64,
+    pub strength_max: f64,
+    pub sensors: Vec<SensorData>,
+}
+
+impl CurveOption {
+    pub fn new(id: &str) -> CurveOption {
+        CurveOption {
+            id: id.to_string(),
+            is_checked: true,
+            use_curve: true,
+            use_same_curve: true,
+            curve_mode: CurveMode::default(),
+            common_curve: CubicCurve::default(),
+            strength: 1.0,
+            strength_min: 0.0,
+            strength_max: 1.0,
+            sensors: Vec::new(),
+        }
+    }
+
+    /// Configuração padrão do Krita: sensor Pressure ativo (Krita:
+    /// KisKritaSensorData — sensorPressure.isActive = true).
+    pub fn with_pressure_default(mut self) -> CurveOption {
+        let mut pressure = SensorData::new(SensorId::Pressure);
+        pressure.is_active = true;
+        self.sensors.push(pressure);
+        self
+    }
+
+    /// Port de KisCurveOption::computeValueComponents. Sensores sem fonte
+    /// de dados (None) são ignorados — ver cabeçalho do módulo.
+    pub fn compute_value_components(
+        &self,
+        input: &SensorInput,
+        metrics: &StrokeMetrics,
+        use_strength: bool,
+    ) -> ValueComponents {
+        let mut c = ValueComponents::default();
+
+        if self.use_curve {
+            let common = if self.use_same_curve { Some(&self.common_curve) } else { None };
+            let mut scaling_values: Vec<f64> = Vec::new();
+            for sensor in self.sensors.iter().filter(|s| s.is_active) {
+                let Some(value) = sensor.parameter(common, input, metrics, &self.id) else {
+                    continue;
+                };
+                if sensor.id.is_additive() {
+                    c.additive += value;
+                    c.has_additive = true;
+                } else if sensor.id.is_absolute_rotation() {
+                    c.absolute_offset = value;
+                    c.has_absolute_offset = true;
+                } else {
+                    scaling_values.push(value);
+                    c.has_scaling = true;
+                }
+            }
+
+            if scaling_values.len() == 1 {
+                c.scaling = scaling_values[0];
+            } else if scaling_values.len() > 1 {
+                c.scaling = match self.curve_mode {
+                    CurveMode::Add => scaling_values.iter().sum(),
+                    CurveMode::Max => scaling_values.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+                    CurveMode::Min => scaling_values.iter().cloned().fold(f64::INFINITY, f64::min),
+                    CurveMode::Difference => {
+                        let max = scaling_values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let min = scaling_values.iter().cloned().fold(f64::INFINITY, f64::min);
+                        max - min
+                    }
+                    CurveMode::Multiply => scaling_values.iter().product(),
+                };
+            }
+        }
+
+        if use_strength {
+            c.constant = self.strength;
+        }
+        c.min = self.strength_min;
+        c.max = self.strength_max;
+        c
+    }
+
+    /// Krita: KisCurveOption::computeSizeLikeValue.
+    pub fn size_like_value(&self, input: &SensorInput, metrics: &StrokeMetrics, use_strength: bool) -> f64 {
+        self.compute_value_components(input, metrics, use_strength).size_like_value()
+    }
+
+    /// Krita: KisCurveOption::computeRotationLikeValue (sempre com
+    /// strength aplicada).
+    pub fn rotation_like_value(
+        &self,
+        input: &SensorInput,
+        metrics: &StrokeMetrics,
+        normalized_base_angle: f64,
+        absolute_axes_flipped: bool,
+        scaling_part_coeff: f64,
+        disable_scaling_part: bool,
+    ) -> f64 {
+        self.compute_value_components(input, metrics, true).rotation_like_value(
+            normalized_base_angle,
+            absolute_axes_flipped,
+            scaling_part_coeff,
+            disable_scaling_part,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pen::TipType;
+
+    fn sample(x: f32, y: f32, pressure: f32) -> PenSample {
+        PenSample { pos: (x, y), pressure, tilt: (0.0, 0.0), rotation: 0.0, tip_type: TipType::Pen }
+    }
+
+    fn approx(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    /// Stroke de dois dabs em linha reta no eixo +x, pressão dada no 2º.
+    fn two_dab_stroke(pressure2: f32) -> (StrokeMetrics, SensorInput) {
+        let mut m = StrokeMetrics::new(42);
+        m.register_dab(&sample(0.0, 0.0, 1.0));
+        let input = m.register_dab(&sample(10.0, 0.0, pressure2));
+        (m, input)
+    }
+
+    #[test]
+    fn pressure_passthrough_with_identity_curve() {
+        let (m, input) = two_dab_stroke(0.7);
+        let opt = CurveOption::new("Size").with_pressure_default();
+        assert!(approx(opt.size_like_value(&input, &m, false), 0.7));
+    }
+
+    #[test]
+    fn strength_scales_the_result() {
+        let (m, input) = two_dab_stroke(0.8);
+        let mut opt = CurveOption::new("Size").with_pressure_default();
+        opt.strength = 40.0;
+        opt.strength_max = 1000.0;
+        assert!(approx(opt.size_like_value(&input, &m, true), 32.0));
+    }
+
+    #[test]
+    fn curve_remaps_sensor_value() {
+        // curva invertida: pressão 0.75 → 0.25
+        let (m, input) = two_dab_stroke(0.75);
+        let mut opt = CurveOption::new("Size").with_pressure_default();
+        opt.common_curve = CubicCurve::from_string("0,1;1,0;");
+        assert!(approx(opt.size_like_value(&input, &m, false), 0.25));
+    }
+
+    #[test]
+    fn use_curve_off_ignores_sensors() {
+        let (m, input) = two_dab_stroke(0.3);
+        let mut opt = CurveOption::new("Size").with_pressure_default();
+        opt.use_curve = false;
+        assert!(approx(opt.size_like_value(&input, &m, false), 1.0));
+    }
+
+    #[test]
+    fn curve_modes_combine_two_sensors() {
+        // pressure (0.5) ×/+/max/min/diff elevation — tilt (0.5, 0) = 30° em
+        // x: elevation = acos(0.5)/(π/2) = 2/3 (fórmula do Krita, ver
+        // tilt_elevation)
+        let mut m = StrokeMetrics::new(42);
+        m.register_dab(&sample(0.0, 0.0, 1.0));
+        let mut s = sample(10.0, 0.0, 0.5);
+        s.tilt = (0.5, 0.0);
+        let input = m.register_dab(&s);
+
+        let base = || {
+            let mut opt = CurveOption::new("Size").with_pressure_default();
+            let mut el = SensorData::new(SensorId::TiltElevation);
+            el.is_active = true;
+            opt.sensors.push(el);
+            opt
+        };
+
+        let mut opt = base();
+        opt.curve_mode = CurveMode::Multiply;
+        assert!(approx(opt.size_like_value(&input, &m, false), 1.0 / 3.0));
+        opt.curve_mode = CurveMode::Add;
+        assert!(approx(opt.size_like_value(&input, &m, false), 1.0)); // 7/6, cortado no max
+        opt.curve_mode = CurveMode::Max;
+        assert!(approx(opt.size_like_value(&input, &m, false), 2.0 / 3.0));
+        opt.curve_mode = CurveMode::Min;
+        assert!(approx(opt.size_like_value(&input, &m, false), 0.5));
+        opt.curve_mode = CurveMode::Difference;
+        assert!(approx(opt.size_like_value(&input, &m, false), 1.0 / 6.0));
+    }
+
+    #[test]
+    fn xtilt_and_elevation_values() {
+        let (mut m, _) = two_dab_stroke(1.0);
+        // caneta na vertical: xtilt = 1, elevation = 1
+        let input = m.register_dab(&sample(20.0, 0.0, 1.0));
+        let mut opt = CurveOption::new("Size");
+        for id in [SensorId::XTilt, SensorId::TiltElevation] {
+            let mut s = SensorData::new(id);
+            s.is_active = true;
+            opt.sensors.push(s);
+        }
+        assert!(approx(opt.size_like_value(&input, &m, false), 1.0));
+
+        // tilt total em x: xtilt = 0, elevation = 0
+        let mut s = sample(30.0, 0.0, 1.0);
+        s.tilt = (1.0, 0.0);
+        let mut m2 = StrokeMetrics::new(42);
+        let input2 = m2.register_dab(&s);
+        assert!(approx(opt.size_like_value(&input2, &m2, false), 0.0));
+    }
+
+    #[test]
+    fn tilt_direction_neutral_when_vertical() {
+        // caneta vertical: direção neutra -π/2 → 0.25 → aditivo -0.5
+        let mut m = StrokeMetrics::new(42);
+        let input = m.register_dab(&sample(0.0, 0.0, 1.0));
+        let mut opt = CurveOption::new("Rotation");
+        let mut s = SensorData::new(SensorId::TiltDirection);
+        s.is_active = true;
+        opt.sensors.push(s);
+        let c = opt.compute_value_components(&input, &m, false);
+        assert!(c.has_additive);
+        assert!(approx(c.additive, -0.5));
+    }
+
+    #[test]
+    fn rotation_sensor_is_additive_degrees_over_180() {
+        let mut m = StrokeMetrics::new(42);
+        let mut s = sample(0.0, 0.0, 1.0);
+        s.rotation = std::f32::consts::FRAC_PI_2; // 90° → 0.5
+        let input = m.register_dab(&s);
+        let mut opt = CurveOption::new("Rotation");
+        let mut sd = SensorData::new(SensorId::Rotation);
+        sd.is_active = true;
+        opt.sensors.push(sd);
+        let c = opt.compute_value_components(&input, &m, false);
+        assert!(c.has_additive);
+        assert!(approx(c.additive, 0.5));
+    }
+
+    #[test]
+    fn drawing_angle_is_absolute() {
+        // traço no eixo +x: ângulo 0 → 0.5
+        let (m, input) = two_dab_stroke(1.0);
+        let mut opt = CurveOption::new("Rotation");
+        let mut sd = SensorData::new(SensorId::DrawingAngle);
+        sd.is_active = true;
+        opt.sensors.push(sd);
+        let c = opt.compute_value_components(&input, &m, false);
+        assert!(c.has_absolute_offset);
+        assert!(approx(c.absolute_offset, 0.5));
+    }
+
+    #[test]
+    fn fade_counts_dabs() {
+        let mut m = StrokeMetrics::new(42);
+        let mut opt = CurveOption::new("Opacity");
+        let mut sd = SensorData::new(SensorId::Fade);
+        sd.is_active = true;
+        sd.length = 10;
+        opt.sensors.push(sd);
+
+        let input = m.register_dab(&sample(0.0, 0.0, 1.0));
+        assert!(approx(opt.size_like_value(&input, &m, false), 0.0));
+        for i in 1..=10 {
+            let input = m.register_dab(&sample(i as f32, 0.0, 1.0));
+            let expected = if i >= 10 { 1.0 } else { i as f64 / 10.0 };
+            assert!(approx(opt.size_like_value(&input, &m, false), expected));
+        }
+    }
+
+    #[test]
+    fn distance_uses_stroke_length() {
+        // Krita: o DistanceInformationRegistrar faz snapshot do
+        // totalStrokeLength ANTES do dab (registerPaintedDab acumula
+        // depois de pintar) — cada dab vê o comprimento até o dab anterior
+        let mut m = StrokeMetrics::new(42);
+        let mut opt = CurveOption::new("Opacity");
+        let mut sd = SensorData::new(SensorId::Distance);
+        sd.is_active = true;
+        sd.length = 100;
+        opt.sensors.push(sd);
+
+        m.register_dab(&sample(0.0, 0.0, 1.0));
+        let input = m.register_dab(&sample(50.0, 0.0, 1.0));
+        assert!(approx(opt.size_like_value(&input, &m, false), 0.0));
+        let input = m.register_dab(&sample(200.0, 0.0, 1.0));
+        assert!(approx(opt.size_like_value(&input, &m, false), 0.5));
+        let input = m.register_dab(&sample(400.0, 0.0, 1.0));
+        assert!(approx(opt.size_like_value(&input, &m, false), 1.0)); // saturou
+    }
+
+    #[test]
+    fn fuzzy_per_stroke_is_stable_per_dab_varies() {
+        let mut m = StrokeMetrics::new(7);
+        let mut opt = CurveOption::new("Size");
+        let mut sd = SensorData::new(SensorId::FuzzyPerStroke);
+        sd.is_active = true;
+        opt.sensors.push(sd);
+
+        let i1 = m.register_dab(&sample(0.0, 0.0, 1.0));
+        let i2 = m.register_dab(&sample(10.0, 0.0, 1.0));
+        let v1 = opt.size_like_value(&i1, &m, false);
+        let v2 = opt.size_like_value(&i2, &m, false);
+        assert!(approx(v1, v2)); // mesmo valor no traço inteiro
+
+        // domínio aditivo mapeado de volta para 0..1
+        assert!((0.0..=1.0).contains(&v1));
+
+        // fuzzy per dab muda a cada dab
+        assert!(i1.fuzzy_dab != i2.fuzzy_dab);
+    }
+
+    #[test]
+    fn unavailable_sensors_are_skipped() {
+        // Time não tem fonte (sem timestamp): só a pressão conta
+        let (m, input) = two_dab_stroke(0.6);
+        let mut opt = CurveOption::new("Size").with_pressure_default();
+        let mut time = SensorData::new(SensorId::Time);
+        time.is_active = true;
+        opt.sensors.push(time);
+        assert!(approx(opt.size_like_value(&input, &m, false), 0.6));
+    }
+
+    #[test]
+    fn pressure_in_uses_stroke_max() {
+        // primeiro dab com pressão máxima, segundo mais fraco: PressureIn
+        // continua vendo o máximo do traço
+        let (m, input) = two_dab_stroke(0.4);
+        let mut opt = CurveOption::new("Size");
+        let mut sd = SensorData::new(SensorId::PressureIn);
+        sd.is_active = true;
+        opt.sensors.push(sd);
+        assert!(approx(opt.size_like_value(&input, &m, false), 1.0));
+    }
+
+    #[test]
+    fn rotation_like_wraps() {
+        let (m, input) = two_dab_stroke(1.0);
+        let opt = CurveOption::new("Rotation");
+        // sem sensores: volta o ângulo base normalizado, envolvido em -1..1
+        let v = opt.rotation_like_value(&input, &m, 0.75, false, 1.0, false);
+        assert!(approx(v, wrap_value(1.5, -1.0, 1.0)));
+        assert!(approx(v, -0.5));
+    }
+
+    #[test]
+    fn krita_ids_match_preset_keys() {
+        assert_eq!(SensorId::TiltDirection.krita_id(), "ascension");
+        assert_eq!(SensorId::TiltElevation.krita_id(), "declination");
+        assert_eq!(SensorId::FuzzyPerDab.krita_id(), "fuzzy");
+    }
+}

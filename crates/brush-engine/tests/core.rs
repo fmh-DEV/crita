@@ -1,6 +1,7 @@
 use crita_brush_engine::{
     factory_for, mix, registry, src_over, AutoBrushMask, BrushPreset, ColorSmudgeBrush,
-    ColorSmudgeParams, Image, PixelBrush, PixelBrushParams, Rgba, Surface,
+    ColorSmudgeParams, CurveOption, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba,
+    Surface,
 };
 
 const EPS: f32 = 1e-5;
@@ -73,6 +74,48 @@ fn smudge_mistura_cor_do_canvas_e_do_pincel() {
         c.r < 0.9,
         "esperava que o vermelho original participasse (não cobre 100%), obteve {c:?}"
     );
+}
+
+#[test]
+fn size_option_escala_raio_com_pressao() {
+    // default do Krita: Size com sensor Pressure — pressão 0.25 → raio ¼.
+    // size default 24 (raio 12 a p=1): pixel a 8px do centro só é pintado
+    // com pressão cheia
+    let mut cheio = Image::new(64, 64, Rgba::TRANSPARENT);
+    let mut b1 = PixelBrush::new(PixelBrushParams::default());
+    b1.line_to(&mut cheio, &PenSample::mouse(32.0, 32.0));
+    assert!(cheio.get(40, 32).a > 0.9, "p=1: raio 12 cobre 8px do centro");
+
+    let mut fraco = Image::new(64, 64, Rgba::TRANSPARENT);
+    let mut b2 = PixelBrush::new(PixelBrushParams::default());
+    b2.line_to(&mut fraco, &PenSample { pressure: 0.25, ..PenSample::mouse(32.0, 32.0) });
+    assert!(fraco.get(32, 32).a > 0.9, "p=0.25: centro ainda pinta");
+    assert_eq!(fraco.get(40, 32).a, 0.0, "p=0.25: raio 3 não alcança 8px");
+}
+
+#[test]
+fn opacity_option_escala_alfa_com_pressao() {
+    let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+    let mut brush = PixelBrush::new(PixelBrushParams {
+        hardness: 1.0,
+        opacity_option: CurveOption::new("Opacity").with_pressure_default(),
+        ..Default::default()
+    });
+    brush.line_to(&mut img, &PenSample { pressure: 0.5, ..PenSample::mouse(32.0, 32.0) });
+    let a = img.get(32, 32).a;
+    assert!((a - 0.5).abs() < 1e-3, "alfa = opacidade × pressão, obteve {a}");
+}
+
+#[test]
+fn opcao_desmarcada_e_noop() {
+    // Size desmarcado: pressão baixa NÃO encolhe o dab (o checkbox do
+    // brush editor do Krita desligado)
+    let mut size_option = CurveOption::new("Size").with_pressure_default();
+    size_option.is_checked = false;
+    let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+    let mut brush = PixelBrush::new(PixelBrushParams { size_option, ..Default::default() });
+    brush.line_to(&mut img, &PenSample { pressure: 0.25, ..PenSample::mouse(32.0, 32.0) });
+    assert!(img.get(40, 32).a > 0.9, "opção off: raio cheio mesmo a p=0.25");
 }
 
 #[test]

@@ -5,10 +5,16 @@
 //! escala o alfa da máscara (Krita: KisFixedPaintDevice da dab multiplicado
 //! pela opacidade do paint op). SEM smudge — isso é outro paint op
 //! (`paintops::colorsmudge`).
+//!
+//! Dinâmica (Krita: KisPressureSizeOption / KisPressureOpacityOption): Size e
+//! Opacity são `CurveOption`s — strength + sensores com curva, avaliados por
+//! dab sobre os acumulados do traço (`StrokeMetrics`). Opção desmarcada
+//! (`is_checked = false`) é noop, como o checkbox do brush editor do Krita.
 
 use crate::mask::AutoBrushMask;
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
+use crate::sensors::{CurveOption, SensorInput, StrokeMetrics};
 use crate::surface::{Rgba, Surface};
 
 /// Entrada desta engine no registry (ADR-0006).
@@ -20,23 +26,33 @@ pub const FACTORY: PaintOpFactory = PaintOpFactory {
 
 /// Parâmetros do Pixel Brush (subset dos que o preset .kpp expõe para
 /// `paintopid="defaultbrush"`). Crescer aqui = seguir o .kpp, não inventar.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PixelBrushParams {
     pub size: f32,     // diâmetro em px (Krita: "Size")
     pub hardness: f32, // 0..1 (Krita: "Hardness", da máscara auto brush)
     pub opacity: f32,  // 0..1 (Krita: "Opacity")
     pub spacing: f32,  // fração do diâmetro (Krita: "Spacing"; 0.25 = dab a cada ¼)
     pub color: Rgba,   // cor de foreground (vem do seletor, não do preset)
+    /// Dinâmica do diâmetro (Krita: KisPressureSizeOption). Default: sensor
+    /// Pressure com curva identidade — diâmetro ∝ pressão.
+    pub size_option: CurveOption,
+    /// Dinâmica da opacidade (Krita: KisPressureOpacityOption). Default:
+    /// presente mas desmarcada, como nos presets básicos do Krita.
+    pub opacity_option: CurveOption,
 }
 
 impl Default for PixelBrushParams {
     fn default() -> Self {
+        let mut opacity_option = CurveOption::new("Opacity").with_pressure_default();
+        opacity_option.is_checked = false;
         PixelBrushParams {
             size: 24.0,
             hardness: 0.8,
             opacity: 1.0,
             spacing: 0.15,
             color: Rgba::BLACK,
+            size_option: CurveOption::new("Size").with_pressure_default(),
+            opacity_option,
         }
     }
 }
@@ -44,25 +60,46 @@ impl Default for PixelBrushParams {
 pub struct PixelBrush {
     pub params: PixelBrushParams,
     state: StrokeState,
+    metrics: StrokeMetrics,
+    stroke_seed: u64,
+}
+
+/// Valor da opção para este dab (Krita: KisCurveOption::computeSizeLikeValue
+/// com strength). Opção desmarcada não escala nada (noop = 1.0).
+fn option_scale(option: &CurveOption, input: &SensorInput, metrics: &StrokeMetrics) -> f32 {
+    if option.is_checked {
+        option.size_like_value(input, metrics, true) as f32
+    } else {
+        1.0
+    }
 }
 
 impl PixelBrush {
     pub fn new(params: PixelBrushParams) -> Self {
-        PixelBrush { params, state: StrokeState::default() }
+        PixelBrush {
+            params,
+            state: StrokeState::default(),
+            metrics: StrokeMetrics::new(0),
+            stroke_seed: 0,
+        }
     }
 
-    fn step(params: &PixelBrushParams, pressure: f32) -> f32 {
-        (params.size * pressure * params.spacing).max(1.0)
+    /// Carimba um dab isolado em (x, y): atalho que avalia as opções
+    /// dinâmicas com um StrokeMetrics descartável (sem histórico de traço).
+    pub fn dab<S: ?Sized + Surface>(&self, surface: &mut S, x: f32, y: f32, pressure: f32) {
+        let mut metrics = StrokeMetrics::new(1);
+        let sample = PenSample { pressure, ..PenSample::mouse(x, y) };
+        let input = metrics.register_dab(&sample);
+        let size = option_scale(&self.params.size_option, &input, &metrics);
+        let opacity = option_scale(&self.params.opacity_option, &input, &metrics);
+        Self::dab_with(&self.params, surface, x, y, size, opacity);
     }
 
     /// Carimba um dab em (x, y): src-over da cor do pincel com alfa
     /// máscara × opacidade, pixel a pixel.
-    pub fn dab<S: ?Sized + Surface>(&self, surface: &mut S, x: f32, y: f32, pressure: f32) {
-        Self::dab_with(&self.params, surface, x, y, pressure);
-    }
-
-    fn dab_with<S: ?Sized + Surface>(params: &PixelBrushParams, surface: &mut S, x: f32, y: f32, pressure: f32) {
-        let radius = (params.size * pressure * 0.5).max(0.5);
+    fn dab_with<S: ?Sized + Surface>(params: &PixelBrushParams, surface: &mut S, x: f32, y: f32, size_scale: f32, opacity_scale: f32) {
+        let radius = (params.size * size_scale * 0.5).max(0.5);
+        let alpha = params.opacity * opacity_scale;
         let mask = AutoBrushMask::new(radius, params.hardness);
         let src = params.color;
 
@@ -75,7 +112,7 @@ impl PixelBrush {
                 if px < 0 || py < 0 || px >= surface.width() as i32 || py >= surface.height() as i32 {
                     continue;
                 }
-                let a = mask.at(mx, my) * params.opacity * src.a;
+                let a = mask.at(mx, my) * alpha * src.a;
                 if a <= f32::EPSILON {
                     continue;
                 }
@@ -92,15 +129,30 @@ impl PaintOp for PixelBrush {
 
     fn reset_stroke(&mut self) {
         self.state.reset();
+        self.stroke_seed += 1;
+        self.metrics = StrokeMetrics::new(self.stroke_seed);
     }
 
     /// Continua o traço até `sample.pos`, posicionando dabs com o spacing
-    /// configurado.
+    /// configurado e avaliando as opções dinâmicas em cada dab (Krita:
+    /// paintAt com KisPaintInformation por dab).
     fn line_to(&mut self, surface: &mut dyn Surface, sample: &PenSample) {
-        let params = self.params;
-        let pressure = sample.pressure;
-        let step = Self::step(&params, pressure);
-        let (x, y) = sample.pos;
-        self.state.line_to(step, x, y, |dx, dy| Self::dab_with(&params, surface, dx, dy, pressure));
+        let params = self.params.clone();
+        // spacing acompanha o diâmetro corrente (Krita: spacing é fração do
+        // diâmetro efetivo) — "espia" os sensores sem registrar o dab
+        let step = {
+            let mut peek = self.metrics.clone();
+            let input = peek.register_dab(sample);
+            let scale = option_scale(&params.size_option, &input, &peek);
+            (params.size * scale * params.spacing).max(1.0)
+        };
+        let metrics = &mut self.metrics;
+        self.state.line_to(step, sample.pos.0, sample.pos.1, |dx, dy| {
+            let dab_sample = PenSample { pos: (dx, dy), ..*sample };
+            let input = metrics.register_dab(&dab_sample);
+            let size = option_scale(&params.size_option, &input, metrics);
+            let opacity = option_scale(&params.opacity_option, &input, metrics);
+            Self::dab_with(&params, surface, dx, dy, size, opacity);
+        });
     }
 }

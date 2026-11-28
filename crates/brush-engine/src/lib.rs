@@ -10,13 +10,16 @@
 //! Nada aqui conhece janela, arquivo ou GPU: tudo opera sobre o trait `Surface`.
 
 pub mod blend;
+pub mod curve;
 pub mod mask;
 pub mod paintops;
 pub mod pen;
 pub mod preset;
+pub mod sensors;
 pub mod surface;
 
 pub use blend::{mix, src_over};
+pub use curve::{CurvePoint, CubicCurve};
 pub use mask::AutoBrushMask;
 pub use paintops::{
     factory_for, registry, ColorSmudgeBrush, ColorSmudgeParams, PaintOp, PaintOpFactory,
@@ -24,4 +27,5 @@ pub use paintops::{
 };
 pub use pen::{PenSample, TipType};
 pub use preset::BrushPreset;
+pub use sensors::{CurveMode, CurveOption, SensorData, SensorId, SensorInput, StrokeMetrics, ValueComponents};
 pub use surface::{Image, Rgba, Surface};

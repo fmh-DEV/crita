@@ -2,7 +2,7 @@
 //! Mede o tempo do line_to: é o começo do nosso contrato de latência
 //! (pen-to-pixel < ~30 ms em telas 120-160 Hz — ver ADR-0001 e golden rule 3).
 
-use crita_brush_engine::{Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba};
+use crita_brush_engine::{CurveOption, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba};
 use eframe::egui;
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,9 @@ struct PlaygroundApp {
     brush_opacity: f32,
     brush_spacing: f32,
     brush_color: egui::Color32,
+    pressure_sim: f32,
+    dyn_size: bool,
+    dyn_opacity: bool,
     stats: String,
     stats_since: Instant,
 }
@@ -68,6 +71,9 @@ impl PlaygroundApp {
             brush_opacity: 100.0,
             brush_spacing: 15.0,
             brush_color: egui::Color32::from_rgb(0x14, 0x14, 0x1a),
+            pressure_sim: 100.0,
+            dyn_size: true,
+            dyn_opacity: false,
             stats: "pinte com o mouse".to_string(),
             stats_since: Instant::now(),
         }
@@ -76,6 +82,11 @@ impl PlaygroundApp {
     // configuração tipada por engine (o brush editor conhece a engine que
     // edita, como os option widgets do Krita — ver ADR-0006, item 2)
     fn current_brush(&self) -> Box<dyn PaintOp> {
+        // dinâmica por pressão (Krita: Enable Pen Settings por opção)
+        let mut size_option = CurveOption::new("Size").with_pressure_default();
+        size_option.is_checked = self.dyn_size;
+        let mut opacity_option = CurveOption::new("Opacity").with_pressure_default();
+        opacity_option.is_checked = self.dyn_opacity;
         Box::new(PixelBrush::new(PixelBrushParams {
             size: self.brush_size,
             hardness: self.brush_hardness / 100.0,
@@ -86,11 +97,22 @@ impl PlaygroundApp {
                 self.brush_color.g() as f32 / 255.0,
                 self.brush_color.b() as f32 / 255.0,
             ),
+            size_option,
+            opacity_option,
         }))
     }
 
+    /// Amostra com a pressão simulada do painel (mouse não tem pressão
+    /// real — chega de verdade com crates/input, ADR-0003).
+    fn sample(&self, cx: f32, cy: f32) -> PenSample {
+        PenSample { pressure: self.pressure_sim / 100.0, ..PenSample::mouse(cx, cy) }
+    }
+
     fn panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::right("panel").exact_size(230.0).show(ui, |ui| {
+        egui::Panel::right("panel")
+            .default_size(260.0)
+            .size_range(200.0..=480.0)
+            .show(ui, |ui| {
             ui.add_space(10.0);
             ui.heading("crita playground");
             ui.add_space(6.0);
@@ -98,6 +120,11 @@ impl PlaygroundApp {
             ui.add(egui::Slider::new(&mut self.brush_hardness, 0.0..=100.0).text("dureza %"));
             ui.add(egui::Slider::new(&mut self.brush_opacity, 1.0..=100.0).text("opacidade %"));
             ui.add(egui::Slider::new(&mut self.brush_spacing, 2.0..=100.0).text("espaçamento %"));
+            ui.add(egui::Slider::new(&mut self.pressure_sim, 1.0..=100.0).text("pressão simulada %"));
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.dyn_size, "tamanho c/ pressão");
+                ui.checkbox(&mut self.dyn_opacity, "opacidade c/ pressão");
+            });
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
@@ -161,18 +188,19 @@ impl PlaygroundApp {
                     self.state.snapshot();
                     let mut brush = self.current_brush();
                     let (cx, cy) = to_canvas(pos);
-                    brush.line_to(&mut self.state.canvas, &PenSample::mouse(cx, cy));
+                    let s = self.sample(cx, cy);
+                    brush.line_to(&mut self.state.canvas, &s);
                     self.state.brush = Some(brush);
                     self.dirty = true;
                 }
             }
             if response.dragged() {
-                if let (Some(brush), Some(pos)) =
-                    (self.state.brush.as_mut(), response.interact_pointer_pos())
-                {
+                if let Some(pos) = response.interact_pointer_pos() {
                     let (cx, cy) = to_canvas(pos);
-                    let t0 = Instant::now();
-                    brush.line_to(&mut self.state.canvas, &PenSample::mouse(cx, cy));
+                    let s = self.sample(cx, cy);
+                    if let Some(brush) = self.state.brush.as_mut() {
+                        let t0 = Instant::now();
+                        brush.line_to(&mut self.state.canvas, &s);
                     let ms = t0.elapsed().as_secs_f32() * 1000.0;
                     self.state.line_ms_sum += ms;
                     self.state.line_n += 1;
@@ -180,6 +208,7 @@ impl PlaygroundApp {
                         self.state.line_ms_worst = ms;
                     }
                     self.dirty = true;
+                    }
                 }
             }
             if response.drag_stopped() {
@@ -235,7 +264,9 @@ fn color_image(canvas: &Image) -> egui::ColorImage {
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([960.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native(
