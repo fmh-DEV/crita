@@ -2,7 +2,10 @@
 //! Mede o tempo do line_to: é o começo do nosso contrato de latência
 //! (pen-to-pixel < ~30 ms em telas 120-160 Hz — ver ADR-0001 e golden rule 3).
 
-use crita_brush_engine::{CurveOption, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba};
+use crita_brush_engine::{
+    CurveOption, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba, SensorData,
+    SensorId,
+};
 use eframe::egui;
 use std::time::{Duration, Instant};
 
@@ -21,7 +24,7 @@ struct State {
 impl State {
     fn new() -> State {
         State {
-            canvas: Image::new(W, H, Rgba::WHITE),
+            canvas: Image::new(W, H, Rgba::TRANSPARENT),
             brush: None,
             undo_stack: Vec::new(),
             line_ms_sum: 0.0,
@@ -47,9 +50,11 @@ struct PlaygroundApp {
     brush_opacity: f32,
     brush_spacing: f32,
     brush_color: egui::Color32,
+    brush_flow: f32,
     pressure_sim: f32,
     dyn_size: bool,
     dyn_opacity: bool,
+    dyn_flow: bool,
     stats: String,
     stats_since: Instant,
 }
@@ -71,9 +76,11 @@ impl PlaygroundApp {
             brush_opacity: 100.0,
             brush_spacing: 15.0,
             brush_color: egui::Color32::from_rgb(0x14, 0x14, 0x1a),
+            brush_flow: 100.0,
             pressure_sim: 100.0,
             dyn_size: true,
             dyn_opacity: false,
+            dyn_flow: false,
             stats: "pinte com o mouse".to_string(),
             stats_since: Instant::now(),
         }
@@ -87,6 +94,15 @@ impl PlaygroundApp {
         size_option.is_checked = self.dyn_size;
         let mut opacity_option = CurveOption::new("Opacity").with_pressure_default();
         opacity_option.is_checked = self.dyn_opacity;
+        // Flow é NotCheckable no Krita (sempre aplicada): o checkbox do
+        // playground liga só o sensor de pressão
+        let mut flow_option = CurveOption::new("Flow");
+        flow_option.strength = (self.brush_flow / 100.0) as f64;
+        if self.dyn_flow {
+            let mut pressure = SensorData::new(SensorId::Pressure);
+            pressure.is_active = true;
+            flow_option.sensors.push(pressure);
+        }
         Box::new(PixelBrush::new(PixelBrushParams {
             size: self.brush_size,
             hardness: self.brush_hardness / 100.0,
@@ -99,6 +115,7 @@ impl PlaygroundApp {
             ),
             size_option,
             opacity_option,
+            flow_option,
         }))
     }
 
@@ -119,12 +136,14 @@ impl PlaygroundApp {
             ui.add(egui::Slider::new(&mut self.brush_size, 2.0..=120.0).text("tamanho"));
             ui.add(egui::Slider::new(&mut self.brush_hardness, 0.0..=100.0).text("dureza %"));
             ui.add(egui::Slider::new(&mut self.brush_opacity, 1.0..=100.0).text("opacidade %"));
+            ui.add(egui::Slider::new(&mut self.brush_flow, 1.0..=100.0).text("flow %"));
             ui.add(egui::Slider::new(&mut self.brush_spacing, 2.0..=100.0).text("espaçamento %"));
             ui.add(egui::Slider::new(&mut self.pressure_sim, 1.0..=100.0).text("pressão simulada %"));
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.dyn_size, "tamanho c/ pressão");
                 ui.checkbox(&mut self.dyn_opacity, "opacidade c/ pressão");
             });
+            ui.checkbox(&mut self.dyn_flow, "flow c/ pressão");
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
@@ -153,7 +172,7 @@ impl PlaygroundApp {
                 }
                 if ui.button("limpar").clicked() {
                     self.state.snapshot();
-                    self.state.canvas = Image::new(W, H, Rgba::WHITE);
+                    self.state.canvas = Image::new(W, H, Rgba::TRANSPARENT);
                     self.state.brush = None;
                     self.dirty = true;
                 }
@@ -251,11 +270,13 @@ impl eframe::App for PlaygroundApp {
 }
 
 fn color_image(canvas: &Image) -> egui::ColorImage {
+    // canvas transparente composto sobre branco só para exibição — é o que
+    // torna visível o build-up do flow (alfa) e o teto da opacidade
     let pixels = canvas
         .data
         .iter()
         .map(|px| {
-            let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+            let c = |v: f32| ((v * px.a + (1.0 - px.a)).clamp(0.0, 1.0) * 255.0) as u8;
             egui::Color32::from_rgb(c(px.r), c(px.g), c(px.b))
         })
         .collect();

@@ -16,6 +16,48 @@ pub fn src_over(dst: Rgba, src: Rgba) -> Rgba {
     }
 }
 
+/// Composite "alpha darken" — o modo Normal dos brushes do Krita
+/// (port de libs/pigment/compositeops/KoCompositeOpAlphaDarken.h, variante
+/// wash, com KoAlphaDarkenParamsWrapperCreamy — o default desde 2019.
+/// Autores originais: Boudewijn Rempt, Dmitry Kazakov et al.; original
+/// GPL-2.0-or-later, o projeto é GPL-3.0-or-later).
+///
+/// Diferente do src-over:
+/// - o ALFA do destino converge para `opacity` e nunca a ultrapassa —
+///   repintar o mesmo ponto com a mesma opacidade não acumula;
+/// - `flow` é a taxa de aproximação por dab: flow < 1 faz o alfa subir
+///   geometricamente a cada dab sobreposto (o "build-up" do manual do
+///   Krita — é o que separa Flow de Opacity);
+/// - a COR é interpolada por mask × opacity (flow não afeta a cor).
+///
+/// Divergência consciente: o Krita usa averageOpacity (média móvel da
+/// opacidade do traço) na convergência quando ela muda no meio do traço;
+/// aqui averageOpacity == opacity (o branch `else` de calculateAlpha).
+pub fn alpha_darken(dst: Rgba, src: Rgba, mask: f32, opacity: f32, flow: f32) -> Rgba {
+    let msk = (mask * src.a).clamp(0.0, 1.0);
+    let src_alpha = msk * opacity;
+    let (r, g, b) = if dst.a > f32::EPSILON {
+        (
+            dst.r + (src.r - dst.r) * src_alpha,
+            dst.g + (src.g - dst.g) * src_alpha,
+            dst.b + (src.b - dst.b) * src_alpha,
+        )
+    } else {
+        (src.r, src.g, src.b)
+    };
+    let full_flow_alpha = if opacity > dst.a {
+        dst.a + (opacity - dst.a) * msk
+    } else {
+        dst.a
+    };
+    let a = if flow >= 1.0 {
+        full_flow_alpha
+    } else {
+        dst.a + (full_flow_alpha - dst.a) * flow.clamp(0.0, 1.0)
+    };
+    Rgba { r, g, b, a }
+}
+
 /// Mistura linear (usada pelo color smudge e pelo depósito por pixel).
 pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let t = t.clamp(0.0, 1.0);

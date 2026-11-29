@@ -1,16 +1,21 @@
 //! Pixel Brush — port de plugins/paintops/defaultpaintops (KisBrushOp, Krita).
 //!
 //! Comportamento do Krita, sem extensões: carimba dabs da máscara ao longo do
-//! traço com spacing × diâmetro e compõe cada dab em src-over. A opacidade
-//! escala o alfa da máscara (Krita: KisFixedPaintDevice da dab multiplicado
-//! pela opacidade do paint op). SEM smudge — isso é outro paint op
+//! traço com spacing × diâmetro e compõe cada dab em "alpha darken" (o modo
+//! Normal dos brushes do Krita, variante wash — ver `blend::alpha_darken`),
+//! NÃO em src-over: o alfa converge para a opacidade do dab e o flow
+//! controla a taxa de aproximação. SEM smudge — isso é outro paint op
 //! (`paintops::colorsmudge`).
 //!
-//! Dinâmica (Krita: KisPressureSizeOption / KisPressureOpacityOption): Size e
-//! Opacity são `CurveOption`s — strength + sensores com curva, avaliados por
-//! dab sobre os acumulados do traço (`StrokeMetrics`). Opção desmarcada
-//! (`is_checked = false`) é noop, como o checkbox do brush editor do Krita.
+//! Dinâmica (Krita: KisPressureSizeOption / KisFlowOpacityOption2): Size,
+//! Opacity e Flow são `CurveOption`s — strength + sensores com curva,
+//! avaliados por dab sobre os acumulados do traço (`StrokeMetrics`). Opção
+//! desmarcada (`is_checked = false`) é noop, como o checkbox do brush editor
+//! do Krita — exceto Flow, que é NotCheckable no Krita (sempre aplicada).
+//! O alfa final do dab é máscara × opacity × flow (Krita: dabOpacity ×
+//! dabFlow em KisBrushOp::paintAt).
 
+use crate::blend::alpha_darken;
 use crate::mask::AutoBrushMask;
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
@@ -36,9 +41,13 @@ pub struct PixelBrushParams {
     /// Dinâmica do diâmetro (Krita: KisPressureSizeOption). Default: sensor
     /// Pressure com curva identidade — diâmetro ∝ pressão.
     pub size_option: CurveOption,
-    /// Dinâmica da opacidade (Krita: KisPressureOpacityOption). Default:
+    /// Dinâmica da opacidade (Krita: KisOpacityOption). Default:
     /// presente mas desmarcada, como nos presets básicos do Krita.
     pub opacity_option: CurveOption,
+    /// Dinâmica do flow (Krita: KisFlowOption — parte do
+    /// KisFlowOpacityOption2). NotCheckable no Krita: sempre aplicada;
+    /// `is_checked` é ignorado. Default: strength 1.0 sem sensores.
+    pub flow_option: CurveOption,
 }
 
 impl Default for PixelBrushParams {
@@ -53,6 +62,7 @@ impl Default for PixelBrushParams {
             color: Rgba::BLACK,
             size_option: CurveOption::new("Size").with_pressure_default(),
             opacity_option,
+            flow_option: CurveOption::new("Flow"),
         }
     }
 }
@@ -74,6 +84,12 @@ fn option_scale(option: &CurveOption, input: &SensorInput, metrics: &StrokeMetri
     }
 }
 
+/// Valor do flow para este dab (Krita: KisFlowOption.apply — NotCheckable,
+/// sempre com strength, mesmo quando desmarcado).
+fn flow_scale(option: &CurveOption, input: &SensorInput, metrics: &StrokeMetrics) -> f32 {
+    option.size_like_value(input, metrics, true) as f32
+}
+
 impl PixelBrush {
     pub fn new(params: PixelBrushParams) -> Self {
         PixelBrush {
@@ -92,14 +108,15 @@ impl PixelBrush {
         let input = metrics.register_dab(&sample);
         let size = option_scale(&self.params.size_option, &input, &metrics);
         let opacity = option_scale(&self.params.opacity_option, &input, &metrics);
-        Self::dab_with(&self.params, surface, x, y, size, opacity);
+        let flow = flow_scale(&self.params.flow_option, &input, &metrics);
+        Self::dab_with(&self.params, surface, x, y, size, opacity, flow);
     }
 
-    /// Carimba um dab em (x, y): src-over da cor do pincel com alfa
-    /// máscara × opacidade, pixel a pixel.
-    fn dab_with<S: ?Sized + Surface>(params: &PixelBrushParams, surface: &mut S, x: f32, y: f32, size_scale: f32, opacity_scale: f32) {
+    /// Carimba um dab em (x, y): alpha darken da cor do pincel com
+    /// máscara × opacidade e taxa flow, pixel a pixel.
+    fn dab_with<S: ?Sized + Surface>(params: &PixelBrushParams, surface: &mut S, x: f32, y: f32, size_scale: f32, opacity_scale: f32, flow_scale: f32) {
         let radius = (params.size * size_scale * 0.5).max(0.5);
-        let alpha = params.opacity * opacity_scale;
+        let opacity = params.opacity * opacity_scale;
         let mask = AutoBrushMask::new(radius, params.hardness);
         let src = params.color;
 
@@ -112,11 +129,12 @@ impl PixelBrush {
                 if px < 0 || py < 0 || px >= surface.width() as i32 || py >= surface.height() as i32 {
                     continue;
                 }
-                let a = mask.at(mx, my) * alpha * src.a;
-                if a <= f32::EPSILON {
+                let msk = mask.at(mx, my);
+                if msk * opacity * src.a <= f32::EPSILON {
                     continue;
                 }
-                surface.blend_pixel(px as usize, py as usize, Rgba { a, ..src });
+                let dst = surface.get(px as usize, py as usize);
+                surface.set_pixel(px as usize, py as usize, alpha_darken(dst, src, msk, opacity, flow_scale));
             }
         }
     }
@@ -152,7 +170,8 @@ impl PaintOp for PixelBrush {
             let input = metrics.register_dab(&dab_sample);
             let size = option_scale(&params.size_option, &input, metrics);
             let opacity = option_scale(&params.opacity_option, &input, metrics);
-            Self::dab_with(&params, surface, dx, dy, size, opacity);
+            let flow = flow_scale(&params.flow_option, &input, metrics);
+            Self::dab_with(&params, surface, dx, dy, size, opacity, flow);
         });
     }
 }

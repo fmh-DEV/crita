@@ -107,6 +107,79 @@ fn opacity_option_escala_alfa_com_pressao() {
 }
 
 #[test]
+fn flow_option_escala_alfa_com_pressao() {
+    // Flow é NotCheckable no Krita (KisFlowOption): sempre aplicada —
+    // is_checked é ignorado
+    let mut flow_option = CurveOption::new("Flow").with_pressure_default();
+    flow_option.is_checked = false;
+    let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+    let mut brush = PixelBrush::new(PixelBrushParams {
+        hardness: 1.0,
+        flow_option,
+        ..Default::default()
+    });
+    brush.line_to(&mut img, &PenSample { pressure: 0.5, ..PenSample::mouse(32.0, 32.0) });
+    let a = img.get(32, 32).a;
+    assert!((a - 0.5).abs() < 1e-3, "alfa = flow × pressão, obteve {a}");
+}
+
+#[test]
+fn flow_sem_sensores_usa_strength_e_multiplica_opacidade() {
+    // sem sensores ativos: a strength é o valor; o alfa final do dab é
+    // opacidade × flow (Krita: dabOpacity × dabFlow)
+    let mut flow_option = CurveOption::new("Flow");
+    flow_option.strength = 0.5;
+    let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+    let mut brush = PixelBrush::new(PixelBrushParams {
+        hardness: 1.0,
+        opacity: 0.8,
+        flow_option,
+        ..Default::default()
+    });
+    brush.line_to(&mut img, &PenSample::mouse(32.0, 32.0));
+    let a = img.get(32, 32).a;
+    assert!((a - 0.4).abs() < 1e-3, "alfa = opacidade × flow, obteve {a}");
+}
+
+#[test]
+fn alpha_darken_converge_na_opacidade_sem_acumular() {
+    // modo wash do Krita: repintar o mesmo ponto com a mesma opacidade NÃO
+    // acumula alfa (src-over daria 0.5 → 0.75 → 0.875)
+    let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+    let brush = PixelBrush::new(PixelBrushParams {
+        hardness: 1.0,
+        opacity: 0.5,
+        ..Default::default()
+    });
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    let a = img.get(32, 32).a;
+    assert!((a - 0.5).abs() < 1e-3, "alfa converge para a opacidade, obteve {a}");
+}
+
+#[test]
+fn flow_baixo_acumula_alfa_geometricamente() {
+    // flow < 1: cada dab aproxima o alfa do alvo pela fração flow — alvo
+    // 1.0 com flow 0.5: 0.5, 0.75, 0.875... (o "build-up" do manual do
+    // Krita; é o que separa Flow de Opacity)
+    let mut flow_option = CurveOption::new("Flow");
+    flow_option.strength = 0.5;
+    let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+    let brush = PixelBrush::new(PixelBrushParams {
+        hardness: 1.0,
+        flow_option,
+        ..Default::default()
+    });
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    assert!((img.get(32, 32).a - 0.5).abs() < 1e-3, "dab 1: {}", img.get(32, 32).a);
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    assert!((img.get(32, 32).a - 0.75).abs() < 1e-3, "dab 2: {}", img.get(32, 32).a);
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    assert!((img.get(32, 32).a - 0.875).abs() < 1e-3, "dab 3: {}", img.get(32, 32).a);
+}
+
+#[test]
 fn opcao_desmarcada_e_noop() {
     // Size desmarcado: pressão baixa NÃO encolhe o dab (o checkbox do
     // brush editor do Krita desligado)
