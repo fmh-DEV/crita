@@ -1,0 +1,25 @@
+[package]
+name = "crita-input"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Pen tablet input (pressure, tilt, rotation, eraser end) beside winit — macOS AppKit monitor; Linux X11 and Windows later (ADR-0003)"
+
+# O único unsafe do workspace de input fica em src/macos.rs (o monitor de
+# eventos do AppKit precisa de interop ObjC); todo o resto é puro e testado
+# em qualquer plataforma (modelo: photocraft-tablet).
+[lints.rust]
+unsafe_code = "deny"
+
+# Pinadas como no photocraft-tablet (revisar o diff antes de qualquer bump).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSGeometry"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSEvent"] }
+
+# Testes constroem NSEvents de tablet reais (de CGEvents) e os leem pelo
+# caminho do monitor.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSEvent", "NSGraphicsContext", "objc2-core-graphics", "NSApplication", "NSResponder"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes"] }

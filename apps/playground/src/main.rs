@@ -4,9 +4,12 @@
 
 use crita_brush_engine::{
     CurveOption, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba, SensorData,
-    SensorId,
+    SensorId, TipType,
 };
+use crita_input::TabletSample;
 use eframe::egui;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const W: usize = 1024;
@@ -45,6 +48,12 @@ struct PlaygroundApp {
     state: State,
     texture: egui::TextureHandle,
     dirty: bool,
+    /// Última amostra do feed de tablet (Some = caneta em uso, None = mouse).
+    tablet: Rc<RefCell<Option<TabletSample>>>,
+    /// Mantém o monitor AppKit instalado (macOS; None se falhou — caneta
+    /// pinta como mouse).
+    #[cfg(target_os = "macos")]
+    _tablet_monitor: Option<crita_input::macos::Monitor>,
     brush_size: f32,
     brush_hardness: f32,
     brush_opacity: f32,
@@ -67,10 +76,27 @@ impl PlaygroundApp {
             color_image(&state.canvas),
             egui::TextureOptions::LINEAR,
         );
+        // monitor de tablet ao lado do winit (ADR-0003): a posição vem do
+        // egui; pressure/tilt/rotation/eraser vêm deste feed
+        let tablet = Rc::new(RefCell::new(None));
+        #[cfg(target_os = "macos")]
+        let monitor = {
+            let feed = tablet.clone();
+            match crita_input::macos::Monitor::install(move |s| *feed.borrow_mut() = s) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    eprintln!("tablet: {e} (caneta pinta como mouse)");
+                    None
+                }
+            }
+        };
         PlaygroundApp {
             state,
             texture,
             dirty: false,
+            tablet,
+            #[cfg(target_os = "macos")]
+            _tablet_monitor: monitor,
             brush_size: 24.0,
             brush_hardness: 80.0,
             brush_opacity: 100.0,
@@ -119,9 +145,21 @@ impl PlaygroundApp {
         }))
     }
 
-    /// Amostra com a pressão simulada do painel (mouse não tem pressão
-    /// real — chega de verdade com crates/input, ADR-0003).
+    /// Amostra do dab: com caneta ativa (pressão > 0) usa os dados reais do
+    /// feed de tablet; senão, a pressão simulada do painel (mouse não tem
+    /// pressão real).
     fn sample(&self, cx: f32, cy: f32) -> PenSample {
+        if let Some(t) = *self.tablet.borrow() {
+            if t.pressure > 0.0 {
+                return PenSample {
+                    pos: (cx, cy),
+                    pressure: t.pressure,
+                    tilt: t.tilt,
+                    rotation: t.rotation,
+                    tip_type: if t.eraser { TipType::Eraser } else { TipType::Pen },
+                };
+            }
+        }
         PenSample { pressure: self.pressure_sim / 100.0, ..PenSample::mouse(cx, cy) }
     }
 
@@ -144,6 +182,20 @@ impl PlaygroundApp {
                 ui.checkbox(&mut self.dyn_opacity, "opacidade c/ pressão");
             });
             ui.checkbox(&mut self.dyn_flow, "flow c/ pressão");
+            // feedback do feed de tablet (o "tablet debugger cedo" do
+            // ADR-0003): valores vivos da caneta enquanto você move
+            let tablet_info = match *self.tablet.borrow() {
+                Some(t) => format!(
+                    "caneta: p={:.4} tilt=({:.2}, {:.2}) rot={:.0}°{}",
+                    t.pressure,
+                    t.tilt.0,
+                    t.tilt.1,
+                    t.rotation.to_degrees(),
+                    if t.eraser { " [borracha]" } else { "" }
+                ),
+                None => "tablet: mouse".to_string(),
+            };
+            ui.label(tablet_info);
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
