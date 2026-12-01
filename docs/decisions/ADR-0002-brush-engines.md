@@ -1,5 +1,8 @@
 # ADR-0002: Brush engines — um port fiel por paint op do Krita
 - Date: 2026-11-26 | Status: Accepted
+- Rev. 2026-11-30: acrescentada a nota "Campos futuros do PenSample" (lacuna
+  apontada na revisão do crates/input: sem timestamp não há velocity). Nenhuma
+  decisão alterada.
 
 ## Context
 A primeira versão do brush engine misturava Pixel Brush e Color Smudge numa
@@ -36,6 +39,25 @@ sensores (pressão, tilt, velocidade...) via curva editável.
 5. Nomes de campos dos params espelham os nomes dos campos do .kpp, para o
    mapeamento preset→engine ser direto e auditável.
 6. Os ports rodam na CPU (como no Krita), nunca na GPU. Ver a evidência abaixo.
+
+### Campos futuros do PenSample (nota, não decisão)
+
+O motor de curvas (item 3a) vai consumir os eixos sintéticos velocity/direction
+(ADR-0003, item 4: computados na camada de normalização de input). Lacunas
+conhecidas, a adicionar SOMENTE quando esse trabalho começar (nada de campos
+sem consumidor):
+
+- **timestamp**: nem `PenSample` (brush-engine) nem `TabletSample`
+  (crates/input) têm timestamp hoje — sem ele não há como computar velocity.
+  Entra junto com o motor de curvas.
+- **device id**: o Krita trata a borracha como outro device, com preset por
+  caneta; o `eraser: bool` atual não distingue múltiplas canetas. Entra quando
+  presets-por-device forem suportados.
+- Já registrados no ADR-0003 (referências, Unity Input System) como futuros:
+  flag explícita de `in_range`/proximidade (hoje implícita via
+  `Option<TabletSample>` + pressure 0) e botões de barril.
+- Fora de escopo até aparecer uso real: tangential pressure/wheel (airbrush),
+  radius.
 
 ## Por que CPU e não GPU (evidência, 2026-11-26)
 
