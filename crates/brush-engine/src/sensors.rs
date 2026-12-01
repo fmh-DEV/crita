@@ -651,6 +651,44 @@ impl CurveOption {
     }
 }
 
+/// Opção Mirror — port de plugins/paintops/libpaintop/KisMirrorOption.cpp
+/// (Krita: Lukáš Tvrdý, Dmitry Kazakov). Um curve option cujo valor liga o
+/// espelhamento do dab: resultado ≥ 0.5 liga. O espelho de CANVAS (painter
+/// mirror) não existe no core — aqui é só o espelho do brush tip.
+#[derive(Clone, Debug)]
+pub struct MirrorOption {
+    pub option: CurveOption,
+    /// Espelhar na horizontal/vertical quando o sensor ligar (Krita:
+    /// enableHorizontalMirror/enableVerticalMirror).
+    pub enable_horizontal: bool,
+    pub enable_vertical: bool,
+}
+
+impl MirrorOption {
+    /// Default do Krita: opção desmarcada, os dois eixos desligados.
+    pub fn new() -> MirrorOption {
+        let mut option = CurveOption::new("Mirror");
+        option.is_checked = false;
+        MirrorOption { option, enable_horizontal: false, enable_vertical: false }
+    }
+
+    /// (horizontal, vertical) para este dab (Krita: KisMirrorOption::apply,
+    /// sem os incrementos de mirror de canvas, que não existem no core).
+    pub fn apply(&self, input: &SensorInput, metrics: &StrokeMetrics) -> (bool, bool) {
+        if !self.option.is_checked || !(self.enable_horizontal || self.enable_vertical) {
+            return (false, false);
+        }
+        let on = self.option.size_like_value(input, metrics, true) >= 0.5;
+        (on && self.enable_horizontal, on && self.enable_vertical)
+    }
+}
+
+impl Default for MirrorOption {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,6 +929,21 @@ mod tests {
         let v = opt.rotation_like_value(&input, &m, 0.75, false, 1.0, false);
         assert!(approx(v, wrap_value(1.5, -1.0, 1.0)));
         assert!(approx(v, -0.5));
+    }
+
+    #[test]
+    fn mirror_option_liga_no_limiar() {
+        let (m, input) = two_dab_stroke(1.0);
+        let mut mo = MirrorOption::new();
+        assert_eq!(mo.apply(&input, &m), (false, false), "desmarcada é noop");
+        mo.option.is_checked = true;
+        mo.enable_horizontal = true;
+        assert_eq!(mo.apply(&input, &m), (true, false), "strength default 1.0 liga");
+        mo.option.strength = 0.4;
+        assert_eq!(mo.apply(&input, &m), (false, false), "abaixo de 0.5 não liga");
+        mo.option.strength = 1.0;
+        mo.enable_vertical = true;
+        assert_eq!(mo.apply(&input, &m), (true, true));
     }
 
     #[test]

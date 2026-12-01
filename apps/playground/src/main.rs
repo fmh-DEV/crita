@@ -142,6 +142,9 @@ impl PlaygroundApp {
             size_option,
             opacity_option,
             flow_option,
+            // geometria do dab (Ratio/Softness/Rotation/Mirror): defaults do
+            // Krita (desmarcados) até o playground ter UI para eles
+            ..Default::default()
         }))
     }
 

@@ -14,12 +14,19 @@
 //! do Krita — exceto Flow, que é NotCheckable no Krita (sempre aplicada).
 //! O alfa final do dab é máscara × opacity × flow (Krita: dabOpacity ×
 //! dabFlow em KisBrushOp::paintAt).
+//!
+//! Geometria do dab (ADR-0002, item 3c — Krita: KisDabShape + espelho do
+//! KisDabCacheUtils): Ratio (escala vertical), Softness (fade da máscara),
+//! Rotation (ângulo do dab, `rotationLikeValue` — o sensor DrawingAngle
+//! alinha a elipse ao traço) e Mirror (espelho do dab) também são
+//! `CurveOption`s avaliados por dab; desmarcados são noop (ratio 1,
+//! softness 1, rotação 0, sem espelho), como no Krita.
 
 use crate::blend::alpha_darken;
-use crate::mask::AutoBrushMask;
+use crate::mask::{AutoBrushMask, DabGeometry};
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
-use crate::sensors::{CurveOption, SensorInput, StrokeMetrics};
+use crate::sensors::{wrap_value, CurveOption, MirrorOption, SensorInput, StrokeMetrics};
 use crate::surface::{Rgba, Surface};
 
 /// Entrada desta engine no registry (ADR-0006).
@@ -48,12 +55,33 @@ pub struct PixelBrushParams {
     /// KisFlowOpacityOption2). NotCheckable no Krita: sempre aplicada;
     /// `is_checked` é ignorado. Default: strength 1.0 sem sensores.
     pub flow_option: CurveOption,
+    /// Dinâmica do ratio do dab — escala vertical (Krita: KisRatioOption;
+    /// desmarcada → 1.0, círculo).
+    pub ratio_option: CurveOption,
+    /// Dinâmica do softness do fade da máscara (Krita: KisSoftnessOption,
+    /// range 0.1..1; desmarcada → 1.0, fade normal).
+    pub softness_option: CurveOption,
+    /// Dinâmica da rotação do dab (Krita: KisRotationOption; desmarcada →
+    /// ângulo 0). Com o sensor DrawingAngle ativo, a elipse alinha o eixo
+    /// longo à direção do traço.
+    pub rotation_option: CurveOption,
+    /// Espelho do dab por sensor (Krita: KisMirrorOption).
+    pub mirror_option: MirrorOption,
 }
 
 impl Default for PixelBrushParams {
     fn default() -> Self {
+        // Krita (KisCurveOptionData): opções checkable nascem desmarcadas,
+        // strength = max do range
         let mut opacity_option = CurveOption::new("Opacity").with_pressure_default();
         opacity_option.is_checked = false;
+        let mut ratio_option = CurveOption::new("Ratio");
+        ratio_option.is_checked = false;
+        let mut softness_option = CurveOption::new("Softness");
+        softness_option.is_checked = false;
+        softness_option.strength_min = 0.1;
+        let mut rotation_option = CurveOption::new("Rotation");
+        rotation_option.is_checked = false;
         PixelBrushParams {
             size: 24.0,
             hardness: 0.8,
@@ -63,6 +91,10 @@ impl Default for PixelBrushParams {
             size_option: CurveOption::new("Size").with_pressure_default(),
             opacity_option,
             flow_option: CurveOption::new("Flow"),
+            ratio_option,
+            softness_option,
+            rotation_option,
+            mirror_option: MirrorOption::new(),
         }
     }
 }
@@ -90,6 +122,45 @@ fn flow_scale(option: &CurveOption, input: &SensorInput, metrics: &StrokeMetrics
     option.size_like_value(input, metrics, true) as f32
 }
 
+/// Ângulo do dab em radianos (Krita: KisRotationOption::apply com
+/// canvasRotation = 0 e sem mirror de canvas — não existem no core:
+/// normalizedBaseAngle = 0, absoluteAxesFlipped = false,
+/// scalingPartCoeff = -1; resultado passa por `value = 1 − value` e
+/// normalizeAngle(value·π)). Opção desmarcada → 0.
+fn rotation_angle(option: &CurveOption, input: &SensorInput, metrics: &StrokeMetrics) -> f32 {
+    if !option.is_checked {
+        return 0.0;
+    }
+    let v = option.rotation_like_value(input, metrics, 0.0, false, -1.0, false);
+    wrap_value((1.0 - v) * std::f64::consts::PI, 0.0, std::f64::consts::TAU) as f32
+}
+
+/// Os valores dinâmicos de um dab (Krita: o conjunto que
+/// KisBrushOp::paintAt avalia por dab — scale/ratio/rotation viram o
+/// KisDabShape, softness vai para o KisAutoBrush, mirror espelha o dab).
+struct DabDynamics {
+    size: f32,
+    opacity: f32,
+    flow: f32,
+    geometry: DabGeometry,
+}
+
+fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &StrokeMetrics) -> DabDynamics {
+    let (mirror_h, mirror_v) = params.mirror_option.apply(input, metrics);
+    DabDynamics {
+        size: option_scale(&params.size_option, input, metrics),
+        opacity: option_scale(&params.opacity_option, input, metrics),
+        flow: flow_scale(&params.flow_option, input, metrics),
+        geometry: DabGeometry {
+            ratio: option_scale(&params.ratio_option, input, metrics),
+            rotation: rotation_angle(&params.rotation_option, input, metrics),
+            softness: option_scale(&params.softness_option, input, metrics),
+            mirror_h,
+            mirror_v,
+        },
+    }
+}
+
 impl PixelBrush {
     pub fn new(params: PixelBrushParams) -> Self {
         PixelBrush {
@@ -106,24 +177,22 @@ impl PixelBrush {
         let mut metrics = StrokeMetrics::new(1);
         let sample = PenSample { pressure, ..PenSample::mouse(x, y) };
         let input = metrics.register_dab(&sample);
-        let size = option_scale(&self.params.size_option, &input, &metrics);
-        let opacity = option_scale(&self.params.opacity_option, &input, &metrics);
-        let flow = flow_scale(&self.params.flow_option, &input, &metrics);
-        Self::dab_with(&self.params, surface, x, y, size, opacity, flow);
+        let dyn_ = dynamics(&self.params, &input, &metrics);
+        Self::dab_with(&self.params, surface, x, y, &dyn_);
     }
 
-    /// Carimba um dab em (x, y): alpha darken da cor do pincel com
-    /// máscara × opacidade e taxa flow, pixel a pixel.
-    fn dab_with<S: ?Sized + Surface>(params: &PixelBrushParams, surface: &mut S, x: f32, y: f32, size_scale: f32, opacity_scale: f32, flow_scale: f32) {
-        let radius = (params.size * size_scale * 0.5).max(0.5);
-        let opacity = params.opacity * opacity_scale;
-        let mask = AutoBrushMask::new(radius, params.hardness);
+    /// Carimba um dab em (x, y): alpha darken da cor do pincel com a máscara
+    /// (gerada na geometria do dab) × opacidade e taxa flow, pixel a pixel.
+    fn dab_with<S: ?Sized + Surface>(params: &PixelBrushParams, surface: &mut S, x: f32, y: f32, dyn_: &DabDynamics) {
+        let radius = (params.size * dyn_.size * 0.5).max(0.5);
+        let opacity = params.opacity * dyn_.opacity;
+        let mask = AutoBrushMask::with_geometry(radius, params.hardness, &dyn_.geometry);
         let src = params.color;
 
-        let left = (x - mask.radius) as i32;
-        let top = (y - mask.radius) as i32;
-        for my in 0..mask.size {
-            for mx in 0..mask.size {
+        let left = (x - mask.extent_x) as i32;
+        let top = (y - mask.extent_y) as i32;
+        for my in 0..mask.height {
+            for mx in 0..mask.width {
                 let px = left + mx as i32;
                 let py = top + my as i32;
                 if px < 0 || py < 0 || px >= surface.width() as i32 || py >= surface.height() as i32 {
@@ -134,7 +203,7 @@ impl PixelBrush {
                     continue;
                 }
                 let dst = surface.get(px as usize, py as usize);
-                surface.set_pixel(px as usize, py as usize, alpha_darken(dst, src, msk, opacity, flow_scale));
+                surface.set_pixel(px as usize, py as usize, alpha_darken(dst, src, msk, opacity, dyn_.flow));
             }
         }
     }
@@ -168,10 +237,8 @@ impl PaintOp for PixelBrush {
         self.state.line_to(step, sample.pos.0, sample.pos.1, |dx, dy| {
             let dab_sample = PenSample { pos: (dx, dy), ..*sample };
             let input = metrics.register_dab(&dab_sample);
-            let size = option_scale(&params.size_option, &input, metrics);
-            let opacity = option_scale(&params.opacity_option, &input, metrics);
-            let flow = flow_scale(&params.flow_option, &input, metrics);
-            Self::dab_with(&params, surface, dx, dy, size, opacity, flow);
+            let dyn_ = dynamics(&params, &input, metrics);
+            Self::dab_with(&params, surface, dx, dy, &dyn_);
         });
     }
 }

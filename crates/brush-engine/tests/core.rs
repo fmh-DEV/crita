@@ -1,7 +1,7 @@
 use crita_brush_engine::{
     factory_for, mix, registry, src_over, AutoBrushMask, BrushPreset, ColorSmudgeBrush,
     ColorSmudgeParams, CurveOption, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba,
-    Surface,
+    SensorData, SensorId, Surface,
 };
 
 const EPS: f32 = 1e-5;
@@ -189,6 +189,68 @@ fn opcao_desmarcada_e_noop() {
     let mut brush = PixelBrush::new(PixelBrushParams { size_option, ..Default::default() });
     brush.line_to(&mut img, &PenSample { pressure: 0.25, ..PenSample::mouse(32.0, 32.0) });
     assert!(img.get(40, 32).a > 0.9, "opção off: raio cheio mesmo a p=0.25");
+}
+
+#[test]
+fn ratio_option_achata_o_dab() {
+    // Ratio com strength fixa 0.5 (sem sensores): ry = rx/2 — o dab fica
+    // mais largo que alto (Krita: KisDabShape scaleY = scale·ratio)
+    let mut ratio_option = CurveOption::new("Ratio");
+    ratio_option.strength = 0.5;
+    let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+    let brush = PixelBrush::new(PixelBrushParams {
+        hardness: 1.0,
+        ratio_option,
+        ..Default::default()
+    });
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    let mut max_dx = 0i32;
+    let mut max_dy = 0i32;
+    for y in 0..64 {
+        for x in 0..64 {
+            if img.get(x, y).a > 0.5 {
+                max_dx = max_dx.max((x as i32 - 32).abs());
+                max_dy = max_dy.max((y as i32 - 32).abs());
+            }
+        }
+    }
+    // size default 24 → rx 12, ry 6 (bordas de AA ficam abaixo de 0.5)
+    assert!(max_dx >= 10 && max_dy <= 7, "ratio 0.5: esperava ~11×5, obteve {max_dx}×{max_dy}");
+}
+
+#[test]
+fn rotation_option_alinha_elipse_ao_traco() {
+    // Ratio 0.5 + Rotation com sensor DrawingAngle: o eixo longo da elipse
+    // acompanha a direção do traço (Krita: drawingangle → rotationLikeValue
+    // → ângulo do dab). Traço vertical: sem Rotation a banda é larga;
+    // com Rotation ela fica estreita (dabs girados 90°).
+    let params = |with_rotation: bool| {
+        let mut ratio_option = CurveOption::new("Ratio");
+        ratio_option.strength = 0.5;
+        let mut rotation_option = CurveOption::new("Rotation");
+        rotation_option.is_checked = with_rotation;
+        let mut da = SensorData::new(SensorId::DrawingAngle);
+        da.is_active = true;
+        rotation_option.sensors.push(da);
+        PixelBrushParams {
+            hardness: 1.0,
+            ratio_option,
+            rotation_option,
+            ..Default::default()
+        }
+    };
+    let band_width = |with_rotation: bool| {
+        let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+        let mut brush = PixelBrush::new(params(with_rotation));
+        brush.line_to(&mut img, &PenSample::mouse(32.0, 20.0));
+        brush.line_to(&mut img, &PenSample::mouse(32.0, 44.0));
+        // longe do primeiro dab (que ainda não tem drawing angle)
+        (0..64).filter(|&x| img.get(x, 40).a > 0.5).count()
+    };
+    let sem = band_width(false);
+    let com = band_width(true);
+    assert!(sem >= 20, "sem rotation: banda larga (~22px), obteve {sem}");
+    assert!(com + 8 <= sem, "com rotation: banda estreita (~12px), obteve {com} vs {sem}");
 }
 
 #[test]

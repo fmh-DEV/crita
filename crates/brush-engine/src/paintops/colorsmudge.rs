@@ -106,10 +106,10 @@ impl ColorSmudgeBrush {
         let mask = AutoBrushMask::new(radius, params.hardness);
         let deposit = Self::deposit_color(params, surface, smudge_color, x, y, radius);
 
-        let left = (x - mask.radius) as i32;
-        let top = (y - mask.radius) as i32;
-        for my in 0..mask.size {
-            for mx in 0..mask.size {
+        let left = (x - mask.extent_x) as i32;
+        let top = (y - mask.extent_y) as i32;
+        for my in 0..mask.height {
+            for mx in 0..mask.width {
                 let px = left + mx as i32;
                 let py = top + my as i32;
                 if px < 0 || py < 0 || px >= surface.width() as i32 || py >= surface.height() as i32 {

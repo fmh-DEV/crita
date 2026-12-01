@@ -20,12 +20,14 @@ pub mod surface;
 
 pub use blend::{mix, src_over};
 pub use curve::{CurvePoint, CubicCurve};
-pub use mask::AutoBrushMask;
+pub use mask::{AutoBrushMask, DabGeometry};
 pub use paintops::{
     factory_for, registry, ColorSmudgeBrush, ColorSmudgeParams, PaintOp, PaintOpFactory,
     PixelBrush, PixelBrushParams, StrokeState,
 };
 pub use pen::{PenSample, TipType};
 pub use preset::BrushPreset;
-pub use sensors::{CurveMode, CurveOption, SensorData, SensorId, SensorInput, StrokeMetrics, ValueComponents};
+pub use sensors::{
+    CurveMode, CurveOption, MirrorOption, SensorData, SensorId, SensorInput, StrokeMetrics, ValueComponents,
+};
 pub use surface::{Image, Rgba, Surface};
