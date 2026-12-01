@@ -48,9 +48,13 @@ questions live in docs/decisions/ (ADRs).
   right-click-only interactions, generous touch targets); bring-up is
   Android-first (MotionEvent via crates/input) after the desktop compositor,
   iPad later. Flutter rejected as a separate toolkit. See ADR-0003.
-- Docking: custom dock manager (3 states per panel: docked/floating/hidden,
-  edge snap), modeled after CSP Studio Mode. Dock state lives in the core
-  (workspace crate) as data + typed commands, not in GUI code.
+- Docking: craft-libs (`storytold/craft-libs`, MIT/Apache-2.0, rev pinado) —
+  `craft-behavior::dock` como modelo + `DockArea` do craft-ui como widget,
+  no lugar do dock manager custom (ver ADR-0007). Fica nosso: registry de
+  painéis do Crita + vocabulário de comandos (caminho único de mutação,
+  padrão `apply()` do PhotoCraft). Golden rule 1 preservada: core nunca
+  depende de craft de UI; crates craft de formato (craft-kra, craft-psd)
+  podem entrar no core/adaptadores. egui segue em lockstep com o craft.
 - Brush presets: native format (.cbrush) + direct reading of Krita .kpp
   (no import step).
 - Brush engines: one faithful port per Krita paint op, never merged;
