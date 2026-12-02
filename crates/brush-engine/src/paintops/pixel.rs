@@ -32,6 +32,7 @@
 //! brush tips com Lightness mode — item 4 do ADR-0002.
 
 use crate::blend::alpha_darken;
+use crate::color::{mix_colors, ColorMixMode};
 use crate::mask::{dab_bounds, AutoBrushMask, DabGeometry};
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
@@ -91,6 +92,22 @@ pub struct PixelBrushParams {
     /// Faixa suave preservada pelo Sharpness em % (Krita:
     /// "Sharpness/softness", 0..100).
     pub sharpness_softness: u8,
+    /// Extensão Crita (não existe no Krita, ADR-0005): a cada traço a cor
+    /// do pincel "suja" com a cor já depositada no canvas, misturada como
+    /// pigmento. `None` = comportamento fiel ao Krita.
+    pub auto_mix: Option<AutoMix>,
+}
+
+/// Auto-mix da cor do pincel com o canvas (modelo ColorPlus, ADR-0005).
+/// Amostra uma vez por traço, antes do primeiro dab: o traço inteiro usa a
+/// cor misturada (bordas nítidas, sem arrasto de tinta — isso é colorsmudge).
+#[derive(Clone, Copy, Debug)]
+pub struct AutoMix {
+    /// Fração da cor do canvas no resultado (0..1).
+    pub amount: f32,
+    /// Raio de amostragem em px ao redor do primeiro dab.
+    pub sample_radius: f32,
+    pub mode: ColorMixMode,
 }
 
 impl Default for PixelBrushParams {
@@ -134,6 +151,7 @@ impl Default for PixelBrushParams {
             scatter_y: true,
             sharpness_option,
             sharpness_softness: 0,
+            auto_mix: None,
         }
     }
 }
@@ -143,6 +161,9 @@ pub struct PixelBrush {
     state: StrokeState,
     metrics: StrokeMetrics,
     stroke_seed: u64,
+    /// Cor efetiva do traço atual (auto-mix já aplicado), fixada no
+    /// primeiro dab — `None` fora de um traço / antes da amostragem.
+    stroke_color: Option<Rgba>,
 }
 
 /// Valor da opção para este dab (Krita: KisCurveOption::computeSizeLikeValue
@@ -270,7 +291,40 @@ impl PixelBrush {
             state: StrokeState::default(),
             metrics: StrokeMetrics::new(0),
             stroke_seed: 0,
+            stroke_color: None,
         }
+    }
+
+    /// Cor efetiva do traço: sem auto-mix, a do pincel; com auto-mix, a cor
+    /// do pincel misturada (K-M/Oklab) com a tinta já depositada sob o
+    /// primeiro dab. Amostra uma única vez por traço e cacheia.
+    fn resolve_color<S: ?Sized + Surface>(
+        params: &PixelBrushParams,
+        surface: &S,
+        pos: (f32, f32),
+        cached: &mut Option<Rgba>,
+    ) -> Rgba {
+        if let Some(c) = *cached {
+            return c;
+        }
+        let color = match params.auto_mix {
+            Some(am) if am.amount > 0.0 => match surface.sampled_color(pos.0, pos.1, am.sample_radius) {
+                Some(canvas) => {
+                    let mixed = mix_colors(
+                        am.mode,
+                        [params.color.r, params.color.g, params.color.b],
+                        [canvas.r, canvas.g, canvas.b],
+                        am.amount.clamp(0.0, 1.0),
+                    );
+                    Rgba { r: mixed[0], g: mixed[1], b: mixed[2], a: params.color.a }
+                }
+                // canvas vazio: a brush não suja (ADR-0005)
+                None => params.color,
+            },
+            _ => params.color,
+        };
+        *cached = Some(color);
+        color
     }
 
     /// Carimba um dab isolado em (x, y): atalho que avalia as opções
@@ -280,16 +334,25 @@ impl PixelBrush {
         let sample = PenSample { pressure, ..PenSample::mouse(x, y) };
         let input = metrics.register_dab(&sample);
         let dyn_ = dynamics(&self.params, &input, &mut metrics);
-        Self::dab_with(&self.params, surface, x, y, &dyn_);
+        let mut cached = None;
+        let color = Self::resolve_color(&self.params, surface, (x, y), &mut cached);
+        Self::dab_with(&self.params, surface, x, y, &dyn_, color);
     }
 
     /// Carimba um dab em (x, y): alpha darken da cor do pincel com a máscara
     /// (gerada na geometria do dab) × opacidade e taxa flow, pixel a pixel.
-    fn dab_with<S: ?Sized + Surface>(params: &PixelBrushParams, surface: &mut S, x: f32, y: f32, dyn_: &DabDynamics) {
+    fn dab_with<S: ?Sized + Surface>(
+        params: &PixelBrushParams,
+        surface: &mut S,
+        x: f32,
+        y: f32,
+        dyn_: &DabDynamics,
+        color: Rgba,
+    ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
         let mask = AutoBrushMask::with_geometry(radius, params.hardness, &dyn_.geometry);
-        let src = params.color;
+        let src = color;
         let x = x + dyn_.scatter.0;
         let y = y + dyn_.scatter.1;
 
@@ -322,6 +385,7 @@ impl PaintOp for PixelBrush {
         self.state.reset();
         self.stroke_seed += 1;
         self.metrics = StrokeMetrics::new(self.stroke_seed);
+        self.stroke_color = None;
     }
 
     /// Continua o traço até `sample.pos`, posicionando dabs com o spacing
@@ -339,11 +403,13 @@ impl PaintOp for PixelBrush {
             (params.size * scale * params.spacing * spacing).max(1.0)
         };
         let metrics = &mut self.metrics;
+        let stroke_color = &mut self.stroke_color;
         self.state.line_to(step, sample.pos.0, sample.pos.1, |dx, dy| {
             let dab_sample = PenSample { pos: (dx, dy), ..*sample };
             let input = metrics.register_dab(&dab_sample);
             let dyn_ = dynamics(&params, &input, metrics);
-            Self::dab_with(&params, surface, dx, dy, &dyn_);
+            let color = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
+            Self::dab_with(&params, surface, dx, dy, &dyn_, color);
         });
     }
 }

@@ -79,6 +79,45 @@ pub trait Surface {
         }
         Rgba { r: r / ws, g: g / ws, b: b / ws, a: 1.0 }
     }
+
+    /// Média da cor **depositada** sob o disco (peso = alfa), ignorando
+    /// pixels transparentes. Retorna `None` quando não há tinta suficiente
+    /// — o auto-mix não "suja" a brush em papel vazio (ADR-0005).
+    fn sampled_color(&self, cx: f32, cy: f32, radius: f32) -> Option<Rgba> {
+        let x0 = (cx - radius).floor().max(0.0) as usize;
+        let y0 = (cy - radius).floor().max(0.0) as usize;
+        let x1 = (cx + radius).ceil().min(self.width() as f32) as usize;
+        let y1 = (cy + radius).ceil().min(self.height() as f32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let (mut r, mut g, mut b, mut w) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut area = 0u32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                if dx * dx + dy * dy > radius * radius {
+                    continue;
+                }
+                area += 1;
+                let c = self.get(x, y);
+                if c.a <= 0.0 {
+                    continue;
+                }
+                r += c.r * c.a;
+                g += c.g * c.a;
+                b += c.b * c.a;
+                w += c.a;
+            }
+        }
+        // exige cobertura mínima no disco: traços finos isolados não
+        // "sujam" a brush de forma imprevisível
+        if area == 0 || w < 0.05 * area as f32 {
+            return None;
+        }
+        Some(Rgba { r: r / w, g: g / w, b: b / w, a: 1.0 })
+    }
 }
 
 /// Surface em memória contígua (linha-major). Equivalente simples de QImage.

@@ -21,11 +21,12 @@ pub mod surface;
 
 pub use blend::{mix, src_over};
 pub use color::spectral::spectral_mix;
+pub use color::{mix_colors, ColorMixMode};
 pub use curve::{CurvePoint, CubicCurve};
 pub use mask::{AutoBrushMask, DabGeometry};
 pub use paintops::{
     factory_for, registry, ColorSmudgeBrush, ColorSmudgeParams, PaintOp, PaintOpFactory,
-    PixelBrush, PixelBrushParams, StrokeState,
+    PixelBrush, PixelBrushParams, StrokeState, AutoMix,
 };
 pub use pen::{PenSample, TipType};
 pub use preset::BrushPreset;

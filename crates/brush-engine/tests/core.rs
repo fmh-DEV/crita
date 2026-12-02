@@ -1,7 +1,7 @@
 use crita_brush_engine::{
-    factory_for, mix, registry, src_over, AutoBrushMask, BrushPreset, ColorSmudgeBrush,
-    ColorSmudgeParams, CurveOption, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba,
-    SensorData, SensorId, Surface,
+    factory_for, mix, registry, src_over, AutoBrushMask, AutoMix, BrushPreset, ColorMixMode,
+    ColorSmudgeBrush, ColorSmudgeParams, CurveOption, Image, PaintOp, PenSample, PixelBrush,
+    PixelBrushParams, Rgba, SensorData, SensorId, Surface,
 };
 
 const EPS: f32 = 1e-5;
@@ -354,6 +354,55 @@ fn sharpness_limita_o_alfa_da_mascara() {
     assert!(conta_intermediarios(&suave) > 10, "máscara soft deveria ter falloff");
     assert_eq!(conta_intermediarios(&duro), 0, "sharpness torna o alfa binário");
     assert!(duro.get(32, 32).a > 0.9, "centro continua opaco");
+}
+
+#[test]
+fn auto_mix_mistura_azul_com_amarelo_do_canvas() {
+    // Brush azul passando sobre tinta amarela: a cor do traço suja com o
+    // canvas e vira verde (K-M), mantendo borda nítida (não é smudge).
+    let mut img = Image::new(64, 64, Rgba::rgb(1.0, 1.0, 0.0));
+    let brush = PixelBrush::new(PixelBrushParams {
+        size: 24.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        color: Rgba::rgb(0.0, 0.0, 1.0),
+        auto_mix: Some(AutoMix { amount: 0.5, sample_radius: 8.0, mode: ColorMixMode::Spectral }),
+        ..Default::default()
+    });
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    let c = img.get(32, 32);
+    assert!(c.g > c.r && c.g > c.b, "azul + amarelo deveria dar verde: {c:?}");
+    assert!(c.r < 0.6 && c.b < 0.6, "mistura não pode ser cinza: {c:?}");
+}
+
+#[test]
+fn auto_mix_nao_suja_em_canvas_vazio() {
+    let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+    let brush = PixelBrush::new(PixelBrushParams {
+        size: 24.0,
+        hardness: 1.0,
+        color: Rgba::rgb(0.0, 0.0, 1.0),
+        auto_mix: Some(AutoMix { amount: 1.0, sample_radius: 8.0, mode: ColorMixMode::Spectral }),
+        ..Default::default()
+    });
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    let c = img.get(32, 32);
+    assert!(c.b > 0.9 && c.r < 0.1 && c.g < 0.1, "papel vazio mantém a cor pura: {c:?}");
+}
+
+#[test]
+fn auto_mix_amount_zero_e_noop() {
+    let mut img = Image::new(64, 64, Rgba::rgb(1.0, 1.0, 0.0));
+    let brush = PixelBrush::new(PixelBrushParams {
+        size: 24.0,
+        hardness: 1.0,
+        color: Rgba::rgb(0.0, 0.0, 1.0),
+        auto_mix: Some(AutoMix { amount: 0.0, sample_radius: 8.0, mode: ColorMixMode::Spectral }),
+        ..Default::default()
+    });
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    let c = img.get(32, 32);
+    assert!(c.b > 0.9 && c.r < 0.1, "amount 0 = cor pura: {c:?}");
 }
 
 #[test]
