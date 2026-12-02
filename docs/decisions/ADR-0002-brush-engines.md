@@ -47,10 +47,14 @@ Flow com curva), 3c (Ratio/Softness/Rotation/Mirror), e parte de 3d —
 Spacing dinâmico, Scatter e Sharpness. Lightness Strength fica de fora (o
 auto brush ignora `lightnessStrength`).
 
-Feito também no Brush Tip (item 4): Mask Type Default/Soft/Gaussian, Shape
-Circle/Rectangle, spikes, randomness, density, anti-alias e supersampling
-3×3/6×6 de dabs pequenos. Falta só brush tip **predefinida** (imagem/.gbr/
-.gih), que depende de recursos de preset (ADR-0006).
+Feito também no Brush Tip (item 4): Mask Type Default/Soft/Gaussian (com
+curva de softness editável), Shape Circle/Rectangle, spikes, randomness,
+density, fade H/V, ratio e angle base (angle soma a opção Rotation, onde
+entram os sensores/curvas), spacing base, anti-alias e supersampling
+3×3/6×6 de dabs pequenos (amostragem do Krita). Falta brush tip
+**predefinida** (imagem/.gbr/.gih) e **Precision** (precisão subpixel do
+paint op, `KisPrecisionOption` — não é supersampling), que dependem do
+formato de preset/resources (ADR-0006).
 
 Falta no Pixel Engine: Airbrush/Rate (3d); Color dynamics (Source/Darken/Mix/
 HSV), Texture (Pattern/Strength) e Masked Brush (3e); brush tips predefinidas

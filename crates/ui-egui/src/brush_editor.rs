@@ -87,6 +87,8 @@ pub struct BrushOptions {
     pub scatter_y: bool,
     pub sharpness_softness: u8,
     pub tip: BrushTip,
+    /// Base spacing (fração do diâmetro; Krita: Spacing do brush).
+    pub spacing_base: f32,
 }
 
 impl Default for BrushOptions {
@@ -107,6 +109,7 @@ impl Default for BrushOptions {
             scatter_y: p.scatter_y,
             sharpness_softness: p.sharpness_softness,
             tip: p.tip,
+            spacing_base: p.spacing,
         }
     }
 }
@@ -154,7 +157,8 @@ impl BrushOptions {
         params.mirror_option = self.mirror.clone();
         params.scatter_option = self.scatter.clone();
         params.sharpness_option = self.sharpness.clone();
-        params.tip = self.tip;
+        params.tip = self.tip.clone();
+        params.spacing = self.spacing_base;
         params.scatter_x = self.scatter_x;
         params.scatter_y = self.scatter_y;
         params.sharpness_softness = self.sharpness_softness;
@@ -170,6 +174,8 @@ pub struct BrushEditor {
     curve_sensor: usize,
     preview: Option<egui::TextureHandle>,
     preview_key: String,
+    fade_link: bool,
+    soft_drag: Option<usize>,
 }
 
 impl Default for BrushEditor {
@@ -181,6 +187,8 @@ impl Default for BrushEditor {
             curve_sensor: 0,
             preview: None,
             preview_key: String::new(),
+            fade_link: true,
+            soft_drag: None,
         }
     }
 }
@@ -281,6 +289,52 @@ impl BrushEditor {
                 });
         });
         ui.add(egui::Slider::new(&mut tip.spikes, 2..=20).text("spikes"));
+        let mut ratio = tip.ratio;
+        if ui
+            .add(egui::Slider::new(&mut ratio, 0.01..=1.0).text("ratio"))
+            .changed()
+        {
+            tip.ratio = ratio;
+        }
+        let mut angle = tip.angle.to_degrees();
+        if ui
+            .add(egui::Slider::new(&mut angle, -180.0..=180.0).text("angle °"))
+            .changed()
+        {
+            tip.angle = angle.to_radians();
+        }
+        ui.checkbox(&mut self.fade_link, "link fade H/V");
+        let mut fade_h = tip.fade_h * 100.0;
+        let mut fade_v = tip.fade_v * 100.0;
+        if self.fade_link {
+            if ui
+                .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text("fade %"))
+                .changed()
+            {
+                tip.fade_h = fade_h / 100.0;
+                tip.fade_v = fade_h / 100.0;
+            }
+        } else {
+            let ch = ui
+                .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text("fade H %"))
+                .changed();
+            if ch {
+                tip.fade_h = fade_h / 100.0;
+            }
+            let cv = ui
+                .add(egui::Slider::new(&mut fade_v, 0.0..=100.0).text("fade V %"))
+                .changed();
+            if cv {
+                tip.fade_v = fade_v / 100.0;
+            }
+        }
+        let mut spacing = self.opts.spacing_base * 100.0;
+        if ui
+            .add(egui::Slider::new(&mut spacing, 1.0..=200.0).text("spacing %"))
+            .changed()
+        {
+            self.opts.spacing_base = spacing / 100.0;
+        }
         let mut randomness = tip.randomness * 100.0;
         if ui
             .add(egui::Slider::new(&mut randomness, 0.0..=100.0).text("randomness %"))
@@ -296,6 +350,11 @@ impl BrushEditor {
             tip.density = density / 100.0;
         }
         ui.checkbox(&mut tip.antialias, "antialias edges");
+        if tip.mask_type == MaskType::Soft {
+            ui.add_space(4.0);
+            ui.label("softness curve");
+            curve_editor(ui, &mut tip.softness_curve, &mut self.soft_drag);
+        }
     }
 
     fn option_panel(&mut self, ui: &mut egui::Ui) {

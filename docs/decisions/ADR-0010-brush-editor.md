@@ -16,8 +16,9 @@ sensores, curva editável e preview.
    - lista de opções já implementadas (Size, Ratio, Spacing, Mirror,
      Softness, Rotation, Sharpness, Scatter, Opacity, Flow), com checkbox de
      habilitado;
-   - seção **Brush Tip** (Mask Type, Shape, spikes, randomness, density,
-     antialias) acima da lista;
+   - seção **Brush Tip** (Mask Type, Shape, ratio/angle base, fade H/V com
+     link, spacing, spikes, randomness, density, antialias e curva de
+     softness) acima da lista; hardness e spacing saíram da tool settings;
    - lista de opções **não portadas** (Color, Texture, Masked Brush)
      desabilitadas, para a lacuna ficar visível;
    - lado direito: strength, "Enable Pen Settings", lista de sensores,

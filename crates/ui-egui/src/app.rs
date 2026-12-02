@@ -103,9 +103,7 @@ pub struct CritaApp {
     #[cfg(target_os = "macos")]
     _tablet_monitor: Option<crita_input::macos::Monitor>,
     brush_size: f32,
-    brush_hardness: f32,
     brush_opacity: f32,
-    brush_spacing: f32,
     /// Working color (foreground) and the craft Color panel's settings
     /// (ADR-0009; craft-color-ui).
     brush_color: Srgba,
@@ -169,9 +167,7 @@ impl CritaApp {
             #[cfg(target_os = "macos")]
             _tablet_monitor: monitor,
             brush_size: 24.0,
-            brush_hardness: 80.0,
             brush_opacity: 100.0,
-            brush_spacing: 15.0,
             brush_color: Srgba::rgb(0.078, 0.078, 0.102),
             color_ctx: ColorPanelCtx::default(),
             palette: PALETTE
@@ -206,9 +202,7 @@ impl CritaApp {
         }
         let mut params = PixelBrushParams {
             size: self.brush_size,
-            hardness: self.brush_hardness / 100.0,
             opacity: self.brush_opacity / 100.0,
-            spacing: self.brush_spacing / 100.0,
             color: Rgba {
                 r: self.brush_color.r,
                 g: self.brush_color.g,
@@ -310,9 +304,7 @@ impl CritaApp {
     fn brush_editor_panel(&mut self, ui: &mut egui::Ui) {
         let mut preview = PixelBrushParams {
             size: self.brush_size,
-            hardness: self.brush_hardness / 100.0,
             opacity: self.brush_opacity / 100.0,
-            spacing: self.brush_spacing / 100.0,
             color: Rgba {
                 r: self.brush_color.r,
                 g: self.brush_color.g,
@@ -359,16 +351,7 @@ impl CritaApp {
         ui.label("tool settings");
         ui.separator();
         ui.add(egui::Slider::new(&mut self.brush_size, 2.0..=120.0).text("size"));
-        ui.add(egui::Slider::new(&mut self.brush_hardness, 0.0..=100.0).text("hardness %"));
         ui.add(egui::Slider::new(&mut self.brush_opacity, 1.0..=100.0).text("opacity %"));
-        let mut flow = (self.brush_editor.opts.flow.strength * 100.0) as f32;
-        if ui
-            .add(egui::Slider::new(&mut flow, 1.0..=100.0).text("flow %"))
-            .changed()
-        {
-            self.brush_editor.opts.flow.strength = f64::from(flow / 100.0);
-        }
-        ui.add(egui::Slider::new(&mut self.brush_spacing, 2.0..=100.0).text("spacing %"));
         ui.add(egui::Slider::new(&mut self.pressure_sim, 1.0..=100.0).text("sim pressure %"));
         ui.label("dynamic curves and sensors live in the brush editor tab");
         ui.add_space(6.0);
