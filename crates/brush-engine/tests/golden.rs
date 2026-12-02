@@ -7,7 +7,7 @@
 //! commite o novo ppm JUNTO com a explicação no commit.
 
 use crita_brush_engine::{
-    ColorSmudgeBrush, ColorSmudgeParams, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams,
+    ColorSmudgeBrush, ColorSmudgeParams, BrushTip, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams,
     Rgba,
 };
 
@@ -31,7 +31,7 @@ fn stroke_matches_golden() {
     // traço 1: pixel brush vermelho com taper de pressão (paint op "defaultbrush")
     let mut brush = PixelBrush::new(PixelBrushParams {
         size: 40.0,
-        hardness: 0.7,
+        tip: BrushTip { fade_h: 0.7, fade_v: 0.7, ..Default::default() },
         opacity: 0.9,
         spacing: 0.15,
         color: Rgba::rgb(0.85, 0.1, 0.1),

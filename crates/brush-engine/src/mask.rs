@@ -28,6 +28,8 @@
 
 use std::f32::consts::{PI, TAU};
 
+use crate::curve::{CubicCurve, CurvePoint};
+
 /// Tipo de máscara (Krita: DefaultId/SoftId/GaussId).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MaskType {
@@ -49,7 +51,7 @@ pub enum TipShape {
 }
 
 /// Parâmetros do Brush Tip (painel "Brush Tip" do brush editor).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BrushTip {
     pub mask_type: MaskType,
     pub shape: TipShape,
@@ -61,6 +63,18 @@ pub struct BrushTip {
     pub density: f32,
     /// Anti-alias de borda + supersampling de dabs pequenos.
     pub antialias: bool,
+    /// Fade horizontal/vertical 0..1 (Krita: hfade/vfade do KisAutoBrush).
+    pub fade_h: f32,
+    pub fade_v: f32,
+    /// Ratio base do tip (Krita: KisBrush::height()/width()); multiplica a
+    /// opção Ratio do paint op no dab.
+    pub ratio: f32,
+    /// Ângulo base do tip, em radianos (Krita: KisBrush angle); soma a
+    /// opção Rotation do paint op (onde os sensores/curvas entram).
+    pub angle: f32,
+    /// Curva do Mask Type Soft (Krita: softness_curve do
+    /// KisCurveCircleMaskGenerator). Default descendente: 0,1 → 1,0.
+    pub softness_curve: CubicCurve,
 }
 
 impl Default for BrushTip {
@@ -72,8 +86,42 @@ impl Default for BrushTip {
             randomness: 0.0,
             density: 1.0,
             antialias: true,
+            fade_h: 0.8,
+            fade_v: 0.8,
+            ratio: 1.0,
+            angle: 0.0,
+            softness_curve: descending_curve(),
         }
     }
+}
+
+/// Curva default do Mask Type Soft: 1 no centro, 0 na borda (o Krita
+/// guarda isso no `softness_curve` do preset; identidade aqui daria um anel).
+fn descending_curve() -> CubicCurve {
+    CubicCurve::from_points(&[
+        CurvePoint { x: 0.0, y: 1.0, is_corner: false },
+        CurvePoint { x: 1.0, y: 0.0, is_corner: false },
+    ])
+}
+
+/// Krita: KisCurveCircleMaskGenerator::transformCurveForSoftness — escala o
+/// y dos pontos interiores por softness (curva de 2 pontos ganha o meio).
+fn transform_softness_curve(curve: &CubicCurve, softness: f32) -> CubicCurve {
+    if (softness - 1.0).abs() < 1e-6 {
+        return curve.clone();
+    }
+    let mut pts = curve.points().to_vec();
+    if pts.len() == 2 {
+        let mid = (pts[0].x + pts[1].x) * 0.5;
+        let y = ((pts[0].y + pts[1].y) * 0.5 * f64::from(softness)).clamp(0.0, 1.0);
+        pts.insert(1, CurvePoint { x: mid, y, is_corner: false });
+    } else {
+        let n = pts.len();
+        for p in pts.iter_mut().take(n - 1).skip(1) {
+            p.y = (p.y * f64::from(softness)).clamp(0.0, 1.0);
+        }
+    }
+    CubicCurve::from_points(&pts)
 }
 
 /// Geometria do dab além de raio e hardness (Krita: KisDabShape +
@@ -287,22 +335,19 @@ impl AutoBrushMask {
     }
 
     /// Máscara default circle (Krita: DefaultId/CIRCLE, sem randomness).
+    /// `hardness` vira fade H/V iguais (conveniência dos testes).
     pub fn with_geometry(radius: f32, hardness: f32, geom: &DabGeometry) -> AutoBrushMask {
-        AutoBrushMask::with_tip(radius, hardness, geom, &BrushTip::default(), 0)
+        let tip = BrushTip { fade_h: hardness, fade_v: hardness, ..BrushTip::default() };
+        AutoBrushMask::with_tip(radius, geom, &tip, 0)
     }
 
     /// Gera a máscara para raio, hardness (0..1 — fração do raio que é
     /// núcleo opaco; o hfade/vfade do .kpp), geometria do dab e Brush Tip.
     /// `seed` alimenta randomness/density por dab (0 = sem aleatoriedade).
-    pub fn with_tip(
-        radius: f32,
-        hardness: f32,
-        geom: &DabGeometry,
-        tip: &BrushTip,
-        seed: u64,
-    ) -> AutoBrushMask {
+    pub fn with_tip(radius: f32, geom: &DabGeometry, tip: &BrushTip, seed: u64) -> AutoBrushMask {
         assert!(radius > 0.0, "raio deve ser positivo");
-        let hardness = hardness.clamp(0.0, 1.0);
+        let fade_h = tip.fade_h.clamp(0.0, 1.0);
+        let fade_v = tip.fade_v.clamp(0.0, 1.0);
         // Krita: spikes > 2 ignora o ratio (lieAboutDabShape)
         let ratio = if tip.spikes > 2 {
             1.0
@@ -323,26 +368,24 @@ impl AutoBrushMask {
         let xcoef = 1.0 / rx;
         let ycoef = 1.0 / ry;
         // Krita: fade 0 tem coef especial 1 (não infinito)
-        let xfadecoef = if hardness == 0.0 { 1.0 } else { 1.0 / (hardness * rx) };
-        let yfadecoef = if hardness == 0.0 { 1.0 } else { 1.0 / (hardness * ry) };
+        let xfadecoef = if fade_h == 0.0 { 1.0 } else { 1.0 / (fade_h * rx) };
+        let yfadecoef = if fade_v == 0.0 { 1.0 } else { 1.0 / (fade_v * ry) };
         // Krita: setSoftness — safeSoftnessCoeff = 1/max(0.01, softness)
         let safe_softness = 1.0 / geom.softness.max(0.01);
         let tfade_x = xfadecoef * safe_softness;
         let tfade_y = yfadecoef * safe_softness;
-        let gauss = GaussCircle::new(hardness, radius, ratio);
+        let gauss = GaussCircle::new((fade_h + fade_v) * 0.5, radius, ratio);
+        let soft_curve = transform_softness_curve(&tip.softness_curve, geom.softness);
 
         let mut data = vec![0.0f32; width * height];
         // Krita: shouldSupersample — dabs menores que 10 px usam 3×3,
         // menores que 1 px usam 6×6 (aplicador escalar).
-        let supersample = if tip.antialias {
-            let w = 2.0 * radius;
-            if w < 1.0 {
-                6
-            } else if w < 10.0 {
-                3
-            } else {
-                1
-            }
+        // Krita: shouldSupersample usa a largura/altura efetivas
+        // (effectiveSrcWidth/Height); 3×3 abaixo de 10 px, 6×6 abaixo de 1.
+        let src_w = 2.0 * radius;
+        let src_h = 2.0 * radius * ratio;
+        let supersample = if tip.antialias && (src_w < 10.0 || src_h < 10.0) {
+            if src_w < 1.0 || src_h < 1.0 { 6 } else { 3 }
         } else {
             1
         };
@@ -353,8 +396,10 @@ impl AutoBrushMask {
                 let mut sum = 0.0;
                 for sy in 0..supersample {
                     for sx in 0..supersample {
-                        let dx = mx as f32 + (sx as f32 + 0.5) * inv - 0.5 - hx;
-                        let dy = my as f32 + (sy as f32 + 0.5) * inv - 0.5 - hy;
+                        // Krita: x + sx·invss − center; com supersample 1
+                        // isto é exatamente o centro da célula.
+                        let dx = mx as f32 + sx as f32 * inv - hx;
+                        let dy = my as f32 + sy as f32 * inv - hy;
                         // rotação do dab (Krita: MaskProcessingData cosa/sina)
                         let rx_ = cos * dx - sin * dy;
                         let ry_ = sin * dx + cos * dy;
@@ -372,7 +417,7 @@ impl AutoBrushMask {
                                 let n = ((x * xcoef) * (x * xcoef)
                                     + (y * ycoef) * (y * ycoef))
                                     .min(1.0);
-                                (1.0 - n.sqrt()).clamp(0.0, 1.0)
+                                soft_curve.value(f64::from(n.sqrt())) as f32
                             }
                             MaskType::Gaussian => {
                                 // Krita: dist em px — sqrt(x² + (y/ratio)²),
@@ -510,7 +555,6 @@ mod tests {
     fn gaussiana_opaca_no_centro_e_transparente_na_borda() {
         let m = AutoBrushMask::with_tip(
             10.0,
-            0.8,
             &DabGeometry::default(),
             &tip(MaskType::Gaussian, TipShape::Circle),
             0,
@@ -528,7 +572,6 @@ mod tests {
     fn soft_e_linear_no_raio() {
         let m = AutoBrushMask::with_tip(
             10.0,
-            0.8,
             &DabGeometry::default(),
             &tip(MaskType::Soft, TipShape::Circle),
             0,
@@ -544,9 +587,8 @@ mod tests {
     fn retangulo_tem_cantos_transparentes_e_centro_opaco() {
         let m = AutoBrushMask::with_tip(
             10.0,
-            1.0,
             &DabGeometry::default(),
-            &tip(MaskType::Default, TipShape::Rectangle),
+            &BrushTip { fade_h: 1.0, fade_v: 1.0, shape: TipShape::Rectangle, ..BrushTip::default() },
             0,
         );
         assert_eq!(m.at(10, 10), 1.0);
@@ -560,7 +602,6 @@ mod tests {
         t.spikes = 5;
         let m = AutoBrushMask::with_tip(
             10.0,
-            0.8,
             &DabGeometry { ratio: 0.5, ..Default::default() },
             &t,
             0,
@@ -571,22 +612,22 @@ mod tests {
 
     #[test]
     fn density_zero_apaga_tudo_e_um_preserva_a_mascara() {
-        let base = AutoBrushMask::with_tip(10.0, 0.8, &DabGeometry::default(), &BrushTip::default(), 7);
+        let base = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &BrushTip::default(), 7);
         let mut t = BrushTip { density: 1.0, ..BrushTip::default() };
-        let full = AutoBrushMask::with_tip(10.0, 0.8, &DabGeometry::default(), &t, 7);
+        let full = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 7);
         for i in 0..base.data.len() {
             assert_eq!(base.data[i], full.data[i]);
         }
         t.density = 0.0;
-        let empty = AutoBrushMask::with_tip(10.0, 0.8, &DabGeometry::default(), &t, 7);
+        let empty = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 7);
         assert!(empty.data.iter().all(|a| *a == 0.0));
     }
 
     #[test]
     fn randomness_varia_o_alpha_por_celula() {
-        let base = AutoBrushMask::with_tip(10.0, 0.8, &DabGeometry::default(), &BrushTip::default(), 42);
+        let base = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &BrushTip::default(), 42);
         let t = BrushTip { randomness: 1.0, ..BrushTip::default() };
-        let noisy = AutoBrushMask::with_tip(10.0, 0.8, &DabGeometry::default(), &t, 42);
+        let noisy = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 42);
         let mut different = 0;
         for (a, b) in base.data.iter().zip(noisy.data.iter()) {
             if (*a - *b).abs() > 0.05 {
@@ -595,7 +636,7 @@ mod tests {
         }
         assert!(different > 20, "randomness deveria variar células: {different}");
         // determinístico para a mesma seed
-        let again = AutoBrushMask::with_tip(10.0, 0.8, &DabGeometry::default(), &t, 42);
+        let again = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 42);
         assert_eq!(noisy.data, again.data);
     }
 }

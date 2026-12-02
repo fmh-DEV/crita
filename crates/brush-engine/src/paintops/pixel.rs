@@ -51,7 +51,6 @@ pub const FACTORY: PaintOpFactory = PaintOpFactory {
 #[derive(Clone, Debug)]
 pub struct PixelBrushParams {
     pub size: f32,     // diâmetro em px (Krita: "Size")
-    pub hardness: f32, // 0..1 (Krita: "Hardness", da máscara auto brush)
     pub opacity: f32,  // 0..1 (Krita: "Opacity")
     pub spacing: f32,  // fração do diâmetro (Krita: "Spacing"; 0.25 = dab a cada ¼)
     pub color: Rgba,   // cor de foreground (vem do seletor, não do preset)
@@ -137,7 +136,6 @@ impl Default for PixelBrushParams {
         sharpness_option.is_checked = false;
         PixelBrushParams {
             size: 24.0,
-            hardness: 0.8,
             opacity: 1.0,
             spacing: 0.15,
             color: Rgba::BLACK,
@@ -267,8 +265,10 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
     let (mirror_h, mirror_v) = params.mirror_option.apply(input, metrics);
     let size = option_scale(&params.size_option, input, metrics);
     let mut geometry = DabGeometry {
-        ratio: option_scale(&params.ratio_option, input, metrics),
-        rotation: rotation_angle(&params.rotation_option, input, metrics),
+        // Krita: shape.ratio() (paint op) × o ratio do brush tip
+        ratio: option_scale(&params.ratio_option, input, metrics) * params.tip.ratio,
+        // Krita: shape.rotation() (paint op, sensores/curvas) + KisBrush angle
+        rotation: params.tip.angle + rotation_angle(&params.rotation_option, input, metrics),
         softness: option_scale(&params.softness_option, input, metrics),
         mirror_h,
         mirror_v,
@@ -367,13 +367,7 @@ impl PixelBrush {
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
-        let mask = AutoBrushMask::with_tip(
-            radius,
-            params.hardness,
-            &dyn_.geometry,
-            &params.tip,
-            dyn_.tip_seed,
-        );
+        let mask = AutoBrushMask::with_tip(radius, &dyn_.geometry, &params.tip, dyn_.tip_seed);
         let src = color;
         let x = x + dyn_.scatter.0;
         let y = y + dyn_.scatter.1;

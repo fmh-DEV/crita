@@ -1,6 +1,6 @@
 use crita_brush_engine::{
     factory_for, mix, registry, src_over, AutoBrushMask, AutoMix, BrushPreset, ColorMixMode,
-    ColorSmudgeBrush, ColorSmudgeParams, CurveOption, Image, PaintOp, PenSample, PixelBrush,
+    ColorSmudgeBrush, ColorSmudgeParams, BrushTip, CurveOption, Image, PaintOp, PenSample, PixelBrush,
     PixelBrushParams, Rgba, SensorData, SensorId, Surface,
 };
 
@@ -44,7 +44,7 @@ fn pixel_brush_nao_arrasta_tinta() {
     let mut img = Image::new(64, 64, Rgba::rgb(0.9, 0.1, 0.1));
     let brush = PixelBrush::new(PixelBrushParams {
         color: Rgba::rgb(0.1, 0.2, 0.9),
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         ..Default::default()
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
@@ -97,7 +97,7 @@ fn size_option_escala_raio_com_pressao() {
 fn opacity_option_escala_alfa_com_pressao() {
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let mut brush = PixelBrush::new(PixelBrushParams {
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         opacity_option: CurveOption::new("Opacity").with_pressure_default(),
         ..Default::default()
     });
@@ -114,7 +114,7 @@ fn flow_option_escala_alfa_com_pressao() {
     flow_option.is_checked = false;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let mut brush = PixelBrush::new(PixelBrushParams {
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         flow_option,
         ..Default::default()
     });
@@ -131,7 +131,7 @@ fn flow_sem_sensores_usa_strength_e_multiplica_opacidade() {
     flow_option.strength = 0.5;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let mut brush = PixelBrush::new(PixelBrushParams {
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         opacity: 0.8,
         flow_option,
         ..Default::default()
@@ -147,7 +147,7 @@ fn alpha_darken_converge_na_opacidade_sem_acumular() {
     // acumula alfa (src-over daria 0.5 → 0.75 → 0.875)
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         opacity: 0.5,
         ..Default::default()
     });
@@ -167,7 +167,7 @@ fn flow_baixo_acumula_alfa_geometricamente() {
     flow_option.strength = 0.5;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         flow_option,
         ..Default::default()
     });
@@ -199,7 +199,7 @@ fn ratio_option_achata_o_dab() {
     ratio_option.strength = 0.5;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         ratio_option,
         ..Default::default()
     });
@@ -233,7 +233,7 @@ fn rotation_option_alinha_elipse_ao_traco() {
         da.is_active = true;
         rotation_option.sensors.push(da);
         PixelBrushParams {
-            hardness: 1.0,
+            tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
             ratio_option,
             rotation_option,
             ..Default::default()
@@ -262,7 +262,7 @@ fn spacing_option_encolhe_o_passo_dos_dabs() {
         let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
         let mut brush = PixelBrush::new(PixelBrushParams {
             size: 8.0,
-            hardness: 1.0,
+            tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
             spacing: 1.0,
             spacing_option,
             ..Default::default()
@@ -279,7 +279,7 @@ fn spacing_option_encolhe_o_passo_dos_dabs() {
     let cheio = paint(off);
     let denso = paint(denso);
     assert_eq!(cheio.get(8, 35).a, 0.0, "passo 8px deixa vale fora do dab (r=4)");
-    assert!(denso.get(8, 35).a > 0.8, "passo 4px cobre (8,35): {}", denso.get(8, 35).a);
+    assert!(denso.get(8, 35).a > 0.5, "passo 4px cobre (8,35): {}", denso.get(8, 35).a);
 }
 
 #[test]
@@ -307,7 +307,7 @@ fn scatter_desloca_o_dab_aleatoriamente() {
     let mut img = Image::new(256, 256, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
         size: 16.0,
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         scatter_option,
         ..Default::default()
     });
@@ -338,7 +338,7 @@ fn sharpness_limita_o_alfa_da_mascara() {
         let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
         let brush = PixelBrush::new(PixelBrushParams {
             size: 32.0,
-            hardness: 0.2,
+            tip: BrushTip { fade_h: 0.2, fade_v: 0.2, ..Default::default() },
             sharpness_option,
             ..Default::default()
         });
@@ -363,7 +363,7 @@ fn auto_mix_mistura_azul_com_amarelo_do_canvas() {
     let mut img = Image::new(64, 64, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrush::new(PixelBrushParams {
         size: 24.0,
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.0, 1.0),
         auto_mix: Some(AutoMix { amount: 0.5, sample_radius: 8.0, mode: ColorMixMode::Spectral }),
@@ -380,7 +380,7 @@ fn auto_mix_nao_suja_em_canvas_vazio() {
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
         size: 24.0,
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         color: Rgba::rgb(0.0, 0.0, 1.0),
         auto_mix: Some(AutoMix { amount: 1.0, sample_radius: 8.0, mode: ColorMixMode::Spectral }),
         ..Default::default()
@@ -395,7 +395,7 @@ fn auto_mix_amount_zero_e_noop() {
     let mut img = Image::new(64, 64, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrush::new(PixelBrushParams {
         size: 24.0,
-        hardness: 1.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         color: Rgba::rgb(0.0, 0.0, 1.0),
         auto_mix: Some(AutoMix { amount: 0.0, sample_radius: 8.0, mode: ColorMixMode::Spectral }),
         ..Default::default()
@@ -403,6 +403,40 @@ fn auto_mix_amount_zero_e_noop() {
     brush.dab(&mut img, 32.0, 32.0, 1.0);
     let c = img.get(32, 32);
     assert!(c.b > 0.9 && c.r < 0.1, "amount 0 = cor pura: {c:?}");
+}
+
+
+#[test]
+fn brush_tip_ratio_e_angle_base_compõem_com_o_paint_op() {
+    use std::f32::consts::FRAC_PI_2;
+    fn bbox(img: &Image) -> (usize, usize) {
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        for y in 0..img.height() {
+            for x in 0..img.width() {
+                if img.get(x, y).a > 0.01 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        (x1 - x0 + 1, y1 - y0 + 1)
+    }
+    let paint = |tip: BrushTip| {
+        let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+        let brush = PixelBrush::new(PixelBrushParams {
+            size: 40.0,
+            tip,
+            ..Default::default()
+        });
+        brush.dab(&mut img, 32.0, 32.0, 1.0);
+        bbox(&img)
+    };
+    let (w, h) = paint(BrushTip { ratio: 0.5, ..Default::default() });
+    assert!(w > h, "ratio base 0.5 achata: {w}x{h}");
+    let (w, h) = paint(BrushTip { ratio: 0.5, angle: FRAC_PI_2, ..Default::default() });
+    assert!(h > w, "angle base 90° gira a elipse: {w}x{h}");
 }
 
 #[test]

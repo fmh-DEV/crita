@@ -131,9 +131,13 @@ impl PlaygroundApp {
         }
         Box::new(PixelBrush::new(PixelBrushParams {
             size: self.brush_size,
-            hardness: self.brush_hardness / 100.0,
             opacity: self.brush_opacity / 100.0,
             spacing: self.brush_spacing / 100.0,
+            tip: crita_brush_engine::BrushTip {
+                fade_h: self.brush_hardness / 100.0,
+                fade_v: self.brush_hardness / 100.0,
+                ..Default::default()
+            },
             color: Rgba::rgb(
                 self.brush_color.r() as f32 / 255.0,
                 self.brush_color.g() as f32 / 255.0,
