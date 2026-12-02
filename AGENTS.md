@@ -65,6 +65,13 @@ questions live in docs/decisions/ (ADRs).
   eventual CSP) enter as adapter crates reading their native preset format.
   PaintOp consumes PenSample. See ADR-0006.
 - Colors: RGB pipeline now; CMYK via lcms2 planned for print export.
+- Color selector: dedicated COLOR dock panel **composed from craft-color-ui**
+  primitives (`SwatchPair` wells, `ColorWheel`, `ChannelRow` sliders with
+  gradient tracks for RGB/HSB/CMYK/Lab, `SwatchPalette`; CMYK through craft-cms
+  profiles). Do not hand-roll color widgets the craft already has. See ADR-0009.
+- Watercolor engine: deferred; separate stateful simulation subsystem (wetness,
+  pigment transport, drying), not part of the brush engine's stateless mixing.
+  Reference: msurguy/watercolor-playground (MIT). See ADR-0008.
 - Repo layout: apps/ for binaries, crates/ for libraries; one crate per
   concern, created with its first implementation (no upfront scaffolding).
   See ADR-0004.

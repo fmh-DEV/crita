@@ -40,6 +40,21 @@ sensores (pressão, tilt, velocidade...) via curva editável.
    mapeamento preset→engine ser direto e auditável.
 6. Os ports rodam na CPU (como no Krita), nunca na GPU. Ver a evidência abaixo.
 
+### Progresso do Pixel Engine (2026-12-02)
+
+Feito: 3a (motor de curvas/sensores + backbone de input), 3b (Size/Opacity/
+Flow com curva), 3c (Ratio/Softness/Rotation/Mirror), e parte de 3d —
+Spacing dinâmico, Scatter e Sharpness. Lightness Strength fica de fora (o
+auto brush ignora `lightnessStrength`).
+
+Falta no Pixel Engine: Airbrush/Rate (3d); Color dynamics (Source/Darken/Mix/
+HSV), Texture (Pattern/Strength) e Masked Brush (3e); Brush Tip (item 4:
+Mask Type, Shape/spikes, randomness, density, anti-alias) e supersampling.
+
+Prioridade: **terminar o Pixel Engine** antes das melhorias de cor. O color
+panel (ADR-0009) está num estado utilizável; HSL/HCY/RYB/YUV/XYZ/LCH e os
+mixers Kelvin/Pole/Linear ficam adiados até o Pixel Engine fechar.
+
 ### Campos futuros do PenSample (nota, não decisão)
 
 O motor de curvas (item 3a) vai consumir os eixos sintéticos velocity/direction
