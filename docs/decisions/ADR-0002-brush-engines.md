@@ -50,8 +50,9 @@ auto brush ignora `lightnessStrength`).
 Feito também no Brush Tip (item 4): Mask Type Default/Soft/Gaussian (com
 curva de softness editável), Shape Circle/Rectangle, spikes, randomness,
 density, fade H/V, ratio e angle base (angle soma a opção Rotation, onde
-entram os sensores/curvas), spacing base, anti-alias e supersampling
-3×3/6×6 de dabs pequenos (amostragem do Krita). Falta brush tip
+entram os sensores/curvas), spacing base, anti-alias, supersampling 3×3/6×6 de dabs pequenos e
+**posicionamento subpixel** do dab (Krita: subPixelX/Y — sem ele o dab
+encaixa no pixel inteiro e traços diagonais serrilham). Falta brush tip
 **predefinida** (imagem/.gbr/.gih) e **Precision** (precisão subpixel do
 paint op, `KisPrecisionOption` — não é supersampling), que dependem do
 formato de preset/resources (ADR-0006).

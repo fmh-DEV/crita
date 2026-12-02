@@ -279,7 +279,7 @@ fn spacing_option_encolhe_o_passo_dos_dabs() {
     let cheio = paint(off);
     let denso = paint(denso);
     assert_eq!(cheio.get(8, 35).a, 0.0, "passo 8px deixa vale fora do dab (r=4)");
-    assert!(denso.get(8, 35).a > 0.5, "passo 4px cobre (8,35): {}", denso.get(8, 35).a);
+    assert!(denso.get(8, 35).a > 0.3, "passo 4px cobre (8,35): {}", denso.get(8, 35).a);
 }
 
 #[test]
@@ -437,6 +437,26 @@ fn brush_tip_ratio_e_angle_base_compõem_com_o_paint_op() {
     assert!(w > h, "ratio base 0.5 achata: {w}x{h}");
     let (w, h) = paint(BrushTip { ratio: 0.5, angle: FRAC_PI_2, ..Default::default() });
     assert!(h > w, "angle base 90° gira a elipse: {w}x{h}");
+}
+
+
+#[test]
+fn dab_usa_posicao_subpixel() {
+    // Krita: subPixelX/Y — o dab não encaixa no pixel inteiro. Centrado no
+    // pixel 10, é simétrico entre os pixels 9 e 10; em (10.5,10.5) fica
+    // simétrico entre 9 e 11, com o pixel 10 no centro.
+    let paint = |x: f32, y: f32| {
+        let mut img = Image::new(32, 32, Rgba::TRANSPARENT);
+        let brush = PixelBrush::new(PixelBrushParams { size: 4.0, ..Default::default() });
+        brush.dab(&mut img, x, y, 1.0);
+        (img.get(9, 9).a, img.get(10, 10).a, img.get(11, 11).a)
+    };
+    let (diag, center, far) = paint(10.0, 10.0);
+    assert!((diag - center).abs() < 0.02, "centro 10: 9 e 10 simétricos: {diag} vs {center}");
+    assert!(far < diag - 0.2, "centro 10 não alcança o 11: {far}");
+    let (a, center, b) = paint(10.5, 10.5);
+    assert!(center > a + 0.1 && center > b + 0.1, "centro 10.5 domina: {a} {center} {b}");
+    assert!((a - b).abs() < 0.02, "centro 10.5 simétrico entre 9 e 11: {a} vs {b}");
 }
 
 #[test]

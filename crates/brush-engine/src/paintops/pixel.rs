@@ -367,13 +367,32 @@ impl PixelBrush {
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
-        let mask = AutoBrushMask::with_tip(radius, &dyn_.geometry, &params.tip, dyn_.tip_seed);
-        let src = color;
         let x = x + dyn_.scatter.0;
         let y = y + dyn_.scatter.1;
+        // Krita: subPixelX/Y — a grade começa no pixel inteiro e a máscara é
+        // gerada deslocada pela fração da posição. Sem isso o dab encaixa em
+        // pixels inteiros e traços diagonais ficam serrilhados.
+        // Krita: a grade do dab começa em floor(centro − meia-extensão) e a
+        // máscara amostra sub-células em (k+0.5)/n. A fração da posição
+        // (subPixel) desloca a máscara, tirando o serrilhado de encaixe.
+        let (hx, hy, _, _) = dab_bounds(radius, &dyn_.geometry);
+        let left_f = (x - hx + 0.5).floor();
+        let top_f = (y - hy + 0.5).floor();
+        let subpixel = [
+            left_f + 0.5 - (x - hx),
+            top_f + 0.5 - (y - hy),
+        ];
+        let mask = AutoBrushMask::with_tip(
+            radius,
+            &dyn_.geometry,
+            &params.tip,
+            dyn_.tip_seed,
+            subpixel,
+        );
+        let src = color;
+        let left = left_f as i32;
+        let top = top_f as i32;
 
-        let left = (x - mask.extent_x) as i32;
-        let top = (y - mask.extent_y) as i32;
         for my in 0..mask.height {
             for mx in 0..mask.width {
                 let px = left + mx as i32;

@@ -338,13 +338,19 @@ impl AutoBrushMask {
     /// `hardness` vira fade H/V iguais (conveniência dos testes).
     pub fn with_geometry(radius: f32, hardness: f32, geom: &DabGeometry) -> AutoBrushMask {
         let tip = BrushTip { fade_h: hardness, fade_v: hardness, ..BrushTip::default() };
-        AutoBrushMask::with_tip(radius, geom, &tip, 0)
+        AutoBrushMask::with_tip(radius, geom, &tip, 0, [0.0, 0.0])
     }
 
     /// Gera a máscara para raio, hardness (0..1 — fração do raio que é
     /// núcleo opaco; o hfade/vfade do .kpp), geometria do dab e Brush Tip.
     /// `seed` alimenta randomness/density por dab (0 = sem aleatoriedade).
-    pub fn with_tip(radius: f32, geom: &DabGeometry, tip: &BrushTip, seed: u64) -> AutoBrushMask {
+    pub fn with_tip(
+        radius: f32,
+        geom: &DabGeometry,
+        tip: &BrushTip,
+        seed: u64,
+        subpixel: [f32; 2],
+    ) -> AutoBrushMask {
         assert!(radius > 0.0, "raio deve ser positivo");
         let fade_h = tip.fade_h.clamp(0.0, 1.0);
         let fade_v = tip.fade_v.clamp(0.0, 1.0);
@@ -398,8 +404,11 @@ impl AutoBrushMask {
                     for sx in 0..supersample {
                         // Krita: x + sx·invss − center; com supersample 1
                         // isto é exatamente o centro da célula.
-                        let dx = mx as f32 + sx as f32 * inv - hx;
-                        let dy = my as f32 + sy as f32 * inv - hy;
+                        // Krita: amostragem de área — sub-amostras no centro
+                        // da sub-célula, (k+0.5)/n − 0.5 (com n=1 fica 0, a
+                        // convenção da máscara). subPixel desloca a máscara.
+                        let dx = mx as f32 + (sx as f32 + 0.5) * inv - 0.5 - hx + subpixel[0];
+                        let dy = my as f32 + (sy as f32 + 0.5) * inv - 0.5 - hy + subpixel[1];
                         // rotação do dab (Krita: MaskProcessingData cosa/sina)
                         let rx_ = cos * dx - sin * dy;
                         let ry_ = sin * dx + cos * dy;
@@ -558,6 +567,7 @@ mod tests {
             &DabGeometry::default(),
             &tip(MaskType::Gaussian, TipShape::Circle),
             0,
+            [0.0, 0.0],
         );
         assert!(m.at(10, 10) > 0.99, "centro: {}", m.at(10, 10));
         // a gaussiana tem cauda longa: cai bem, mas não zera no raio
@@ -575,6 +585,7 @@ mod tests {
             &DabGeometry::default(),
             &tip(MaskType::Soft, TipShape::Circle),
             0,
+            [0.0, 0.0],
         );
         // dist 0.5 → alpha ≈ 0.5; centro 1; borda 0
         assert_eq!(m.at(10, 10), 1.0);
@@ -590,6 +601,7 @@ mod tests {
             &DabGeometry::default(),
             &BrushTip { fade_h: 1.0, fade_v: 1.0, shape: TipShape::Rectangle, ..BrushTip::default() },
             0,
+            [0.0, 0.0],
         );
         assert_eq!(m.at(10, 10), 1.0);
         assert_eq!(m.at(0, 0), 0.0, "canto fora do quadrado");
@@ -605,6 +617,7 @@ mod tests {
             &DabGeometry { ratio: 0.5, ..Default::default() },
             &t,
             0,
+            [0.0, 0.0],
         );
         assert_eq!(m.width, m.height, "spikes > 2 ignoram o ratio");
         assert!(m.at(m.width / 2, m.height / 2) > 0.99);
@@ -612,22 +625,22 @@ mod tests {
 
     #[test]
     fn density_zero_apaga_tudo_e_um_preserva_a_mascara() {
-        let base = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &BrushTip::default(), 7);
+        let base = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &BrushTip::default(), 7, [0.0, 0.0]);
         let mut t = BrushTip { density: 1.0, ..BrushTip::default() };
-        let full = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 7);
+        let full = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 7, [0.0, 0.0]);
         for i in 0..base.data.len() {
             assert_eq!(base.data[i], full.data[i]);
         }
         t.density = 0.0;
-        let empty = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 7);
+        let empty = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 7, [0.0, 0.0]);
         assert!(empty.data.iter().all(|a| *a == 0.0));
     }
 
     #[test]
     fn randomness_varia_o_alpha_por_celula() {
-        let base = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &BrushTip::default(), 42);
+        let base = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &BrushTip::default(), 42, [0.0, 0.0]);
         let t = BrushTip { randomness: 1.0, ..BrushTip::default() };
-        let noisy = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 42);
+        let noisy = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 42, [0.0, 0.0]);
         let mut different = 0;
         for (a, b) in base.data.iter().zip(noisy.data.iter()) {
             if (*a - *b).abs() > 0.05 {
@@ -636,7 +649,7 @@ mod tests {
         }
         assert!(different > 20, "randomness deveria variar células: {different}");
         // determinístico para a mesma seed
-        let again = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 42);
+        let again = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 42, [0.0, 0.0]);
         assert_eq!(noisy.data, again.data);
     }
 }
