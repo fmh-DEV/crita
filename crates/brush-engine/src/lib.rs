@@ -10,6 +10,7 @@
 //! Nada aqui conhece janela, arquivo ou GPU: tudo opera sobre o trait `Surface`.
 
 pub mod blend;
+pub mod color;
 pub mod curve;
 pub mod mask;
 pub mod paintops;
@@ -19,6 +20,7 @@ pub mod sensors;
 pub mod surface;
 
 pub use blend::{mix, src_over};
+pub use color::spectral::spectral_mix;
 pub use curve::{CurvePoint, CubicCurve};
 pub use mask::{AutoBrushMask, DabGeometry};
 pub use paintops::{

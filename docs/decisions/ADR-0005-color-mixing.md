@@ -23,6 +23,15 @@ estado da arte:
   (W, C, M, Y, R, G, B; método de Scott Allen Burns), mistura no espaço K/S
   (single-constant K-M), retorno via CIE 1931 CMF × D65 → XYZ → sRGB.
   Licença MIT e teoria de 1931 — sem o problema de patente/licença do Mixbox.
+  Referência de port: `spectral.py` do plugin Krita ColorPlus
+  (https://github.com/seguso/KritaColorPlus, GPL-3.0; o arquivo em si mantém
+  o header MIT do spectral.js) traz a tradução Python direta com todas as
+  constantes — foi a fonte do port em `brush-engine/src/color/spectral.rs`.
+  Precedente de produto: o ColorPlus mistura a **cor de foreground** com a
+  cor do canvas (uma vez por traço) e deixa o pixel engine pintar — azul +
+  amarelo = verde com bordas nítidas, sem K-M por pixel. Isso separa duas
+  features: mistura da cor do pincel (auto-mix/dirty brush, barata, qualquer
+  engine) e mistura dentro do traço (colorsmudge, K-M por pixel, cara).
 
 ## Decision
 
@@ -30,12 +39,17 @@ estado da arte:
    **Oklab** como default (barato, adequado a blending geral em tempo real) e
    **Espectral** como modo "mídia realista" (espelha o Standard vs. Perceptual
    do CSP). A escolha fica no preset, como no Capy Canvas.
-2. **Implementação espectral baseada no modelo do spectral.js**, portada para
-   Rust. Constantes a portar: as 7 curvas de refletância base (38 amostras
-   cada), as CMFs CIE 1931 ponderadas por D65, e o par de fórmulas
-   `K/S = (1−R)² / 2R` e inversa `R = 1 + K/S − sqrt(K/S² + 2·K/S)`.
-   A concentração efetiva por cor segue `C = f² · T² · L` (fator, tinting
-   strength, luminância) — heurística do spectral.js, ajustável por preset.
+2. **Implementação espectral baseada no modelo do spectral.js 3.0**, portada
+   para Rust (`brush-engine/src/color/spectral.rs`; tabelas e fórmulas vindas
+   do `spectral.py` do ColorPlus). Constantes a portar: as 7 curvas de
+   refletância base (38 amostras cada), as CMFs CIE 1931 ponderadas por D65,
+   e o par de fórmulas `K/S = (1−R)² / 2R` e inversa
+   `R = 1 + K/S − sqrt((K/S)² + 2·K/S)`.
+   A concentração NÃO é `t` puro nem `C = f²·T²·L`: o spectral.js 3.0
+   reparametriza pela luminância (CIE Y) de cada cor:
+   `t1 = L1·(1−t)²`, `t2 = L2·t²`, `t_mix = t2/(t1+t2)` — é o que faz
+   azul+amarelo em 50/50 dar verde, e não um azul-esverdeado. O port mantém
+   RGB sRGB encodado 0..1 na fronteira e faz o cálculo em f64 (38 bandas).
 3. **Divisão CPU × pixel**: o upsampling RGB → K/S de cada cor do pincel roda
    na CPU, memoizado por cor. Por pixel: soma ponderada dos K/S, inversa de
    K-M e conversão de volta a sRGB (f32 é suficiente, ΔE < 1).
@@ -54,6 +68,16 @@ estado da arte:
    com "pincel sujo" de 3 pigmentos). Mais pigmentos: misturar a paleta antes
    (vira 1 cor no pincel) e depois com a tela. Custo por pixel é constante,
    independente da variedade de cores sob o stamp.
+7. **Duas camadas de mistura, independentes**:
+   - **Cor do pincel (stroke-level)**: auto-mix/dirty brush (modelo do
+     ColorPlus) — antes de cada traço/dab, misturar a cor do foreground com
+     a cor do canvas via `spectral_mix`. Barato (uma mistura por traço) e
+     funciona com QUALQUER engine, inclusive o pixel engine, com bordas
+     nítidas. Não é paint op nem substitui o colorsmudge.
+   - **Dentro do traço (pixel-level)**: K-M por pixel no colorsmudge
+     (single-constant + LUT). Caro; vem depois do port fiel com Oklab.
+   As duas usam o mesmo `color::spectral`; a LUT 3D só otimiza o caminho
+   por pixel.
 
 ## Consequences
 
@@ -79,6 +103,10 @@ estado da arte:
 ## Referências
 
 - spectral.js: https://github.com/rvanwijnen/spectral.js (demo: https://spectraljs.com/)
+- Krita ColorPlus (port Python de referência: `pykrita/recent_color/spectral.py`):
+  https://github.com/seguso/KritaColorPlus
+- Port em Rust do Crita: `crates/brush-engine/src/color/spectral.rs` (testes
+  azul+amarelo→verde, concentração por luminância, extremos, cinza).
 - CSP Perceptual mixing: https://tips.clip-studio.com/en-us/articles/8216
 - Kubelka & Munk (1931): absorção/espalhamento em camadas de pigmento.
 - Scott Allen Burns: "Generating Reflectance Curves from sRGB Triplets".
