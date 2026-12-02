@@ -6,6 +6,7 @@
 //! and `app` wires the shell. Layout follows CSP Studio Mode (ADR-0003).
 
 pub mod app;
+pub mod brush_editor;
 pub mod canvas;
 pub mod color_panel;
 pub mod panels;

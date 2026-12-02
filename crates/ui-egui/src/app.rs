@@ -23,17 +23,20 @@ use craft::ui::runtime::{InstallError, InstallSpec};
 use craft::ui::shell::embed::{self, CloseDecision};
 use craft::window::system::SystemWindows;
 use crita_brush_engine::{
-    factory_for, registry, AutoMix, ColorMixMode, CurveOption, Image, PaintOp, PenSample,
-    PixelBrush, PixelBrushParams, Rgba, SensorData, SensorId, Surface, TipType,
+    factory_for, registry, AutoMix, ColorMixMode, Image, PaintOp, PenSample, PixelBrush,
+    PixelBrushParams, Rgba, Surface, TipType,
 };
 use crita_input::TabletSample;
 use eframe::egui;
 
 use craft::ui::runtime::env::Label;
 use craft::theme::Srgba;
+use crate::brush_editor::BrushEditor;
 use crate::canvas::{CanvasEvent, CanvasView, DirtyRect};
 use crate::color_panel::ColorPanelCtx;
-use crate::panels::{self, Specs, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS};
+use crate::panels::{
+    self, Specs, BRUSH_EDITOR, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS,
+};
 
 /// Starting swatches for the color panel (trabalho de ilustração).
 const PALETTE: [[f32; 3]; 16] = [
@@ -103,7 +106,6 @@ pub struct CritaApp {
     brush_hardness: f32,
     brush_opacity: f32,
     brush_spacing: f32,
-    brush_flow: f32,
     /// Working color (foreground) and the craft Color panel's settings
     /// (ADR-0009; craft-color-ui).
     brush_color: Srgba,
@@ -112,17 +114,8 @@ pub struct CritaApp {
     palette: Vec<(Label, Srgba)>,
     color_history: Vec<Srgba>,
     pressure_sim: f32,
-    dyn_size: bool,
-    dyn_opacity: bool,
-    dyn_flow: bool,
-    scatter_on: bool,
-    /// Scatter amount in Krita's 0..5 range (multiplier of dab diameter).
-    scatter_amount: f32,
-    scatter_x: bool,
-    scatter_y: bool,
-    sharp_on: bool,
-    sharp_strength: f32,
-    sharp_softness: u8,
+    /// Curve options shared by the tool settings, brush editor and strokes.
+    brush_editor: BrushEditor,
     /// Auto-mix: brush color dirties with the canvas pigment each stroke.
     auto_mix_on: bool,
     auto_mix_amount: f32,
@@ -179,7 +172,6 @@ impl CritaApp {
             brush_hardness: 80.0,
             brush_opacity: 100.0,
             brush_spacing: 15.0,
-            brush_flow: 100.0,
             brush_color: Srgba::rgb(0.078, 0.078, 0.102),
             color_ctx: ColorPanelCtx::default(),
             palette: PALETTE
@@ -191,16 +183,7 @@ impl CritaApp {
                 .collect(),
             color_history: Vec::new(),
             pressure_sim: 100.0,
-            dyn_size: true,
-            dyn_opacity: false,
-            dyn_flow: false,
-            scatter_on: false,
-            scatter_amount: 1.0,
-            scatter_x: true,
-            scatter_y: true,
-            sharp_on: false,
-            sharp_strength: 100.0,
-            sharp_softness: 20,
+            brush_editor: BrushEditor::default(),
             auto_mix_on: false,
             auto_mix_amount: 50.0,
             auto_mix_radius: 8.0,
@@ -221,28 +204,21 @@ impl CritaApp {
                 .map(|f| (f.create)())
                 .unwrap_or_else(|| Box::new(PixelBrush::new(PixelBrushParams::default())));
         }
-        let mut size_option = CurveOption::new("Size").with_pressure_default();
-        size_option.is_checked = self.dyn_size;
-        let mut opacity_option = CurveOption::new("Opacity").with_pressure_default();
-        opacity_option.is_checked = self.dyn_opacity;
-        // Flow is NotCheckable in Krita (always applied): the checkbox
-        // only toggles the pressure sensor.
-        let mut flow_option = CurveOption::new("Flow");
-        flow_option.strength = (self.brush_flow / 100.0) as f64;
-        if self.dyn_flow {
-            let mut pressure = SensorData::new(SensorId::Pressure);
-            pressure.is_active = true;
-            flow_option.sensors.push(pressure);
-        }
-        let mut scatter_option = CurveOption::new("Scatter");
-        scatter_option.is_checked = self.scatter_on;
-        scatter_option.strength = f64::from(self.scatter_amount);
-        // Krita: KisScatterOptionData — range 0..5, default strength = max
-        scatter_option.strength_max = 5.0;
-        let mut sharpness_option = CurveOption::new("Sharpness");
-        sharpness_option.is_checked = self.sharp_on;
-        sharpness_option.strength = f64::from(self.sharp_strength / 100.0);
-        let auto_mix = if self.auto_mix_on {
+        let mut params = PixelBrushParams {
+            size: self.brush_size,
+            hardness: self.brush_hardness / 100.0,
+            opacity: self.brush_opacity / 100.0,
+            spacing: self.brush_spacing / 100.0,
+            color: Rgba {
+                r: self.brush_color.r,
+                g: self.brush_color.g,
+                b: self.brush_color.b,
+                a: 1.0,
+            },
+            ..Default::default()
+        };
+        self.brush_editor.opts.apply(&mut params);
+        params.auto_mix = if self.auto_mix_on {
             Some(AutoMix {
                 amount: self.auto_mix_amount / 100.0,
                 sample_radius: self.auto_mix_radius,
@@ -251,30 +227,9 @@ impl CritaApp {
         } else {
             None
         };
-        Box::new(PixelBrush::new(PixelBrushParams {
-            size: self.brush_size,
-            hardness: self.brush_hardness / 100.0,
-            opacity: self.brush_opacity / 100.0,
-            spacing: self.brush_spacing / 100.0,
-            color: Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 },
-            size_option,
-            opacity_option,
-            flow_option,
-            scatter_option,
-            scatter_x: self.scatter_x,
-            scatter_y: self.scatter_y,
-            sharpness_option,
-            sharpness_softness: self.sharp_softness,
-            auto_mix,
-            // Dab geometry (Ratio/Softness/Rotation/Mirror): Krita defaults
-            // (unchecked) until the shell grows UI for them.
-            ..Default::default()
-        }))
+        Box::new(PixelBrush::new(params))
     }
 
-    /// Dab sample: with an active pen (pressure > 0) uses the real tablet
-    /// feed; otherwise the panel's simulated pressure (a mouse has no real
-    /// pressure).
     fn sample(&self, cx: f32, cy: f32) -> PenSample {
         if let Some(t) = *self.tablet.borrow() {
             if t.pressure > 0.0 {
@@ -352,6 +307,24 @@ impl CritaApp {
         self.color_ctx.show(ui, &mut self.brush_color, &self.palette, &self.color_history);
     }
 
+    fn brush_editor_panel(&mut self, ui: &mut egui::Ui) {
+        let mut preview = PixelBrushParams {
+            size: self.brush_size,
+            hardness: self.brush_hardness / 100.0,
+            opacity: self.brush_opacity / 100.0,
+            spacing: self.brush_spacing / 100.0,
+            color: Rgba {
+                r: self.brush_color.r,
+                g: self.brush_color.g,
+                b: self.brush_color.b,
+                a: 1.0,
+            },
+            ..Default::default()
+        };
+        self.brush_editor.opts.apply(&mut preview);
+        self.brush_editor.show(ui, &preview);
+    }
+
     fn tools_panel(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(8.0);
@@ -388,37 +361,16 @@ impl CritaApp {
         ui.add(egui::Slider::new(&mut self.brush_size, 2.0..=120.0).text("size"));
         ui.add(egui::Slider::new(&mut self.brush_hardness, 0.0..=100.0).text("hardness %"));
         ui.add(egui::Slider::new(&mut self.brush_opacity, 1.0..=100.0).text("opacity %"));
-        ui.add(egui::Slider::new(&mut self.brush_flow, 1.0..=100.0).text("flow %"));
+        let mut flow = (self.brush_editor.opts.flow.strength * 100.0) as f32;
+        if ui
+            .add(egui::Slider::new(&mut flow, 1.0..=100.0).text("flow %"))
+            .changed()
+        {
+            self.brush_editor.opts.flow.strength = f64::from(flow / 100.0);
+        }
         ui.add(egui::Slider::new(&mut self.brush_spacing, 2.0..=100.0).text("spacing %"));
         ui.add(egui::Slider::new(&mut self.pressure_sim, 1.0..=100.0).text("sim pressure %"));
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.dyn_size, "size w/ pressure");
-            ui.checkbox(&mut self.dyn_opacity, "opacity w/ pressure");
-        });
-        ui.checkbox(&mut self.dyn_flow, "flow w/ pressure");
-        ui.add_space(6.0);
-
-        ui.label("scatter");
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.scatter_on, "on");
-            ui.checkbox(&mut self.scatter_x, "x");
-            ui.checkbox(&mut self.scatter_y, "y");
-        });
-        ui.add_enabled(
-            self.scatter_on,
-            egui::Slider::new(&mut self.scatter_amount, 0.0..=5.0).text("scatter amount"),
-        );
-        ui.separator();
-        ui.label("sharpness");
-        ui.add_enabled(
-            self.sharp_on,
-            egui::Slider::new(&mut self.sharp_strength, 0.0..=100.0).text("sharpness %"),
-        );
-        ui.add_enabled(
-            self.sharp_on,
-            egui::Slider::new(&mut self.sharp_softness, 0..=100).text("sharp softness %"),
-        );
-        ui.checkbox(&mut self.sharp_on, "sharpness on");
+        ui.label("dynamic curves and sensors live in the brush editor tab");
         ui.add_space(6.0);
 
         ui.separator();
@@ -575,6 +527,7 @@ impl DockPanels<String> for Bodies<'_> {
             TOOLS => self.app.tools_panel(ui),
             TOOL_GROUP => self.app.tool_group_panel(ui),
             TOOL_SETTINGS => self.app.tool_settings_panel(ui),
+            BRUSH_EDITOR => self.app.brush_editor_panel(ui),
             COLOR => self.app.color_panel(ui),
             CANVAS => self.app.canvas_body(ui),
             _ => {}

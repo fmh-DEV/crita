@@ -138,7 +138,7 @@ fn over_white(px: Rgba) -> egui::Color32 {
     egui::Color32::from_rgb(c(px.r), c(px.g), c(px.b))
 }
 
-fn color_image(image: &Image) -> egui::ColorImage {
+pub(crate) fn color_image(image: &Image) -> egui::ColorImage {
     let pixels = image.data.iter().map(|px| over_white(*px)).collect();
     egui::ColorImage::new([image.width, image.height], pixels)
 }

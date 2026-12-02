@@ -1,0 +1,635 @@
+//! Brush Editor prototype (ADR-0010, WIP): edits the Pixel Engine options
+//! that already exist in the core, with the Krita layout — the option list,
+//! "Enable Pen Settings" (sensors) and an editable response curve.
+//!
+//! The editor does not invent parameters: every option here is a
+//! `CurveOption` the engine already consumes (Size, Ratio, Spacing, Mirror,
+//! Softness, Rotation, Sharpness, Scatter, Opacity, Flow). Options not yet
+//! ported (Color dynamics, Texture, Masked Brush, Brush Tip) are listed
+//! greyed out as placeholders so the gap stays visible.
+//!
+//! The preview strip at the bottom paints with the real `PixelBrush` along
+//! a pressure ramp (10% → 100%), so a curve edit is visible immediately —
+//! replacing the old "simulate pressure" slider as the way to test.
+
+use crita_brush_engine::{
+    BrushTip, CubicCurve, CurveMode, CurveOption, CurvePoint, Image, MaskType, MirrorOption,
+    PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba, SensorData, SensorId, TipShape,
+};
+use eframe::egui::{self, Color32, Pos2, Sense, Stroke, Vec2};
+
+use crate::canvas::color_image;
+
+/// Options the Pixel Engine implements today.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionId {
+    Size,
+    Ratio,
+    Spacing,
+    Mirror,
+    Softness,
+    Rotation,
+    Sharpness,
+    Scatter,
+    Opacity,
+    Flow,
+}
+
+impl OptionId {
+    pub const ALL: [OptionId; 10] = [
+        OptionId::Size,
+        OptionId::Ratio,
+        OptionId::Spacing,
+        OptionId::Mirror,
+        OptionId::Softness,
+        OptionId::Rotation,
+        OptionId::Sharpness,
+        OptionId::Scatter,
+        OptionId::Opacity,
+        OptionId::Flow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OptionId::Size => "Size",
+            OptionId::Ratio => "Ratio",
+            OptionId::Spacing => "Spacing",
+            OptionId::Mirror => "Mirror",
+            OptionId::Softness => "Softness",
+            OptionId::Rotation => "Rotation",
+            OptionId::Sharpness => "Sharpness",
+            OptionId::Scatter => "Scatter",
+            OptionId::Opacity => "Opacity",
+            OptionId::Flow => "Flow",
+        }
+    }
+
+    fn is_checkable(self) -> bool {
+        // Krita: Flow is not checkable (always applied).
+        self != OptionId::Flow
+    }
+}
+
+/// The curve-bearing options of `PixelBrushParams`, kept live in the app so
+/// edits persist across strokes.
+pub struct BrushOptions {
+    pub size: CurveOption,
+    pub opacity: CurveOption,
+    pub flow: CurveOption,
+    pub spacing: CurveOption,
+    pub ratio: CurveOption,
+    pub softness: CurveOption,
+    pub rotation: CurveOption,
+    pub mirror: MirrorOption,
+    pub scatter: CurveOption,
+    pub sharpness: CurveOption,
+    pub scatter_x: bool,
+    pub scatter_y: bool,
+    pub sharpness_softness: u8,
+    pub tip: BrushTip,
+}
+
+impl Default for BrushOptions {
+    fn default() -> Self {
+        let p = PixelBrushParams::default();
+        Self {
+            size: p.size_option,
+            opacity: p.opacity_option,
+            flow: p.flow_option,
+            spacing: p.spacing_option,
+            ratio: p.ratio_option,
+            softness: p.softness_option,
+            rotation: p.rotation_option,
+            mirror: p.mirror_option,
+            scatter: p.scatter_option,
+            sharpness: p.sharpness_option,
+            scatter_x: p.scatter_x,
+            scatter_y: p.scatter_y,
+            sharpness_softness: p.sharpness_softness,
+            tip: p.tip,
+        }
+    }
+}
+
+impl BrushOptions {
+    pub fn get(&self, id: OptionId) -> &CurveOption {
+        match id {
+            OptionId::Size => &self.size,
+            OptionId::Ratio => &self.ratio,
+            OptionId::Spacing => &self.spacing,
+            OptionId::Mirror => &self.mirror.option,
+            OptionId::Softness => &self.softness,
+            OptionId::Rotation => &self.rotation,
+            OptionId::Sharpness => &self.sharpness,
+            OptionId::Scatter => &self.scatter,
+            OptionId::Opacity => &self.opacity,
+            OptionId::Flow => &self.flow,
+        }
+    }
+
+    pub fn get_mut(&mut self, id: OptionId) -> &mut CurveOption {
+        match id {
+            OptionId::Size => &mut self.size,
+            OptionId::Ratio => &mut self.ratio,
+            OptionId::Spacing => &mut self.spacing,
+            OptionId::Mirror => &mut self.mirror.option,
+            OptionId::Softness => &mut self.softness,
+            OptionId::Rotation => &mut self.rotation,
+            OptionId::Sharpness => &mut self.sharpness,
+            OptionId::Scatter => &mut self.scatter,
+            OptionId::Opacity => &mut self.opacity,
+            OptionId::Flow => &mut self.flow,
+        }
+    }
+
+    /// Writes the curve options into `params` (base scalars stay the app's).
+    pub fn apply(&self, params: &mut PixelBrushParams) {
+        params.size_option = self.size.clone();
+        params.opacity_option = self.opacity.clone();
+        params.flow_option = self.flow.clone();
+        params.spacing_option = self.spacing.clone();
+        params.ratio_option = self.ratio.clone();
+        params.softness_option = self.softness.clone();
+        params.rotation_option = self.rotation.clone();
+        params.mirror_option = self.mirror.clone();
+        params.scatter_option = self.scatter.clone();
+        params.sharpness_option = self.sharpness.clone();
+        params.tip = self.tip;
+        params.scatter_x = self.scatter_x;
+        params.scatter_y = self.scatter_y;
+        params.sharpness_softness = self.sharpness_softness;
+    }
+}
+
+/// Editor state that is not part of the preset: selection, drag and the
+/// cached preview.
+pub struct BrushEditor {
+    pub opts: BrushOptions,
+    pub selected: OptionId,
+    drag_point: Option<usize>,
+    curve_sensor: usize,
+    preview: Option<egui::TextureHandle>,
+    preview_key: String,
+}
+
+impl Default for BrushEditor {
+    fn default() -> Self {
+        Self {
+            opts: BrushOptions::default(),
+            selected: OptionId::Size,
+            drag_point: None,
+            curve_sensor: 0,
+            preview: None,
+            preview_key: String::new(),
+        }
+    }
+}
+
+/// Supported sensors (name, has an input source today).
+const SENSORS: [(SensorId, &str, bool); 16] = [
+    (SensorId::Pressure, "Pressure", true),
+    (SensorId::PressureIn, "Pressure in", true),
+    (SensorId::TangentialPressure, "Tangential pressure", false),
+    (SensorId::DrawingAngle, "Drawing angle", true),
+    (SensorId::XTilt, "X-Tilt", true),
+    (SensorId::YTilt, "Y-Tilt", true),
+    (SensorId::TiltDirection, "Tilt direction", true),
+    (SensorId::TiltElevation, "Tilt elevation", true),
+    (SensorId::Rotation, "Rotation", true),
+    (SensorId::FuzzyPerDab, "Fuzzy dab", true),
+    (SensorId::FuzzyPerStroke, "Fuzzy stroke", true),
+    (SensorId::Speed, "Speed", false),
+    (SensorId::Fade, "Fade", true),
+    (SensorId::Distance, "Distance", true),
+    (SensorId::Time, "Time", false),
+    (SensorId::Perspective, "Perspective", false),
+];
+
+impl BrushEditor {
+    /// Draws the editor. `preview` is a fully built brush (base scalars +
+    /// options + colour) used to render the pressure strip.
+    pub fn show(&mut self, ui: &mut egui::Ui, preview: &PixelBrushParams) {
+        ui.add_space(4.0);
+        ui.label("brush editor");
+        ui.separator();
+        ui.collapsing("Brush Tip", |ui| self.tip_ui(ui));
+        ui.add_space(4.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(104.0);
+                ui.label("General");
+                for id in OptionId::ALL {
+                    let checked = self.opts.get(id).is_checked;
+                    ui.horizontal(|ui| {
+                        if id.is_checkable() {
+                            let mut on = checked;
+                            if ui.checkbox(&mut on, "").changed() {
+                                self.opts.get_mut(id).is_checked = on;
+                            }
+                        } else {
+                            ui.add_space(18.0);
+                        }
+                        if ui
+                            .selectable_label(self.selected == id, id.label())
+                            .clicked()
+                        {
+                            self.selected = id;
+                            self.drag_point = None;
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.label("not ported");
+                for label in ["Color", "Texture", "Masked Brush"] {
+                    ui.add_enabled(false, egui::Label::new(label));
+                }
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_min_width(150.0);
+                self.option_panel(ui);
+            });
+        });
+        ui.add_space(4.0);
+        self.preview(ui, preview);
+    }
+
+    fn tip_ui(&mut self, ui: &mut egui::Ui) {
+        let tip = &mut self.opts.tip;
+        ui.horizontal(|ui| {
+            ui.label("type");
+            egui::ComboBox::from_id_salt("tip-type")
+                .selected_text(match tip.mask_type {
+                    MaskType::Default => "Default",
+                    MaskType::Soft => "Soft",
+                    MaskType::Gaussian => "Gaussian",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut tip.mask_type, MaskType::Default, "Default");
+                    ui.selectable_value(&mut tip.mask_type, MaskType::Soft, "Soft");
+                    ui.selectable_value(&mut tip.mask_type, MaskType::Gaussian, "Gaussian");
+                });
+            ui.label("shape");
+            egui::ComboBox::from_id_salt("tip-shape")
+                .selected_text(match tip.shape {
+                    TipShape::Circle => "Circle",
+                    TipShape::Rectangle => "Rectangle",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut tip.shape, TipShape::Circle, "Circle");
+                    ui.selectable_value(&mut tip.shape, TipShape::Rectangle, "Rectangle");
+                });
+        });
+        ui.add(egui::Slider::new(&mut tip.spikes, 2..=20).text("spikes"));
+        let mut randomness = tip.randomness * 100.0;
+        if ui
+            .add(egui::Slider::new(&mut randomness, 0.0..=100.0).text("randomness %"))
+            .changed()
+        {
+            tip.randomness = randomness / 100.0;
+        }
+        let mut density = tip.density * 100.0;
+        if ui
+            .add(egui::Slider::new(&mut density, 0.0..=100.0).text("density %"))
+            .changed()
+        {
+            tip.density = density / 100.0;
+        }
+        ui.checkbox(&mut tip.antialias, "antialias edges");
+    }
+
+    fn option_panel(&mut self, ui: &mut egui::Ui) {
+        let id = self.selected;
+        // Mirror/Scatter/Sharpness carry extra non-CurveOption fields; read
+        // them out before borrowing the option itself.
+        let (mut mirror_h, mut mirror_v) = (
+            self.opts.mirror.enable_horizontal,
+            self.opts.mirror.enable_vertical,
+        );
+        let (mut scatter_x, mut scatter_y, mut softness) = (
+            self.opts.scatter_x,
+            self.opts.scatter_y,
+            self.opts.sharpness_softness,
+        );
+        {
+            let opt = self.opts.get_mut(id);
+            ui.label(id.label());
+            if id.is_checkable() {
+                ui.checkbox(&mut opt.is_checked, "enabled");
+            }
+            let max = opt.strength_max.max(opt.strength);
+            ui.add(
+                egui::Slider::new(&mut opt.strength, opt.strength_min..=max).text("strength"),
+            );
+            ui.checkbox(&mut opt.use_curve, "Enable Pen Settings");
+            if opt.use_curve {
+                ui.checkbox(&mut opt.use_same_curve, "Share curve across all settings");
+                if !opt.use_same_curve {
+                    ui.horizontal(|ui| {
+                        ui.label("curve");
+                        let active: Vec<usize> = opt
+                            .sensors
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.is_active)
+                            .map(|(i, _)| i)
+                            .collect();
+                        if active.is_empty() {
+                            ui.label("no active sensor");
+                        } else {
+                            self.curve_sensor = self.curve_sensor.min(active.len() - 1);
+                            let name = |i: usize| {
+                                SENSORS
+                                    .iter()
+                                    .find(|(sid, _, _)| *sid == opt.sensors[i].id)
+                                    .map(|(_, n, _)| *n)
+                                    .unwrap_or("sensor")
+                            };
+                            egui::ComboBox::from_id_salt("curve-sensor")
+                                .selected_text(name(active[self.curve_sensor]))
+                                .show_ui(ui, |ui| {
+                                    for (n, &i) in active.iter().enumerate() {
+                                        ui.selectable_value(&mut self.curve_sensor, n, name(i));
+                                    }
+                                });
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                ui.label("sensors");
+                for (sid, name, supported) in SENSORS {
+                    let mut active = opt
+                        .sensors
+                        .iter()
+                        .any(|s| s.id == sid && s.is_active);
+                    let resp = ui.add_enabled(
+                        supported,
+                        egui::Checkbox::new(&mut active, name),
+                    );
+                    if resp.changed() {
+                        set_sensor(opt, sid, active);
+                    }
+                    if !supported {
+                        resp.on_disabled_hover_text("no input source yet");
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("mode");
+                    egui::ComboBox::from_id_salt("curve-mode")
+                        .selected_text(curve_mode_label(opt.curve_mode))
+                        .show_ui(ui, |ui| {
+                            for mode in [
+                                CurveMode::Multiply,
+                                CurveMode::Add,
+                                CurveMode::Max,
+                                CurveMode::Min,
+                                CurveMode::Difference,
+                            ] {
+                                ui.selectable_value(
+                                    &mut opt.curve_mode,
+                                    mode,
+                                    curve_mode_label(mode),
+                                );
+                            }
+                        });
+                });
+                let sensor_at = {
+                    let mut found = None;
+                    let mut n = 0;
+                    for (i, s) in opt.sensors.iter().enumerate() {
+                        if s.is_active {
+                            if n == self.curve_sensor {
+                                found = Some(i);
+                                break;
+                            }
+                            n += 1;
+                        }
+                    }
+                    found
+                };
+                let curve = if opt.use_same_curve {
+                    Some(&mut opt.common_curve)
+                } else {
+                    sensor_at.map(|i| &mut opt.sensors[i].curve)
+                };
+                if let Some(curve) = curve {
+                    ui.add_space(4.0);
+                    curve_editor(ui, curve, &mut self.drag_point);
+                }
+            }
+            if id == OptionId::Mirror {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut mirror_h, "horizontal");
+                    ui.checkbox(&mut mirror_v, "vertical");
+                });
+            }
+            if id == OptionId::Scatter {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut scatter_x, "X");
+                    ui.checkbox(&mut scatter_y, "Y");
+                });
+            }
+            if id == OptionId::Sharpness {
+                ui.add(egui::Slider::new(&mut softness, 0..=100).text("soft edge %"));
+            }
+        }
+        if id == OptionId::Mirror {
+            self.opts.mirror.enable_horizontal = mirror_h;
+            self.opts.mirror.enable_vertical = mirror_v;
+        }
+        if id == OptionId::Scatter {
+            self.opts.scatter_x = scatter_x;
+            self.opts.scatter_y = scatter_y;
+        }
+        if id == OptionId::Sharpness {
+            self.opts.sharpness_softness = softness;
+        }
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui, params: &PixelBrushParams) {
+        let key = format!("{:?}", params);
+        if self.preview.is_none() || key != self.preview_key {
+            let (w, h) = (300usize, 84usize);
+            let mut p = params.clone();
+            p.auto_mix = None;
+            let mut img = Image::new(w, h, Rgba::TRANSPARENT);
+            let mut brush = PixelBrush::new(p);
+            let steps = 48;
+            let mut last = None;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = 8.0 + t * (w as f32 - 16.0);
+                let y = h as f32 * 0.5 + (t * std::f32::consts::TAU).sin() * (h as f32 * 0.25);
+                let s = PenSample {
+                    pressure: 0.1 + 0.9 * t,
+                    ..PenSample::mouse(x, y)
+                };
+                if i == 0 {
+                    brush.reset_stroke();
+                }
+                brush.line_to(&mut img, &s);
+                last = Some((x, y));
+            }
+            let _ = last;
+            let image = color_image(&img);
+            match &mut self.preview {
+                Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    self.preview = Some(ui.ctx().load_texture(
+                        "brush-editor-preview",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            self.preview_key = key;
+        }
+        ui.label("preview: pressure 10% → 100%");
+        if let Some(tex) = &self.preview {
+            ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(300.0, 84.0)));
+        }
+    }
+}
+
+fn set_sensor(opt: &mut CurveOption, id: SensorId, active: bool) {
+    if let Some(s) = opt.sensors.iter_mut().find(|s| s.id == id) {
+        s.is_active = active;
+    } else if active {
+        let mut s = SensorData::new(id);
+        s.is_active = true;
+        opt.sensors.push(s);
+    }
+}
+
+fn curve_mode_label(mode: CurveMode) -> &'static str {
+    match mode {
+        CurveMode::Multiply => "multiply",
+        CurveMode::Add => "add",
+        CurveMode::Max => "max",
+        CurveMode::Min => "min",
+        CurveMode::Difference => "difference",
+    }
+}
+
+/// Interactive cubic curve editor: drag points, double-click to add,
+/// right-click to remove an interior point.
+fn curve_editor(ui: &mut egui::Ui, curve: &mut CubicCurve, drag: &mut Option<usize>) {
+    let side = ui.available_width().clamp(120.0, 210.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+
+    let to_screen = |x: f32, y: f32| {
+        Pos2::new(
+            rect.left() + x * rect.width(),
+            rect.bottom() - y * rect.height(),
+        )
+    };
+    let from_screen = |p: Pos2| {
+        (
+            ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
+            ((rect.bottom() - p.y) / rect.height().max(1.0)).clamp(0.0, 1.0),
+        )
+    };
+    let nearest = |points: &[CurvePoint], p: Pos2| -> Option<usize> {
+        points
+            .iter()
+            .enumerate()
+            .map(|(i, q)| (i, to_screen(q.x as f32, q.y as f32).distance(p)))
+            .filter(|(_, d)| *d < 9.0)
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .map(|(i, _)| i)
+    };
+
+    if response.drag_started() {
+        *drag = response
+            .interact_pointer_pos()
+            .and_then(|p| nearest(curve.points(), p));
+    }
+    if response.dragged() {
+        if let (Some(i), Some(p)) = (*drag, response.interact_pointer_pos()) {
+            let mut pts = curve.points().to_vec();
+            let (mut x, y) = from_screen(p);
+            if i == 0 {
+                x = 0.0;
+            } else if i == pts.len() - 1 {
+                x = 1.0;
+            } else {
+                let lo = (pts[i - 1].x as f32 + 0.01).min(0.99);
+                let hi = (pts[i + 1].x as f32 - 0.01).max(0.01);
+                x = x.clamp(lo, hi);
+            }
+            pts[i].x = x as f64;
+            pts[i].y = y as f64;
+            *curve = CubicCurve::from_points(&pts);
+        }
+    }
+    if response.drag_stopped() {
+        *drag = None;
+    }
+    if response.secondary_clicked() {
+        if let Some(p) = response.interact_pointer_pos() {
+            if let Some(i) = nearest(curve.points(), p) {
+                if i > 0 && i < curve.points().len() - 1 {
+                    let mut v = curve.points().to_vec();
+                    v.remove(i);
+                    *curve = CubicCurve::from_points(&v);
+                }
+            }
+        }
+    }
+    if response.double_clicked() {
+        if let Some(p) = response.interact_pointer_pos() {
+            let (x, y) = from_screen(p);
+            let mut pts = curve.points().to_vec();
+            if x > 0.01 && x < 0.99 && pts.iter().all(|q| (q.x as f32 - x).abs() > 0.02) {
+                pts.push(CurvePoint {
+                    x: x as f64,
+                    y: y as f64,
+                    is_corner: false,
+                });
+                *curve = CubicCurve::from_points(&pts);
+            }
+        }
+    }
+
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_gray(28));
+    for i in 1..4 {
+        let f = i as f32 / 4.0;
+        painter.line_segment(
+            [to_screen(f, 0.0), to_screen(f, 1.0)],
+            Stroke::new(1.0, Color32::from_gray(55)),
+        );
+        painter.line_segment(
+            [to_screen(0.0, f), to_screen(1.0, f)],
+            Stroke::new(1.0, Color32::from_gray(55)),
+        );
+    }
+    painter.line_segment(
+        [to_screen(0.0, 0.0), to_screen(1.0, 1.0)],
+        Stroke::new(1.0, Color32::from_gray(70)),
+    );
+    painter.line_segment(
+        [to_screen(0.0, 0.0), to_screen(1.0, 0.0)],
+        Stroke::new(1.0, Color32::from_gray(90)),
+    );
+    painter.line_segment(
+        [to_screen(0.0, 1.0), to_screen(1.0, 1.0)],
+        Stroke::new(1.0, Color32::from_gray(90)),
+    );
+
+    let mut prev = to_screen(0.0, curve.value(0.0) as f32);
+    for i in 1..=64 {
+        let x = i as f64 / 64.0;
+        let p = to_screen(x as f32, curve.value(x) as f32);
+        painter.line_segment([prev, p], Stroke::new(2.0, Color32::WHITE));
+        prev = p;
+    }
+    for (i, q) in curve.points().iter().enumerate() {
+        let p = to_screen(q.x as f32, q.y as f32);
+        let r = if *drag == Some(i) { 5.5 } else { 4.0 };
+        painter.circle_filled(p, r, Color32::WHITE);
+        painter.circle_stroke(p, r, Stroke::new(1.5, Color32::from_gray(30)));
+    }
+    ui.label("drag points · double-click adds · right-click removes");
+}

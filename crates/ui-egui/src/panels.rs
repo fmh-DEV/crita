@@ -18,14 +18,16 @@ use craft::ui::docking::{PanelSpec, PanelSpecs};
 pub const TOOLS: &str = "tools";
 pub const TOOL_GROUP: &str = "tool-group";
 pub const TOOL_SETTINGS: &str = "tool-settings";
+pub const BRUSH_EDITOR: &str = "brush-editor";
 pub const COLOR: &str = "color";
 pub const CANVAS: &str = "canvas";
 
 /// Every panel the dock may hold, with its menu label.
-pub const ALL: [(&str, &str); 5] = [
+pub const ALL: [(&str, &str); 6] = [
     (TOOLS, "tools"),
     (TOOL_GROUP, "tool group"),
     (TOOL_SETTINGS, "tool settings"),
+    (BRUSH_EDITOR, "brush editor"),
     (COLOR, "color"),
     (CANVAS, "canvas"),
 ];
@@ -66,8 +68,11 @@ pub fn csp_default() -> Arc<Workspace<String>> {
     let group = Column::new(vec![Group::new(vec![TOOL_GROUP.to_string()], 0)]).with_width(180.0);
     let color =
         Column::new(vec![Group::new(vec![COLOR.to_string()], 0)]).with_width(280.0);
-    let settings =
-        Column::new(vec![Group::new(vec![TOOL_SETTINGS.to_string()], 0)]).with_width(280.0);
+    let settings = Column::new(vec![Group::new(
+        vec![TOOL_SETTINGS.to_string(), BRUSH_EDITOR.to_string()],
+        0,
+    )])
+    .with_width(340.0);
     let centre = Node::split(
         Axis::X,
         SplitSize::Ratio(0.78),

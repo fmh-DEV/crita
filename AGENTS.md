@@ -65,6 +65,9 @@ questions live in docs/decisions/ (ADRs).
   eventual CSP) enter as adapter crates reading their native preset format.
   PaintOp consumes PenSample. See ADR-0006.
 - Colors: RGB pipeline now; CMYK via lcms2 planned for print export.
+- Brush Editor: prototype UI over the implemented Pixel Engine options
+  (curves/sensors, live pressure preview). Reuse `BrushOptions` as the preset
+  state; do not invent parameters the core does not consume. See ADR-0010.
 - Color selector: dedicated COLOR dock panel **composed from craft-color-ui**
   primitives (`SwatchPair` wells, `ColorWheel`, `ChannelRow` sliders with
   gradient tracks for RGB/HSB/CMYK/Lab, `SwatchPalette`; CMYK through craft-cms
