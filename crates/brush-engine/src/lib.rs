@@ -23,7 +23,7 @@ pub use blend::{mix, src_over};
 pub use color::spectral::spectral_mix;
 pub use color::{mix_colors, ColorMixMode};
 pub use curve::{CurvePoint, CubicCurve};
-pub use mask::{AutoBrushMask, DabGeometry};
+pub use mask::{AutoBrushMask, BrushTip, DabGeometry, MaskType, TipShape};
 pub use paintops::{
     factory_for, registry, ColorSmudgeBrush, ColorSmudgeParams, PaintOp, PaintOpFactory,
     PixelBrush, PixelBrushParams, StrokeState, AutoMix,

@@ -279,7 +279,7 @@ fn spacing_option_encolhe_o_passo_dos_dabs() {
     let cheio = paint(off);
     let denso = paint(denso);
     assert_eq!(cheio.get(8, 35).a, 0.0, "passo 8px deixa vale fora do dab (r=4)");
-    assert!(denso.get(8, 35).a > 0.9, "passo 4px cobre (8,35): {}", denso.get(8, 35).a);
+    assert!(denso.get(8, 35).a > 0.8, "passo 4px cobre (8,35): {}", denso.get(8, 35).a);
 }
 
 #[test]

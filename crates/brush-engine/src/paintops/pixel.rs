@@ -33,7 +33,7 @@
 
 use crate::blend::alpha_darken;
 use crate::color::{mix_colors, ColorMixMode};
-use crate::mask::{dab_bounds, AutoBrushMask, DabGeometry};
+use crate::mask::{dab_bounds, AutoBrushMask, BrushTip, DabGeometry};
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
 use crate::sensors::{wrap_value, CurveOption, MirrorOption, SensorInput, StrokeMetrics};
@@ -92,6 +92,9 @@ pub struct PixelBrushParams {
     /// Faixa suave preservada pelo Sharpness em % (Krita:
     /// "Sharpness/softness", 0..100).
     pub sharpness_softness: u8,
+    /// Brush Tip: mask type, shape, spikes, randomness, density, antialias
+    /// (Krita: KisAutoBrush/KisMaskGenerator; ADR-0002 item 4).
+    pub tip: BrushTip,
     /// Extensão Crita (não existe no Krita, ADR-0005): a cada traço a cor
     /// do pincel "suja" com a cor já depositada no canvas, misturada como
     /// pigmento. `None` = comportamento fiel ao Krita.
@@ -151,6 +154,7 @@ impl Default for PixelBrushParams {
             scatter_y: true,
             sharpness_option,
             sharpness_softness: 0,
+            tip: BrushTip::default(),
             auto_mix: None,
         }
     }
@@ -255,24 +259,35 @@ struct DabDynamics {
     geometry: DabGeometry,
     scatter: (f32, f32),
     sharpness: Option<f32>,
+    /// Seed per-dab para randomness/density do Brush Tip (0 = sem sorteio).
+    tip_seed: u64,
 }
 
 fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut StrokeMetrics) -> DabDynamics {
     let (mirror_h, mirror_v) = params.mirror_option.apply(input, metrics);
     let size = option_scale(&params.size_option, input, metrics);
-    let geometry = DabGeometry {
+    let mut geometry = DabGeometry {
         ratio: option_scale(&params.ratio_option, input, metrics),
         rotation: rotation_angle(&params.rotation_option, input, metrics),
         softness: option_scale(&params.softness_option, input, metrics),
         mirror_h,
         mirror_v,
     };
+    // Krita: KisBrush::lieAboutDabShape — spikes > 2 ignoram o ratio.
+    if params.tip.spikes > 2 {
+        geometry.ratio = 1.0;
+    }
     let radius = (params.size * size * 0.5).max(0.5);
     let scatter = scatter_offset(params, input, metrics, radius, &geometry);
     let sharpness = if params.sharpness_option.is_checked {
         Some(params.sharpness_option.size_like_value(input, metrics, true) as f32)
     } else {
         None
+    };
+    let tip_seed = if params.tip.randomness > 0.0 || params.tip.density < 1.0 {
+        (metrics.random_normalized() * u64::MAX as f64) as u64
+    } else {
+        0
     };
     DabDynamics {
         size,
@@ -281,6 +296,7 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
         geometry,
         scatter,
         sharpness,
+        tip_seed,
     }
 }
 
@@ -351,7 +367,13 @@ impl PixelBrush {
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
-        let mask = AutoBrushMask::with_geometry(radius, params.hardness, &dyn_.geometry);
+        let mask = AutoBrushMask::with_tip(
+            radius,
+            params.hardness,
+            &dyn_.geometry,
+            &params.tip,
+            dyn_.tip_seed,
+        );
         let src = color;
         let x = x + dyn_.scatter.0;
         let y = y + dyn_.scatter.1;
