@@ -77,6 +77,35 @@ fn value_at(x: f32, y: f32, xcoef: f32, ycoef: f32, tfade_x: f32, tfade_y: f32) 
     1.0 - n * (nf - 1.0) / (nf - n)
 }
 
+/// Meias-extensões e dimensões da grade do dab (Krita:
+/// KisQImagePyramid::calculateParams via maskWidth/maskHeight). O Scatter
+/// usa o diâmetro efetivo (max(width, height)) como escala do jitter.
+pub fn dab_bounds(radius: f32, geom: &DabGeometry) -> (f32, f32, usize, usize) {
+    assert!(radius > 0.0, "raio deve ser positivo");
+    let ratio = geom.ratio.clamp(0.0, 1.0);
+    // Krita: ratio 0 → máscara vazia (KisMaskGenerator::isEmpty)
+    if ratio == 0.0 {
+        return (0.0, 0.0, 1, 1);
+    }
+    let rx = radius;
+    let ry = radius * ratio;
+    let (sin, cos) = geom.rotation.sin_cos();
+    // bounding box do retângulo rotacionado (Krita: mapRect do
+    // baseBrushTransform, scale×rotate)
+    let hx = rx * cos.abs() + ry * sin.abs();
+    let hy = rx * sin.abs() + ry * cos.abs();
+    // Krita (roundRect do calculateParams): extents a menos de ~1e-4 de
+    // um inteiro são o inteiro — sem isso, cos(π/2)≈−4e-8 em f32
+    // inflaria a grade de uma elipse girada em 1px
+    let snap = |v: f32| {
+        let r = v.round();
+        if (v - r).abs() < 1e-4 { r } else { v }
+    };
+    let width = (snap(hx).ceil() as usize) * 2 + 1;
+    let height = (snap(hy).ceil() as usize) * 2 + 1;
+    (hx, hy, width, height)
+}
+
 /// Espelho da grade do dab (Krita: KisFixedPaintDevice::mirror).
 fn mirror(data: &mut [f32], width: usize, height: usize, horizontal: bool, vertical: bool) {
     if horizontal {
@@ -111,22 +140,10 @@ impl AutoBrushMask {
         if ratio == 0.0 {
             return AutoBrushMask { extent_x: 0.0, extent_y: 0.0, width: 1, height: 1, data: vec![0.0] };
         }
+        let (hx, hy, width, height) = dab_bounds(radius, geom);
+        let (sin, cos) = geom.rotation.sin_cos();
         let rx = radius;
         let ry = radius * ratio;
-        let (sin, cos) = geom.rotation.sin_cos();
-        // bounding box do retângulo rotacionado (Krita: mapRect do
-        // baseBrushTransform, scale×rotate)
-        let hx = rx * cos.abs() + ry * sin.abs();
-        let hy = rx * sin.abs() + ry * cos.abs();
-        // Krita (roundRect do calculateParams): extents a menos de ~1e-4 de
-        // um inteiro são o inteiro — sem isso, cos(π/2)≈−4e-8 em f32
-        // inflaria a grade de uma elipse girada em 1px
-        let snap = |v: f32| {
-            let r = v.round();
-            if (v - r).abs() < 1e-4 { r } else { v }
-        };
-        let width = (snap(hx).ceil() as usize) * 2 + 1;
-        let height = (snap(hy).ceil() as usize) * 2 + 1;
 
         // Krita: setScale — xcoef = 2/largura efetiva, ycoef = 2/altura
         // efetiva (a altura já inclui o ratio)

@@ -254,6 +254,109 @@ fn rotation_option_alinha_elipse_ao_traco() {
 }
 
 #[test]
+fn spacing_option_encolhe_o_passo_dos_dabs() {
+    // Krita: KisSpacingOption multiplica o spacing base por
+    // computeSizeLikeValue (aqui strength 0.5, sem sensores). size 8,
+    // spacing 1.0: passo 8 (buracos entre dabs em y+3) vs passo 4 (cobre).
+    let paint = |spacing_option: CurveOption| {
+        let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+        let mut brush = PixelBrush::new(PixelBrushParams {
+            size: 8.0,
+            hardness: 1.0,
+            spacing: 1.0,
+            spacing_option,
+            ..Default::default()
+        });
+        brush.line_to(&mut img, &PenSample::mouse(4.0, 32.0));
+        brush.line_to(&mut img, &PenSample::mouse(60.0, 32.0));
+        img
+    };
+    let mut off = CurveOption::new("Spacing");
+    off.is_checked = false;
+    let mut denso = CurveOption::new("Spacing");
+    denso.is_checked = true;
+    denso.strength = 0.5;
+    let cheio = paint(off);
+    let denso = paint(denso);
+    assert_eq!(cheio.get(8, 35).a, 0.0, "passo 8px deixa vale fora do dab (r=4)");
+    assert!(denso.get(8, 35).a > 0.9, "passo 4px cobre (8,35): {}", denso.get(8, 35).a);
+}
+
+#[test]
+fn scatter_desloca_o_dab_aleatoriamente() {
+    // Krita: KisScatterOption::apply — jitter = (2r−1)·diâmetro·valor.
+    // Sem scatter o dab fica centrado; ligado, o centro de massa se desloca
+    // (RNG determinístico do StrokeMetrics, seed 1 no dab isolado).
+    fn centro_de_massa(img: &Image) -> (f32, f32) {
+        let (mut sx, mut sy, mut w) = (0.0f32, 0.0f32, 0.0f32);
+        for y in 0..img.height() {
+            for x in 0..img.width() {
+                let a = img.get(x, y).a;
+                if a > 0.0 {
+                    sx += x as f32 * a;
+                    sy += y as f32 * a;
+                    w += a;
+                }
+            }
+        }
+        (sx / w, sy / w)
+    }
+    let mut scatter_option = CurveOption::new("Scatter");
+    scatter_option.is_checked = true;
+    scatter_option.strength = 5.0;
+    let mut img = Image::new(256, 256, Rgba::TRANSPARENT);
+    let brush = PixelBrush::new(PixelBrushParams {
+        size: 16.0,
+        hardness: 1.0,
+        scatter_option,
+        ..Default::default()
+    });
+    brush.dab(&mut img, 128.0, 128.0, 1.0);
+    let (cx, cy) = centro_de_massa(&img);
+    let dist = ((cx - 128.0).powi(2) + (cy - 128.0).powi(2)).sqrt();
+    assert!(dist > 1.0, "scatter deveria deslocar o dab, centro em ({cx}, {cy})");
+}
+
+#[test]
+fn sharpness_limita_o_alfa_da_mascara() {
+    // Krita: KisSharpnessOption::applyThreshold — strength 1.0, sem
+    // softness: qualquer alfa > 0 vira 1 e o resto vira 0 (dab sem
+    // gradiente). Desmarcado mantém o falloff suave.
+    fn conta_intermediarios(img: &Image) -> usize {
+        let mut n = 0;
+        for y in 0..img.height() {
+            for x in 0..img.width() {
+                let a = img.get(x, y).a;
+                if a > 1e-4 && a < 0.999 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+    let paint = |sharpness_option: CurveOption| {
+        let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+        let brush = PixelBrush::new(PixelBrushParams {
+            size: 32.0,
+            hardness: 0.2,
+            sharpness_option,
+            ..Default::default()
+        });
+        brush.dab(&mut img, 32.0, 32.0, 1.0);
+        img
+    };
+    let mut off = CurveOption::new("Sharpness");
+    off.is_checked = false;
+    let mut on = CurveOption::new("Sharpness");
+    on.is_checked = true;
+    let suave = paint(off);
+    let duro = paint(on);
+    assert!(conta_intermediarios(&suave) > 10, "máscara soft deveria ter falloff");
+    assert_eq!(conta_intermediarios(&duro), 0, "sharpness torna o alfa binário");
+    assert!(duro.get(32, 32).a > 0.9, "centro continua opaco");
+}
+
+#[test]
 fn paintop_ids_batem_com_krita() {
     // os ids do registry são os paintopids dos presets .kpp (ADR-0002)
     assert!(factory_for("defaultbrush").is_some());

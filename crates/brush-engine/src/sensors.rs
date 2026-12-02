@@ -243,7 +243,7 @@ impl StrokeMetrics {
             drawing_angle,
             stroke_length,
             dab_seq_no,
-            fuzzy_dab: self.next_random(),
+            fuzzy_dab: self.random_normalized(),
         }
     }
 
@@ -264,8 +264,12 @@ impl StrokeMetrics {
         v
     }
 
-    fn next_random(&mut self) -> f64 {
-        // xorshift64* — determinístico por traço
+    /// Próximo sorteio uniforme 0..1 do traço (Krita:
+    /// randomSource()->generateNormalized()). Consome a sequência; opções
+    /// que sorteiam no apply (Scatter) chamam uma vez por eixo.
+    pub fn random_normalized(&mut self) -> f64 {
+        // xorshift64* — determinístico por traço (Krita usa taus88; a
+        // sequência exata não é compatível, o comportamento é)
         let mut x = self.rng_dab;
         x ^= x >> 12;
         x ^= x << 25;

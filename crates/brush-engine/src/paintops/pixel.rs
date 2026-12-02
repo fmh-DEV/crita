@@ -21,9 +21,18 @@
 //! alinha a elipse ao traço) e Mirror (espelho do dab) também são
 //! `CurveOption`s avaliados por dab; desmarcados são noop (ratio 1,
 //! softness 1, rotação 0, sem espelho), como no Krita.
+//!
+//! General do brush editor: além da geometria, Spacing (multiplica o passo,
+//! KisSpacingOption), Scatter (offset aleatório por dab, KisScatterOption +
+//! AxisX/AxisY) e Sharpness (limiar do alfa da máscara, KisSharpnessOption).
+//! Sharpness porta só o `applyThreshold`: `alignOutlinePixels` depende de
+//! posicionamento subpixel do dab, que a grade inteira desta engine não tem.
+//! Lightness Strength não é portado: o auto brush do Krita ignora
+//! `lightnessStrength` (KisAutoBrush::mask, Q_UNUSED); a opção só atua em
+//! brush tips com Lightness mode — item 4 do ADR-0002.
 
 use crate::blend::alpha_darken;
-use crate::mask::{AutoBrushMask, DabGeometry};
+use crate::mask::{dab_bounds, AutoBrushMask, DabGeometry};
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
 use crate::sensors::{wrap_value, CurveOption, MirrorOption, SensorInput, StrokeMetrics};
@@ -55,6 +64,9 @@ pub struct PixelBrushParams {
     /// KisFlowOpacityOption2). NotCheckable no Krita: sempre aplicada;
     /// `is_checked` é ignorado. Default: strength 1.0 sem sensores.
     pub flow_option: CurveOption,
+    /// Dinâmica do espaçamento entre dabs (Krita: KisSpacingOption):
+    /// multiplica o spacing base; desmarcada → 1.0.
+    pub spacing_option: CurveOption,
     /// Dinâmica do ratio do dab — escala vertical (Krita: KisRatioOption;
     /// desmarcada → 1.0, círculo).
     pub ratio_option: CurveOption,
@@ -67,6 +79,18 @@ pub struct PixelBrushParams {
     pub rotation_option: CurveOption,
     /// Espelho do dab por sensor (Krita: KisMirrorOption).
     pub mirror_option: MirrorOption,
+    /// Scatter (Krita: KisScatterOption + mixin Scatter/AxisX/AxisY):
+    /// desloca cada dab por um offset aleatório proporcional ao diâmetro
+    /// efetivo. Desmarcada ou sem eixos → sem deslocamento.
+    pub scatter_option: CurveOption,
+    pub scatter_x: bool,
+    pub scatter_y: bool,
+    /// Sharpness (Krita: KisSharpnessOption::applyThreshold): fora da faixa
+    /// suave, o alfa da máscara vira 0/1. Desmarcada → máscara intacta.
+    pub sharpness_option: CurveOption,
+    /// Faixa suave preservada pelo Sharpness em % (Krita:
+    /// "Sharpness/softness", 0..100).
+    pub sharpness_softness: u8,
 }
 
 impl Default for PixelBrushParams {
@@ -82,6 +106,15 @@ impl Default for PixelBrushParams {
         softness_option.strength_min = 0.1;
         let mut rotation_option = CurveOption::new("Rotation");
         rotation_option.is_checked = false;
+        let mut spacing_option = CurveOption::new("Spacing");
+        spacing_option.is_checked = false;
+        let mut scatter_option = CurveOption::new("Scatter");
+        scatter_option.is_checked = false;
+        // Krita: KisScatterOptionData — range 0..5, strength default = max
+        scatter_option.strength = 5.0;
+        scatter_option.strength_max = 5.0;
+        let mut sharpness_option = CurveOption::new("Sharpness");
+        sharpness_option.is_checked = false;
         PixelBrushParams {
             size: 24.0,
             hardness: 0.8,
@@ -91,10 +124,16 @@ impl Default for PixelBrushParams {
             size_option: CurveOption::new("Size").with_pressure_default(),
             opacity_option,
             flow_option: CurveOption::new("Flow"),
+            spacing_option,
             ratio_option,
             softness_option,
             rotation_option,
             mirror_option: MirrorOption::new(),
+            scatter_option,
+            scatter_x: true,
+            scatter_y: true,
+            sharpness_option,
+            sharpness_softness: 0,
         }
     }
 }
@@ -135,29 +174,92 @@ fn rotation_angle(option: &CurveOption, input: &SensorInput, metrics: &StrokeMet
     wrap_value((1.0 - v) * std::f64::consts::PI, 0.0, std::f64::consts::TAU) as f32
 }
 
+/// Offset aleatório do dab (Krita: KisScatterOption::apply). O Krita usa o
+/// randomSource do KisPaintInformation; aqui, o RNG determinístico do
+/// StrokeMetrics. Desmarcada ou sem eixos → (0, 0), sem consumir sorteios.
+fn scatter_offset(
+    params: &PixelBrushParams,
+    input: &SensorInput,
+    metrics: &mut StrokeMetrics,
+    radius: f32,
+    geometry: &DabGeometry,
+) -> (f32, f32) {
+    let option = &params.scatter_option;
+    if !option.is_checked || (!params.scatter_x && !params.scatter_y) {
+        return (0.0, 0.0);
+    }
+    let (_, _, width, height) = dab_bounds(radius, geometry);
+    let diameter = width.max(height) as f64;
+    let amount = option.size_like_value(input, metrics, true);
+    let jitter = |metrics: &mut StrokeMetrics| {
+        (2.0 * metrics.random_normalized() - 1.0) * diameter * amount
+    };
+    if params.scatter_x && params.scatter_y {
+        let x = jitter(metrics);
+        let y = jitter(metrics);
+        (x as f32, y as f32)
+    } else if params.scatter_x {
+        let j = jitter(metrics);
+        ((j * input.drawing_angle.cos()) as f32, (j * input.drawing_angle.sin()) as f32)
+    } else {
+        let j = jitter(metrics);
+        ((-j * input.drawing_angle.sin()) as f32, (j * input.drawing_angle.cos()) as f32)
+    }
+}
+
+/// Krita: KisSharpnessOption::applyThreshold — fora da faixa suave, o alfa
+/// vira 0/1. `sharpness` é o valor já computado da opção (0..1).
+fn apply_sharpness(alpha: f32, sharpness: Option<f32>, softness: u8) -> f32 {
+    let Some(sharpness) = sharpness else {
+        return alpha;
+    };
+    let tolerance = 1.0 - sharpness;
+    if alpha > tolerance {
+        1.0
+    } else if alpha <= (100.0 - softness as f32) / 100.0 * tolerance {
+        0.0
+    } else {
+        alpha
+    }
+}
+
 /// Os valores dinâmicos de um dab (Krita: o conjunto que
 /// KisBrushOp::paintAt avalia por dab — scale/ratio/rotation viram o
-/// KisDabShape, softness vai para o KisAutoBrush, mirror espelha o dab).
+/// KisDabShape, softness vai para o KisAutoBrush, mirror espelha o dab,
+/// scatter desloca o cursor e sharpness limita o alfa da máscara).
 struct DabDynamics {
     size: f32,
     opacity: f32,
     flow: f32,
     geometry: DabGeometry,
+    scatter: (f32, f32),
+    sharpness: Option<f32>,
 }
 
-fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &StrokeMetrics) -> DabDynamics {
+fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut StrokeMetrics) -> DabDynamics {
     let (mirror_h, mirror_v) = params.mirror_option.apply(input, metrics);
+    let size = option_scale(&params.size_option, input, metrics);
+    let geometry = DabGeometry {
+        ratio: option_scale(&params.ratio_option, input, metrics),
+        rotation: rotation_angle(&params.rotation_option, input, metrics),
+        softness: option_scale(&params.softness_option, input, metrics),
+        mirror_h,
+        mirror_v,
+    };
+    let radius = (params.size * size * 0.5).max(0.5);
+    let scatter = scatter_offset(params, input, metrics, radius, &geometry);
+    let sharpness = if params.sharpness_option.is_checked {
+        Some(params.sharpness_option.size_like_value(input, metrics, true) as f32)
+    } else {
+        None
+    };
     DabDynamics {
-        size: option_scale(&params.size_option, input, metrics),
+        size,
         opacity: option_scale(&params.opacity_option, input, metrics),
         flow: flow_scale(&params.flow_option, input, metrics),
-        geometry: DabGeometry {
-            ratio: option_scale(&params.ratio_option, input, metrics),
-            rotation: rotation_angle(&params.rotation_option, input, metrics),
-            softness: option_scale(&params.softness_option, input, metrics),
-            mirror_h,
-            mirror_v,
-        },
+        geometry,
+        scatter,
+        sharpness,
     }
 }
 
@@ -177,7 +279,7 @@ impl PixelBrush {
         let mut metrics = StrokeMetrics::new(1);
         let sample = PenSample { pressure, ..PenSample::mouse(x, y) };
         let input = metrics.register_dab(&sample);
-        let dyn_ = dynamics(&self.params, &input, &metrics);
+        let dyn_ = dynamics(&self.params, &input, &mut metrics);
         Self::dab_with(&self.params, surface, x, y, &dyn_);
     }
 
@@ -188,6 +290,8 @@ impl PixelBrush {
         let opacity = params.opacity * dyn_.opacity;
         let mask = AutoBrushMask::with_geometry(radius, params.hardness, &dyn_.geometry);
         let src = params.color;
+        let x = x + dyn_.scatter.0;
+        let y = y + dyn_.scatter.1;
 
         let left = (x - mask.extent_x) as i32;
         let top = (y - mask.extent_y) as i32;
@@ -198,7 +302,7 @@ impl PixelBrush {
                 if px < 0 || py < 0 || px >= surface.width() as i32 || py >= surface.height() as i32 {
                     continue;
                 }
-                let msk = mask.at(mx, my);
+                let msk = apply_sharpness(mask.at(mx, my), dyn_.sharpness, params.sharpness_softness);
                 if msk * opacity * src.a <= f32::EPSILON {
                     continue;
                 }
@@ -231,7 +335,8 @@ impl PaintOp for PixelBrush {
             let mut peek = self.metrics.clone();
             let input = peek.register_dab(sample);
             let scale = option_scale(&params.size_option, &input, &peek);
-            (params.size * scale * params.spacing).max(1.0)
+            let spacing = option_scale(&params.spacing_option, &input, &peek);
+            (params.size * scale * params.spacing * spacing).max(1.0)
         };
         let metrics = &mut self.metrics;
         self.state.line_to(step, sample.pos.0, sample.pos.1, |dx, dy| {
