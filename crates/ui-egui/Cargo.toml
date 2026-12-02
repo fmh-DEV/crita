@@ -10,5 +10,5 @@ crita-brush-engine = { path = "../brush-engine" }
 crita-input = { path = "../input" }
 # ADR-0007: dock manager and app runtime come from craft (pinned rev in the
 # workspace). "ui" = DockArea + runtime; "window" = native floating windows.
-craft = { workspace = true, features = ["ui", "window"] }
+craft = { workspace = true, features = ["ui", "window", "color-ui", "cms"] }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu"] }

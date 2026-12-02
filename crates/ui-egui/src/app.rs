@@ -23,14 +23,37 @@ use craft::ui::runtime::{InstallError, InstallSpec};
 use craft::ui::shell::embed::{self, CloseDecision};
 use craft::window::system::SystemWindows;
 use crita_brush_engine::{
-    factory_for, registry, CurveOption, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams,
-    Rgba, SensorData, SensorId, TipType,
+    factory_for, registry, AutoMix, ColorMixMode, CurveOption, Image, PaintOp, PenSample,
+    PixelBrush, PixelBrushParams, Rgba, SensorData, SensorId, Surface, TipType,
 };
 use crita_input::TabletSample;
 use eframe::egui;
 
+use craft::ui::runtime::env::Label;
+use craft::theme::Srgba;
 use crate::canvas::{CanvasEvent, CanvasView, DirtyRect};
-use crate::panels::{self, Specs, CANVAS, TOOLS, TOOL_GROUP, TOOL_SETTINGS};
+use crate::color_panel::ColorPanelCtx;
+use crate::panels::{self, Specs, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS};
+
+/// Starting swatches for the color panel (trabalho de ilustração).
+const PALETTE: [[f32; 3]; 16] = [
+    [0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0],
+    [0.55, 0.55, 0.55],
+    [0.85, 0.15, 0.15],
+    [0.95, 0.55, 0.10],
+    [0.95, 0.85, 0.15],
+    [0.15, 0.65, 0.30],
+    [0.10, 0.45, 0.80],
+    [0.30, 0.18, 0.55],
+    [0.75, 0.25, 0.55],
+    [0.55, 0.35, 0.20],
+    [0.90, 0.70, 0.55],
+    [0.25, 0.60, 0.65],
+    [0.45, 0.70, 0.30],
+    [0.20, 0.20, 0.23],
+    [0.98, 0.95, 0.85],
+];
 
 const CANVAS_W: usize = 1024;
 const CANVAS_H: usize = 640;
@@ -40,14 +63,16 @@ const CANVAS_H: usize = 640;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
     Brush,
+    Eyedropper,
     Eraser,
     Fill,
     Select,
 }
 
 impl Tool {
-    const ALL: [(Tool, &'static str); 4] = [
+    const ALL: [(Tool, &'static str); 5] = [
         (Tool::Brush, "B"),
+        (Tool::Eyedropper, "I"),
         (Tool::Eraser, "E"),
         (Tool::Fill, "G"),
         (Tool::Select, "S"),
@@ -79,11 +104,29 @@ pub struct CritaApp {
     brush_opacity: f32,
     brush_spacing: f32,
     brush_flow: f32,
-    brush_color: egui::Color32,
+    /// Working color (foreground) and the craft Color panel's settings
+    /// (ADR-0009; craft-color-ui).
+    brush_color: Srgba,
+    color_ctx: ColorPanelCtx,
+    /// Swatches shown under the panel and the colours used by recent strokes.
+    palette: Vec<(Label, Srgba)>,
+    color_history: Vec<Srgba>,
     pressure_sim: f32,
     dyn_size: bool,
     dyn_opacity: bool,
     dyn_flow: bool,
+    scatter_on: bool,
+    /// Scatter amount in Krita's 0..5 range (multiplier of dab diameter).
+    scatter_amount: f32,
+    scatter_x: bool,
+    scatter_y: bool,
+    sharp_on: bool,
+    sharp_strength: f32,
+    sharp_softness: u8,
+    /// Auto-mix: brush color dirties with the canvas pigment each stroke.
+    auto_mix_on: bool,
+    auto_mix_amount: f32,
+    auto_mix_radius: f32,
     line_ms_sum: f32,
     line_ms_worst: f32,
     line_n: u32,
@@ -137,11 +180,30 @@ impl CritaApp {
             brush_opacity: 100.0,
             brush_spacing: 15.0,
             brush_flow: 100.0,
-            brush_color: egui::Color32::from_rgb(0x14, 0x14, 0x1a),
+            brush_color: Srgba::rgb(0.078, 0.078, 0.102),
+            color_ctx: ColorPanelCtx::default(),
+            palette: PALETTE
+                .iter()
+                .map(|c| {
+                    let color = Srgba::rgb(c[0], c[1], c[2]);
+                    (Label::from(color.to_hex()), color)
+                })
+                .collect(),
+            color_history: Vec::new(),
             pressure_sim: 100.0,
             dyn_size: true,
             dyn_opacity: false,
             dyn_flow: false,
+            scatter_on: false,
+            scatter_amount: 1.0,
+            scatter_x: true,
+            scatter_y: true,
+            sharp_on: false,
+            sharp_strength: 100.0,
+            sharp_softness: 20,
+            auto_mix_on: false,
+            auto_mix_amount: 50.0,
+            auto_mix_radius: 8.0,
             line_ms_sum: 0.0,
             line_ms_worst: 0.0,
             line_n: 0,
@@ -172,19 +234,38 @@ impl CritaApp {
             pressure.is_active = true;
             flow_option.sensors.push(pressure);
         }
+        let mut scatter_option = CurveOption::new("Scatter");
+        scatter_option.is_checked = self.scatter_on;
+        scatter_option.strength = f64::from(self.scatter_amount);
+        // Krita: KisScatterOptionData — range 0..5, default strength = max
+        scatter_option.strength_max = 5.0;
+        let mut sharpness_option = CurveOption::new("Sharpness");
+        sharpness_option.is_checked = self.sharp_on;
+        sharpness_option.strength = f64::from(self.sharp_strength / 100.0);
+        let auto_mix = if self.auto_mix_on {
+            Some(AutoMix {
+                amount: self.auto_mix_amount / 100.0,
+                sample_radius: self.auto_mix_radius,
+                mode: ColorMixMode::Spectral,
+            })
+        } else {
+            None
+        };
         Box::new(PixelBrush::new(PixelBrushParams {
             size: self.brush_size,
             hardness: self.brush_hardness / 100.0,
             opacity: self.brush_opacity / 100.0,
             spacing: self.brush_spacing / 100.0,
-            color: Rgba::rgb(
-                self.brush_color.r() as f32 / 255.0,
-                self.brush_color.g() as f32 / 255.0,
-                self.brush_color.b() as f32 / 255.0,
-            ),
+            color: Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 },
             size_option,
             opacity_option,
             flow_option,
+            scatter_option,
+            scatter_x: self.scatter_x,
+            scatter_y: self.scatter_y,
+            sharpness_option,
+            sharpness_softness: self.sharp_softness,
+            auto_mix,
             // Dab geometry (Ratio/Softness/Rotation/Mirror): Krita defaults
             // (unchecked) until the shell grows UI for them.
             ..Default::default()
@@ -216,12 +297,26 @@ impl CritaApp {
         }
     }
 
+    /// Eyedropper tool: copies the visible canvas colour under `pos` (the
+    /// canvas is shown over white, so transparent paper reads as white).
+    fn pick_at(&mut self, pos: (f32, f32)) {
+        let x = pos.0.floor();
+        let y = pos.1.floor();
+        if x < 0.0 || y < 0.0 || x >= CANVAS_W as f32 || y >= CANVAS_H as f32 {
+            return;
+        }
+        let px = self.canvas.get(x as usize, y as usize);
+        let over = |v: f32| (v * px.a + (1.0 - px.a)).clamp(0.0, 1.0);
+        self.brush_color = Srgba { r: over(px.r), g: over(px.g), b: over(px.b), a: 1.0 };
+    }
+
     fn snapshot(&mut self) {
         self.undo_stack.push(self.canvas.data.clone());
         if self.undo_stack.len() > 8 {
             self.undo_stack.remove(0);
         }
     }
+
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top_bar").show(ui, |ui| {
@@ -249,6 +344,12 @@ impl CritaApp {
                 });
             });
         });
+    }
+
+    /// Color panel: composited craft pieces (ADRs 0009) — persistent wheel,
+    /// channel rows and swatch palette.
+    fn color_panel(&mut self, ui: &mut egui::Ui) {
+        self.color_ctx.show(ui, &mut self.brush_color, &self.palette, &self.color_history);
     }
 
     fn tools_panel(&mut self, ui: &mut egui::Ui) {
@@ -297,23 +398,44 @@ impl CritaApp {
         ui.checkbox(&mut self.dyn_flow, "flow w/ pressure");
         ui.add_space(6.0);
 
+        ui.label("scatter");
         ui.horizontal(|ui| {
-            for c in [
-                egui::Color32::from_rgb(0x14, 0x14, 0x1a),
-                egui::Color32::from_rgb(0xc0, 0x39, 0x2b),
-                egui::Color32::from_rgb(0x2b, 0x50, 0xc0),
-                egui::Color32::from_rgb(0x1e, 0x8a, 0x4c),
-                egui::Color32::from_rgb(0xe6, 0x7e, 0x22),
-            ] {
-                let b = egui::Button::new("")
-                    .fill(c)
-                    .min_size(egui::vec2(26.0, 26.0));
-                if ui.add(b).clicked() {
-                    self.brush_color = c;
-                }
-            }
+            ui.checkbox(&mut self.scatter_on, "on");
+            ui.checkbox(&mut self.scatter_x, "x");
+            ui.checkbox(&mut self.scatter_y, "y");
         });
-        ui.color_edit_button_srgba(&mut self.brush_color);
+        ui.add_enabled(
+            self.scatter_on,
+            egui::Slider::new(&mut self.scatter_amount, 0.0..=5.0).text("scatter amount"),
+        );
+        ui.separator();
+        ui.label("sharpness");
+        ui.add_enabled(
+            self.sharp_on,
+            egui::Slider::new(&mut self.sharp_strength, 0.0..=100.0).text("sharpness %"),
+        );
+        ui.add_enabled(
+            self.sharp_on,
+            egui::Slider::new(&mut self.sharp_softness, 0..=100).text("sharp softness %"),
+        );
+        ui.checkbox(&mut self.sharp_on, "sharpness on");
+        ui.add_space(6.0);
+
+        ui.separator();
+        ui.label("auto-mix (pigment)");
+        ui.checkbox(&mut self.auto_mix_on, "pick up canvas color")
+            .on_hover_text(
+                "At the start of each stroke the brush color mixes with the paint already on \
+                 the canvas (Kubelka-Munk). Blue over yellow paints green; edges stay sharp.",
+            );
+        ui.add_enabled(
+            self.auto_mix_on,
+            egui::Slider::new(&mut self.auto_mix_amount, 0.0..=100.0).text("canvas mix %"),
+        );
+        ui.add_enabled(
+            self.auto_mix_on,
+            egui::Slider::new(&mut self.auto_mix_radius, 1.0..=64.0).text("sample radius px"),
+        );
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
@@ -368,10 +490,18 @@ impl CritaApp {
         for event in self.view.show(ui) {
             match event {
                 CanvasEvent::StrokeStarted { pos } => {
+                    if self.tool == Tool::Eyedropper {
+                        self.pick_at(pos);
+                        continue;
+                    }
                     if self.tool != Tool::Brush {
                         continue;
                     }
                     self.snapshot();
+                    let c = self.brush_color;
+                    self.color_history.retain(|h| *h != c);
+                    self.color_history.insert(0, c);
+                    self.color_history.truncate(16);
                     let mut brush = self.current_brush();
                     let s = self.sample(pos.0, pos.1);
                     brush.line_to(&mut self.canvas, &s);
@@ -380,6 +510,13 @@ impl CritaApp {
                     self.last_pos = Some(pos);
                 }
                 CanvasEvent::StrokeMoved { pos } => {
+                    if self.tool == Tool::Eyedropper {
+                        self.pick_at(pos);
+                        continue;
+                    }
+                    if self.tool != Tool::Brush {
+                        continue;
+                    }
                     let last = self.last_pos.unwrap_or(pos);
                     let s = self.sample(pos.0, pos.1);
                     if let Some(brush) = self.brush.as_mut() {
@@ -438,6 +575,7 @@ impl DockPanels<String> for Bodies<'_> {
             TOOLS => self.app.tools_panel(ui),
             TOOL_GROUP => self.app.tool_group_panel(ui),
             TOOL_SETTINGS => self.app.tool_settings_panel(ui),
+            COLOR => self.app.color_panel(ui),
             CANVAS => self.app.canvas_body(ui),
             _ => {}
         }

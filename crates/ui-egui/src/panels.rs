@@ -18,13 +18,15 @@ use craft::ui::docking::{PanelSpec, PanelSpecs};
 pub const TOOLS: &str = "tools";
 pub const TOOL_GROUP: &str = "tool-group";
 pub const TOOL_SETTINGS: &str = "tool-settings";
+pub const COLOR: &str = "color";
 pub const CANVAS: &str = "canvas";
 
 /// Every panel the dock may hold, with its menu label.
-pub const ALL: [(&str, &str); 4] = [
+pub const ALL: [(&str, &str); 5] = [
     (TOOLS, "tools"),
     (TOOL_GROUP, "tool group"),
     (TOOL_SETTINGS, "tool settings"),
+    (COLOR, "color"),
     (CANVAS, "canvas"),
 ];
 
@@ -62,13 +64,15 @@ impl PanelSpecs<String> for Specs {
 pub fn csp_default() -> Arc<Workspace<String>> {
     let tools = Column::new(vec![Group::new(vec![TOOLS.to_string()], 0)]).with_width(56.0);
     let group = Column::new(vec![Group::new(vec![TOOL_GROUP.to_string()], 0)]).with_width(180.0);
+    let color =
+        Column::new(vec![Group::new(vec![COLOR.to_string()], 0)]).with_width(280.0);
     let settings =
         Column::new(vec![Group::new(vec![TOOL_SETTINGS.to_string()], 0)]).with_width(280.0);
     let centre = Node::split(
         Axis::X,
         SplitSize::Ratio(0.78),
         Node::tabs(vec![CANVAS.to_string()], 0),
-        Node::dock(DockEdge::End, vec![settings]),
+        Node::dock(DockEdge::End, vec![color, settings]),
     );
     let root = Node::split(
         Axis::X,

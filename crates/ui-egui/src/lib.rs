@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod canvas;
+pub mod color_panel;
 pub mod panels;
 
 pub use app::CritaApp;
