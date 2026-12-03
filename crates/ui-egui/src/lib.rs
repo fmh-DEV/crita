@@ -10,5 +10,6 @@ pub mod brush_editor;
 pub mod canvas;
 pub mod color_panel;
 pub mod panels;
+pub mod window;
 
 pub use app::CritaApp;

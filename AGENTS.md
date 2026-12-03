@@ -65,6 +65,12 @@ questions live in docs/decisions/ (ADRs).
   eventual CSP) enter as adapter crates reading their native preset format.
   PaintOp consumes PenSample. See ADR-0006.
 - Colors: RGB pipeline now; CMYK via lcms2 planned for print export.
+- Window frame: one decision at startup (`craft-window::policy`), applied to
+  both the viewport and `InstallSpec::frame`. macOS uses the inset frame with
+  the traffic lights over the app's top bar; other platforms keep the system
+  frame until the app draws caption buttons. `CRITA_TITLEBAR` overrides.
+  Native macOS menu comes from `craft-menu` (`mac::install`), polled each
+  frame; quit goes through craft-quit. See ADR-0011.
 - Brush Editor: prototype UI over the implemented Pixel Engine options
   (curves/sensors, live pressure preview). Reuse `BrushOptions` as the preset
   state; do not invent parameters the core does not consume. See ADR-0010.

@@ -1,18 +1,15 @@
 //! Run the refined shell: `cargo run -p crita-ui-egui --example shell`.
 
-use crita_ui_egui::CritaApp;
-use eframe::egui;
+use crita_ui_egui::{window, CritaApp};
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 600.0]),
-        ..Default::default()
-    };
+    // Who draws the window frame is decided once; the viewport and the
+    // runtime's root frame both follow it (craft-window).
+    let decision = window::decide();
+    let options = window::native_options(&decision);
     eframe::run_native(
         "crita",
         options,
-        Box::new(|cc| Ok(Box::new(CritaApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(CritaApp::with_decision(cc, decision)))),
     )
 }

@@ -114,6 +114,11 @@ pub struct CritaApp {
     pressure_sim: f32,
     /// Curve options shared by the tool settings, brush editor and strokes.
     brush_editor: BrushEditor,
+    /// Who draws the window frame, decided once at startup (craft-window).
+    frame: crate::window::Frame,
+    /// The macOS menu bar driver, polled each frame.
+    #[cfg(target_os = "macos")]
+    native_menu: Option<craft::menu::NativeMenu>,
     /// Auto-mix: brush color dirties with the canvas pigment each stroke.
     auto_mix_on: bool,
     auto_mix_amount: f32,
@@ -127,16 +132,29 @@ pub struct CritaApp {
 
 impl CritaApp {
     pub fn new(cc: &eframe::CreationContext) -> Self {
+        Self::with_decision(cc, crate::window::decide())
+    }
+
+    /// Builds the shell with the frame decided by the caller, so `main` can
+    /// apply the same frame to the viewport it opens.
+    pub fn with_decision(
+        cc: &eframe::CreationContext,
+        decision: crate::window::Decision,
+    ) -> Self {
         // The craft runtime owns theming, fonts and the dock's window
         // system (ADR-0007). Installed once, at creation.
+        let frame = decision.frame.clone();
         let spec = InstallSpec::new(
             ShellInfo::default().backend(Backend::from_env()),
             Arc::new(SystemWindows),
-        );
+        )
+        .frame(decision);
         match embed::install(&cc.egui_ctx, spec, &UiFonts::new(&I18nScripts)) {
             Ok(_) | Err(InstallError::AlreadyInstalled) => {}
             Err(e) => eprintln!("craft runtime: {e}"),
         }
+        #[cfg(target_os = "macos")]
+        let native_menu = crate::window::install_menu(&cc.egui_ctx);
         let canvas = Image::new(CANVAS_W, CANVAS_H, Rgba::TRANSPARENT);
         let view = CanvasView::new(&cc.egui_ctx, "canvas", &canvas);
         // Tablet monitor beside winit (ADR-0003): position comes from
@@ -180,6 +198,9 @@ impl CritaApp {
             color_history: Vec::new(),
             pressure_sim: 100.0,
             brush_editor: BrushEditor::default(),
+            frame,
+            #[cfg(target_os = "macos")]
+            native_menu,
             auto_mix_on: false,
             auto_mix_amount: 50.0,
             auto_mix_radius: 8.0,
@@ -268,8 +289,17 @@ impl CritaApp {
 
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top_bar").show(ui, |ui| {
+        // macOS integrated frame: leave room for the traffic lights and let
+        // the bar drag the window (AppKit's title bar is hidden).
+        let inset = match &self.frame {
+            crate::window::Frame::Inset(inset) => Some(*inset),
+            _ => None,
+        };
+        let panel = egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
+                if let Some(inset) = &inset {
+                    ui.add_space(inset.leading);
+                }
                 ui.strong("Crita");
                 ui.separator();
                 ui.menu_button("window", |ui| {
@@ -293,6 +323,9 @@ impl CritaApp {
                 });
             });
         });
+        if inset.is_some() && panel.response.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
     }
 
     /// Color panel: composited craft pieces (ADRs 0009) — persistent wheel,
@@ -602,6 +635,10 @@ impl eframe::App for CritaApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = self.native_menu.as_mut() {
+            crate::window::poll_menu(menu, ui.ctx());
+        }
         embed::before_ui(ui.ctx(), frame);
         self.top_bar(ui);
         self.status_bar(ui);
