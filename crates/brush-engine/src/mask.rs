@@ -75,6 +75,10 @@ pub struct BrushTip {
     /// Curva do Mask Type Soft (Krita: softness_curve do
     /// KisCurveCircleMaskGenerator). Default descendente: 0,1 → 1,0.
     pub softness_curve: CubicCurve,
+    /// Espaçamento automático (Krita: autoSpacingActive).
+    pub auto_spacing: bool,
+    /// Coeficiente do auto spacing (Krita: autoSpacingCoeff; default 1.0).
+    pub auto_spacing_coeff: f32,
 }
 
 impl Default for BrushTip {
@@ -91,6 +95,8 @@ impl Default for BrushTip {
             ratio: 1.0,
             angle: 0.0,
             softness_curve: descending_curve(),
+            auto_spacing: false,
+            auto_spacing_coeff: 1.0,
         }
     }
 }

@@ -459,6 +459,31 @@ fn dab_usa_posicao_subpixel() {
     assert!((a - b).abs() < 0.02, "centro 10.5 simétrico entre 9 e 11: {a} vs {b}");
 }
 
+
+#[test]
+fn auto_spacing_usa_raiz_do_diametro() {
+    // Krita: calcAutoSpacing = coeff·(d<1 ? d : √d). Para size 64, step ≈ 8
+    // em vez de 64 (spacing 1.0), então cobre o traço sem vales.
+    let paint = |auto: bool| {
+        let mut img = Image::new(200, 64, Rgba::TRANSPARENT);
+        let mut brush = PixelBrush::new(PixelBrushParams {
+            size: 64.0,
+            spacing: 1.0,
+            tip: BrushTip { auto_spacing: auto, ..Default::default() },
+            ..Default::default()
+        });
+        brush.line_to(&mut img, &PenSample::mouse(32.0, 32.0));
+        brush.line_to(&mut img, &PenSample::mouse(168.0, 32.0));
+        img
+    };
+    let linear = paint(false);
+    let auto = paint(true);
+    let sum = |img: &Image| {
+        (0..img.width()).map(|x| img.get(x, 32).a).sum::<f32>()
+    };
+    assert!(sum(&auto) > sum(&linear) + 10.0, "auto spacing cobre mais: {} vs {}", sum(&auto), sum(&linear));
+}
+
 #[test]
 fn paintop_ids_batem_com_krita() {
     // os ids do registry são os paintopids dos presets .kpp (ADR-0002)

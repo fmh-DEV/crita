@@ -435,7 +435,15 @@ impl PaintOp for PixelBrush {
             let input = peek.register_dab(sample);
             let scale = option_scale(&params.size_option, &input, &peek);
             let spacing = option_scale(&params.spacing_option, &input, &peek);
-            (params.size * scale * params.spacing * spacing).max(1.0)
+            let diameter = params.size * scale;
+            let base = if params.tip.auto_spacing {
+                // Krita: calcAutoSpacing = coeff·(d<1 ? d : √d)
+                params.tip.auto_spacing_coeff
+                    * if diameter < 1.0 { diameter } else { diameter.sqrt() }
+            } else {
+                diameter * params.spacing
+            };
+            (base * spacing).max(1.0)
         };
         let metrics = &mut self.metrics;
         let stroke_color = &mut self.stroke_color;
