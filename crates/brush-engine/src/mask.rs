@@ -206,12 +206,15 @@ fn rect_value(x: f32, y: f32, xcoef: f32, ycoef: f32, tfade_x: f32, tfade_y: f32
 /// Aproximação de erf (Abramowitz & Stegun 7.1.26, erro < 1.5e-7) — o
 /// Krita usa boost::math::erf; o resultado fica dentro do arredondamento
 /// de 8 bits.
+#[allow(clippy::excessive_precision)] // coeficientes A&S em precisão de tabela
 fn erf(x: f32) -> f32 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
     let x = x.abs();
     let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
-        + 0.254829592)
+    let poly = (((((1.061405429_f32 * t - 1.453152027_f32) * t) + 1.421413741_f32) * t
+        - 0.284496736_f32)
+        * t
+        + 0.254829592_f32)
         * t;
     sign * (1.0 - poly * (-x * x).exp())
 }
@@ -444,10 +447,8 @@ impl AutoBrushMask {
                     let r = tip.randomness.clamp(0.0, 1.0);
                     alpha *= (1.0 - r) + r * rand01(seed, cell);
                 }
-                if tip.density < 1.0 && alpha > 0.0 {
-                    if !(tip.density.clamp(0.0, 1.0) >= rand01(seed ^ 0xdead_beef, cell)) {
-                        alpha = 0.0;
-                    }
+                if tip.density < 1.0 && alpha > 0.0 && tip.density.clamp(0.0, 1.0) < rand01(seed ^ 0xdead_beef, cell) {
+                    alpha = 0.0;
                 }
                 data[my * width + mx] = alpha;
             }
