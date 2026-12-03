@@ -119,6 +119,11 @@ pub struct CritaApp {
     /// The macOS menu bar driver, polled each frame.
     #[cfg(target_os = "macos")]
     native_menu: Option<craft::menu::NativeMenu>,
+    /// Interface language preference (`auto` or a code) and its resolution.
+    language: String,
+    lang: craft::i18n::Lang,
+    /// The craft framework's host, rebuilt when the language changes.
+    host: Arc<craft::host::Host>,
     /// Auto-mix: brush color dirties with the canvas pigment each stroke.
     auto_mix_on: bool,
     auto_mix_amount: f32,
@@ -155,6 +160,10 @@ impl CritaApp {
         }
         #[cfg(target_os = "macos")]
         let native_menu = crate::window::install_menu(&cc.egui_ctx);
+        let language = "auto".to_string();
+        let lang = crate::i18n::lang_from_pref(&language);
+        crate::i18n::set_current(lang);
+        let host = crate::i18n::build_host(lang);
         let canvas = Image::new(CANVAS_W, CANVAS_H, Rgba::TRANSPARENT);
         let view = CanvasView::new(&cc.egui_ctx, "canvas", &canvas);
         // Tablet monitor beside winit (ADR-0003): position comes from
@@ -201,6 +210,9 @@ impl CritaApp {
             frame,
             #[cfg(target_os = "macos")]
             native_menu,
+            language,
+            lang,
+            host,
             auto_mix_on: false,
             auto_mix_amount: 50.0,
             auto_mix_radius: 8.0,
@@ -302,13 +314,13 @@ impl CritaApp {
                 }
                 ui.strong("Crita");
                 ui.separator();
-                ui.menu_button("window", |ui| {
+                ui.menu_button(crate::i18n::t("Window"), |ui| {
                     for (id, label) in panels::ALL {
                         if id == CANVAS {
                             continue;
                         }
                         let shown = self.dock.layout().contains(&id.to_string());
-                        if ui.selectable_label(shown, label).clicked() {
+                        if ui.selectable_label(shown, crate::i18n::t(label)).clicked() {
                             let action = if shown {
                                 Action::close(id.to_string())
                             } else {
@@ -317,6 +329,16 @@ impl CritaApp {
                             if let Err(e) = panels::apply(&mut self.dock, vec![action]) {
                                 eprintln!("dock: {e}");
                             }
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                ui.menu_button(crate::i18n::t("Language"), |ui| {
+                    for (lang, name) in crate::i18n::languages() {
+                        let selected = lang == self.lang;
+                        if ui.selectable_label(selected, &name).clicked() {
+                            self.language = crate::i18n::code(lang).to_string();
                             ui.close();
                         }
                     }
@@ -363,7 +385,7 @@ impl CritaApp {
 
     fn tool_group_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.label("brushes");
+        ui.label(crate::i18n::t("Brushes"));
         ui.separator();
         for factory in registry() {
             if ui
@@ -377,11 +399,11 @@ impl CritaApp {
 
     fn tool_settings_panel(&mut self, ui: &mut egui::Ui) {
         if self.engine_id != "defaultbrush" {
-            ui.label("no editable parameters for this engine yet");
+            ui.label(crate::i18n::t("No editable parameters for this engine yet"));
             return;
         }
         ui.add_space(4.0);
-        ui.label("tool settings");
+        ui.label(crate::i18n::t("Tool Settings"));
         ui.separator();
         // CSP flow: Advanced Tool Settings marks options with an eye; those
         // appear here, in a fixed order, as compact controls.
@@ -393,61 +415,61 @@ impl CritaApp {
             }
             match id {
                 OptionId::Size => {
-                    ui.add(egui::Slider::new(&mut self.brush_size, 2.0..=120.0).text("brush size"));
+                    ui.add(egui::Slider::new(&mut self.brush_size, 2.0..=120.0).text(crate::i18n::t("Brush size")));
                 }
                 OptionId::Opacity => {
-                    ui.add(egui::Slider::new(&mut self.brush_opacity, 1.0..=100.0).text("opacity %"));
+                    ui.add(egui::Slider::new(&mut self.brush_opacity, 1.0..=100.0).text(crate::i18n::t("Opacity %")));
                 }
                 OptionId::Flow => {
                     let mut v = (self.brush_editor.opts.flow.strength * 100.0) as f32;
-                    if ui.add(egui::Slider::new(&mut v, 1.0..=100.0).text("flow %")).changed() {
+                    if ui.add(egui::Slider::new(&mut v, 1.0..=100.0).text(crate::i18n::t("Flow %"))).changed() {
                         self.brush_editor.opts.flow.strength = f64::from(v / 100.0);
                     }
                 }
                 OptionId::Spacing => {
                     let mut v = self.brush_editor.opts.spacing_base * 100.0;
-                    if ui.add(egui::Slider::new(&mut v, 1.0..=200.0).text("spacing %")).changed() {
+                    if ui.add(egui::Slider::new(&mut v, 1.0..=200.0).text(crate::i18n::t("Spacing %"))).changed() {
                         self.brush_editor.opts.spacing_base = v / 100.0;
                     }
                 }
                 OptionId::Rotation => {
                     let mut deg = self.brush_editor.opts.tip.angle.to_degrees();
-                    if ui.add(egui::Slider::new(&mut deg, -180.0..=180.0).text("angle °")).changed() {
+                    if ui.add(egui::Slider::new(&mut deg, -180.0..=180.0).text(crate::i18n::t("Angle °"))).changed() {
                         self.brush_editor.opts.tip.angle = deg.to_radians();
                         opt_changed = true;
                     }
                 }
                 OptionId::Ratio => {
                     let mut v = self.brush_editor.opts.ratio.strength as f32;
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text("ratio")).changed() {
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Ratio"))).changed() {
                         self.brush_editor.opts.ratio.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Softness => {
                     let mut v = self.brush_editor.opts.softness.strength as f32;
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text("softness")).changed() {
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Softness"))).changed() {
                         self.brush_editor.opts.softness.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Sharpness => {
                     let mut v = self.brush_editor.opts.sharpness.strength as f32;
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text("sharpness")).changed() {
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Sharpness"))).changed() {
                         self.brush_editor.opts.sharpness.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Scatter => {
                     let mut v = self.brush_editor.opts.scatter.strength as f32;
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=5.0).text("scatter")).changed() {
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=5.0).text(crate::i18n::t("Scatter"))).changed() {
                         self.brush_editor.opts.scatter.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Mirror => {
                     ui.horizontal(|ui| {
-                        ui.label("mirror");
+                        ui.label(crate::i18n::t("Mirror"));
                         opt_changed |= ui
                             .checkbox(&mut self.brush_editor.opts.mirror.enable_horizontal, "H")
                             .changed();
@@ -460,34 +482,34 @@ impl CritaApp {
         }
         let _ = opt_changed;
         ui.add_space(4.0);
-        ui.label("more options in the Advanced Tool Settings tab");
+        ui.label(crate::i18n::t("More options in the Advanced Tool Settings tab"));
         ui.add_space(6.0);
 
         ui.separator();
-        ui.label("auto-mix (pigment)");
-        ui.checkbox(&mut self.auto_mix_on, "pick up canvas color")
+        ui.label(crate::i18n::t("Auto-mix (pigment)"));
+        ui.checkbox(&mut self.auto_mix_on, crate::i18n::t("Pick up canvas color"))
             .on_hover_text(
                 "At the start of each stroke the brush color mixes with the paint already on \
                  the canvas (Kubelka-Munk). Blue over yellow paints green; edges stay sharp.",
             );
         ui.add_enabled(
             self.auto_mix_on,
-            egui::Slider::new(&mut self.auto_mix_amount, 0.0..=100.0).text("canvas mix %"),
+            egui::Slider::new(&mut self.auto_mix_amount, 0.0..=100.0).text(crate::i18n::t("Canvas mix %")),
         );
         ui.add_enabled(
             self.auto_mix_on,
-            egui::Slider::new(&mut self.auto_mix_radius, 1.0..=64.0).text("sample radius px"),
+            egui::Slider::new(&mut self.auto_mix_radius, 1.0..=64.0).text(crate::i18n::t("Sample radius (px)")),
         );
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
-            if ui.button("undo").clicked() {
+            if ui.button(crate::i18n::t("Undo")).clicked() {
                 if let Some(snap) = self.undo_stack.pop() {
                     self.canvas.data = snap;
                     self.view.upload_all(&self.canvas);
                 }
             }
-            if ui.button("clear").clicked() {
+            if ui.button(crate::i18n::t("Clear")).clicked() {
                 self.snapshot();
                 self.canvas = Image::new(CANVAS_W, CANVAS_H, Rgba::TRANSPARENT);
                 self.brush = None;
@@ -627,7 +649,8 @@ impl DockPanels<String> for Bodies<'_> {
 
 impl eframe::App for CritaApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, _raw_input: &mut egui::RawInput) {
-        embed::before_input(ctx, |_| FrameInput::new(RootEnv::new()));
+        let host = Arc::clone(&self.host);
+        embed::before_input(ctx, move |_| FrameInput::new(RootEnv::new()).host(host));
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -635,6 +658,14 @@ impl eframe::App for CritaApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Interface language: resolve the preference, apply it (no restart) and
+        // rebuild the framework host so its widgets follow.
+        let lang = crate::i18n::lang_from_pref(&self.language);
+        if lang != self.lang {
+            self.lang = lang;
+            self.host = crate::i18n::build_host(lang);
+        }
+        crate::i18n::sync_context(ui.ctx(), self.lang);
         #[cfg(target_os = "macos")]
         if let Some(menu) = self.native_menu.as_mut() {
             crate::window::poll_menu(menu, ui.ctx());

@@ -1,0 +1,69 @@
+# Crita interface, Brazilian Portuguese. Column 1 is the context (blank =
+# plain string, the English source text is the key), then source, then
+# translation. English is the source language and needs no rows here.
+@id	language.name	Português (Brasil)
+	Window	Janela
+	Language	Idioma
+	Tool Settings	Configurações da ferramenta
+	Advanced Tool Settings	Configurações avançadas da ferramenta
+	More options in the Advanced Tool Settings tab	Mais opções na aba de Configurações avançadas
+	Auto-mix (pigment)	Mistura automática (pigmento)
+	Pick up canvas color	Capturar a cor da tela
+	Canvas mix %	Mistura com a tela %
+	Sample radius (px)	Raio de amostragem (px)
+	Undo	Desfazer
+	Clear	Limpar
+	No editable parameters for this engine yet	Este motor ainda não tem parâmetros editáveis
+	Brushes	Pincéis
+	Brush Tip	Ponta do pincel
+	General	Geral
+	Not ported	Ainda não portado
+	Type	Tipo
+	Shape	Forma
+	Spikes	Pontas
+	Ratio	Proporção
+	Angle °	Ângulo °
+	Link fade H/V	Vincular suavização H/V
+	Fade %	Suavização %
+	Fade H %	Suavização H %
+	Fade V %	Suavização V %
+	Auto	Automático
+	Spacing %	Espaçamento %
+	Randomness %	Aleatoriedade %
+	Density %	Densidade %
+	Size	Tamanho
+	Mirror	Espelho
+	Softness	Suavidade
+	Sharpness	Nitidez
+	Opacity	Opacidade
+	Flow	Fluxo
+	Pressure	Pressão
+	Pressure in	Pressão inicial
+	Tangential pressure	Pressão tangencial
+	Drawing angle	Ângulo do traço
+	X-Tilt	Inclinação X
+	Y-Tilt	Inclinação Y
+	Tilt direction	Direção da inclinação
+	Tilt elevation	Elevação da inclinação
+	Rotation	Rotação
+	Fuzzy dab	Dab difuso
+	Fuzzy stroke	Traço difuso
+	Speed	Velocidade
+	Fade	Desvanecer
+	Distance	Distância
+	Time	Tempo
+	Perspective	Perspectiva
+	Strength	Intensidade
+	Enable Pen Settings	Ativar ajustes de caneta
+	Share curve across all settings	Compartilhar curva entre todos os ajustes
+	Sensors	Sensores
+	Mode	Modo
+	Curve	Curva
+	Drag points · double-click adds · right-click removes	Arraste os pontos · duplo clique adiciona · clique direito remove
+	Preview: pressure 10% → 100%	Prévia: pressão 10% → 100%
+	Curve:	Curva:
+	Show this setting in Tool Settings	Mostrar este ajuste nas Configurações da ferramenta
+	Brush size	Tamanho do pincel
+	Opacity %	Opacidade %
+	Flow %	Fluxo %
+	Scatter	Dispersão

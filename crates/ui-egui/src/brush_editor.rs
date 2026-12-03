@@ -19,6 +19,7 @@ use crita_brush_engine::{
 use eframe::egui::{self, Color32, Pos2, Sense, Stroke, Vec2};
 
 use crate::canvas::color_image;
+use crate::i18n::t;
 
 /// Options the Pixel Engine implements today.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,14 +245,14 @@ impl BrushEditor {
     /// options + colour) used to render the pressure strip.
     pub fn show(&mut self, ui: &mut egui::Ui, preview: &PixelBrushParams) {
         ui.add_space(4.0);
-        ui.label("Advanced Tool Settings");
+        ui.label(t("Advanced Tool Settings"));
         ui.separator();
-        ui.collapsing("Brush Tip", |ui| self.tip_ui(ui));
+        ui.collapsing(t("Brush Tip"), |ui| self.tip_ui(ui));
         ui.add_space(4.0);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_min_width(104.0);
-                ui.label("General");
+                ui.label(t("General"));
                 for id in OptionId::ALL {
                     let checked = self.opts.get(id).is_checked;
                     ui.horizontal(|ui| {
@@ -266,7 +267,7 @@ impl BrushEditor {
                             ui.add_space(18.0);
                         }
                         if ui
-                            .selectable_label(self.selected == id, id.label())
+                            .selectable_label(self.selected == id, t(id.label()))
                             .clicked()
                         {
                             self.selected = id;
@@ -275,7 +276,7 @@ impl BrushEditor {
                     });
                 }
                 ui.add_space(6.0);
-                ui.label("not ported");
+                ui.label(t("Not ported"));
                 for label in ["Color", "Texture", "Masked Brush"] {
                     ui.add_enabled(false, egui::Label::new(label));
                 }
@@ -293,7 +294,7 @@ impl BrushEditor {
     fn tip_ui(&mut self, ui: &mut egui::Ui) {
         let tip = &mut self.opts.tip;
         ui.horizontal(|ui| {
-            ui.label("type");
+            ui.label(t("Type"));
             egui::ComboBox::from_id_salt("tip-type")
                 .selected_text(match tip.mask_type {
                     MaskType::Default => "Default",
@@ -305,7 +306,7 @@ impl BrushEditor {
                     ui.selectable_value(&mut tip.mask_type, MaskType::Soft, "Soft");
                     ui.selectable_value(&mut tip.mask_type, MaskType::Gaussian, "Gaussian");
                 });
-            ui.label("shape");
+            ui.label(t("Shape"));
             egui::ComboBox::from_id_salt("tip-shape")
                 .selected_text(match tip.shape {
                     TipShape::Circle => "Circle",
@@ -316,27 +317,27 @@ impl BrushEditor {
                     ui.selectable_value(&mut tip.shape, TipShape::Rectangle, "Rectangle");
                 });
         });
-        ui.add(egui::Slider::new(&mut tip.spikes, 2..=20).text("spikes"));
+        ui.add(egui::Slider::new(&mut tip.spikes, 2..=20).text(t("Spikes")));
         let mut ratio = tip.ratio;
         if ui
-            .add(egui::Slider::new(&mut ratio, 0.01..=1.0).text("ratio"))
+            .add(egui::Slider::new(&mut ratio, 0.01..=1.0).text(t("Ratio")))
             .changed()
         {
             tip.ratio = ratio;
         }
         let mut angle = tip.angle.to_degrees();
         if ui
-            .add(egui::Slider::new(&mut angle, -180.0..=180.0).text("angle °"))
+            .add(egui::Slider::new(&mut angle, -180.0..=180.0).text(t("Angle °")))
             .changed()
         {
             tip.angle = angle.to_radians();
         }
-        ui.checkbox(&mut self.fade_link, "link fade H/V");
+        ui.checkbox(&mut self.fade_link, t("Link fade H/V"));
         let mut fade_h = tip.fade_h * 100.0;
         let mut fade_v = tip.fade_v * 100.0;
         if self.fade_link {
             if ui
-                .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text("fade %"))
+                .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade %")))
                 .changed()
             {
                 tip.fade_h = fade_h / 100.0;
@@ -344,26 +345,26 @@ impl BrushEditor {
             }
         } else {
             let ch = ui
-                .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text("fade H %"))
+                .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade H %")))
                 .changed();
             if ch {
                 tip.fade_h = fade_h / 100.0;
             }
             let cv = ui
-                .add(egui::Slider::new(&mut fade_v, 0.0..=100.0).text("fade V %"))
+                .add(egui::Slider::new(&mut fade_v, 0.0..=100.0).text(t("Fade V %")))
                 .changed();
             if cv {
                 tip.fade_v = fade_v / 100.0;
             }
         }
         ui.horizontal(|ui| {
-            ui.checkbox(&mut tip.auto_spacing, "Auto")
+            ui.checkbox(&mut tip.auto_spacing, t("Auto"))
                 .on_hover_text("automatic spacing: coeff·√diameter (Krita)");
             let mut spacing = self.opts.spacing_base * 100.0;
             if ui
                 .add_enabled(
                     !tip.auto_spacing,
-                    egui::Slider::new(&mut spacing, 1.0..=200.0).text("spacing %"),
+                    egui::Slider::new(&mut spacing, 1.0..=200.0).text(t("Spacing %")),
                 )
                 .changed()
             {
@@ -372,14 +373,14 @@ impl BrushEditor {
         });
         let mut randomness = tip.randomness * 100.0;
         if ui
-            .add(egui::Slider::new(&mut randomness, 0.0..=100.0).text("randomness %"))
+            .add(egui::Slider::new(&mut randomness, 0.0..=100.0).text(t("Randomness %")))
             .changed()
         {
             tip.randomness = randomness / 100.0;
         }
         let mut density = tip.density * 100.0;
         if ui
-            .add(egui::Slider::new(&mut density, 0.0..=100.0).text("density %"))
+            .add(egui::Slider::new(&mut density, 0.0..=100.0).text(t("Density %")))
             .changed()
         {
             tip.density = density / 100.0;
@@ -439,7 +440,7 @@ impl BrushEditor {
                         // (blue when selected, Krita style) even if the
                         // activation checkbox is empty.
                         let selected = selected_sensor == sid;
-                        if ui.selectable_label(selected, name).clicked() {
+                        if ui.selectable_label(selected, t(name)).clicked() {
                             selected_sensor = sid;
                             ensure_sensor(opt, sid);
                         }
