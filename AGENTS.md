@@ -69,6 +69,10 @@ questions live in docs/decisions/ (ADRs).
   catalogs from `i18n/<locale>/crita.tsv` and/or `CRAFT_I18N_DIR`. The language
   switches at runtime (set_current per frame + craft Host rebuild), never on
   restart. Core has no i18n. See ADR-0012.
+- Stroke input: read every PointerMoved of the frame, coalesce the dirty rect
+  per frame, and smooth the path with the app-level stabilizer (ADR-0013).
+  The engine still receives PenSample and applies spacing; no smoothing in
+  core.
 - Window frame: one decision at startup (`craft-window::policy`), applied to
   both the viewport and `InstallSpec::frame`. macOS uses the inset frame with
   the traffic lights over the app's top bar; other platforms keep the system

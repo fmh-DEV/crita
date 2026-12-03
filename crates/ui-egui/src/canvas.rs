@@ -35,6 +35,14 @@ impl DirtyRect {
         ];
         DirtyRect { min, max }
     }
+
+    /// The smallest rect covering both.
+    pub fn union(self, other: DirtyRect) -> DirtyRect {
+        DirtyRect {
+            min: [self.min[0].min(other.min[0]), self.min[1].min(other.min[1])],
+            max: [self.max[0].max(other.max[0]), self.max[1].max(other.max[1])],
+        }
+    }
 }
 
 /// Pointer input translated to canvas pixel coordinates. Building the
@@ -118,10 +126,40 @@ impl CanvasView {
             }
         }
         if response.dragged() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                events.push(CanvasEvent::StrokeMoved {
-                    pos: to_canvas(pos),
-                });
+            // One point per frame makes a fast stroke a polyline: its corners
+            // are the frame samples. Read every pointer move the frame
+            // received (the OS rate) so the path follows the input, not the
+            // frame clock.
+            let moves: Vec<egui::Pos2> = ui.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::PointerMoved(pos) => Some(*pos),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let mut last = None;
+            for pos in moves {
+                // Keep moves slightly outside the canvas: the engine clips and
+                // dropping them would cut the path at the edge.
+                let canvas = to_canvas(pos);
+                if last.is_some_and(|l: (f32, f32)| {
+                    (l.0 - canvas.0).abs() < 0.01 && (l.1 - canvas.1).abs() < 0.01
+                }) {
+                    continue;
+                }
+                events.push(CanvasEvent::StrokeMoved { pos: canvas });
+                last = Some(canvas);
+            }
+            // A frame with no PointerMoved still has the current pointer.
+            if last.is_none() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    events.push(CanvasEvent::StrokeMoved {
+                        pos: to_canvas(pos),
+                    });
+                }
             }
         }
         if response.drag_stopped() {

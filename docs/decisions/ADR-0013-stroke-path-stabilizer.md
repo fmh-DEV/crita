@@ -1,0 +1,55 @@
+# ADR-0013: Stroke path sampling and the stabilizer
+- Date: 2026-12-03 | Status: Accepted | Related: ADR-0003, ADR-0010
+
+## Context
+
+Traços rápidos saíam com cantos visíveis ("quebrados"). O motor não era a
+causa: um teste numérico do `PixelBrush` (círculo com 30–240 amostras, auto
+spacing on/off) dá ~1.3 px de desvio nos dois modos. O app emitia **um
+`StrokeMoved` por frame** (`response.dragged()` + `interact_pointer_pos()`),
+e o `StrokeState` liga amostras por retas — os cantos eram os frames.
+
+## Decision
+
+1. **Amostrar todos os moves do frame**, não só o atual: `CanvasView::show`
+   lê `ui.input().events` e emite um `StrokeMoved` por `PointerMoved` (taxa
+   do SO, maior que o frame rate), com dedup e sem descartar moves fora do
+   rect (o engine recorta).
+2. **Upload coalescido**: vários moves por frame acumulam um único
+   `DirtyRect` (união) e fazem **um** `set_partial` por frame.
+3. **Stabilizer opcional** (0–100%, default 100): Bézier quadrática por
+   pontos médios, C1, sem overshoot e com meio segmento de atraso. O controle
+   desliza entre o ponto bruto (0) e o midpoint (100); a curva é amostrada
+   (~1 px) e alimenta o `line_to`, que ainda aplica o spacing. No fim do
+   traço, um flush leva até o último ponto bruto.
+4. **Camada de app**: nada disso entra no `brush-engine` (que continua
+   recebendo `PenSample`); o core ganha apenas o que for físico (pressão,
+   tilt), não política de suavização de UI.
+
+5. **Pressão no fim/início do traço**: o feed de caneta pode piscar (lift,
+   proximidade perdida) e cair no fallback de mouse, que estampava um dab de
+   tamanho cheio. Duas correções: (a) uma leitura de tablet é sempre a caneta,
+   mesmo com pressão 0 — o fallback de "pressão simulada" é só para mouse
+   (feed `None`); (b) no meio do traço, se o feed cai para `None`, reusa a
+   pressão/tilt do último `PenSample` do traço em vez de resetar para 100%;
+   (c) um move de caneta com **pressão 0** (sem contato — o lift costuma
+   chegar como move final) é **ignorado**, senão pinta um fio de 1 px além do
+   traço; (d) o flush final usa a **última pressão real** do traço, não uma
+   nova amostragem (que pode ler 0).
+
+## Consequences
+
+- (+) Curvas lisas em mouse e tablet sem mudar a engine nem o spacing;
+  o estabilizer pode ser desligado (0) para fidelidade crua.
+- (+) Menos uploads por frame com traços rápidos (menos pressão na GPU).
+- (+) O traço não ganha mais "borrões" de dab cheio quando a caneta levanta ou
+  o feed falha um frame.
+- (−) Com estabilizer > 0 há atraso de meio segmento (imperceptível a 60 Hz,
+  visível em movimentos muito lentos); é o trade-off de qualquer stabilizer.
+- Pendência: modo "pressionar e segurar" (delay) e predição para reduzir o
+  lag, além de um preset por ferramenta.
+
+## Referências
+
+- Krita/CSP: stabilizer por suavização de caminho, opção por ferramenta.
+- `crates/ui-egui/src/canvas.rs` (eventos) e `app.rs` (`canvas_body`).

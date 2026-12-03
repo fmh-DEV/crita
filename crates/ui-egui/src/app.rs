@@ -95,6 +95,15 @@ pub struct CritaApp {
     /// Active stroke's paint op (created per stroke, like Krita).
     brush: Option<Box<dyn PaintOp>>,
     last_pos: Option<(f32, f32)>,
+    /// Stroke stabiliser (quadratic through midpoints): the last two input
+    /// points and whether we have started. Smooths the polyline the pointer
+    /// samples make; half a segment of lag, no overshoot.
+    stab_prev: Option<(f32, f32)>,
+    stab_mid: Option<(f32, f32)>,
+    stabilizer: f32,
+    /// Last sample emitted this stroke: reused when the tablet feed blinks
+    /// (pen lift, proximity hiccup) so a dab never jumps to full pressure.
+    stroke_sample: Option<PenSample>,
     undo_stack: Vec<Vec<Rgba>>,
     /// Latest tablet feed sample (Some = pen in use, None = mouse).
     tablet: Rc<RefCell<Option<TabletSample>>>,
@@ -189,6 +198,10 @@ impl CritaApp {
             view,
             brush: None,
             last_pos: None,
+            stab_prev: None,
+            stab_mid: None,
+            stabilizer: 1.0,
+            stroke_sample: None,
             undo_stack: Vec::new(),
             tablet,
             #[cfg(target_os = "macos")]
@@ -258,25 +271,39 @@ impl CritaApp {
     }
 
     fn sample(&self, cx: f32, cy: f32) -> PenSample {
-        if let Some(t) = *self.tablet.borrow() {
-            if t.pressure > 0.0 {
-                return PenSample {
+        // A tablet reading is the pen, even at pressure 0 (proximity); the
+        // fallback to the simulated pressure is only for a mouse (feed None).
+        let (mut s, fallback) = match *self.tablet.borrow() {
+            Some(t) => (
+                PenSample {
                     pos: (cx, cy),
                     pressure: t.pressure,
                     tilt: t.tilt,
                     rotation: t.rotation,
-                    tip_type: if t.eraser {
-                        TipType::Eraser
-                    } else {
-                        TipType::Pen
-                    },
-                };
+                    tip_type: if t.eraser { TipType::Eraser } else { TipType::Pen },
+                },
+                false,
+            ),
+            None => (
+                PenSample {
+                    pressure: self.pressure_sim / 100.0,
+                    ..PenSample::mouse(cx, cy)
+                },
+                true,
+            ),
+        };
+        // Mid-stroke, a feed hiccup (proximity lost, pen lift) falls back to
+        // the mouse pressure; keep the last pen pressure instead so it never
+        // stamps a full-size dab.
+        if fallback && self.brush.is_some() {
+            if let Some(prev) = self.stroke_sample {
+                s.pressure = prev.pressure;
+                s.tilt = prev.tilt;
+                s.rotation = prev.rotation;
+                s.tip_type = prev.tip_type;
             }
         }
-        PenSample {
-            pressure: self.pressure_sim / 100.0,
-            ..PenSample::mouse(cx, cy)
-        }
+        s
     }
 
     /// Eyedropper tool: copies the visible canvas colour under `pos` (the
@@ -299,6 +326,28 @@ impl CritaApp {
         }
     }
 
+
+    fn tick_stats(&mut self, ctx: &egui::Context) {
+        if self.stats_since.elapsed() >= Duration::from_millis(500) {
+            let avg = if self.line_n > 0 {
+                self.line_ms_sum / self.line_n as f32
+            } else {
+                0.0
+            };
+            self.stats = format!(
+                "engine: avg {:.2} ms/line | worst {:.2} ms | n={} | undo: {}",
+                avg,
+                self.line_ms_worst,
+                self.line_n,
+                self.undo_stack.len()
+            );
+            self.line_ms_sum = 0.0;
+            self.line_ms_worst = 0.0;
+            self.line_n = 0;
+            self.stats_since = Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         // macOS integrated frame: leave room for the traffic lights and let
@@ -486,6 +535,17 @@ impl CritaApp {
         ui.add_space(6.0);
 
         ui.separator();
+        ui.label(crate::i18n::t("Stroke"));
+        let mut stab = self.stabilizer * 100.0;
+        if ui
+            .add(egui::Slider::new(&mut stab, 0.0..=100.0).text(crate::i18n::t("Stabilizer %")))
+            .changed()
+        {
+            self.stabilizer = (stab / 100.0).clamp(0.0, 1.0);
+        }
+        ui.add_space(6.0);
+
+        ui.separator();
         ui.label(crate::i18n::t("Auto-mix (pigment)"));
         ui.checkbox(&mut self.auto_mix_on, crate::i18n::t("Pick up canvas color"))
             .on_hover_text(
@@ -544,14 +604,17 @@ impl CritaApp {
     /// Re-upload the region touched by the segment `a`→`b`. The radius
     /// estimate uses the slider size (the maximum the engine can dab);
     /// accurate dirty rects come with the compositor.
-    fn upload_around(&mut self, a: (f32, f32), b: (f32, f32)) {
-        let rect = DirtyRect::around(a, b, self.brush_size / 2.0, [CANVAS_W, CANVAS_H]);
-        self.view.upload(&self.canvas, rect);
-    }
-
-    /// The canvas panel's body: stroke events in, dirty-rect uploads out.
     fn canvas_body(&mut self, ui: &mut egui::Ui) {
-        for event in self.view.show(ui) {
+        // One upload per frame: several pointer moves may arrive per frame, and
+        // each upload is a texture update.
+        let mut dirty: Option<DirtyRect> = None;
+        let radius = self.brush_size * 0.5;
+        let mark = |dirty: &mut Option<DirtyRect>, a: (f32, f32), b: (f32, f32)| {
+            let rect = DirtyRect::around(a, b, radius, [CANVAS_W, CANVAS_H]);
+            *dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
+        };
+        let events = self.view.show(ui);
+        for event in events {
             match event {
                 CanvasEvent::StrokeStarted { pos } => {
                     if self.tool == Tool::Eyedropper {
@@ -567,11 +630,15 @@ impl CritaApp {
                     self.color_history.insert(0, c);
                     self.color_history.truncate(16);
                     let mut brush = self.current_brush();
+                    self.stroke_sample = None;
                     let s = self.sample(pos.0, pos.1);
                     brush.line_to(&mut self.canvas, &s);
                     self.brush = Some(brush);
-                    self.upload_around(pos, pos);
+                    self.stroke_sample = Some(s);
+                    mark(&mut dirty, pos, pos);
                     self.last_pos = Some(pos);
+                    self.stab_prev = Some(pos);
+                    self.stab_mid = Some(pos);
                 }
                 CanvasEvent::StrokeMoved { pos } => {
                     if self.tool == Tool::Eyedropper {
@@ -581,49 +648,96 @@ impl CritaApp {
                     if self.tool != Tool::Brush {
                         continue;
                     }
-                    let last = self.last_pos.unwrap_or(pos);
-                    let s = self.sample(pos.0, pos.1);
-                    if let Some(brush) = self.brush.as_mut() {
-                        let t0 = Instant::now();
-                        brush.line_to(&mut self.canvas, &s);
-                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        self.line_ms_sum += ms;
-                        self.line_n += 1;
-                        if ms > self.line_ms_worst {
-                            self.line_ms_worst = ms;
-                        }
-                        self.upload_around(last, pos);
-                        self.last_pos = Some(pos);
+                    if self.brush.is_none() {
+                        continue;
                     }
+                    // A pen reading at pressure 0 is not in contact (the lift
+                    // often arrives as a final move): painting it would leave a
+                    // 1 px hairline past the stroke.
+                    if let Some(t) = *self.tablet.borrow() {
+                        if t.pressure <= 0.0 {
+                            continue;
+                        }
+                    }
+                    let k = self.stabilizer.clamp(0.0, 1.0);
+                    // Quadratic Bézier through midpoints: control = previous
+                    // input point, end = midpoint(prev, current). Emitted as
+                    // short samples so the engine sees a smooth curve, not a
+                    // polyline. `k` blends toward the raw point (0 = no lag).
+                    let (prev_in, last_mid) = match (self.stab_prev, self.stab_mid) {
+                        (Some(a), Some(m)) => (a, m),
+                        _ => (pos, pos),
+                    };
+                    let mid = (0.5 * (prev_in.0 + pos.0), 0.5 * (prev_in.1 + pos.1));
+                    // k = 0: straight to the raw point; k = 1: the classic
+                    // midpoint quadratic (C1, corners cut, half-segment lag).
+                    let control = (
+                        last_mid.0 + (prev_in.0 - last_mid.0) * k,
+                        last_mid.1 + (prev_in.1 - last_mid.1) * k,
+                    );
+                    let end_pt = (
+                        pos.0 + (mid.0 - pos.0) * k,
+                        pos.1 + (mid.1 - pos.1) * k,
+                    );
+                    // Sample the curve from last_mid to end_pt with prev_in as
+                    // control; enough steps for smooth large moves.
+                    let span = ((end_pt.0 - last_mid.0).hypot(end_pt.1 - last_mid.1)).ceil() as usize;
+                    let steps = span.clamp(1, 24);
+                    let t0 = Instant::now();
+                    let mut from = self.last_pos.unwrap_or(last_mid);
+                    // Sample once (pressure is the same for the whole step), then
+                    // move the cursor sample along the curve.
+                    let base = self.sample(pos.0, pos.1);
+                    self.stroke_sample = Some(base);
+                    let brush = self.brush.as_mut().expect("checked above");
+                    for i in 1..=steps {
+                        let t = i as f32 / steps as f32;
+                        let it = 1.0 - t;
+                        let x = it * it * last_mid.0 + 2.0 * it * t * control.0 + t * t * end_pt.0;
+                        let y = it * it * last_mid.1 + 2.0 * it * t * control.1 + t * t * end_pt.1;
+                        let s = PenSample { pos: (x, y), ..base };
+                        brush.line_to(&mut self.canvas, &s);
+                        mark(&mut dirty, from, (x, y));
+                        from = (x, y);
+                    }
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    self.line_ms_sum += ms;
+                    self.line_n += 1;
+                    if ms > self.line_ms_worst {
+                        self.line_ms_worst = ms;
+                    }
+                    self.last_pos = Some(from);
+                    self.stab_prev = Some(pos);
+                    self.stab_mid = Some(end_pt);
                 }
                 CanvasEvent::StrokeEnded => {
+                    // Flush the lagged midpoint so the stroke ends where the
+                    // pointer did.
+                    if let (Some(raw), Some(prev)) = (self.stab_prev, self.last_pos) {
+                        if (raw.0 - prev.0).abs() > 1e-3 || (raw.1 - prev.1).abs() > 1e-3 {
+                            // Keep the stroke's last real pressure at the end:
+                            // re-sampling here can read 0 (pen lifted).
+                            let s = PenSample {
+                                pos: raw,
+                                ..self.stroke_sample.unwrap_or_else(|| self.sample(raw.0, raw.1))
+                            };
+                            if let Some(brush) = self.brush.as_mut() {
+                                brush.line_to(&mut self.canvas, &s);
+                            }
+                            mark(&mut dirty, prev, raw);
+                        }
+                    }
                     self.brush = None;
                     self.last_pos = None;
+                    self.stab_prev = None;
+                    self.stab_mid = None;
+                    self.stroke_sample = None;
                 }
             }
         }
-    }
-
-    fn tick_stats(&mut self, ctx: &egui::Context) {
-        if self.stats_since.elapsed() >= Duration::from_millis(500) {
-            let avg = if self.line_n > 0 {
-                self.line_ms_sum / self.line_n as f32
-            } else {
-                0.0
-            };
-            self.stats = format!(
-                "engine: avg {:.2} ms/line | worst {:.2} ms | n={} | undo: {}",
-                avg,
-                self.line_ms_worst,
-                self.line_n,
-                self.undo_stack.len()
-            );
-            self.line_ms_sum = 0.0;
-            self.line_ms_worst = 0.0;
-            self.line_n = 0;
-            self.stats_since = Instant::now();
+        if let Some(rect) = dirty {
+            self.view.upload(&self.canvas, rect);
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
 
@@ -645,6 +759,7 @@ impl DockPanels<String> for Bodies<'_> {
             _ => {}
         }
     }
+
 }
 
 impl eframe::App for CritaApp {
@@ -692,4 +807,5 @@ impl eframe::App for CritaApp {
         }
         self.tick_stats(ui.ctx());
     }
+
 }
