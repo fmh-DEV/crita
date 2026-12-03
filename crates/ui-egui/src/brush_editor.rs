@@ -478,8 +478,66 @@ impl BrushEditor {
                             .find(|(sid, _, _)| *sid == selected_sensor)
                             .map(|(_, n, _)| *n)
                             .unwrap_or("sensor");
-                        ui.label(format!("curve: {name}"));
+                        ui.label(format!("{} {name}", t("Curve:")));
                         curve_editor(ui, &mut opt.sensors[i].curve, &mut self.drag_point);
+                    }
+                }
+                // Per-sensor options (Krita: KisDrawingAngleSensorData,
+                // KisSensorWithLengthData).
+                ensure_sensor(opt, selected_sensor);
+                if let Some(i) = opt.sensors.iter().position(|s| s.id == selected_sensor) {
+                    let sensor = &mut opt.sensors[i];
+                    match selected_sensor {
+                        SensorId::DrawingAngle => {
+                            ui.checkbox(&mut sensor.locked_angle_mode, t("Lock angle"));
+                            ui.checkbox(&mut sensor.fan_corners, t("Fan corners"));
+                            // Krita shows the fan step field always, even with
+                            // Fan Corners off (it is the value it will use).
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut sensor.fan_corners_step)
+                                        .range(1..=180)
+                                        .speed(1.0)
+                                        .suffix("°"),
+                                );
+                                ui.label(t("Fan step"));
+                            });
+                            let mut offset = sensor.angle_offset as f32;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut offset, -180.0..=180.0)
+                                        .text(t("Angle offset °")),
+                                )
+                                .changed()
+                            {
+                                sensor.angle_offset = f64::from(offset);
+                            }
+                        }
+                        SensorId::Fade => {
+                            ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
+                            ui.add(
+                                egui::DragValue::new(&mut sensor.length)
+                                    .range(1..=5000)
+                                    .prefix(format!("{} ", t("Length (dabs)"))),
+                            );
+                        }
+                        SensorId::Distance => {
+                            ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
+                            ui.add(
+                                egui::DragValue::new(&mut sensor.length)
+                                    .range(1..=9999)
+                                    .prefix(format!("{} ", t("Length (px)"))),
+                            );
+                        }
+                        SensorId::Time => {
+                            ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
+                            ui.add(
+                                egui::DragValue::new(&mut sensor.length)
+                                    .range(1..=10000)
+                                    .prefix(format!("{} ", t("Duration (ms)"))),
+                            );
+                        }
+                        _ => {}
                     }
                 }
             }

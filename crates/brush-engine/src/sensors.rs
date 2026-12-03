@@ -20,7 +20,8 @@
 //! - `TangentialPressure`: roda de airbrush, sem fonte de input ainda;
 //! - `Perspective`: depende da grade de perspectiva do documento;
 //! - hovering mode não existe no core (`hovering` vem sempre false);
-//! - DrawingAngle: `lockedAngleMode`/`fanCorners` ficam para a UI do sensor.
+//! - DrawingAngle: `lockedAngleMode` (ângulo travado no início do traço) e
+//!   `fanCorners` (dabs extras com o ângulo interpolado na quina) portados.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -103,12 +104,19 @@ pub struct SensorData {
     pub curve: CubicCurve,
     pub is_active: bool,
     /// Comprimento do domínio (Krita: length = 30). Fade: em dabs;
-    /// Distance: em px; Time: em ms.
+    /// Distance: em px; Time (Krita: tag "duration"): em ms.
     pub length: i32,
     /// Reinicia o domínio ao completar `length` (Krita: isPeriodic).
     pub is_periodic: bool,
     /// Offset do DrawingAngle, em graus (Krita: angleOffset).
     pub angle_offset: f64,
+    /// Trava o ângulo no início do traço (Krita: lockedAngleMode).
+    pub locked_angle_mode: bool,
+    /// Preenche a quina com dabs de ângulo intermediário (Krita:
+    /// fanCornersEnabled + fanCornersStep).
+    pub fan_corners: bool,
+    /// Passo do fan, em graus (Krita: fanCornersStep, default 30).
+    pub fan_corners_step: i32,
 }
 
 impl SensorData {
@@ -120,6 +128,9 @@ impl SensorData {
             length: 30,
             is_periodic: false,
             angle_offset: 0.0,
+            locked_angle_mode: false,
+            fan_corners: false,
+            fan_corners_step: 30,
         }
     }
 }
@@ -164,6 +175,8 @@ pub struct SensorInput {
     /// Direção do traço em radianos, atan2(dy, dx) com y para baixo
     /// (Krita: drawingAngle). 0 no primeiro dab (fallback do Krita).
     pub drawing_angle: f64,
+    /// Ângulo travado no início do traço (Krita: lockedDrawingAngle).
+    pub locked_angle: Option<f64>,
     /// Comprimento do traço em px ANTES deste dab (Krita:
     /// totalStrokeLength).
     pub stroke_length: f64,
@@ -187,6 +200,7 @@ pub struct StrokeMetrics {
     dab_count: u32,
     last_pos: Option<(f32, f32)>,
     last_angle: f64,
+    locked_angle: Option<f64>,
 }
 
 impl StrokeMetrics {
@@ -202,6 +216,7 @@ impl StrokeMetrics {
             dab_count: 0,
             last_pos: None,
             last_angle: 0.0,
+            locked_angle: None,
         }
     }
 
@@ -213,9 +228,26 @@ impl StrokeMetrics {
         self.dab_count
     }
 
+    /// Ângulo do último dab (Krita: lastDrawingAngle).
+    pub fn last_angle(&self) -> f64 {
+        self.last_angle
+    }
+
+    /// Última posição registrada (Krita: lastPosition).
+    pub fn last_pos(&self) -> Option<(f32, f32)> {
+        self.last_pos
+    }
+
     /// Registra um dab e produz as entradas dos sensores para ele. Chamado
     /// uma vez por dab pela engine (Krita: registerPaintedDab).
     pub fn register_dab(&mut self, sample: &PenSample) -> SensorInput {
+        self.register_dab_angled(sample, None)
+    }
+
+    /// Like `register_dab`, but forces the drawing angle (Krita: a fan-corner
+    /// dab overrides the angle instead of using the segment's). `None` keeps
+    /// the computed angle.
+    pub fn register_dab_angled(&mut self, sample: &PenSample, angle_override: Option<f64>) -> SensorInput {
         let (x, y) = sample.pos;
         let mut drawing_angle = self.last_angle;
         let stroke_length = self.total_length;
@@ -230,6 +262,14 @@ impl StrokeMetrics {
                 self.total_length += dist;
             }
         }
+        // Krita: lockCurrentDrawingAngle trava o primeiro ângulo válido do
+        // traço (o segundo dab define a direção).
+        if self.locked_angle.is_none() && dist_is_known(&self.last_pos, (x, y)) {
+            self.locked_angle = Some(drawing_angle);
+        }
+        if let Some(a) = angle_override {
+            drawing_angle = a;
+        }
         self.last_pos = Some((x, y));
         self.last_angle = drawing_angle;
         self.max_pressure = self.max_pressure.max(sample.pressure);
@@ -241,6 +281,7 @@ impl StrokeMetrics {
             hovering: false,
             max_pressure: self.max_pressure,
             drawing_angle,
+            locked_angle: self.locked_angle,
             stroke_length,
             dab_seq_no,
             fuzzy_dab: self.random_normalized(),
@@ -276,6 +317,15 @@ impl StrokeMetrics {
         x ^= x >> 27;
         self.rng_dab = x;
         to_unit(x.wrapping_mul(0x2545F4914F6CDD1D))
+    }
+}
+
+/// Whether the stroke moved between the last position and `now`: Krita falls
+/// back to the previous angle when the points coincide.
+fn dist_is_known(last: &Option<(f32, f32)>, now: (f32, f32)) -> bool {
+    match last {
+        Some((lx, ly)) => ((now.0 - lx) as f64).hypot((now.1 - ly) as f64) >= 1e-6,
+        None => false,
     }
 }
 
@@ -372,7 +422,12 @@ impl SensorData {
             SensorId::TiltElevation => Some(tilt_elevation(sample)),
             SensorId::Rotation => Some(f64::from(sample.rotation.to_degrees()) / 180.0),
             SensorId::DrawingAngle => {
-                let mut v = 0.5 + input.drawing_angle / (2.0 * std::f64::consts::PI)
+                let angle = if self.locked_angle_mode {
+                    input.locked_angle.unwrap_or(input.drawing_angle)
+                } else {
+                    input.drawing_angle
+                };
+                let mut v = 0.5 + angle / (2.0 * std::f64::consts::PI)
                     + self.angle_offset / 360.0;
                 if v > 1.0 {
                     v -= 1.0;
@@ -712,6 +767,40 @@ mod tests {
         m.register_dab(&sample(0.0, 0.0, 1.0));
         let input = m.register_dab(&sample(10.0, 0.0, pressure2));
         (m, input)
+    }
+
+
+    #[test]
+    fn drawing_angle_lock_uses_the_stroke_start_angle() {
+        let mut m = StrokeMetrics::new(7);
+        m.register_dab(&sample(0.0, 0.0, 1.0));
+        m.register_dab(&sample(10.0, 0.0, 1.0)); // ângulo 0, trava
+        let turned = m.register_dab(&sample(10.0, 10.0, 1.0)); // π/2
+        let mut sensor = SensorData::new(SensorId::DrawingAngle);
+        sensor.is_active = true;
+        sensor.locked_angle_mode = true;
+        let locked = sensor.raw_value(&turned, &m, "").unwrap();
+        assert!(approx(locked, 0.5), "ângulo travado em 0: {locked}");
+        sensor.locked_angle_mode = false;
+        let free = sensor.raw_value(&turned, &m, "").unwrap();
+        assert!(approx(free, 0.75), "ângulo livre π/2: {free}");
+    }
+
+    #[test]
+    fn fade_repeat_cycles_the_dab_count() {
+        let mut m = StrokeMetrics::new(3);
+        m.register_dab(&sample(0.0, 0.0, 1.0));
+        let mut sensor = SensorData::new(SensorId::Fade);
+        sensor.is_active = true;
+        sensor.length = 2;
+        sensor.is_periodic = true;
+        let mut values = Vec::new();
+        for i in 0..5 {
+            let input = m.register_dab(&sample(i as f32 * 5.0, 0.0, 1.0));
+            values.push(sensor.raw_value(&input, &m, "").unwrap());
+        }
+        // dab_seq_no 1,2,3,4,5 → 1/2, 0, 1/2, 0, 1/2
+        assert!(approx(values[0], 0.5) && approx(values[1], 0.0) && approx(values[2], 0.5));
     }
 
     #[test]

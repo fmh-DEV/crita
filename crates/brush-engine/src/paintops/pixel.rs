@@ -261,6 +261,34 @@ struct DabDynamics {
     tip_seed: u64,
 }
 
+/// Krita: KisPaintOpUtils::paintFan — step (radians) of the drawing-angle
+/// sensor with fan corners on, if any option has one active.
+fn fan_corners_step(params: &PixelBrushParams) -> Option<f64> {
+    let options = [
+        &params.size_option,
+        &params.opacity_option,
+        &params.flow_option,
+        &params.spacing_option,
+        &params.ratio_option,
+        &params.softness_option,
+        &params.rotation_option,
+        &params.scatter_option,
+        &params.sharpness_option,
+        &params.mirror_option.option,
+    ];
+    options.iter().find_map(|option| {
+        option.sensors.iter().find(|s| {
+            s.is_active && s.id == crate::sensors::SensorId::DrawingAngle && s.fan_corners
+        }).map(|s| f64::from(s.fan_corners_step.max(1)) * std::f64::consts::PI / 180.0)
+    })
+}
+
+/// Shortest signed angular distance, in (-pi, pi].
+fn shortest_angle(from: f64, to: f64) -> f64 {
+    let d = (to - from).rem_euclid(std::f64::consts::TAU);
+    if d > std::f64::consts::PI { d - std::f64::consts::TAU } else { d }
+}
+
 fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut StrokeMetrics) -> DabDynamics {
     let (mirror_h, mirror_v) = params.mirror_option.apply(input, metrics);
     let size = option_scale(&params.size_option, input, metrics);
@@ -447,9 +475,31 @@ impl PaintOp for PixelBrush {
         };
         let metrics = &mut self.metrics;
         let stroke_color = &mut self.stroke_color;
+        let fan_step = fan_corners_step(&params);
         self.state.line_to(step, sample.pos.0, sample.pos.1, |dx, dy| {
             let dab_sample = PenSample { pos: (dx, dy), ..*sample };
+            let prev_pos = metrics.last_pos();
+            let prev_angle = metrics.last_angle();
             let input = metrics.register_dab(&dab_sample);
+            // Krita: paintFan — a sharp turn sweeps the stamp instead of
+            // jumping its angle: extra dabs along the segment, angle stepped.
+            if let (Some(step_rad), Some(prev)) = (fan_step, prev_pos) {
+                let delta = shortest_angle(prev_angle, input.drawing_angle);
+                let n = (delta.abs() / step_rad).floor() as usize;
+                if n > 0 {
+                    let sign = delta.signum();
+                    for i in 1..=n {
+                        let t = i as f32 / (n + 1) as f32;
+                        let (x, y) = (prev.0 + (dx - prev.0) * t, prev.1 + (dy - prev.1) * t);
+                        let angle = prev_angle + sign * step_rad * i as f64;
+                        let s = PenSample { pos: (x, y), ..dab_sample };
+                        let fi = metrics.register_dab_angled(&s, Some(angle));
+                        let fdyn = dynamics(&params, &fi, metrics);
+                        let fcolor = Self::resolve_color(&params, surface, (x, y), stroke_color);
+                        Self::dab_with(&params, surface, x, y, &fdyn, fcolor);
+                    }
+                }
+            }
             let dyn_ = dynamics(&params, &input, metrics);
             let color = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
             Self::dab_with(&params, surface, dx, dy, &dyn_, color);

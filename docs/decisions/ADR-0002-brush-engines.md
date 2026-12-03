@@ -47,6 +47,10 @@ Flow com curva), 3c (Ratio/Softness/Rotation/Mirror), e parte de 3d —
 Spacing dinâmico, Scatter e Sharpness. Lightness Strength fica de fora (o
 auto brush ignora `lightnessStrength`).
 
+Sensores: Fade/Distance já usam `length` e `is_periodic` (Repeat); DrawingAngle
+ganhou `lockedAngleMode` (ângulo travado no início do traço), `fanCorners`
+(dabs de quina com ângulo interpolado, `fanCornersStep`) e `angleOffset`.
+
 Feito também no Brush Tip (item 4): Mask Type Default/Soft/Gaussian (com
 curva de softness editável), Shape Circle/Rectangle, spikes, randomness,
 density, fade H/V, ratio e angle base (angle soma a opção Rotation, onde

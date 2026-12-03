@@ -29,7 +29,9 @@ sensores, curva editável e preview.
    - lado direito: strength, "Enable Pen Settings", lista de sensores
      (cada linha selecionável edita a curva daquele sensor, mesmo com o
      checkbox de ativação vazio), "Share curve across all settings", curve
-     mode (multiply/add/max/min/difference) e o editor de curva cúbica;
+     mode (multiply/add/max/min/difference), o editor de curva cúbica e as
+   opções do sensor selecionado (DrawingAngle: Lock angle, Fan corners, angle
+   offset e passo; Fade/Distance/Time: Repeat e Length);
    - preview de pressão 10%→100% pintado com o `PixelBrush` real.
 2. **Fonte única de verdade**: `BrushOptions` (os `CurveOption` do
    `PixelBrushParams`) vive no app e é aplicado a cada traço; tool settings,
