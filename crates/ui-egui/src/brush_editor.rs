@@ -36,7 +36,10 @@ pub enum OptionId {
 }
 
 impl OptionId {
+    /// Krita's General order (Opacity/Flow first, then the brush options).
     pub const ALL: [OptionId; 10] = [
+        OptionId::Opacity,
+        OptionId::Flow,
         OptionId::Size,
         OptionId::Ratio,
         OptionId::Spacing,
@@ -45,8 +48,6 @@ impl OptionId {
         OptionId::Rotation,
         OptionId::Sharpness,
         OptionId::Scatter,
-        OptionId::Opacity,
-        OptionId::Flow,
     ];
 
     pub fn label(self) -> &'static str {
@@ -72,16 +73,16 @@ impl OptionId {
     /// Index into the `exposed` table.
     pub fn index(self) -> usize {
         match self {
-            OptionId::Size => 0,
-            OptionId::Ratio => 1,
-            OptionId::Spacing => 2,
-            OptionId::Mirror => 3,
-            OptionId::Softness => 4,
-            OptionId::Rotation => 5,
-            OptionId::Sharpness => 6,
-            OptionId::Scatter => 7,
-            OptionId::Opacity => 8,
-            OptionId::Flow => 9,
+            OptionId::Opacity => 0,
+            OptionId::Flow => 1,
+            OptionId::Size => 2,
+            OptionId::Ratio => 3,
+            OptionId::Spacing => 4,
+            OptionId::Mirror => 5,
+            OptionId::Softness => 6,
+            OptionId::Rotation => 7,
+            OptionId::Sharpness => 8,
+            OptionId::Scatter => 9,
         }
     }
 }
@@ -355,13 +356,20 @@ impl BrushEditor {
                 tip.fade_v = fade_v / 100.0;
             }
         }
-        let mut spacing = self.opts.spacing_base * 100.0;
-        if ui
-            .add(egui::Slider::new(&mut spacing, 1.0..=200.0).text("spacing %"))
-            .changed()
-        {
-            self.opts.spacing_base = spacing / 100.0;
-        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut tip.auto_spacing, "Auto")
+                .on_hover_text("automatic spacing: coeff·√diameter (Krita)");
+            let mut spacing = self.opts.spacing_base * 100.0;
+            if ui
+                .add_enabled(
+                    !tip.auto_spacing,
+                    egui::Slider::new(&mut spacing, 1.0..=200.0).text("spacing %"),
+                )
+                .changed()
+            {
+                self.opts.spacing_base = spacing / 100.0;
+            }
+        });
         let mut randomness = tip.randomness * 100.0;
         if ui
             .add(egui::Slider::new(&mut randomness, 0.0..=100.0).text("randomness %"))

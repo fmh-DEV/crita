@@ -12,7 +12,9 @@ sensores, curva editável e preview.
 ## Decision
 
 1. **Painel `Advanced Tool Settings`** (ex-"brush editor") como aba ao lado
-   de Tool Settings (dock do craft), seguindo o fluxo do CSP: cada opção tem um
+   de Tool Settings (dock do craft), seguindo o fluxo do CSP e a **ordem do
+   Krita** (Opacity, Flow, Size, Ratio, Spacing, Mirror, Softness, Rotation,
+   Sharpness, Scatter): cada opção tem um
    **olho** que a expõe (ou não) na janela Tool Settings, na ordem fixa da
    lista. Tool Settings mostra só o que está marcado;
    com o layout do Krita:
