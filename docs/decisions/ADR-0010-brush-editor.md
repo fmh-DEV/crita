@@ -1,4 +1,4 @@
-# ADR-0010: Brush Editor (protótipo de UI)
+# ADR-0010: Advanced Tool Settings (protótipo de UI)
 - Date: 2026-12-02 | Status: Accepted (protótipo) | Related: ADR-0002, ADR-0006
 
 ## Context
@@ -11,7 +11,10 @@ sensores, curva editável e preview.
 
 ## Decision
 
-1. **Painel `brush editor`** como aba ao lado de tool settings (dock do craft),
+1. **Painel `Advanced Tool Settings`** (ex-"brush editor") como aba ao lado
+   de Tool Settings (dock do craft), seguindo o fluxo do CSP: cada opção tem um
+   **olho** que a expõe (ou não) na janela Tool Settings, na ordem fixa da
+   lista. Tool Settings mostra só o que está marcado;
    com o layout do Krita:
    - lista de opções já implementadas (Size, Ratio, Spacing, Mirror,
      Softness, Rotation, Sharpness, Scatter, Opacity, Flow), com checkbox de

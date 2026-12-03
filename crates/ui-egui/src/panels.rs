@@ -18,7 +18,7 @@ use craft::ui::docking::{PanelSpec, PanelSpecs};
 pub const TOOLS: &str = "tools";
 pub const TOOL_GROUP: &str = "tool-group";
 pub const TOOL_SETTINGS: &str = "tool-settings";
-pub const BRUSH_EDITOR: &str = "brush-editor";
+pub const BRUSH_EDITOR: &str = "advanced-tool-settings";
 pub const COLOR: &str = "color";
 pub const CANVAS: &str = "canvas";
 
@@ -27,7 +27,7 @@ pub const ALL: [(&str, &str); 6] = [
     (TOOLS, "tools"),
     (TOOL_GROUP, "tool group"),
     (TOOL_SETTINGS, "tool settings"),
-    (BRUSH_EDITOR, "brush editor"),
+    (BRUSH_EDITOR, "advanced tool settings"),
     (COLOR, "color"),
     (CANVAS, "canvas"),
 ];

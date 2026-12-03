@@ -350,10 +350,84 @@ impl CritaApp {
         ui.add_space(4.0);
         ui.label("tool settings");
         ui.separator();
-        ui.add(egui::Slider::new(&mut self.brush_size, 2.0..=120.0).text("size"));
-        ui.add(egui::Slider::new(&mut self.brush_opacity, 1.0..=100.0).text("opacity %"));
-        ui.add(egui::Slider::new(&mut self.pressure_sim, 1.0..=100.0).text("sim pressure %"));
-        ui.label("dynamic curves and sensors live in the brush editor tab");
+        // CSP flow: Advanced Tool Settings marks options with an eye; those
+        // appear here, in a fixed order, as compact controls.
+        use crate::brush_editor::OptionId;
+        let mut opt_changed = false;
+        for id in OptionId::ALL {
+            if !self.brush_editor.exposed[id.index()] {
+                continue;
+            }
+            match id {
+                OptionId::Size => {
+                    ui.add(egui::Slider::new(&mut self.brush_size, 2.0..=120.0).text("brush size"));
+                }
+                OptionId::Opacity => {
+                    ui.add(egui::Slider::new(&mut self.brush_opacity, 1.0..=100.0).text("opacity %"));
+                }
+                OptionId::Flow => {
+                    let mut v = (self.brush_editor.opts.flow.strength * 100.0) as f32;
+                    if ui.add(egui::Slider::new(&mut v, 1.0..=100.0).text("flow %")).changed() {
+                        self.brush_editor.opts.flow.strength = f64::from(v / 100.0);
+                    }
+                }
+                OptionId::Spacing => {
+                    let mut v = self.brush_editor.opts.spacing_base * 100.0;
+                    if ui.add(egui::Slider::new(&mut v, 1.0..=200.0).text("spacing %")).changed() {
+                        self.brush_editor.opts.spacing_base = v / 100.0;
+                    }
+                }
+                OptionId::Rotation => {
+                    let mut deg = self.brush_editor.opts.tip.angle.to_degrees();
+                    if ui.add(egui::Slider::new(&mut deg, -180.0..=180.0).text("angle °")).changed() {
+                        self.brush_editor.opts.tip.angle = deg.to_radians();
+                        opt_changed = true;
+                    }
+                }
+                OptionId::Ratio => {
+                    let mut v = self.brush_editor.opts.ratio.strength as f32;
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text("ratio")).changed() {
+                        self.brush_editor.opts.ratio.strength = f64::from(v);
+                        opt_changed = true;
+                    }
+                }
+                OptionId::Softness => {
+                    let mut v = self.brush_editor.opts.softness.strength as f32;
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text("softness")).changed() {
+                        self.brush_editor.opts.softness.strength = f64::from(v);
+                        opt_changed = true;
+                    }
+                }
+                OptionId::Sharpness => {
+                    let mut v = self.brush_editor.opts.sharpness.strength as f32;
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text("sharpness")).changed() {
+                        self.brush_editor.opts.sharpness.strength = f64::from(v);
+                        opt_changed = true;
+                    }
+                }
+                OptionId::Scatter => {
+                    let mut v = self.brush_editor.opts.scatter.strength as f32;
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=5.0).text("scatter")).changed() {
+                        self.brush_editor.opts.scatter.strength = f64::from(v);
+                        opt_changed = true;
+                    }
+                }
+                OptionId::Mirror => {
+                    ui.horizontal(|ui| {
+                        ui.label("mirror");
+                        opt_changed |= ui
+                            .checkbox(&mut self.brush_editor.opts.mirror.enable_horizontal, "H")
+                            .changed();
+                        opt_changed |= ui
+                            .checkbox(&mut self.brush_editor.opts.mirror.enable_vertical, "V")
+                            .changed();
+                    });
+                }
+            }
+        }
+        let _ = opt_changed;
+        ui.add_space(4.0);
+        ui.label("more options in the Advanced Tool Settings tab");
         ui.add_space(6.0);
 
         ui.separator();

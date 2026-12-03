@@ -68,6 +68,22 @@ impl OptionId {
         // Krita: Flow is not checkable (always applied).
         self != OptionId::Flow
     }
+
+    /// Index into the `exposed` table.
+    pub fn index(self) -> usize {
+        match self {
+            OptionId::Size => 0,
+            OptionId::Ratio => 1,
+            OptionId::Spacing => 2,
+            OptionId::Mirror => 3,
+            OptionId::Softness => 4,
+            OptionId::Rotation => 5,
+            OptionId::Sharpness => 6,
+            OptionId::Scatter => 7,
+            OptionId::Opacity => 8,
+            OptionId::Flow => 9,
+        }
+    }
 }
 
 /// The curve-bearing options of `PixelBrushParams`, kept live in the app so
@@ -177,6 +193,8 @@ pub struct BrushEditor {
     preview_key: String,
     fade_link: bool,
     soft_drag: Option<usize>,
+    /// CSP "eye": whether the option is mirrored in the Tool Settings window.
+    pub exposed: [bool; 10],
 }
 
 impl Default for BrushEditor {
@@ -190,6 +208,12 @@ impl Default for BrushEditor {
             preview_key: String::new(),
             fade_link: true,
             soft_drag: None,
+            exposed: {
+                let mut e = [false; 10];
+                e[OptionId::Size.index()] = true;
+                e[OptionId::Opacity.index()] = true;
+                e
+            },
         }
     }
 }
@@ -219,7 +243,7 @@ impl BrushEditor {
     /// options + colour) used to render the pressure strip.
     pub fn show(&mut self, ui: &mut egui::Ui, preview: &PixelBrushParams) {
         ui.add_space(4.0);
-        ui.label("brush editor");
+        ui.label("Advanced Tool Settings");
         ui.separator();
         ui.collapsing("Brush Tip", |ui| self.tip_ui(ui));
         ui.add_space(4.0);
@@ -230,6 +254,8 @@ impl BrushEditor {
                 for id in OptionId::ALL {
                     let checked = self.opts.get(id).is_checked;
                     ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.exposed[id.index()], "\u{1f441}")
+                            .on_hover_text("show this setting in Tool Settings");
                         if id.is_checkable() {
                             let mut on = checked;
                             if ui.checkbox(&mut on, "").changed() {
