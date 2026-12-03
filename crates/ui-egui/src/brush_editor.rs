@@ -171,7 +171,8 @@ pub struct BrushEditor {
     pub opts: BrushOptions,
     pub selected: OptionId,
     drag_point: Option<usize>,
-    curve_sensor: usize,
+    /// Which sensor's own curve is being edited (when not sharing one).
+    selected_sensor: SensorId,
     preview: Option<egui::TextureHandle>,
     preview_key: String,
     fade_link: bool,
@@ -184,7 +185,7 @@ impl Default for BrushEditor {
             opts: BrushOptions::default(),
             selected: OptionId::Size,
             drag_point: None,
-            curve_sensor: 0,
+            selected_sensor: SensorId::Pressure,
             preview: None,
             preview_key: String::new(),
             fade_link: true,
@@ -370,6 +371,7 @@ impl BrushEditor {
             self.opts.scatter_y,
             self.opts.sharpness_softness,
         );
+        let mut selected_sensor = self.selected_sensor;
         {
             let opt = self.opts.get_mut(id);
             ui.label(id.label());
@@ -383,54 +385,31 @@ impl BrushEditor {
             ui.checkbox(&mut opt.use_curve, "Enable Pen Settings");
             if opt.use_curve {
                 ui.checkbox(&mut opt.use_same_curve, "Share curve across all settings");
-                if !opt.use_same_curve {
-                    ui.horizontal(|ui| {
-                        ui.label("curve");
-                        let active: Vec<usize> = opt
-                            .sensors
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, s)| s.is_active)
-                            .map(|(i, _)| i)
-                            .collect();
-                        if active.is_empty() {
-                            ui.label("no active sensor");
-                        } else {
-                            self.curve_sensor = self.curve_sensor.min(active.len() - 1);
-                            let name = |i: usize| {
-                                SENSORS
-                                    .iter()
-                                    .find(|(sid, _, _)| *sid == opt.sensors[i].id)
-                                    .map(|(_, n, _)| *n)
-                                    .unwrap_or("sensor")
-                            };
-                            egui::ComboBox::from_id_salt("curve-sensor")
-                                .selected_text(name(active[self.curve_sensor]))
-                                .show_ui(ui, |ui| {
-                                    for (n, &i) in active.iter().enumerate() {
-                                        ui.selectable_value(&mut self.curve_sensor, n, name(i));
-                                    }
-                                });
-                        }
-                    });
-                }
                 ui.add_space(4.0);
                 ui.label("sensors");
+                // Krita: each sensor row is selectable on its own; the name
+                // highlights in blue and edits THAT sensor's curve, whether or
+                // not the checkbox (activation) is ticked.
                 for (sid, name, supported) in SENSORS {
-                    let mut active = opt
-                        .sensors
-                        .iter()
-                        .any(|s| s.id == sid && s.is_active);
-                    let resp = ui.add_enabled(
-                        supported,
-                        egui::Checkbox::new(&mut active, name),
-                    );
-                    if resp.changed() {
-                        set_sensor(opt, sid, active);
-                    }
-                    if !supported {
-                        resp.on_disabled_hover_text("no input source yet");
-                    }
+                    let mut active = opt.sensors.iter().any(|s| s.id == sid && s.is_active);
+                    ui.horizontal(|ui| {
+                        let resp =
+                            ui.add_enabled(supported, egui::Checkbox::new(&mut active, ""));
+                        if resp.changed() {
+                            set_sensor(opt, sid, active);
+                        }
+                        if !supported {
+                            resp.on_disabled_hover_text("no input source yet");
+                        }
+                        // The row itself selects the sensor for curve editing
+                        // (blue when selected, Krita style) even if the
+                        // activation checkbox is empty.
+                        let selected = selected_sensor == sid;
+                        if ui.selectable_label(selected, name).clicked() {
+                            selected_sensor = sid;
+                            ensure_sensor(opt, sid);
+                        }
+                    });
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -453,28 +432,20 @@ impl BrushEditor {
                             }
                         });
                 });
-                let sensor_at = {
-                    let mut found = None;
-                    let mut n = 0;
-                    for (i, s) in opt.sensors.iter().enumerate() {
-                        if s.is_active {
-                            if n == self.curve_sensor {
-                                found = Some(i);
-                                break;
-                            }
-                            n += 1;
-                        }
-                    }
-                    found
-                };
-                let curve = if opt.use_same_curve {
-                    Some(&mut opt.common_curve)
+                ui.add_space(4.0);
+                if opt.use_same_curve {
+                    curve_editor(ui, &mut opt.common_curve, &mut self.drag_point);
                 } else {
-                    sensor_at.map(|i| &mut opt.sensors[i].curve)
-                };
-                if let Some(curve) = curve {
-                    ui.add_space(4.0);
-                    curve_editor(ui, curve, &mut self.drag_point);
+                    ensure_sensor(opt, selected_sensor);
+                    if let Some(i) = opt.sensors.iter().position(|s| s.id == selected_sensor) {
+                        let name = SENSORS
+                            .iter()
+                            .find(|(sid, _, _)| *sid == selected_sensor)
+                            .map(|(_, n, _)| *n)
+                            .unwrap_or("sensor");
+                        ui.label(format!("curve: {name}"));
+                        curve_editor(ui, &mut opt.sensors[i].curve, &mut self.drag_point);
+                    }
                 }
             }
             if id == OptionId::Mirror {
@@ -493,6 +464,7 @@ impl BrushEditor {
                 ui.add(egui::Slider::new(&mut softness, 0..=100).text("soft edge %"));
             }
         }
+        self.selected_sensor = selected_sensor;
         if id == OptionId::Mirror {
             self.opts.mirror.enable_horizontal = mirror_h;
             self.opts.mirror.enable_vertical = mirror_v;
@@ -548,6 +520,15 @@ impl BrushEditor {
         if let Some(tex) = &self.preview {
             ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(300.0, 84.0)));
         }
+    }
+}
+
+/// Ensures the sensor exists in the option so it can carry its own curve,
+/// without changing its activation state (Krita keeps a curve per sensor even
+/// when the checkbox is empty).
+fn ensure_sensor(opt: &mut CurveOption, id: SensorId) {
+    if !opt.sensors.iter().any(|s| s.id == id) {
+        opt.sensors.push(SensorData::new(id));
     }
 }
 

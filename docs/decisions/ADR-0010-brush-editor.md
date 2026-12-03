@@ -21,9 +21,10 @@ sensores, curva editável e preview.
      softness) acima da lista; hardness e spacing saíram da tool settings;
    - lista de opções **não portadas** (Color, Texture, Masked Brush)
      desabilitadas, para a lacuna ficar visível;
-   - lado direito: strength, "Enable Pen Settings", lista de sensores,
-     "Share curve across all settings", curve mode (multiply/add/max/min/
-     difference) e o editor de curva cúbica;
+   - lado direito: strength, "Enable Pen Settings", lista de sensores
+     (cada linha selecionável edita a curva daquele sensor, mesmo com o
+     checkbox de ativação vazio), "Share curve across all settings", curve
+     mode (multiply/add/max/min/difference) e o editor de curva cúbica;
    - preview de pressão 10%→100% pintado com o `PixelBrush` real.
 2. **Fonte única de verdade**: `BrushOptions` (os `CurveOption` do
    `PixelBrushParams`) vive no app e é aplicado a cada traço; tool settings,
