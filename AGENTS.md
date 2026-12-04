@@ -69,6 +69,9 @@ questions live in docs/decisions/ (ADRs).
   catalogs from `i18n/<locale>/crita.tsv` and/or `CRAFT_I18N_DIR`. The language
   switches at runtime (set_current per frame + craft Host rebuild), never on
   restart. Core has no i18n. See ADR-0012.
+- Canvas zoom/stabilizers: the canvas AA is fine; large brushes look stepped at
+  ~1:1 zoom. Next: fit/zoom with area downsampling, then Krita stabilizers
+  (Basic/Weighted/Pull/Dodge) in the UI, not the core. See ADR-0014.
 - Stroke input: read every PointerMoved of the frame, coalesce the dirty rect
   per frame, and smooth the path with the app-level stabilizer (ADR-0013).
   The engine still receives PenSample and applies spacing; no smoothing in
