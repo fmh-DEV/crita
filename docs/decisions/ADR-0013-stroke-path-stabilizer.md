@@ -1,4 +1,4 @@
-# ADR-0013: Stroke path sampling and the stabilizer
+# ADR-0013: Stroke path sampling (stabilizer paused)
 - Date: 2026-12-03 | Status: Accepted | Related: ADR-0003, ADR-0010
 
 ## Context
@@ -17,11 +17,12 @@ e o `StrokeState` liga amostras por retas — os cantos eram os frames.
    rect (o engine recorta).
 2. **Upload coalescido**: vários moves por frame acumulam um único
    `DirtyRect` (união) e fazem **um** `set_partial` por frame.
-3. **Stabilizer opcional** (0–100%, default 100): Bézier quadrática por
-   pontos médios, C1, sem overshoot e com meio segmento de atraso. O controle
-   desliza entre o ponto bruto (0) e o midpoint (100); a curva é amostrada
-   (~1 px) e alimenta o `line_to`, que ainda aplica o spacing. No fim do
-   traço, um flush leva até o último ponto bruto.
+3. **Stabilizer pausado**: a Bézier quadrática por pontos médios (C1, sem
+   overshoot, meio segmento de atraso) foi removida do app a pedido, para
+   isolar um serrilhado em traços com tip retangular; o caminho agora liga os
+   pontos amostrados direto no `line_to`. A implementação fica no histórico
+   (`f57f54a`) para ser revista quando os estabilizadores do Krita forem
+   portados. O sampling por `PointerMoved` e o upload coalescido continuam.
 4. **Camada de app**: nada disso entra no `brush-engine` (que continua
    recebendo `PenSample`); o core ganha apenas o que for físico (pressão,
    tilt), não política de suavização de UI.
