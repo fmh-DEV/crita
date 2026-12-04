@@ -72,7 +72,7 @@ pub fn csp_default() -> Arc<Workspace<String>> {
         vec![TOOL_SETTINGS.to_string(), BRUSH_EDITOR.to_string()],
         0,
     )])
-    .with_width(340.0);
+    .with_width(400.0);
     let centre = Node::split(
         Axis::X,
         SplitSize::Ratio(0.78),

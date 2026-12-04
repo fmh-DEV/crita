@@ -21,9 +21,16 @@ sensores, curva editável e preview.
    - lista de opções já implementadas (Size, Ratio, Spacing, Mirror,
      Softness, Rotation, Sharpness, Scatter, Opacity, Flow), com checkbox de
      habilitado;
-   - seção **Brush Tip** (Mask Type, Shape, ratio/angle base, fade H/V com
-     link, spacing, spikes, randomness, density, antialias e curva de
-     softness) acima da lista; hardness e spacing saíram da tool settings;
+   - seção **Brush Tip** na ordem do Krita (Mask Type, Shape, Anti-alias,
+     Ratio, Fade H/V com link, Angle, Spikes, Randomness, Density, Spacing +
+     Auto, curva de softness), aberta por padrão, com o **preview da máscara**
+     acima dos campos. O preview usa o `Picture` do craft (checkerboard +
+     textura por `Revision`) em vez de um widget próprio: gera
+     `AutoBrushMask` no raio fixo com ratio/angle do tip, como o
+     `KisAutoBrush::image()` que o Krita encaixa no tab Auto. Diameter fica no
+     Tool Settings (Size); Precision é opção do paint op (subpixel), não do
+     tip. hardness e spacing saíram da tool settings;
+     o painel ficou com 400 px para o preview e os campos não cortarem;
    - lista de opções **não portadas** (Color, Texture, Masked Brush)
      desabilitadas, para a lacuna ficar visível;
    - lado direito: strength, "Enable Pen Settings", lista de sensores

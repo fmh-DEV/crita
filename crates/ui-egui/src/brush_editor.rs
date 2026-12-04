@@ -13,9 +13,14 @@
 //! replacing the old "simulate pressure" slider as the way to test.
 
 use crita_brush_engine::{
-    BrushTip, CubicCurve, CurveMode, CurveOption, CurvePoint, Image, MaskType, MirrorOption,
-    PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba, SensorData, SensorId, TipShape,
+    AutoBrushMask, BrushTip, CubicCurve, CurveMode, CurveOption, CurvePoint, DabGeometry, Image,
+    MaskType, MirrorOption, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba, SensorData,
+    SensorId, TipShape,
 };
+use craft::ui::contract::Show as _;
+use craft::ui::display::{Picture, PictureSize};
+use craft::ui::list::ThumbSize;
+use craft::ui::primitives::Revision;
 use eframe::egui::{self, Color32, Pos2, Sense, Stroke, Vec2};
 
 use crate::canvas::color_image;
@@ -247,7 +252,9 @@ impl BrushEditor {
         ui.add_space(4.0);
         ui.label(t("Advanced Tool Settings"));
         ui.separator();
-        ui.collapsing(t("Brush Tip"), |ui| self.tip_ui(ui));
+        egui::CollapsingHeader::new(t("Brush Tip"))
+            .default_open(true)
+            .show(ui, |ui| self.tip_ui(ui));
         ui.add_space(4.0);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -292,108 +299,134 @@ impl BrushEditor {
     }
 
     fn tip_ui(&mut self, ui: &mut egui::Ui) {
-        let tip = &mut self.opts.tip;
-        ui.horizontal(|ui| {
-            ui.label(t("Type"));
-            egui::ComboBox::from_id_salt("tip-type")
-                .selected_text(match tip.mask_type {
-                    MaskType::Default => "Default",
-                    MaskType::Soft => "Soft",
-                    MaskType::Gaussian => "Gaussian",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut tip.mask_type, MaskType::Default, "Default");
-                    ui.selectable_value(&mut tip.mask_type, MaskType::Soft, "Soft");
-                    ui.selectable_value(&mut tip.mask_type, MaskType::Gaussian, "Gaussian");
-                });
-            ui.label(t("Shape"));
-            egui::ComboBox::from_id_salt("tip-shape")
-                .selected_text(match tip.shape {
-                    TipShape::Circle => "Circle",
-                    TipShape::Rectangle => "Rectangle",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut tip.shape, TipShape::Circle, "Circle");
-                    ui.selectable_value(&mut tip.shape, TipShape::Rectangle, "Rectangle");
-                });
+        // Preview of the mask (Krita: brush->image() fitted into the tab). The
+        // Picture widget gives the transparency checker; the key is constant
+        // and the revision changes with the tip, so the texture is replaced,
+        // not leaked.
+        let preview_tip = self.opts.tip.clone();
+        let revision = Revision::of(&format!("{preview_tip:?}"));
+        let image = || brush_tip_preview(&preview_tip);
+        ui.vertical_centered(|ui| {
+            Picture::new("", 0xC71A_7B5, &image)
+                .revision(revision)
+                .extent(PictureSize::Thumb(ThumbSize::Large))
+                .show(ui);
         });
-        ui.add(egui::Slider::new(&mut tip.spikes, 2..=20).text(t("Spikes")));
-        let mut ratio = tip.ratio;
-        if ui
-            .add(egui::Slider::new(&mut ratio, 0.01..=1.0).text(t("Ratio")))
-            .changed()
         {
-            tip.ratio = ratio;
-        }
-        let mut angle = tip.angle.to_degrees();
-        if ui
-            .add(egui::Slider::new(&mut angle, -180.0..=180.0).text(t("Angle °")))
-            .changed()
-        {
-            tip.angle = angle.to_radians();
-        }
-        ui.checkbox(&mut self.fade_link, t("Link fade H/V"));
-        let mut fade_h = tip.fade_h * 100.0;
-        let mut fade_v = tip.fade_v * 100.0;
-        if self.fade_link {
-            if ui
-                .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade %")))
-                .changed()
             {
-                tip.fade_h = fade_h / 100.0;
-                tip.fade_v = fade_h / 100.0;
+                let tip = &mut self.opts.tip;
+                // Krita's Brush Tip order: Mask Type, Shape, Anti-alias,
+                // Diameter (Size lives in Tool Settings), Ratio, Fade, Angle,
+                // Spikes, Randomness, Density, Spacing.
+                ui.horizontal(|ui| {
+                    ui.label(t("Mask Type"));
+                    egui::ComboBox::from_id_salt("tip-type")
+                        .selected_text(match tip.mask_type {
+                            MaskType::Default => t("Default"),
+                            MaskType::Soft => t("Soft"),
+                            MaskType::Gaussian => t("Gaussian"),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut tip.mask_type, MaskType::Default, t("Default"));
+                            ui.selectable_value(&mut tip.mask_type, MaskType::Soft, t("Soft"));
+                            ui.selectable_value(&mut tip.mask_type, MaskType::Gaussian, t("Gaussian"));
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t("Shape"));
+                    egui::ComboBox::from_id_salt("tip-shape")
+                        .selected_text(match tip.shape {
+                            TipShape::Circle => t("Circle"),
+                            TipShape::Rectangle => t("Rectangle"),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut tip.shape, TipShape::Circle, t("Circle"));
+                            ui.selectable_value(&mut tip.shape, TipShape::Rectangle, t("Rectangle"));
+                        });
+                });
+                ui.checkbox(&mut tip.antialias, t("Antialias edges"));
+
+                let mut ratio = tip.ratio;
+                if ui
+                    .add(egui::Slider::new(&mut ratio, 0.01..=1.0).text(t("Ratio")))
+                    .changed()
+                {
+                    tip.ratio = ratio;
+                }
+
+                ui.label(t("Fade"));
+                ui.checkbox(&mut self.fade_link, t("Link fade H/V"));
+                let mut fade_h = tip.fade_h * 100.0;
+                let mut fade_v = tip.fade_v * 100.0;
+                if self.fade_link {
+                    if ui
+                        .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade %")))
+                        .changed()
+                    {
+                        tip.fade_h = fade_h / 100.0;
+                        tip.fade_v = fade_h / 100.0;
+                    }
+                } else {
+                    if ui
+                        .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade H %")))
+                        .changed()
+                    {
+                        tip.fade_h = fade_h / 100.0;
+                    }
+                    if ui
+                        .add(egui::Slider::new(&mut fade_v, 0.0..=100.0).text(t("Fade V %")))
+                        .changed()
+                    {
+                        tip.fade_v = fade_v / 100.0;
+                    }
+                }
+
+                let mut angle = tip.angle.to_degrees();
+                if ui
+                    .add(egui::Slider::new(&mut angle, -180.0..=180.0).text(t("Angle °")))
+                    .changed()
+                {
+                    tip.angle = angle.to_radians();
+                }
+                ui.add(egui::Slider::new(&mut tip.spikes, 2..=20).text(t("Spikes")));
+                let mut randomness = tip.randomness * 100.0;
+                if ui
+                    .add(egui::Slider::new(&mut randomness, 0.0..=100.0).text(t("Randomness %")))
+                    .changed()
+                {
+                    tip.randomness = randomness / 100.0;
+                }
+                let mut density = tip.density * 100.0;
+                if ui
+                    .add(egui::Slider::new(&mut density, 0.0..=100.0).text(t("Density %")))
+                    .changed()
+                {
+                    tip.density = density / 100.0;
+                }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut tip.auto_spacing, t("Auto"))
+                        .on_hover_text(t("Automatic spacing: coeff·√diameter"));
+                    let mut spacing = self.opts.spacing_base * 100.0;
+                    if ui
+                        .add_enabled(
+                            !tip.auto_spacing,
+                            egui::Slider::new(&mut spacing, 1.0..=200.0).text(t("Spacing %")),
+                        )
+                        .changed()
+                    {
+                        self.opts.spacing_base = spacing / 100.0;
+                    }
+                });
+                if tip.mask_type == MaskType::Soft {
+                    ui.add_space(4.0);
+                    ui.label(t("Softness curve"));
+                    curve_editor(ui, &mut tip.softness_curve, &mut self.soft_drag);
+                }
             }
-        } else {
-            let ch = ui
-                .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade H %")))
-                .changed();
-            if ch {
-                tip.fade_h = fade_h / 100.0;
-            }
-            let cv = ui
-                .add(egui::Slider::new(&mut fade_v, 0.0..=100.0).text(t("Fade V %")))
-                .changed();
-            if cv {
-                tip.fade_v = fade_v / 100.0;
-            }
-        }
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut tip.auto_spacing, t("Auto"))
-                .on_hover_text("automatic spacing: coeff·√diameter (Krita)");
-            let mut spacing = self.opts.spacing_base * 100.0;
-            if ui
-                .add_enabled(
-                    !tip.auto_spacing,
-                    egui::Slider::new(&mut spacing, 1.0..=200.0).text(t("Spacing %")),
-                )
-                .changed()
-            {
-                self.opts.spacing_base = spacing / 100.0;
-            }
-        });
-        let mut randomness = tip.randomness * 100.0;
-        if ui
-            .add(egui::Slider::new(&mut randomness, 0.0..=100.0).text(t("Randomness %")))
-            .changed()
-        {
-            tip.randomness = randomness / 100.0;
-        }
-        let mut density = tip.density * 100.0;
-        if ui
-            .add(egui::Slider::new(&mut density, 0.0..=100.0).text(t("Density %")))
-            .changed()
-        {
-            tip.density = density / 100.0;
-        }
-        ui.checkbox(&mut tip.antialias, "antialias edges");
-        if tip.mask_type == MaskType::Soft {
-            ui.add_space(4.0);
-            ui.label("softness curve");
-            curve_editor(ui, &mut tip.softness_curve, &mut self.soft_drag);
         }
     }
 
-    fn option_panel(&mut self, ui: &mut egui::Ui) {
+        fn option_panel(&mut self, ui: &mut egui::Ui) {
         let id = self.selected;
         // Mirror/Scatter/Sharpness carry extra non-CurveOption fields; read
         // them out before borrowing the option itself.
@@ -765,4 +798,27 @@ fn curve_editor(ui: &mut egui::Ui, curve: &mut CubicCurve, drag: &mut Option<usi
         painter.circle_stroke(p, r, Stroke::new(1.5, Color32::from_gray(30)));
     }
     ui.label("drag points · double-click adds · right-click removes");
+}
+
+/// The brush tip as an RGBA image for the Picture preview (Krita:
+/// `KisAutoBrush::image()`): the mask is generated at a fixed radius with the
+/// tip's ratio and angle, so the preview shows shape, fade, spikes and
+/// randomness. Black with alpha, over the Picture's checker.
+fn brush_tip_preview(tip: &BrushTip) -> egui::ColorImage {
+    let geom = DabGeometry {
+        ratio: tip.ratio,
+        rotation: tip.angle,
+        softness: 1.0,
+        mirror_h: false,
+        mirror_v: false,
+    };
+    let mask = AutoBrushMask::with_tip(96.0, &geom, tip, 0, [0.0, 0.0]);
+    let mut pixels = Vec::with_capacity(mask.width * mask.height);
+    for y in 0..mask.height {
+        for x in 0..mask.width {
+            let a = (mask.at(x, y).clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels.push(egui::Color32::from_rgba_unmultiplied(0, 0, 0, a));
+        }
+    }
+    egui::ColorImage::new([mask.width, mask.height], pixels)
 }

@@ -77,3 +77,13 @@
 	Length (dabs)	Comprimento (dabs)
 	Length (px)	Comprimento (px)
 	Duration (ms)	Duração (ms)
+	Save diagnostic dump	Salvar dump de diagnóstico
+	Writes the canvas and window pixels to /tmp	Grava a imagem do canvas e os pixels da janela em /tmp
+	Mask Type	Tipo de máscara
+	Antialias edges	Suavizar bordas
+	Softness curve	Curva de suavidade
+	Default	Padrão
+	Soft	Suave
+	Gaussian	Gaussiana
+	Circle	Círculo
+	Rectangle	Retângulo
