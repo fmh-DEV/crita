@@ -81,6 +81,11 @@ impl Default for StrokeState {
 }
 
 impl StrokeState {
+    /// Último ponto do traço (início do próximo segmento).
+    pub fn last(&self) -> Option<(f32, f32)> {
+        self.last
+    }
+
     pub fn reset(&mut self) {
         self.last = None;
         self.acc = 0.0;

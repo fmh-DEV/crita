@@ -37,6 +37,13 @@ e o `StrokeState` liga amostras por retas — os cantos eram os frames.
    traço; (d) o flush final usa a **última pressão real** do traço, não uma
    nova amostragem (que pode ler 0).
 
+6. **Ângulo interpolado no segmento**: o Drawing angle era constante por
+   segmento e saltava nas junções — com tip retangular + Rotation isso vira
+   serrilhado no bordo. O ângulo agora interpola ao longo do segmento (como
+   `KisPaintInformation::mix`), com override por dab (`register_dab_angled`).
+   O engine circular continua liso; o tip chisel ainda facetado em curvas é
+   esperado e é o que o Fan corners suaviza.
+
 ## Consequences
 
 - (+) Curvas lisas em mouse e tablet sem mudar a engine nem o spacing;
@@ -47,7 +54,9 @@ e o `StrokeState` liga amostras por retas — os cantos eram os frames.
 - (−) Com estabilizer > 0 há atraso de meio segmento (imperceptível a 60 Hz,
   visível em movimentos muito lentos); é o trade-off de qualquer stabilizer.
 - Pendência: modo "pressionar e segurar" (delay) e predição para reduzir o
-  lag, além de um preset por ferramenta.
+  lag, além de um preset por ferramenta. Diagnóstico: F12 salva
+  `/tmp/crita-canvas.ppm` e `/tmp/crita-window.ppm` para comparar a imagem do
+  canvas com os pixels mostrados.
 
 ## Referências
 

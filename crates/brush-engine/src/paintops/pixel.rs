@@ -283,6 +283,11 @@ fn fan_corners_step(params: &PixelBrushParams) -> Option<f64> {
     })
 }
 
+/// Interpolates two angles the short way (radians).
+fn lerp_angle(a: f64, b: f64, t: f64) -> f64 {
+    a + shortest_angle(a, b) * t
+}
+
 /// Shortest signed angular distance, in (-pi, pi].
 fn shortest_angle(from: f64, to: f64) -> f64 {
     let d = (to - from).rem_euclid(std::f64::consts::TAU);
@@ -473,6 +478,20 @@ impl PaintOp for PixelBrush {
             };
             (base * spacing).max(1.0)
         };
+        // Krita: KisPaintInformation::mix(t, pi1, pi2) — o ângulo do traço é
+        // interpolado ao longo do segmento. Sem isso a rotação fica constante
+        // por segmento e salta nas junções, serrilhando o bordo de um stamp
+        // retangular.
+        let seg_start = self.state.last().unwrap_or(sample.pos);
+        let seg_dx = sample.pos.0 - seg_start.0;
+        let seg_dy = sample.pos.1 - seg_start.1;
+        let seg_len = seg_dx.hypot(seg_dy);
+        let start_angle = self.metrics.last_angle();
+        let end_angle = if seg_len > 1e-6 {
+            f64::from(seg_dy).atan2(f64::from(seg_dx))
+        } else {
+            start_angle
+        };
         let metrics = &mut self.metrics;
         let stroke_color = &mut self.stroke_color;
         let fan_step = fan_corners_step(&params);
@@ -480,7 +499,18 @@ impl PaintOp for PixelBrush {
             let dab_sample = PenSample { pos: (dx, dy), ..*sample };
             let prev_pos = metrics.last_pos();
             let prev_angle = metrics.last_angle();
-            let input = metrics.register_dab(&dab_sample);
+            let t = if seg_len > 1e-6 {
+                (f64::from(dx - seg_start.0).hypot(f64::from(dy - seg_start.1)) / f64::from(seg_len))
+                    .clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let angle = if seg_len > 1e-6 {
+                Some(lerp_angle(start_angle, end_angle, t))
+            } else {
+                None
+            };
+            let input = metrics.register_dab_angled(&dab_sample, angle);
             // Krita: paintFan — a sharp turn sweeps the stamp instead of
             // jumping its angle: extra dabs along the segment, angle stepped.
             if let (Some(step_rad), Some(prev)) = (fan_step, prev_pos) {
