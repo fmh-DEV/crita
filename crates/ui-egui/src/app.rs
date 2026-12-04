@@ -773,6 +773,11 @@ impl eframe::App for CritaApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // F12 dumps the window pixels (diagnostics: canvas vs display).
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::F12)) {
+            dump_canvas(&self.canvas);
+            request_window_dump(ui.ctx());
+        }
         // Interface language: resolve the preference, apply it (no restart) and
         // rebuild the framework host so its widgets follow.
         let lang = crate::i18n::lang_from_pref(&self.language);
@@ -807,5 +812,33 @@ impl eframe::App for CritaApp {
         }
         self.tick_stats(ui.ctx());
     }
+}
 
+/// Writes an RGB PPM (no deps). Used by the F12 diagnostic to compare the
+/// canvas image with the pixels the window actually shows.
+fn write_ppm(path: &str, width: usize, height: usize, rgb: impl Iterator<Item = [u8; 3]>) {
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for p in rgb {
+        out.extend_from_slice(&p);
+    }
+    if let Err(e) = std::fs::write(path, out) {
+        eprintln!("dump {path}: {e}");
+    } else {
+        eprintln!("dump: {path}");
+    }
+}
+
+fn dump_canvas(image: &Image) {
+    let rgb = image.data.iter().map(|p| {
+        let c = |v: f32| ((v * p.a + (1.0 - p.a)).clamp(0.0, 1.0) * 255.0) as u8;
+        [c(p.r), c(p.g), c(p.b)]
+    });
+    write_ppm("/tmp/crita-canvas.ppm", image.width, image.height, rgb);
+}
+
+fn request_window_dump(ctx: &egui::Context) {
+    ctx.request_screenshot(|image| {
+        let rgb = image.pixels.iter().map(|p| [p.r(), p.g(), p.b()]);
+        write_ppm("/tmp/crita-window.ppm", image.width(), image.height(), rgb);
+    });
 }
