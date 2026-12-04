@@ -201,6 +201,8 @@ pub struct StrokeMetrics {
     last_pos: Option<(f32, f32)>,
     last_angle: f64,
     locked_angle: Option<f64>,
+    /// Última amostra registrada (Krita: a paint info anterior do mix).
+    last_sample: Option<PenSample>,
 }
 
 impl StrokeMetrics {
@@ -217,6 +219,7 @@ impl StrokeMetrics {
             last_pos: None,
             last_angle: 0.0,
             locked_angle: None,
+            last_sample: None,
         }
     }
 
@@ -236,6 +239,12 @@ impl StrokeMetrics {
     /// Última posição registrada (Krita: lastPosition).
     pub fn last_pos(&self) -> Option<(f32, f32)> {
         self.last_pos
+    }
+
+    /// Última amostra registrada, para interpolar pressão/tilt no segmento
+    /// (Krita: KisPaintInformation::mix).
+    pub fn last_sample(&self) -> Option<PenSample> {
+        self.last_sample
     }
 
     /// Registra um dab e produz as entradas dos sensores para ele. Chamado
@@ -273,6 +282,7 @@ impl StrokeMetrics {
         self.last_pos = Some((x, y));
         self.last_angle = drawing_angle;
         self.max_pressure = self.max_pressure.max(sample.pressure);
+        self.last_sample = Some(*sample);
         let dab_seq_no = self.dab_count;
         self.dab_count += 1;
 

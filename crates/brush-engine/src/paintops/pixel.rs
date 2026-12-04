@@ -492,6 +492,7 @@ impl PaintOp for PixelBrush {
         } else {
             start_angle
         };
+        let prev_sample = self.metrics.last_sample().unwrap_or(*sample);
         let metrics = &mut self.metrics;
         let stroke_color = &mut self.stroke_color;
         let fan_step = fan_corners_step(&params);
@@ -510,7 +511,22 @@ impl PaintOp for PixelBrush {
             } else {
                 None
             };
-            let input = metrics.register_dab_angled(&dab_sample, angle);
+            // Krita: KisPaintInformation::mix interpola pressão e tilt ao longo
+            // do segmento. Sem isso o tamanho (via Size/pressão) salta a cada
+            // amostra e o bordo vira degraus com brushes grandes.
+            let tf = t as f32;
+            let prev = prev_sample;
+            let mixed = PenSample {
+                pos: (dx, dy),
+                pressure: prev.pressure + (sample.pressure - prev.pressure) * tf,
+                tilt: (
+                    prev.tilt.0 + (sample.tilt.0 - prev.tilt.0) * tf,
+                    prev.tilt.1 + (sample.tilt.1 - prev.tilt.1) * tf,
+                ),
+                rotation: prev.rotation + (sample.rotation - prev.rotation) * tf,
+                tip_type: sample.tip_type,
+            };
+            let input = metrics.register_dab_angled(&mixed, angle);
             // Krita: paintFan — a sharp turn sweeps the stamp instead of
             // jumping its angle: extra dabs along the segment, angle stepped.
             if let (Some(step_rad), Some(prev)) = (fan_step, prev_pos) {
