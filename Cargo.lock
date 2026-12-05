@@ -1700,6 +1700,7 @@ dependencies = [
  "craft-i18n-build",
  "crita-brush-engine",
  "crita-input",
+ "crita-render",
  "eframe",
 ]
 

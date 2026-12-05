@@ -12,8 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use craft::behavior::dock::{Action, Workspace};
+use craft::behavior::kurbo::{Point, Size};
+use craft::behavior::CanvasView;
 use craft::host::target::{Backend, ShellInfo};
-use craft::ui::contract::{Bind, BodyCx, Tracked};
+use craft::ui::canvas::{
+    tool_pass, Canvas, CanvasTool, NavigationOptions, PasteboardColor, RasterDisplay, ToolAction, ToolContext, ToolHost, ToolPath,
+    ToolPointer,
+};
+use craft::ui::contract::{Bind, BodyCx, Show as _, ShowContainer as _, Tracked};
 use craft::ui::docking::{DockConfig, DockPanels};
 use craft::ui::fonts::{I18nScripts, UiFonts};
 use craft::ui::patterns::dock::DockArea;
@@ -32,7 +38,7 @@ use eframe::egui;
 use craft::ui::runtime::env::Label;
 use craft::theme::Srgba;
 use crate::brush_editor::BrushEditor;
-use crate::canvas::{CanvasEvent, CanvasView, DirtyRect};
+use crate::canvas::{CanvasDamage, CanvasSource, DirtyRect};
 use crate::color_panel::ColorPanelCtx;
 use crate::panels::{
     self, Specs, BRUSH_EDITOR, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS,
@@ -101,7 +107,10 @@ pub struct CritaApp {
     /// new factor so it is never upscaled blocky on screen.
     canvas_scale: f32,
     canvas: Image,
-    view: CanvasView,
+    /// The craft canvas view (fit/zoom/pan are craft's, ADR-0016/0018).
+    canvas_view: CanvasView,
+    /// Dirty tracking/revision the craft `RasterSource` reads.
+    canvas_damage: CanvasDamage,
     /// Active stroke's paint op (created per stroke, like Krita).
     brush: Option<Box<dyn PaintOp>>,
     last_pos: Option<(f32, f32)>,
@@ -182,7 +191,11 @@ impl CritaApp {
         let canvas_w = (CANVAS_W as f32 * pixels_per_point).round() as usize;
         let canvas_h = (CANVAS_H as f32 * pixels_per_point).round() as usize;
         let canvas = Image::new(canvas_w, canvas_h, Rgba::TRANSPARENT);
-        let view = CanvasView::new(&cc.egui_ctx, "canvas", &canvas, pixels_per_point);
+        let canvas_view = CanvasView::new(
+            egui::Rect::NOTHING,
+            Point::new(CANVAS_W as f64 * 0.5, CANVAS_H as f64 * 0.5),
+            CanvasView::points_per_unit(1.0, pixels_per_point),
+        );
         // Tablet monitor beside winit (ADR-0003): position comes from
         // egui; pressure/tilt/rotation/eraser come from this feed.
         let tablet = Rc::new(RefCell::new(None));
@@ -205,7 +218,8 @@ impl CritaApp {
             pixels_per_point,
             canvas_scale: pixels_per_point,
             canvas,
-            view,
+            canvas_view,
+            canvas_damage: CanvasDamage::new(pixels_per_point),
             brush: None,
             last_pos: None,
             stroke_sample: None,
@@ -249,6 +263,16 @@ impl CritaApp {
     /// in physical resolution (`CANVAS_W/H × pixels_per_point`), so the dab
     /// the engine stamps must be scaled by the same factor — otherwise a
     /// "100 px" brush would paint at half size on a 2× display.
+    /// Canvas size in logical document pixels (the physical buffer is
+    /// `pixels_per_point` times larger).
+    fn logical_canvas_size(&self) -> [usize; 2] {
+        let s = self.pixels_per_point.max(1.0);
+        [
+            (self.canvas.width as f32 / s).round() as usize,
+            (self.canvas.height as f32 / s).round() as usize,
+        ]
+    }
+
     fn physical_brush_size(&self) -> f32 {
         self.brush_size * self.pixels_per_point
     }
@@ -291,11 +315,17 @@ impl CritaApp {
         std::mem::swap(&mut self.canvas, &mut resized);
         self.pixels_per_point = pp;
         self.canvas_scale = pp;
-        self.view.resize(&self.canvas, pp);
+        self.canvas_damage.set_scale(pp);
+        self.canvas_damage.mark_all(self.logical_canvas_size());
+        self.canvas_view = CanvasView::new(
+            egui::Rect::NOTHING,
+            Point::new(CANVAS_W as f64 * 0.5, CANVAS_H as f64 * 0.5),
+            CanvasView::points_per_unit(1.0, pp),
+        );
         self.brush = None;
         self.last_pos = None;
         self.stroke_sample = None;
-        self.view.upload_all(&self.canvas);
+        self.canvas_damage.mark_all(self.logical_canvas_size());
     }
 
     /// Typed configuration per engine (the brush editor knows which engine
@@ -622,7 +652,7 @@ impl CritaApp {
             if ui.button(crate::i18n::t("Undo")).clicked() {
                 if let Some(snap) = self.undo_stack.pop() {
                     self.canvas.data = snap;
-                    self.view.upload_all(&self.canvas);
+                    self.canvas_damage.mark_all(self.logical_canvas_size());
                 }
             }
             if ui
@@ -639,7 +669,7 @@ impl CritaApp {
                 let h = (CANVAS_H as f32 * self.pixels_per_point).round() as usize;
                 self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
                 self.brush = None;
-                self.view.upload_all(&self.canvas);
+                self.canvas_damage.mark_all(self.logical_canvas_size());
             }
         });
     }
@@ -672,88 +702,160 @@ impl CritaApp {
     /// rotated support, so rectangle corners are never clipped; accurate
     /// dirty rects come with the compositor.
     fn canvas_body(&mut self, ui: &mut egui::Ui) {
-        // One upload per frame: several pointer moves may arrive per frame, and
-        // each upload is a texture update.
-        let mut dirty: Option<DirtyRect> = None;
-        let radius = self.dirty_radius();
-        let canvas_size = [self.canvas.width, self.canvas.height];
-        let mark = |dirty: &mut Option<DirtyRect>, a: (f32, f32), b: (f32, f32)| {
-            let rect = DirtyRect::around(a, b, radius, canvas_size);
-            *dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
-        };
-        let events = self.view.show(ui);
-        for event in events {
-            match event {
-                CanvasEvent::StrokeStarted { pos } => {
-                    if self.tool == Tool::Eyedropper {
-                        self.pick_at(pos);
-                        continue;
-                    }
-                    if self.tool != Tool::Brush {
-                        continue;
-                    }
-                    self.snapshot();
-                    let c = self.brush_color;
-                    self.color_history.retain(|h| *h != c);
-                    self.color_history.insert(0, c);
-                    self.color_history.truncate(16);
-                    let mut brush = self.current_brush();
-                    self.stroke_sample = None;
-                    let s = self.sample(pos.0, pos.1);
-                    brush.line_to(&mut self.canvas, &s);
-                    self.brush = Some(brush);
-                    self.stroke_sample = Some(s);
-                    mark(&mut dirty, pos, pos);
-                    self.last_pos = Some(pos);
+        // craft owns the view/zoom/pan and the display cache; the ToolHost
+        // turns the canvas's background press into CanvasTool calls, and the
+        // picture is shown after the tool ran, in the same pass (no lag).
+        let rect = ui.available_rect_before_wrap();
+        let logical = self.logical_canvas_size();
+        let document = Size::new(logical[0] as f64, logical[1] as f64);
+        let scale = self.pixels_per_point;
+        let ctx = ui.ctx().clone();
+        let mut new_view = self.canvas_view;
+        {
+            let app = &mut *self;
+            let canvas = Canvas::new("canvas")
+                .view(Bind::bound(&mut new_view))
+                .document(document)
+                .navigation(NavigationOptions::default())
+                .pasteboard(PasteboardColor::Default);
+            let _ = canvas.show_at(ui, rect, |ui, body| {
+                if let Some(pass) = tool_pass(&body.env) {
+                    let mut tool = BrushTool { app, ctx: ctx.clone() };
+                    let _ = ToolHost::new().run(ui, &pass, &mut tool);
                 }
-                CanvasEvent::StrokeMoved { pos } => {
-                    if self.tool == Tool::Eyedropper {
-                        self.pick_at(pos);
-                        continue;
-                    }
-                    if self.tool != Tool::Brush {
-                        continue;
-                    }
-                    if self.brush.is_none() {
-                        continue;
-                    }
-                    // A pen reading at pressure 0 is not in contact (the lift
-                    // often arrives as a final move): painting it would leave a
-                    // 1 px hairline past the stroke.
-                    if let Some(t) = *self.tablet.borrow() {
-                        if t.pressure <= 0.0 {
-                            continue;
-                        }
-                    }
-                    let last = self.last_pos.unwrap_or(pos);
-                    let s = self.sample(pos.0, pos.1);
-                    self.stroke_sample = Some(s);
-                    let brush = self.brush.as_mut().expect("checked above");
-                    let t0 = Instant::now();
-                    brush.line_to(&mut self.canvas, &s);
-                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                    self.line_ms_sum += ms;
-                    self.line_n += 1;
-                    if ms > self.line_ms_worst {
-                        self.line_ms_worst = ms;
-                    }
-                    mark(&mut dirty, last, pos);
-                    self.last_pos = Some(pos);
-                }
-                CanvasEvent::StrokeEnded => {
-                    if std::env::var_os("CRITA_DUMP").is_some() {
-                        dump_canvas(&self.canvas);
-                        request_window_dump(ui.ctx());
-                    }
-                    self.brush = None;
-                    self.last_pos = None;
-                    self.stroke_sample = None;
-                }
+                // The tool painted into the canvas above: the display reads the
+                // same pass's pixels.
+                let source = CanvasSource::new(&app.canvas, &app.canvas_damage, scale);
+                let display = RasterDisplay::new("canvas-display", &source as &dyn craft::ui::canvas::RasterSource);
+                let _ = display.show_at(ui, body.rect);
+            });
+        }
+        self.canvas_view = new_view;
+    }
+
+    /// Starts a brush stroke at a physical canvas position.
+    fn begin_stroke(&mut self, pos: (f32, f32)) {
+        self.snapshot();
+        let c = self.brush_color;
+        self.color_history.retain(|h| *h != c);
+        self.color_history.insert(0, c);
+        self.color_history.truncate(16);
+        let mut brush = self.current_brush();
+        self.stroke_sample = None;
+        let sample = self.sample(pos.0, pos.1);
+        brush.line_to(&mut self.canvas, &sample);
+        self.brush = Some(brush);
+        self.stroke_sample = Some(sample);
+        self.mark_dirty(pos, pos);
+        self.last_pos = Some(pos);
+    }
+
+    fn continue_stroke(&mut self, pos: (f32, f32)) {
+        if self.brush.is_none() {
+            return;
+        }
+        if let Some(t) = *self.tablet.borrow() {
+            if t.pressure <= 0.0 {
+                return;
             }
         }
-        if let Some(rect) = dirty {
-            self.view.upload(&self.canvas, rect);
+        let last = self.last_pos.unwrap_or(pos);
+        let sample = self.sample(pos.0, pos.1);
+        self.stroke_sample = Some(sample);
+        let brush = self.brush.as_mut().expect("checked above");
+        let t0 = Instant::now();
+        brush.line_to(&mut self.canvas, &sample);
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.line_ms_sum += ms;
+        self.line_n += 1;
+        if ms > self.line_ms_worst {
+            self.line_ms_worst = ms;
         }
+        self.mark_dirty(last, pos);
+        self.last_pos = Some(pos);
+    }
+
+    fn end_stroke(&mut self, ctx: &egui::Context) {
+        if std::env::var_os("CRITA_DUMP").is_some() {
+            dump_canvas(&self.canvas);
+            request_window_dump(ctx);
+        }
+        self.brush = None;
+        self.last_pos = None;
+        self.stroke_sample = None;
+    }
+
+    fn mark_dirty(&mut self, a: (f32, f32), b: (f32, f32)) {
+        let rect = DirtyRect::around(a, b, self.dirty_radius(), self.logical_canvas_size_physical());
+        self.canvas_damage.mark(rect);
+    }
+
+    fn logical_canvas_size_physical(&self) -> [usize; 2] {
+        [self.canvas.width, self.canvas.height]
+    }
+}
+
+/// The selected tool as craft's `CanvasTool`: the host calls it for the
+/// background presses/drags/releases the canvas controls did not claim, and
+/// the picture is shown after it in the same pass.
+struct BrushTool<'a> {
+    app: &'a mut CritaApp,
+    ctx: egui::Context,
+}
+
+impl BrushTool<'_> {
+    fn pos(&self, cx: &ToolContext<'_>, pointer: &ToolPointer) -> Option<(f32, f32)> {
+        let space = cx.space()?;
+        let p = space.view.to_doc(pointer.pos);
+        let scale = self.app.pixels_per_point;
+        Some((p.x as f32 * scale, p.y as f32 * scale))
+    }
+}
+
+impl CanvasTool for BrushTool<'_> {
+    fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
+        let Some(pos) = self.pos(cx, pointer) else {
+            return ToolAction::Ignored;
+        };
+        match self.app.tool {
+            Tool::Eyedropper => {
+                self.app.pick_at(pos);
+                ToolAction::Done
+            }
+            Tool::Brush => {
+                self.app.begin_stroke(pos);
+                ToolAction::Claimed
+            }
+            _ => ToolAction::Ignored,
+        }
+    }
+
+    fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        if let Some(pos) = self.pos(cx, pointer) {
+            self.app.continue_stroke(pos);
+        }
+    }
+
+    fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        if let Some(pos) = self.pos(cx, pointer) {
+            // The release sample is the final point of the stroke.
+            self.app.continue_stroke(pos);
+        }
+        if self.app.brush.is_some() {
+            self.app.end_stroke(&self.ctx);
+        }
+    }
+
+    fn cancel(&mut self, _reason: craft::behavior::CancelReason, _cx: &mut ToolContext<'_>) {
+        if self.app.brush.is_some() {
+            self.app.end_stroke(&self.ctx);
+        }
+    }
+
+    fn paint(&self, _draw: &craft::ui::primitives::Draw<'_>, _cx: &ToolContext<'_>) {}
+
+    fn command_form(&self) -> ToolPath {
+        ToolPath::Freehand("no keyboard path: a brush stroke is pointer only")
     }
 }
 

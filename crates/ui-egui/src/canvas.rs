@@ -1,12 +1,13 @@
-//! Canvas widget: renders a brush-engine `Image` as a texture with
-//! dirty-rect upload, and turns pointer input into stroke events in
-//! canvas pixel coordinates.
-//!
-//! Seeded from apps/playground. Latency contract (golden rule 3): during
-//! a stroke only the painted region is uploaded, via
-//! `TextureHandle::set_partial`.
+//! Canvas glue for craft's `RasterDisplay`: the dirty tracking and the
+//! `RasterSource` adapter over a brush-engine `Image`. The view/zoom/pan and
+//! the texture cache belong to `craft::ui::canvas` (ADR-0016/0018); the
+//! reduction is core (`crita-render::reduce_by_factor`).
 
+use craft::behavior::PixelSize;
+use craft::ui::canvas::{PixelRect as CraftPixelRect, RasterSource};
+use craft::ui::primitives::Revision;
 use crita_brush_engine::{Image, Rgba};
+use crita_render::{reduce_by_factor, PixelRect as RenderPixelRect};
 use eframe::egui;
 
 /// Inclusive pixel-space region of the canvas that changed. The caller
@@ -45,146 +46,133 @@ impl DirtyRect {
     }
 }
 
-/// Pointer input translated to canvas pixel coordinates. Building the
-/// `PenSample` (pressure/tilt from the tablet feed, ADR-0003) is the
-/// caller's job; the widget only knows geometry.
-pub enum CanvasEvent {
-    StrokeStarted { pos: (f32, f32) },
-    StrokeMoved { pos: (f32, f32) },
-    StrokeEnded,
+/// Dirty tracking for craft's `RasterSource`: the display asks for the
+/// rectangle changed since the revision its texture shows, so a stroke frame
+/// only re-reads the dabs it painted instead of the whole document.
+#[derive(Default)]
+pub struct CanvasDamage {
+    revision: u64,
+    /// `(revision_after_change, rect in logical document pixels)`, oldest first.
+    events: Vec<(u64, CraftPixelRect)>,
+    /// Highest revision a display has asked about; changes at or below it can
+    /// be dropped.
+    seen: std::cell::Cell<u64>,
+    /// Physical backing pixels per logical document pixel (HiDPI).
+    scale: f32,
 }
 
-/// One canvas on screen: texture handle + fit-to-view drawing + input.
-pub struct CanvasView {
-    texture: egui::TextureHandle,
-    width: usize,
-    height: usize,
-    /// Physical scale (Retina/HiDPI): canvas pixels = logical pixels × this.
-    /// Pointer coordinates are divided by it so the brush engine works in
-    /// physical pixels (sharp anti-aliasing).
-    pixels_per_point: f32,
-}
-
-impl CanvasView {
-    pub fn new(ctx: &egui::Context, id: &str, image: &Image, pixels_per_point: f32) -> CanvasView {
-        let texture = ctx.load_texture(id, color_image(image), egui::TextureOptions::LINEAR);
-        CanvasView {
-            texture,
-            width: image.width,
-            height: image.height,
-            pixels_per_point,
-        }
+impl CanvasDamage {
+    pub fn new(scale: f32) -> Self {
+        CanvasDamage { scale: scale.max(1.0), ..Default::default() }
     }
 
-    /// Re-point the view at a canvas of a new physical size / display scale.
-    /// The texture is re-uploaded by the caller (`upload_all`); here we only
-    /// record the new dimensions so the fit-to-view and pointer mapping follow.
-    /// `TextureHandle::set` reallocates the GPU texture when the image size
-    /// changes, so no new handle is needed.
-    pub fn resize(&mut self, image: &Image, pixels_per_point: f32) {
-        self.width = image.width;
-        self.height = image.height;
-        self.pixels_per_point = pixels_per_point;
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale.max(1.0);
     }
 
-    /// Re-upload one region — the only upload path during a stroke.
-    pub fn upload(&mut self, image: &Image, rect: DirtyRect) {
-        let w = rect.max[0] - rect.min[0] + 1;
-        let h = rect.max[1] - rect.min[1] + 1;
-        let mut pixels = Vec::with_capacity(w * h);
-        for y in rect.min[1]..=rect.max[1] {
-            for x in rect.min[0]..=rect.max[0] {
-                pixels.push(over_white(image.data[y * image.width + x]));
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn push(&mut self, rect: CraftPixelRect) {
+        self.revision += 1;
+        self.events.push((self.revision, rect));
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        let seen = self.seen.get();
+        self.events.retain(|(revision, _)| *revision > seen);
+    }
+
+    /// Marks `rect` (inclusive, physical backing pixels) as changed.
+    pub fn mark(&mut self, rect: DirtyRect) {
+        let s = self.scale;
+        let r = CraftPixelRect::new(
+            (rect.min[0] as f32 / s).floor() as i32,
+            (rect.min[1] as f32 / s).floor() as i32,
+            ((rect.max[0] + 1) as f32 / s).ceil() as i32,
+            ((rect.max[1] + 1) as f32 / s).ceil() as i32,
+        );
+        self.push(r);
+    }
+
+    /// Everything changed (resize, clear, undo). `size` is logical pixels.
+    pub fn mark_all(&mut self, size: [usize; 2]) {
+        self.push(CraftPixelRect::new(0, 0, size[0] as i32, size[1] as i32));
+    }
+
+    fn damage(&self, since: Revision) -> Option<CraftPixelRect> {
+        let since = since.get();
+        self.seen.set(self.seen.get().max(since));
+        // A gap older than what we kept means the display must read everything.
+        if let Some(&(first, _)) = self.events.first() {
+            if since + 1 < first {
+                return None;
             }
         }
-        self.texture.set_partial(
-            rect.min,
-            egui::ColorImage::new([w, h], pixels),
-            egui::TextureOptions::LINEAR,
-        );
-    }
-
-    /// Full re-upload (resize, clear, undo — anything outside a stroke).
-    pub fn upload_all(&mut self, image: &Image) {
-        self.texture
-            .set(color_image(image), egui::TextureOptions::LINEAR);
-    }
-
-    /// Draw the canvas scaled to fit and collect this frame's stroke
-    /// events. Same fit-and-map logic as the playground.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<CanvasEvent> {
-        let mut events = Vec::new();
-        let avail = ui.available_size();
-        // Logical dimensions for fit calculation
-        let logical_w = self.width as f32 / self.pixels_per_point;
-        let logical_h = self.height as f32 / self.pixels_per_point;
-        let scale = (avail.x / logical_w)
-            .min(avail.y / logical_h)
-            .max(0.01);
-        let size = egui::vec2(logical_w * scale, logical_h * scale);
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::drag());
-        ui.painter().image(
-            self.texture.id(),
-            rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-
-        let to_canvas = |pos: egui::Pos2| {
-            (
-                (pos.x - rect.min.x) * self.width as f32 / rect.width().max(1.0),
-                (pos.y - rect.min.y) * self.height as f32 / rect.height().max(1.0),
-            )
-        };
-
-        if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                events.push(CanvasEvent::StrokeStarted {
-                    pos: to_canvas(pos),
+        let mut union: Option<CraftPixelRect> = None;
+        for &(revision, rect) in &self.events {
+            if revision > since {
+                union = Some(match union {
+                    Some(u) => u.union(&rect),
+                    None => rect,
                 });
             }
         }
-        if response.dragged() {
-            // One point per frame makes a fast stroke a polyline: its corners
-            // are the frame samples. Read every pointer move the frame
-            // received (the OS rate) so the path follows the input, not the
-            // frame clock.
-            let moves: Vec<egui::Pos2> = ui.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::PointerMoved(pos) => Some(*pos),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            let mut last = None;
-            for pos in moves {
-                // Keep moves slightly outside the canvas: the engine clips and
-                // dropping them would cut the path at the edge.
-                let canvas = to_canvas(pos);
-                if last.is_some_and(|l: (f32, f32)| {
-                    (l.0 - canvas.0).abs() < 0.01 && (l.1 - canvas.1).abs() < 0.01
-                }) {
-                    continue;
-                }
-                events.push(CanvasEvent::StrokeMoved { pos: canvas });
-                last = Some(canvas);
-            }
-            // A frame with no PointerMoved still has the current pointer.
-            if last.is_none() {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    events.push(CanvasEvent::StrokeMoved {
-                        pos: to_canvas(pos),
-                    });
-                }
-            }
+        Some(union.unwrap_or_default())
+    }
+}
+
+/// craft `RasterSource` over the brush-engine canvas: the reduced reads are
+/// done by the core (`crita-render::reduce_by_factor`), never here.
+pub struct CanvasSource<'a> {
+    image: &'a Image,
+    damage: &'a CanvasDamage,
+    /// Physical backing pixels per logical document pixel.
+    scale: f32,
+}
+
+impl<'a> CanvasSource<'a> {
+    pub fn new(image: &'a Image, damage: &'a CanvasDamage, scale: f32) -> Self {
+        CanvasSource { image, damage, scale: scale.max(1.0) }
+    }
+}
+
+impl RasterSource for CanvasSource<'_> {
+    fn size(&self) -> PixelSize {
+        let s = self.scale.max(1.0);
+        PixelSize::new(
+            (self.image.width as f32 / s).round() as u32,
+            (self.image.height as f32 / s).round() as u32,
+        )
+    }
+
+    fn revision(&self) -> Revision {
+        Revision::new(self.damage.revision())
+    }
+
+    fn damage(&self, since: Revision) -> Option<CraftPixelRect> {
+        self.damage.damage(since)
+    }
+
+    fn read(&self, region: CraftPixelRect, factor: u32, out: &mut egui::ColorImage) {
+        // The document is in logical pixels; the backing store is `scale`
+        // times larger. One output texel covers `factor` document pixels, so
+        // the core reduces `factor * scale` backing pixels.
+        let s = self.scale.max(1.0).round() as i32;
+        let region = RenderPixelRect::new(
+            region.x0 * s,
+            region.y0 * s,
+            region.x1 * s,
+            region.y1 * s,
+        );
+        let reduced = reduce_by_factor(self.image, region, factor.saturating_mul(s as u32));
+        let mut pixels = Vec::with_capacity(reduced.width * reduced.height);
+        for px in &reduced.data {
+            pixels.push(over_white(*px));
         }
-        if response.drag_stopped() {
-            events.push(CanvasEvent::StrokeEnded);
-        }
-        events
+        *out = egui::ColorImage::new([reduced.width, reduced.height], pixels);
     }
 }
 
@@ -198,4 +186,42 @@ fn over_white(px: Rgba) -> egui::Color32 {
 pub(crate) fn color_image(image: &Image) -> egui::ColorImage {
     let pixels = image.data.iter().map(|px| over_white(*px)).collect();
     egui::ColorImage::new([image.width, image.height], pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft::ui::canvas::PixelRect;
+    use craft::ui::primitives::Revision;
+
+    #[test]
+    fn damage_reports_changes_since_a_revision() {
+        let mut d = CanvasDamage::new(1.0);
+        d.mark(DirtyRect { min: [1, 1], max: [3, 3] });
+        assert_eq!(d.revision(), 1);
+        assert_eq!(d.damage(Revision::new(0)), Some(PixelRect::new(1, 1, 4, 4)));
+        // Nothing new for a display already at revision 1.
+        assert_eq!(d.damage(Revision::new(1)), Some(PixelRect::default()));
+
+        d.mark(DirtyRect { min: [5, 5], max: [6, 6] });
+        assert_eq!(d.revision(), 2);
+        assert_eq!(d.damage(Revision::new(1)), Some(PixelRect::new(5, 5, 7, 7)));
+        // Older than the kept history: the display must read everything.
+        assert_eq!(d.damage(Revision::new(0)), None);
+    }
+
+    #[test]
+    fn damage_merges_a_frame_of_several_marks() {
+        let mut d = CanvasDamage::new(1.0);
+        d.mark(DirtyRect { min: [0, 0], max: [1, 1] });
+        d.mark(DirtyRect { min: [4, 2], max: [5, 3] });
+        assert_eq!(d.damage(Revision::new(0)), Some(PixelRect::new(0, 0, 6, 4)));
+    }
+
+    #[test]
+    fn mark_all_is_the_whole_document() {
+        let mut d = CanvasDamage::new(1.0);
+        d.mark_all([10, 8]);
+        assert_eq!(d.damage(Revision::new(0)), Some(PixelRect::new(0, 0, 10, 8)));
+    }
 }
