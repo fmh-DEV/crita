@@ -1,0 +1,83 @@
+# ADR-0018: Arquitetura craft-first (reusar craft, importar o Krita)
+- Date: 2026-12-05 | Status: Accepted (critério de aceite para todo commit) | Related: ADR-0002, ADR-0006, ADR-0007, ADR-0010, ADR-0013, ADR-0016, ADR-0017
+
+## Context
+
+A regra do produto: o Crita deve ter a **mesma arquitetura dos produtos
+craft** (PhotoCraft e irmãos), **reusando o que o craft já resolveu** e
+importando do Krita só o que é do domínio de pintura. O caminho errado é
+reimplementar no Crita uma peça que existe no craft, ou colocar lógica de
+domínio em `egui` cru.
+
+Este ADR fixa esse critério e a fronteira entre as camadas, para a revisão de
+qualquer commit.
+
+## Camadas (mesma divisão do PhotoCraft)
+
+| Camada | Craft | PhotoCraft | Crita |
+|---|---|---|---|
+| Núcleo de pintura | — | `paint` (dinâmica, path walking, dabs), `compose` | `brush-engine`, `render` |
+| Comandos/journal | — | `engine-core`/`engine` (`paint.stroke`, `tools.setBrush`) | **falta** (porta: `StrokeSession`) |
+| Fronteira app↔craft | `craft::ui::canvas::{RasterDisplay, RasterSource}`, `DockPanels` | `crates/ui-egui` implementa os traits | `crates/ui-egui` |
+| Componentes de UI | `craft::ui::{form, controls, choice, pickers, display, layout_components, graph}` | usa esses | **hoje usa `egui` cru** (dívida) |
+| Canvas | `craft::ui::canvas::Canvas`/`CanvasSpace` | `RasterDisplay` + `gpu_canvas` | `CanvasView` próprio (dívida) |
+
+Regra: **core não conhece craft/egui** (já vale: `brush-engine`, `render`);
+**UI não inventa widget nem canvas** quando o craft tem o componente.
+
+## O que já está na linha
+
+- Motor de pincel é port do Krita e independente de UI (`ADR-0002`, `0006`).
+- Suavização é core (`ADR-0017`): `brush-engine::smoothing` + `StrokeSession`,
+  fora do widget e fora do paint op — equivale ao runner de `paint` do
+  PhotoCraft sobre o `Smoother` de `dynamics.rs`.
+- Redução de exibição é composição (`ADR-0016`): `crita-render`, oráculo do
+  compositor wgpu; não é box filter no widget.
+- Dock/janela/menu/color vêm do craft (`ADR-0007`); canvas e editor usam a
+  `DockArea` do craft.
+
+## Dívida declarada (o que ainda não é craft-first)
+
+1. **`CanvasView` próprio**: deveria ser `craft::ui::canvas::Canvas` com
+   `CanvasSpace` + `RasterDisplay` + um `RasterSource` do Crita (fases 2/3 do
+   ADR-0016). Até lá, qualquer sampler de display é provisório.
+2. **Widgets `egui` crus** no Brush Editor / Tool Settings
+   (`egui::Slider`, `ComboBox`, `DragValue`, `Checkbox`, `ScrollArea`):
+   devem migrar para `craft::ui::form::{Field, SliderField}`,
+   `craft::ui::pickers::Select`, `craft::ui::choice::Checkbox` e os widgets de
+   brush do craft-draw (`craft::draw::ui::brush_settings::{BrushSizeField,
+   TipAngle, TipEllipse, DynamicControl, DynamicControlRow}`), como o
+   PhotoCraft faz em `panels/brush_sections.rs`.
+3. **Sem camada de comandos/`CommandSet`**: o PhotoCraft nunca escreve o brush
+   direto do painel; gera `tools.setBrush`/`paint.stroke` e o journal/MCP veem
+   o mesmo. O Crita ainda mexe em `BrushOptions` no `ui-egui`. O `StrokeSession`
+   é a porta; falta o comando e o estado no core.
+4. **Curva de sensores em `egui` cru** (`curve_editor` em `brush_editor.rs`):
+   o craft tem `craft::ui::graph` e o craft-draw tem os widgets de dinâmica.
+5. **Feature `draw` do craft não habilitada** em
+   `crates/ui-egui/Cargo.toml` (`features = ["ui", "window", "menu",
+   "color-ui", "cms"]`): os widgets de brush do craft-draw exigem `draw`.
+
+## Regra de revisão (checklist)
+
+Antes de aprovar/commitar:
+
+- A lógica é de pintura/composição? Vai para `brush-engine`/`render`, sem
+  craft/egui.
+- É UI? Usa o componente do craft correspondente; não criar widget novo sem
+  antes procurar em `craft::ui::*` e `craft::draw::ui::*`.
+- É canvas? O alvo é `Canvas`/`RasterDisplay` do craft; nada de segundo
+  sistema de textura.
+- É mutação do documento/pincel? Deve ser um comando (journal/MCP), não escrita
+  direta no estado da UI.
+- Importou código do Krita? Fundamento e proveniência no ADR da peça
+  (ADR-0002/0006/0015/0017), com os paths de referência.
+- Nova dependência? Só craft/egui fixados pelo ADR-0007, ou justificativa.
+
+## Consequências
+
+- Os commits atuais (brush tip, redução, smoothing) estão **core-first** e na
+  linha craft; a dívida de UI/canvas é dívida declarada, não uma escolha de
+  arquitetura nova.
+- A próxima fase de UI deve ser migração para os componentes craft (itens 1–5),
+  não mais widgets `egui` no editor de pincel.

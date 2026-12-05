@@ -70,12 +70,13 @@ questions live in docs/decisions/ (ADRs).
   switches at runtime (set_current per frame + craft Host rebuild), never on
   restart. Core has no i18n. See ADR-0012.
 - Canvas zoom/stabilizers: the canvas AA is fine; large brushes look stepped at
-  ~1:1 zoom. Next: fit/zoom with area downsampling, then Krita stabilizers
-  (Basic/Weighted/Pull/Dodge) in the UI, not the core. See ADR-0014.
+  ~1:1 zoom because the wgpu egui backend ignores mipmaps. Next: fit/zoom with
+  area downsampling in the compositor (ADR-0016), then the Krita stabilizers,
+  which live in the core (ADR-0017). See ADR-0014.
 - Stroke input: read every PointerMoved of the frame, coalesce the dirty rect
-  per frame, and smooth the path with the app-level stabilizer (ADR-0013).
-  The engine still receives PenSample and applies spacing; no smoothing in
-  core.
+  per frame. Smoothing is core (ADR-0017), not the app: the old app-level
+  stabilizer is paused/removed (ADR-0013). The engine receives filtered
+  PenSample and applies spacing.
 - Window frame: one decision at startup (`craft-window::policy`), applied to
   both the viewport and `InstallSpec::frame`. macOS uses the inset frame with
   the traffic lights over the app's top bar; other platforms keep the system
@@ -94,6 +95,16 @@ questions live in docs/decisions/ (ADRs).
   (`logical × pixels_per_point`) and the dirty rect pads by the tip's rotated
   support. Rectangle curves are smooth with Rotation → Drawing angle; see
   ADR-0015 for the remaining Soft/Gaussian rectangle masks and the AA checkbox.
+- Stroke smoothing is core, not UI: `brush-engine::smoothing` ports Krita's
+  `KisToolFreehandHelper` (None/Basic/Weighted/Stabilizer/Pixel) and
+  `brush-engine::stroke::StrokeSession` runs filter → `PaintOp::line_to`.
+  `paint.stroke` must carry `SmoothingOptions`; raw samples never reach a paint
+  op. Timed stabilizer sampling/delayed paint are not ported yet. See ADR-0017.
+- Canvas display: a redução por área para exibição minificada pertence ao
+  compositor CPU de referência (`crita-render::reduce_by_factor`, premultiplied,
+  células relativas à região; `snap_to_cells` para damage), nunca ao widget. O
+  view alvo é `craft::ui::canvas::RasterDisplay`/`RasterSource` com
+  `CanvasSpace`; o `CanvasView` atual é provisório. Ver ADR-0016.
 - Color selector: dedicated COLOR dock panel **composed from craft-color-ui**
   primitives (`SwatchPair` wells, `ColorWheel`, `ChannelRow` sliders with
   gradient tracks for RGB/HSB/CMYK/Lab, `SwatchPalette`; CMYK through craft-cms

@@ -1,5 +1,5 @@
-# ADR-0013: Stroke path sampling (stabilizer paused)
-- Date: 2026-12-03 | Status: Accepted | Related: ADR-0003, ADR-0010
+# ADR-0013: Stroke path sampling (stabilizer moved to core)
+- Date: 2026-12-03 | Updated: 2026-12-05 | Status: Accepted (superseded on smoothing by ADR-0017) | Related: ADR-0003, ADR-0010, ADR-0017
 
 ## Context
 
@@ -63,3 +63,13 @@ e o `StrokeState` liga amostras por retas — os cantos eram os frames.
 
 - Krita/CSP: stabilizer por suavização de caminho, opção por ferramenta.
 - `crates/ui-egui/src/canvas.rs` (eventos) e `app.rs` (`canvas_body`).
+
+## Update 2026-12-05
+
+Os itens 3 e 4 ("stabilizer pausado; nada no brush-engine") foram
+**substituídos pelo ADR-0017**: o filtro de caminho (Krita None/Basic/
+Weighted/Stabilizer/Pixel) agora mora no core (`brush-engine::smoothing` +
+`brush-engine::stroke::StrokeSession`), antes do paint op. O que continua
+valendo deste ADR: amostrar todos os `PointerMoved` do frame, coalescer o
+dirty rect por frame por upload, a interpolação de ângulo por segmento no dab
+e o tratamento de pressão 0/lift.

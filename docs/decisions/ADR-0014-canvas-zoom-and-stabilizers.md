@@ -67,3 +67,8 @@ blocky, mas **não** substitui o item 1: ainda faltam zoom explícito e
 downsampling por área no fit. As correções de brush tip (spacing decimal,
 fade default, spikes, dirty rect do retângulo rotacionado) estão em
 ADR-0015; os estabilizadores seguem pausados.
+
+- Update 2026-12-05 (2): a redução para exibição minificada foi decidida
+  **Engine First** em ADR-0016; a fase 1 (`crita-render::reduce_by_factor` +
+  `snap_to_cells`) está implementada. O canvas view continua com
+  `TextureHandle` linear até a adoção de `CanvasSpace`/`RasterDisplay` do craft.
