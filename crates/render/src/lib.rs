@@ -3,8 +3,16 @@
 //! Fase 1: uma pilha de camadas opacas em src-over. O compositor wgpu virá
 //! depois implementando o MESMO contrato, e os dois serão testados um contra
 //! o outro (imagem igual => o wgpu é o culpado quando divergir).
+//!
+//! Também mora aqui a redução por média de área (`reduce_by_factor`) que uma
+//! textura de exibição minificada consome. Ela é composição, não widget: o
+//! backend wgpu terá de produzir os mesmos texels e será testado contra este
+//! oráculo.
 
 use crita_brush_engine::{Image, Rgba, Surface};
+
+mod reduced;
+pub use reduced::{reduce_by_factor, snap_to_cells, PixelRect};
 
 pub struct Layer {
     pub image: Image,
