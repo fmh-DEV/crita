@@ -20,7 +20,8 @@
 //!   mas a máscara continua usando o ratio real (KisMaskGenerator::setScale);
 //! - randomness multiplica o alpha por (1−r) + r·rand por célula;
 //! - density descarta células com rand > density;
-//! - antialias usa o +1 px do Krita e supersampling 3×3/6×6 em dabs
+//! - antialias liga o +1 px de borda do Krita (condicionado a
+//!   antialiasEdges no valueAt) e o supersampling 3×3/6×6 em dabs
 //!   minúsculos (KisMaskGenerator::shouldSupersample);
 //! - dabs usam a grade ímpar centrada (2·ceil(extent)+1).
 //!
@@ -198,36 +199,67 @@ pub struct AutoBrushMask {
     data: Vec<f32>,
 }
 
-/// KisCircleMaskGenerator::valueAt (spikes=2, antialiasEdges=true), com os
-/// coeficientes pré-computados de setScale/setSoftness. Retorna alpha (1 =
-/// opaco), ao contrário do Krita, que retorna 255 = transparente.
-fn circle_value(x: f32, y: f32, xcoef: f32, ycoef: f32, tfade_x: f32, tfade_y: f32) -> f32 {
+/// KisCircleMaskGenerator::valueAt (spikes=2), com os coeficientes
+/// pré-computados de setScale/setSoftness. `antialias` é o
+/// `antialiasEdges` do Krita: só com ele o fade usa o offset de +1 px.
+/// Retorna alpha (1 = opaco), ao contrário do Krita, que retorna 255 =
+/// transparente.
+fn circle_value(
+    x: f32,
+    y: f32,
+    xcoef: f32,
+    ycoef: f32,
+    tfade_x: f32,
+    tfade_y: f32,
+    antialias: bool,
+) -> f32 {
     let yr = y.abs();
     let n = (x * xcoef) * (x * xcoef) + (yr * ycoef) * (yr * ycoef);
     if n > 1.0 {
         return 0.0;
     }
-    // anti-alias do Krita: o fade usa as coordenadas +1px
-    let xa = x.abs() + 1.0;
-    let ya = yr + 1.0;
+    // Krita: o fade usa as coordenadas +1px apenas com antialiasEdges
+    let (xa, ya) = if antialias {
+        (x.abs() + 1.0, yr + 1.0)
+    } else {
+        (x.abs(), yr)
+    };
     let nf = (xa * tfade_x) * (xa * tfade_x) + (ya * tfade_y) * (ya * tfade_y);
     if nf < 1.0 {
         return 1.0;
     }
+    // Sem AA e fade 1 (borda dura) nf == n: a fórmula do Krita divide por
+    // zero exatamente na borda. Fora dela n > 1 já retornou transparente.
+    let delta = nf - n;
+    if delta.abs() < 1e-6 {
+        return 0.0;
+    }
     // Krita: alpha = 255 − valueAt, valueAt = 255·n·(nf−1)/(nf−n)
-    1.0 - n * (nf - 1.0) / (nf - n)
+    1.0 - n * (nf - 1.0) / delta
 }
 
-/// KisRectangleMaskGenerator::valueAt.
-fn rect_value(x: f32, y: f32, xcoef: f32, ycoef: f32, tfade_x: f32, tfade_y: f32) -> f32 {
-    let xr = x.abs();
-    let yr = y.abs();
+/// KisRectangleMaskGenerator::valueAt. `antialias` condiciona o +1 px,
+/// como no Krita (antialiasEdges).
+fn rect_value(
+    x: f32,
+    y: f32,
+    xcoef: f32,
+    ycoef: f32,
+    tfade_x: f32,
+    tfade_y: f32,
+    antialias: bool,
+) -> f32 {
+    let mut xr = x.abs();
+    let mut yr = y.abs();
     let nxr = xr * xcoef;
     let nyr = yr * ycoef;
     if nxr > 1.0 || nyr > 1.0 {
         return 0.0;
     }
-    let (xr, yr) = (xr + 1.0, yr + 1.0);
+    if antialias {
+        xr += 1.0;
+        yr += 1.0;
+    }
     let fxr = xr * tfade_x;
     let fyr = yr * tfade_y;
     let fxnorm = nxr * (fxr - 1.0) / (fxr - nxr);
@@ -490,12 +522,24 @@ impl AutoBrushMask {
                         };
                         sum += match tip.mask_type {
                             MaskType::Default => match tip.shape {
-                                TipShape::Circle => {
-                                    circle_value(x, y, xcoef, ycoef, tfade_x, tfade_y)
-                                }
-                                TipShape::Rectangle => {
-                                    rect_value(x, y, xcoef, ycoef, tfade_x, tfade_y)
-                                }
+                                TipShape::Circle => circle_value(
+                                    x,
+                                    y,
+                                    xcoef,
+                                    ycoef,
+                                    tfade_x,
+                                    tfade_y,
+                                    tip.antialias,
+                                ),
+                                TipShape::Rectangle => rect_value(
+                                    x,
+                                    y,
+                                    xcoef,
+                                    ycoef,
+                                    tfade_x,
+                                    tfade_y,
+                                    tip.antialias,
+                                ),
                             },
                             MaskType::Soft => {
                                 let n = ((x * xcoef) * (x * xcoef)
@@ -770,6 +814,44 @@ mod tests {
         t.density = 0.0;
         let empty = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 7, [0.0, 0.0]);
         assert!(empty.data.iter().all(|a| *a == 0.0));
+    }
+
+    #[test]
+    fn antialias_desligado_torna_a_borda_binaria() {
+        // Krita: o offset de +1 px em valueAt é condicionado a
+        // antialiasEdges(); o checkbox do Brush Tip controla a rampa de
+        // cobertura, não só o supersampling.
+        let hard = BrushTip { fade_h: 1.0, fade_v: 1.0, ..BrushTip::default() };
+        let with_aa = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &hard, 0, [0.0, 0.0]);
+        let without_aa = AutoBrushMask::with_tip(
+            10.0,
+            &DabGeometry::default(),
+            &BrushTip { antialias: false, ..hard },
+            0,
+            [0.0, 0.0],
+        );
+        let partial = |m: &AutoBrushMask| {
+            m.data.iter().filter(|a| **a > 1e-4 && **a < 0.999).count()
+        };
+        assert!(partial(&with_aa) > 20, "AA ligado deve ter rampa: {}", partial(&with_aa));
+        assert_eq!(partial(&without_aa), 0, "AA desligado deve ser 0/1");
+        assert_eq!(without_aa.at(10, 10), 1.0);
+        assert_eq!(without_aa.at(0, 0), 0.0);
+    }
+
+    #[test]
+    fn antialias_desligado_preserva_o_fade_do_tip() {
+        // Desligar o AA remove só a rampa de borda: o fade do tip continua
+        // valendo (Krita: antialiasEdges não altera hfade/vfade).
+        let soft = BrushTip {
+            fade_h: 0.5,
+            fade_v: 0.5,
+            antialias: false,
+            ..BrushTip::default()
+        };
+        let m = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &soft, 0, [0.0, 0.0]);
+        let partial = m.data.iter().filter(|a| **a > 1e-4 && **a < 0.999).count();
+        assert!(partial > 10, "fade 0.5 sem AA ainda tem gradiente: {partial}");
     }
 
     #[test]
