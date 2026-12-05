@@ -90,6 +90,16 @@ pub struct CritaApp {
     tool: Tool,
     /// `paintopid` of the engine selected in the tool group panel.
     engine_id: &'static str,
+    /// Physical scale factor (Retina/HiDPI): canvas dimensions are multiplied
+    /// by this, pointer coordinates are divided by it (golden rule 3: the
+    /// brush engine works in physical pixels so anti-aliasing stays sharp).
+    pixels_per_point: f32,
+    /// Display scale the canvas buffer was rasterized at. Kept equal to the
+    /// live `pixels_per_point`; when the display factor changes (window moved
+    /// to another monitor, or the CreationContext reported a provisional 1.0
+    /// before the real 2.0 arrives) the buffer is resampled and rebuilt at the
+    /// new factor so it is never upscaled blocky on screen.
+    canvas_scale: f32,
     canvas: Image,
     view: CanvasView,
     /// Active stroke's paint op (created per stroke, like Krita).
@@ -168,8 +178,11 @@ impl CritaApp {
         let lang = crate::i18n::lang_from_pref(&language);
         crate::i18n::set_current(lang);
         let host = crate::i18n::build_host(lang);
-        let canvas = Image::new(CANVAS_W, CANVAS_H, Rgba::TRANSPARENT);
-        let view = CanvasView::new(&cc.egui_ctx, "canvas", &canvas);
+        let pixels_per_point = cc.egui_ctx.pixels_per_point();
+        let canvas_w = (CANVAS_W as f32 * pixels_per_point).round() as usize;
+        let canvas_h = (CANVAS_H as f32 * pixels_per_point).round() as usize;
+        let canvas = Image::new(canvas_w, canvas_h, Rgba::TRANSPARENT);
+        let view = CanvasView::new(&cc.egui_ctx, "canvas", &canvas, pixels_per_point);
         // Tablet monitor beside winit (ADR-0003): position comes from
         // egui; pressure/tilt/rotation/eraser come from this feed.
         let tablet = Rc::new(RefCell::new(None));
@@ -189,6 +202,8 @@ impl CritaApp {
             specs: Arc::new(Tracked::new(Specs)),
             tool: Tool::Brush,
             engine_id: "defaultbrush",
+            pixels_per_point,
+            canvas_scale: pixels_per_point,
             canvas,
             view,
             brush: None,
@@ -230,6 +245,59 @@ impl CritaApp {
         }
     }
 
+    /// Brush diameter in physical canvas pixels. The canvas buffer is created
+    /// in physical resolution (`CANVAS_W/H × pixels_per_point`), so the dab
+    /// the engine stamps must be scaled by the same factor — otherwise a
+    /// "100 px" brush would paint at half size on a 2× display.
+    fn physical_brush_size(&self) -> f32 {
+        self.brush_size * self.pixels_per_point
+    }
+
+    /// Padding for the dirty rectangle of a segment: the brush radius plus
+    /// the extra extent a non-circular tip can reach when rotated. A rotated
+    /// rectangle protrudes up to `radius·√2` from its center; uploading only
+    /// `radius` clipped its corners and left the outer edge of curves broken.
+    fn dirty_radius(&self) -> f32 {
+        let radius = self.physical_brush_size() * 0.5;
+        if self.engine_id == "defaultbrush" {
+            self.brush_editor
+                .opts
+                .tip
+                .max_alpha_half_extent(radius, self.brush_editor.opts.rotation.is_checked)
+        } else {
+            radius
+        }
+    }
+
+    /// Keeps the canvas buffer at the display's physical resolution. When the
+    /// live `pixels_per_point` differs from the factor the buffer was built
+    /// at, the existing painting is resampled (bilinear) to the new physical
+    /// size and the texture is re-uploaded — so a buffer created before the
+    /// real scale factor was known is never shown upscaled (which is what
+    /// made large strokes look blocky). No-op when the scale is unchanged.
+    fn sync_canvas_scale(&mut self, ctx: &egui::Context) {
+        let pp = ctx.pixels_per_point();
+        if (pp - self.canvas_scale).abs() <= 1e-3 || pp <= 0.0 {
+            return;
+        }
+        let new_w = ((CANVAS_W as f32 * pp).round() as usize).max(1);
+        let new_h = ((CANVAS_H as f32 * pp).round() as usize).max(1);
+        let mut resized = resample_image(&self.canvas, new_w, new_h);
+        // Undo snapshots were sized for the old scale; drop them so a later
+        // undo cannot restore a mismatched buffer.
+        if new_w != self.canvas.width || new_h != self.canvas.height {
+            self.undo_stack.clear();
+        }
+        std::mem::swap(&mut self.canvas, &mut resized);
+        self.pixels_per_point = pp;
+        self.canvas_scale = pp;
+        self.view.resize(&self.canvas, pp);
+        self.brush = None;
+        self.last_pos = None;
+        self.stroke_sample = None;
+        self.view.upload_all(&self.canvas);
+    }
+
     /// Typed configuration per engine (the brush editor knows which engine
     /// it edits, like Krita's option widgets — ADR-0006, item 2). Engines
     /// without an editor in the shell yet get factory defaults.
@@ -240,7 +308,7 @@ impl CritaApp {
                 .unwrap_or_else(|| Box::new(PixelBrush::new(PixelBrushParams::default())));
         }
         let mut params = PixelBrushParams {
-            size: self.brush_size,
+            size: self.physical_brush_size(),
             opacity: self.brush_opacity / 100.0,
             color: Rgba {
                 r: self.brush_color.r,
@@ -304,7 +372,7 @@ impl CritaApp {
     fn pick_at(&mut self, pos: (f32, f32)) {
         let x = pos.0.floor();
         let y = pos.1.floor();
-        if x < 0.0 || y < 0.0 || x >= CANVAS_W as f32 || y >= CANVAS_H as f32 {
+        if x < 0.0 || y < 0.0 || x >= self.canvas.width as f32 || y >= self.canvas.height as f32 {
             return;
         }
         let px = self.canvas.get(x as usize, y as usize);
@@ -399,6 +467,9 @@ impl CritaApp {
     }
 
     fn brush_editor_panel(&mut self, ui: &mut egui::Ui) {
+        // The preview strip is a logical-space thumbnail (1 px ≈ 1 point), so
+        // it keeps the logical `brush_size`; the real canvas below paints in
+        // physical pixels via `physical_brush_size`.
         let mut preview = PixelBrushParams {
             size: self.brush_size,
             opacity: self.brush_opacity / 100.0,
@@ -469,10 +540,13 @@ impl CritaApp {
                     }
                 }
                 OptionId::Spacing => {
-                    let mut v = self.brush_editor.opts.spacing_base * 100.0;
-                    if ui.add(egui::Slider::new(&mut v, 1.0..=200.0).text(crate::i18n::t("Spacing %"))).changed() {
-                        self.brush_editor.opts.spacing_base = v / 100.0;
-                    }
+                    // Same unit as the Brush Tip field and Krita: a decimal
+                    // fraction of the diameter (0.02 = 2 %, 1.00 = 100 %).
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_editor.opts.spacing_base, 0.02..=10.0)
+                            .fixed_decimals(2)
+                            .text(crate::i18n::t("Spacing")),
+                    );
                 }
                 OptionId::Rotation => {
                     let mut deg = self.brush_editor.opts.tip.angle.to_degrees();
@@ -561,7 +635,9 @@ impl CritaApp {
             }
             if ui.button(crate::i18n::t("Clear")).clicked() {
                 self.snapshot();
-                self.canvas = Image::new(CANVAS_W, CANVAS_H, Rgba::TRANSPARENT);
+                let w = (CANVAS_W as f32 * self.pixels_per_point).round() as usize;
+                let h = (CANVAS_H as f32 * self.pixels_per_point).round() as usize;
+                self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
                 self.brush = None;
                 self.view.upload_all(&self.canvas);
             }
@@ -591,16 +667,18 @@ impl CritaApp {
         });
     }
 
-    /// Re-upload the region touched by the segment `a`→`b`. The radius
-    /// estimate uses the slider size (the maximum the engine can dab);
-    /// accurate dirty rects come with the compositor.
+    /// Re-upload the region touched by the segment `a`→`b`. The pad uses the
+    /// slider size (the maximum the engine can dab) inflated by the tip's
+    /// rotated support, so rectangle corners are never clipped; accurate
+    /// dirty rects come with the compositor.
     fn canvas_body(&mut self, ui: &mut egui::Ui) {
         // One upload per frame: several pointer moves may arrive per frame, and
         // each upload is a texture update.
         let mut dirty: Option<DirtyRect> = None;
-        let radius = self.brush_size * 0.5;
+        let radius = self.dirty_radius();
+        let canvas_size = [self.canvas.width, self.canvas.height];
         let mark = |dirty: &mut Option<DirtyRect>, a: (f32, f32), b: (f32, f32)| {
-            let rect = DirtyRect::around(a, b, radius, [CANVAS_W, CANVAS_H]);
+            let rect = DirtyRect::around(a, b, radius, canvas_size);
             *dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
         };
         let events = self.view.show(ui);
@@ -711,6 +789,9 @@ impl eframe::App for CritaApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Keep the canvas buffer at the live display resolution (handles the
+        // real scale factor arriving after CreationContext, and monitor moves).
+        self.sync_canvas_scale(ui.ctx());
         // CRITA_SHOT takes one window screenshot after the first frames (a
         // headless check of the layout); F12 does it on demand.
         if !self.shot_done
@@ -758,6 +839,58 @@ impl eframe::App for CritaApp {
             eprintln!("dock: {e}");
         }
         self.tick_stats(ui.ctx());
+    }
+}
+
+/// Bilinear resample of `src` into a `new_w × new_h` image. Used when the
+/// display scale changes so the painting follows the new physical resolution
+/// instead of being upscaled blocky on screen.
+fn resample_image(src: &Image, new_w: usize, new_h: usize) -> Image {
+    let mut dst = Image::new(new_w, new_h, Rgba::TRANSPARENT);
+    for y in 0..new_h {
+        // Map the destination pixel centre back to a source texel coordinate.
+        let sy = (y as f32 + 0.5) / new_h as f32 * src.height as f32 - 0.5;
+        for x in 0..new_w {
+            let sx = (x as f32 + 0.5) / new_w as f32 * src.width as f32 - 0.5;
+            dst.set_pixel(x, y, sample_bilinear(src, sx, sy));
+        }
+    }
+    dst
+}
+
+/// Bilinear lookup with edge clamp. Straight-alpha is interpolated per
+/// channel; the canvas is shown over white so premultiplication is not needed.
+fn sample_bilinear(src: &Image, x: f32, y: f32) -> Rgba {
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let x0 = x0 as isize;
+    let y0 = y0 as isize;
+    let clamp = |v: isize, hi: usize| v.clamp(0, hi as isize - 1) as usize;
+    let at = |ix: isize, iy: isize| src.get(clamp(ix, src.width), clamp(iy, src.height));
+    let c00 = at(x0, y0);
+    let c10 = at(x0 + 1, y0);
+    let c01 = at(x0, y0 + 1);
+    let c11 = at(x0 + 1, y0 + 1);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let top = Rgba {
+        r: lerp(c00.r, c10.r, fx),
+        g: lerp(c00.g, c10.g, fx),
+        b: lerp(c00.b, c10.b, fx),
+        a: lerp(c00.a, c10.a, fx),
+    };
+    let bot = Rgba {
+        r: lerp(c01.r, c11.r, fx),
+        g: lerp(c01.g, c11.g, fx),
+        b: lerp(c01.b, c11.b, fx),
+        a: lerp(c01.a, c11.a, fx),
+    };
+    Rgba {
+        r: lerp(top.r, bot.r, fy),
+        g: lerp(top.g, bot.g, fy),
+        b: lerp(top.b, bot.b, fy),
+        a: lerp(top.a, bot.a, fy),
     }
 }
 

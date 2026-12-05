@@ -64,25 +64,28 @@ impl PanelSpecs<String> for Specs {
 /// CSP Studio Mode starting layout: tools + tool group on the left, tool
 /// settings on the right, canvas in the centre.
 pub fn csp_default() -> Arc<Workspace<String>> {
+    // CSP-like: tools | brushes + tool settings | canvas | advanced + color.
+    // Tool settings sits under the brush group (as the reference layout) and
+    // is wide enough for its sliders; advanced tool settings keeps its tab on
+    // the right, beside the color panel.
     let tools = Column::new(vec![Group::new(vec![TOOLS.to_string()], 0)]).with_width(56.0);
-    let group = Column::new(vec![Group::new(vec![TOOL_GROUP.to_string()], 0)]).with_width(180.0);
-    let color =
-        Column::new(vec![Group::new(vec![COLOR.to_string()], 0)]).with_width(280.0);
-    let settings = Column::new(vec![Group::new(
-        vec![TOOL_SETTINGS.to_string(), BRUSH_EDITOR.to_string()],
-        0,
-    )])
-    .with_width(400.0);
+    let left = Column::new(vec![
+        Group::new(vec![TOOL_GROUP.to_string()], 0),
+        Group::new(vec![TOOL_SETTINGS.to_string()], 0),
+    ])
+    .with_width(340.0);
+    let color = Column::new(vec![Group::new(vec![COLOR.to_string()], 0)]).with_width(280.0);
+    let advanced = Column::new(vec![Group::new(vec![BRUSH_EDITOR.to_string()], 0)]).with_width(400.0);
     let centre = Node::split(
         Axis::X,
         SplitSize::Ratio(0.78),
         Node::tabs(vec![CANVAS.to_string()], 0),
-        Node::dock(DockEdge::End, vec![color, settings]),
+        Node::dock(DockEdge::End, vec![color, advanced]),
     );
     let root = Node::split(
         Axis::X,
-        SplitSize::FixedFirst(250.0),
-        Node::dock(DockEdge::Start, vec![tools, group]),
+        SplitSize::FixedFirst(396.0),
+        Node::dock(DockEdge::Start, vec![tools, left]),
         centre,
     );
     Arc::new(Workspace::new(Layout::new(Some(root), vec![])))

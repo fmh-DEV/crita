@@ -59,16 +59,32 @@ pub struct CanvasView {
     texture: egui::TextureHandle,
     width: usize,
     height: usize,
+    /// Physical scale (Retina/HiDPI): canvas pixels = logical pixels × this.
+    /// Pointer coordinates are divided by it so the brush engine works in
+    /// physical pixels (sharp anti-aliasing).
+    pixels_per_point: f32,
 }
 
 impl CanvasView {
-    pub fn new(ctx: &egui::Context, id: &str, image: &Image) -> CanvasView {
+    pub fn new(ctx: &egui::Context, id: &str, image: &Image, pixels_per_point: f32) -> CanvasView {
         let texture = ctx.load_texture(id, color_image(image), egui::TextureOptions::LINEAR);
         CanvasView {
             texture,
             width: image.width,
             height: image.height,
+            pixels_per_point,
         }
+    }
+
+    /// Re-point the view at a canvas of a new physical size / display scale.
+    /// The texture is re-uploaded by the caller (`upload_all`); here we only
+    /// record the new dimensions so the fit-to-view and pointer mapping follow.
+    /// `TextureHandle::set` reallocates the GPU texture when the image size
+    /// changes, so no new handle is needed.
+    pub fn resize(&mut self, image: &Image, pixels_per_point: f32) {
+        self.width = image.width;
+        self.height = image.height;
+        self.pixels_per_point = pixels_per_point;
     }
 
     /// Re-upload one region — the only upload path during a stroke.
@@ -99,10 +115,13 @@ impl CanvasView {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<CanvasEvent> {
         let mut events = Vec::new();
         let avail = ui.available_size();
-        let scale = (avail.x / self.width as f32)
-            .min(avail.y / self.height as f32)
+        // Logical dimensions for fit calculation
+        let logical_w = self.width as f32 / self.pixels_per_point;
+        let logical_h = self.height as f32 / self.pixels_per_point;
+        let scale = (avail.x / logical_w)
+            .min(avail.y / logical_h)
             .max(0.01);
-        let size = egui::vec2(self.width as f32 * scale, self.height as f32 * scale);
+        let size = egui::vec2(logical_w * scale, logical_h * scale);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::drag());
         ui.painter().image(
             self.texture.id(),

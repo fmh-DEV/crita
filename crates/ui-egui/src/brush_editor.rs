@@ -252,50 +252,54 @@ impl BrushEditor {
         ui.add_space(4.0);
         ui.label(t("Advanced Tool Settings"));
         ui.separator();
-        egui::CollapsingHeader::new(t("Brush Tip"))
-            .default_open(true)
-            .show(ui, |ui| self.tip_ui(ui));
-        ui.add_space(4.0);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_min_width(104.0);
-                ui.label(t("General"));
-                for id in OptionId::ALL {
-                    let checked = self.opts.get(id).is_checked;
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.exposed[id.index()], "\u{1f441}")
-                            .on_hover_text("show this setting in Tool Settings");
-                        if id.is_checkable() {
-                            let mut on = checked;
-                            if ui.checkbox(&mut on, "").changed() {
-                                self.opts.get_mut(id).is_checked = on;
-                            }
-                        } else {
-                            ui.add_space(18.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::CollapsingHeader::new(t("Brush Tip"))
+                    .default_open(true)
+                    .show(ui, |ui| self.tip_ui(ui));
+                ui.add_space(4.0);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_min_width(104.0);
+                        ui.label(t("General"));
+                        for id in OptionId::ALL {
+                            let checked = self.opts.get(id).is_checked;
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.exposed[id.index()], "\u{1f441}")
+                                    .on_hover_text("show this setting in Tool Settings");
+                                if id.is_checkable() {
+                                    let mut on = checked;
+                                    if ui.checkbox(&mut on, "").changed() {
+                                        self.opts.get_mut(id).is_checked = on;
+                                    }
+                                } else {
+                                    ui.add_space(18.0);
+                                }
+                                if ui
+                                    .selectable_label(self.selected == id, t(id.label()))
+                                    .clicked()
+                                {
+                                    self.selected = id;
+                                    self.drag_point = None;
+                                }
+                            });
                         }
-                        if ui
-                            .selectable_label(self.selected == id, t(id.label()))
-                            .clicked()
-                        {
-                            self.selected = id;
-                            self.drag_point = None;
+                        ui.add_space(6.0);
+                        ui.label(t("Not ported"));
+                        for label in ["Color", "Texture", "Masked Brush"] {
+                            ui.add_enabled(false, egui::Label::new(label));
                         }
                     });
-                }
-                ui.add_space(6.0);
-                ui.label(t("Not ported"));
-                for label in ["Color", "Texture", "Masked Brush"] {
-                    ui.add_enabled(false, egui::Label::new(label));
-                }
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_min_width(150.0);
+                        self.option_panel(ui);
+                    });
+                });
+                ui.add_space(4.0);
+                self.preview(ui, preview);
             });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.set_min_width(150.0);
-                self.option_panel(ui);
-            });
-        });
-        ui.add_space(4.0);
-        self.preview(ui, preview);
     }
 
     fn tip_ui(&mut self, ui: &mut egui::Ui) {
@@ -354,30 +358,39 @@ impl BrushEditor {
                     tip.ratio = ratio;
                 }
 
-                ui.label(t("Fade"));
-                ui.checkbox(&mut self.fade_link, t("Link fade H/V"));
-                let mut fade_h = tip.fade_h * 100.0;
-                let mut fade_v = tip.fade_v * 100.0;
-                if self.fade_link {
-                    if ui
-                        .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade %")))
-                        .changed()
-                    {
-                        tip.fade_h = fade_h / 100.0;
-                        tip.fade_v = fade_h / 100.0;
-                    }
+                // Krita: the Soft mask replaces the Fade fields with its
+                // softness curve (the curve IS the falloff); showing Fade there
+                // would have no effect on the mask.
+                if tip.mask_type == MaskType::Soft {
+                    ui.add_space(4.0);
+                    ui.label(t("Softness curve"));
+                    curve_editor(ui, &mut tip.softness_curve, &mut self.soft_drag);
                 } else {
-                    if ui
-                        .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade H %")))
-                        .changed()
-                    {
-                        tip.fade_h = fade_h / 100.0;
-                    }
-                    if ui
-                        .add(egui::Slider::new(&mut fade_v, 0.0..=100.0).text(t("Fade V %")))
-                        .changed()
-                    {
-                        tip.fade_v = fade_v / 100.0;
+                    ui.label(t("Fade"));
+                    ui.checkbox(&mut self.fade_link, t("Link fade H/V"));
+                    let mut fade_h = tip.fade_h * 100.0;
+                    let mut fade_v = tip.fade_v * 100.0;
+                    if self.fade_link {
+                        if ui
+                            .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade %")))
+                            .changed()
+                        {
+                            tip.fade_h = fade_h / 100.0;
+                            tip.fade_v = fade_h / 100.0;
+                        }
+                    } else {
+                        if ui
+                            .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade H %")))
+                            .changed()
+                        {
+                            tip.fade_h = fade_h / 100.0;
+                        }
+                        if ui
+                            .add(egui::Slider::new(&mut fade_v, 0.0..=100.0).text(t("Fade V %")))
+                            .changed()
+                        {
+                            tip.fade_v = fade_v / 100.0;
+                        }
                     }
                 }
 
@@ -406,22 +419,21 @@ impl BrushEditor {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut tip.auto_spacing, t("Auto"))
                         .on_hover_text(t("Automatic spacing: coeff·√diameter"));
-                    let mut spacing = self.opts.spacing_base * 100.0;
+                    // Krita: Spacing is a decimal ratio of the diameter shown as
+                    // 0.02..10.00 (not a percentage).
+                    let mut spacing = self.opts.spacing_base;
                     if ui
                         .add_enabled(
                             !tip.auto_spacing,
-                            egui::Slider::new(&mut spacing, 1.0..=200.0).text(t("Spacing %")),
+                            egui::Slider::new(&mut spacing, 0.02..=10.0)
+                                .fixed_decimals(2)
+                                .text(t("Spacing")),
                         )
                         .changed()
                     {
-                        self.opts.spacing_base = spacing / 100.0;
+                        self.opts.spacing_base = spacing;
                     }
                 });
-                if tip.mask_type == MaskType::Soft {
-                    ui.add_space(4.0);
-                    ui.label(t("Softness curve"));
-                    curve_editor(ui, &mut tip.softness_curve, &mut self.soft_drag);
-                }
             }
         }
     }
