@@ -38,9 +38,13 @@ Regra: **core não conhece craft/egui** (já vale: `brush-engine`, `render`);
 
 ## Dívida declarada (o que ainda não é craft-first)
 
-1. **`CanvasView` próprio**: deveria ser `craft::ui::canvas::Canvas` com
-   `CanvasSpace` + `RasterDisplay` + um `RasterSource` do Crita (fases 2/3 do
-   ADR-0016). Até lá, qualquer sampler de display é provisório.
+1. ~~`CanvasView` próprio~~ — feito: o painel CANVAS usa
+   `craft::ui::canvas::Canvas` + `CanvasSpace` + `RasterDisplay` e um
+   `RasterSource` (`CanvasSource`) sobre o `Image`, com a redução em
+   `crita-render` (ADR-0016, fases 2/3), e o input entra pelo **ToolHost** do
+   craft (`CanvasTool` = `BrushTool`), com o picture mostrado depois do tool
+   no mesmo pass. O que falta é ligar o `StrokeSmoother` do core e os tool
+   options a esse `CanvasTool`.
 2. **Widgets `egui` crus** no Brush Editor / Tool Settings
    (`egui::Slider`, `ComboBox`, `DragValue`, `Checkbox`, `ScrollArea`):
    devem migrar para `craft::ui::form::{Field, SliderField}`,

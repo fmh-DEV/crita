@@ -100,11 +100,13 @@ questions live in docs/decisions/ (ADRs).
   `brush-engine::stroke::StrokeSession` runs filter → `PaintOp::line_to`.
   `paint.stroke` must carry `SmoothingOptions`; raw samples never reach a paint
   op. Timed stabilizer sampling/delayed paint are not ported yet. See ADR-0017.
-- Canvas display: a redução por área para exibição minificada pertence ao
-  compositor CPU de referência (`crita-render::reduce_by_factor`, premultiplied,
-  células relativas à região; `snap_to_cells` para damage), nunca ao widget. O
-  view alvo é `craft::ui::canvas::RasterDisplay`/`RasterSource` com
-  `CanvasSpace`; o `CanvasView` atual é provisório. Ver ADR-0016.
+- Canvas display: a redução por área pertence ao compositor CPU de referência
+  (`crita-render::reduce_by_factor`, premultiplied, células relativas à região;
+  `snap_to_cells` para damage), nunca ao widget. O painel CANVAS já é
+  `craft::ui::canvas::Canvas`/`CanvasSpace` + `RasterDisplay` + `RasterSource`
+  (`crita-ui-egui/src/canvas.rs`), e o input entra pelo `ToolHost`/`CanvasTool`
+  do craft (picture depois do tool, no mesmo pass). Falta ligar o
+  `StrokeSmoother`/tool options a esse tool. Ver ADR-0016.
 - Color selector: dedicated COLOR dock panel **composed from craft-color-ui**
   primitives (`SwatchPair` wells, `ColorWheel`, `ChannelRow` sliders with
   gradient tracks for RGB/HSB/CMYK/Lab, `SwatchPalette`; CMYK through craft-cms

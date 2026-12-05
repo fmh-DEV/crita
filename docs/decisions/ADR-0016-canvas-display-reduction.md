@@ -52,24 +52,31 @@ painel CANVAS do Crita hoje é `egui::Ui` puro via `DockPanels`. Não é drop-in
 Ainda **não** há mudança de UI, nem do diff de Antialias do Claude em
 `brush-engine/src/mask.rs`.
 
-### Fase 2 — adapter para o craft
+### Fases 2 e 3 — concluídas (working tree)
 
-- implementar `craft::ui::canvas::RasterSource` sobre o snapshot do `Image` do
-  Crita: `size`, `revision`, `damage(since)`, `read(region, factor, out)`;
-- `read` delega para `reduce_by_factor` (nunca reduz no widget) e converte
-  straight → premultiplied sRGBA, que é o contrato do `RasterSource`;
-- o `damage` usa as mesmas marcas do stroke (`DirtyRect`), passadas por
-  `snap_to_cells`.
+- `crates/ui-egui/src/canvas.rs`: `CanvasDamage` (revisão + log de damage em
+  pixels lógicos, podado pelo que o display já leu) e `CanvasSource`, que
+  implementa `craft::ui::canvas::RasterSource`. `read` delega para
+  `crita-render::reduce_by_factor` (`factor × pixels_per_point` do buffer
+  físico) e entrega `ColorImage` já composto sobre branco.
+- o painel CANVAS agora é `craft::ui::canvas::Canvas` (view/zoom/pan/rulers do
+  craft) com `RasterDisplay::new(...)` dentro do body; o `CanvasView` próprio
+  e o `TextureHandle`/`upload`/`upload_all` foram removidos.
+- o documento é medido em **pontos lógicos** (`CANVAS_W/H`); o buffer é físico
+  (`× pixels_per_point`) e o `CanvasSource` faz a ponte. O ponteiro é mapeado
+  por `CanvasView::to_doc × ppp` e o stroke do frame é pintado antes do
+  display, então o dab aparece no mesmo frame (sem um frame de atraso).
+- Space/middle-pan do craft não pintam; um pan no meio do traço fecha o
+  stroke.
 
-### Fase 3 — adotar o canvas do craft
-
-- o painel CANVAS deixa de ser `egui::Ui` e passa a hospedar
-  `craft::ui::canvas::Canvas`/`CanvasSpace` + `RasterDisplay`;
-- o display escolhe o `factor` (power-of-two, como `texture_factor` do craft)
-  e o detail plan; o nosso `RasterSource` só responde `read`;
-- input do stroke passa pelo tool host do craft; `PenSample` continua vindo de
-  `crates/input` (pressão/tilt) — é o spike caro (ADR-0007);
-- aposentar o `TextureHandle`/`display` local.
+O **ToolHost** do craft também está ligado: dentro do body, depois dos
+controles e antes do picture, `tool_pass(&body.env)` + `ToolHost::run` chamam
+o `BrushTool` (`CanvasTool`) com o `ToolContext` deste pass. O `press`
+inicia o traço, `drag`/`release` continuam/fecham e `cancel` fecha; a posição
+vem de `ToolContext.space.view.to_doc(pointer.pos)` (sem “view do pass
+anterior”). O `RasterDisplay` é mostrado depois, no mesmo pass. Pressão/tilt
+continuam vindo do feed em `crates/input`; o `StrokeSmoother` do core ainda
+não está ligado ao `BrushTool` (próximo passo, junto dos tool options).
 
 ### Fase 4 — compositor wgpu
 
