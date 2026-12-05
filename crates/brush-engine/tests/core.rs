@@ -1,7 +1,7 @@
 use crita_brush_engine::{
     factory_for, mix, registry, src_over, AutoBrushMask, AutoMix, BrushPreset, ColorMixMode,
     ColorSmudgeBrush, ColorSmudgeParams, BrushTip, CurveOption, Image, PaintOp, PenSample, PixelBrush,
-    PixelBrushParams, Rgba, SensorData, SensorId, Surface,
+    PixelBrushParams, Rgba, SensorData, SensorId, Surface, TipShape, MaskType,
 };
 
 const EPS: f32 = 1e-5;
@@ -80,14 +80,16 @@ fn smudge_mistura_cor_do_canvas_e_do_pincel() {
 fn size_option_escala_raio_com_pressao() {
     // default do Krita: Size com sensor Pressure — pressão 0.25 → raio ¼.
     // size default 24 (raio 12 a p=1): pixel a 8px do centro só é pintado
-    // com pressão cheia
+    // com pressão cheia. Usa um tip duro (fade 1.0) para que o teste meça só
+    // a geometria do raio, independente do fade default do brush.
+    let hard = BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() };
     let mut cheio = Image::new(64, 64, Rgba::TRANSPARENT);
-    let mut b1 = PixelBrush::new(PixelBrushParams::default());
+    let mut b1 = PixelBrush::new(PixelBrushParams { tip: hard.clone(), ..Default::default() });
     b1.line_to(&mut cheio, &PenSample::mouse(32.0, 32.0));
     assert!(cheio.get(40, 32).a > 0.9, "p=1: raio 12 cobre 8px do centro");
 
     let mut fraco = Image::new(64, 64, Rgba::TRANSPARENT);
-    let mut b2 = PixelBrush::new(PixelBrushParams::default());
+    let mut b2 = PixelBrush::new(PixelBrushParams { tip: hard, ..Default::default() });
     b2.line_to(&mut fraco, &PenSample { pressure: 0.25, ..PenSample::mouse(32.0, 32.0) });
     assert!(fraco.get(32, 32).a > 0.9, "p=0.25: centro ainda pinta");
     assert_eq!(fraco.get(40, 32).a, 0.0, "p=0.25: raio 3 não alcança 8px");
@@ -186,7 +188,8 @@ fn opcao_desmarcada_e_noop() {
     let mut size_option = CurveOption::new("Size").with_pressure_default();
     size_option.is_checked = false;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
-    let mut brush = PixelBrush::new(PixelBrushParams { size_option, ..Default::default() });
+    let hard = BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() };
+    let mut brush = PixelBrush::new(PixelBrushParams { size_option, tip: hard, ..Default::default() });
     brush.line_to(&mut img, &PenSample { pressure: 0.25, ..PenSample::mouse(32.0, 32.0) });
     assert!(img.get(40, 32).a > 0.9, "opção off: raio cheio mesmo a p=0.25");
 }
@@ -519,4 +522,73 @@ fn factory_cria_engine_pelo_registry() {
     assert_eq!(op.id(), "defaultbrush");
     let op = BrushPreset::smudge_default().create_paint_op().expect("smudge registrado");
     assert_eq!(op.id(), "colorsmudge");
+}
+
+#[test]
+fn tip_retangular_rotacionado_cabe_no_dirty_rect() {
+    // O dirty rect do canvas recebe `BrushTip::max_alpha_half_extent(raio)`.
+    // Um retângulo rotacionado 45° pinta até o canto, raio·√2 do centro; se
+    // o padding fosse só o raio, os cantos ficariam fora do upload e a borda
+    // externa das curvas apareceria cortada.
+    let tip = BrushTip { shape: TipShape::Rectangle, ratio: 1.0, ..Default::default() };
+    let extent = tip.max_alpha_half_extent(40.0, true);
+    assert!((extent - 40.0 * 2.0f32.sqrt()).abs() < 1e-4, "extent {extent}");
+    // Sem rotação variável, um tip a 0° tem suporte exato = raio.
+    let fixed = tip.max_alpha_half_extent(40.0, false);
+    assert!((fixed - 40.0).abs() < 1e-4, "fixed extent {fixed}");
+
+    // O dab pintado em 45° confirma o alcance: nenhum alpha acima do extent.
+    // (fade 1 = borda dura; sem AA o limite é o próprio canto.)
+    let mut img = Image::new(160, 160, Rgba::TRANSPARENT);
+    let brush = PixelBrush::new(PixelBrushParams {
+        size: 80.0,
+        color: Rgba::BLACK,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, angle: std::f32::consts::FRAC_PI_4, ..tip },
+        ..Default::default()
+    });
+    brush.dab(&mut img, 80.0, 80.0, 1.0);
+    let mut reach = 0.0f32;
+    for y in 0..160 {
+        for x in 0..160 {
+            if img.get(x, y).a > 0.0 {
+                let dx = x as f32 + 0.5 - 80.0;
+                let dy = y as f32 + 0.5 - 80.0;
+                reach = reach.max(dx.abs().max(dy.abs()));
+            }
+        }
+    }
+    assert!(reach <= extent + 1.0, "dab alcançou {reach}px > extent {extent}px");
+    // E o retângulo a 45° realmente passa do raio (o padding antigo falhava).
+    assert!(reach > 40.0 + 5.0, "esperava canto além do raio, obteve {reach}px");
+}
+
+#[test]
+fn dab_pintado_respeita_o_ratio_com_spikes() {
+    // Regression: `dynamics()` used to overwrite geometry.ratio with 1.0 for
+    // spikes > 2, so the canvas painted a full square while the tip preview
+    // showed the squashed polygon. The grid is squared; the mask is not.
+    fn paint(ratio: f32) -> Image {
+        let params = PixelBrushParams {
+            size: 80.0,
+            color: Rgba::BLACK,
+            tip: BrushTip {
+                shape: TipShape::Rectangle,
+                mask_type: MaskType::Default,
+                spikes: 4,
+                ratio,
+                fade_h: 1.0,
+                fade_v: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let brush = PixelBrush::new(params);
+        let mut img = Image::new(200, 200, Rgba::WHITE);
+        brush.dab(&mut img, 100.0, 100.0, 1.0);
+        img
+    }
+    let wide = paint(1.0);
+    let squashed = paint(0.5);
+    assert!(squashed.get(100, 100).r < 0.5, "centro deve estar pintado");
+    assert_ne!(wide.data, squashed.data, "o dab pintado deve depender do ratio");
 }

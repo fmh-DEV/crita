@@ -16,7 +16,8 @@
 //!
 //! Brush Tip (ADR-0002, item 4):
 //! - spikes > 2 dobra o ângulo em setores de 2π/spikes (Krita:
-//!   fixRotation) e ignora o ratio (KisBrush::lieAboutDabShape);
+//!   fixRotation); o grid do dab fica quadrado (KisBrush::lieAboutDabShape),
+//!   mas a máscara continua usando o ratio real (KisMaskGenerator::setScale);
 //! - randomness multiplica o alpha por (1−r) + r·rand por célula;
 //! - density descarta células com rand > density;
 //! - antialias usa o +1 px do Krita e supersampling 3×3/6×6 em dabs
@@ -64,6 +65,9 @@ pub struct BrushTip {
     /// Anti-alias de borda + supersampling de dabs pequenos.
     pub antialias: bool,
     /// Fade horizontal/vertical 0..1 (Krita: hfade/vfade do KisAutoBrush).
+    /// 1.0 = borda dura (só o AA); 0.0 = máxima suavidade. O default é 1.0
+    /// como o brush tip do Krita na UI (fade 100 %): com 0.5 um retângulo
+    /// "Default" ganha cantos tão suaves que parece o Mask Type Gaussian.
     pub fade_h: f32,
     pub fade_v: f32,
     /// Ratio base do tip (Krita: KisBrush::height()/width()); multiplica a
@@ -90,13 +94,42 @@ impl Default for BrushTip {
             randomness: 0.0,
             density: 1.0,
             antialias: true,
-            fade_h: 0.8,
-            fade_v: 0.8,
+            fade_h: 1.0,
+            fade_v: 1.0,
             ratio: 1.0,
             angle: 0.0,
             softness_curve: descending_curve(),
             auto_spacing: false,
             auto_spacing_coeff: 1.0,
+        }
+    }
+}
+
+impl BrushTip {
+    /// Largest half-extent (in physical px) of the tip's painted alpha for the
+    /// allowed rotations. Used to pad dirty rectangles so rotated tips are not
+    /// clipped when uploading partial canvas updates.
+    ///
+    /// A circle (even squashed by ratio) stays inside its major radius, so
+    /// `radius` suffices. A rectangle reaches up to `sqrt(r² + ry²)` when the
+    /// rotation can vary (its corner at 45°); with a fixed angle the exact
+    /// axis-aligned support is `max(r·|cos|+ry·|sin|, r·|sin|+ry·|cos|)`, which
+    /// avoids doubling the uploaded area for the common unrotated case.
+    pub fn max_alpha_half_extent(&self, radius: f32, rotation_can_vary: bool) -> f32 {
+        match self.shape {
+            TipShape::Circle => radius,
+            TipShape::Rectangle => {
+                // The mask itself keeps the ratio even for spikes > 2; only the
+                // grid is squared, so the painted alpha still fits this support.
+                let ry = radius * self.ratio.clamp(0.0, 1.0);
+                if rotation_can_vary {
+                    (radius * radius + ry * ry).sqrt()
+                } else {
+                    let (sin, cos) = self.angle.sin_cos();
+                    (radius * cos.abs() + ry * sin.abs())
+                        .max(radius * sin.abs() + ry * cos.abs())
+                }
+            }
         }
     }
 }
@@ -259,10 +292,16 @@ impl GaussCircle {
 
 /// KisMaskGenerator::fixRotation: dobra o ângulo em setores de 2π/spikes.
 /// Para spikes ≤ 2 devolve o ponto como está.
+///
+/// Krita calls this with signed `x` but `qAbs(y)` (kis_rectangle_mask_generator
+/// passes `qAbs(y)` to fixRotation and only takes `qAbs(x)` afterwards). Folding
+/// with signed y left the lower half-plane unfolded, so the polygon was
+/// asymmetric — a square with a bite instead of the star Krita draws.
 fn fold_spikes(mut x: f32, mut y: f32, spikes: u32) -> (f32, f32) {
     if spikes <= 2 {
         return (x, y);
     }
+    y = y.abs();
     let step = TAU / spikes as f32;
     let limit = PI / spikes as f32;
     let mut angle = y.atan2(x);
@@ -304,6 +343,24 @@ pub fn dab_bounds(radius: f32, geom: &DabGeometry) -> (f32, f32, usize, usize) {
     let width = (snap(hx).ceil() as usize) * 2 + 1;
     let height = (snap(hy).ceil() as usize) * 2 + 1;
     (hx, hy, width, height)
+}
+
+/// Grid dimensions used for dab placement and scatter. Krita's
+/// `KisAutoBrush::lieAboutDabShape` squares the grid for `spikes > 2`
+/// (`maskWidth`, `maskHeight`, `characteristicSize`); the mask content keeps
+/// the real ratio. Callers positioning the mask must use these bounds, not
+/// `dab_bounds` with the real ratio.
+pub fn dab_grid_bounds(
+    radius: f32,
+    geom: &DabGeometry,
+    spikes: u32,
+) -> (f32, f32, usize, usize) {
+    let grid = if spikes > 2 {
+        DabGeometry { ratio: 1.0, ..*geom }
+    } else {
+        *geom
+    };
+    dab_bounds(radius, &grid)
 }
 
 /// Espelho da grade do dab (Krita: KisFixedPaintDevice::mirror).
@@ -363,21 +420,19 @@ impl AutoBrushMask {
         assert!(radius > 0.0, "raio deve ser positivo");
         let fade_h = tip.fade_h.clamp(0.0, 1.0);
         let fade_v = tip.fade_v.clamp(0.0, 1.0);
-        // Krita: spikes > 2 ignora o ratio (lieAboutDabShape)
-        let ratio = if tip.spikes > 2 {
-            1.0
-        } else {
-            geom.ratio.clamp(0.0, 1.0)
-        };
+        // Krita: KisBrush::lieAboutDabShape makes only the *grid* square for
+        // spikes > 2 (maskWidth/maskHeight/characteristicSize). The mask itself
+        // is generated with the real shape ratio via setScale, so a 3-spike
+        // polygon at ratio 0.69 is a squashed triangle, not a full square.
+        let shape_ratio = geom.ratio.clamp(0.0, 1.0);
         // Krita: ratio 0 → máscara vazia (KisMaskGenerator::isEmpty)
-        if ratio == 0.0 {
+        if shape_ratio == 0.0 {
             return AutoBrushMask { extent_x: 0.0, extent_y: 0.0, width: 1, height: 1, data: vec![0.0] };
         }
-        let geom = DabGeometry { ratio, ..*geom };
-        let (hx, hy, width, height) = dab_bounds(radius, &geom);
+        let (hx, hy, width, height) = dab_grid_bounds(radius, geom, tip.spikes);
         let (sin, cos) = geom.rotation.sin_cos();
         let rx = radius;
-        let ry = radius * ratio;
+        let ry = radius * shape_ratio;
 
         // Krita: setScale — xcoef = 1/r efetivo
         let xcoef = 1.0 / rx;
@@ -389,7 +444,7 @@ impl AutoBrushMask {
         let safe_softness = 1.0 / geom.softness.max(0.01);
         let tfade_x = xfadecoef * safe_softness;
         let tfade_y = yfadecoef * safe_softness;
-        let gauss = GaussCircle::new((fade_h + fade_v) * 0.5, radius, ratio);
+        let gauss = GaussCircle::new((fade_h + fade_v) * 0.5, radius, shape_ratio);
         let soft_curve = transform_softness_curve(&tip.softness_curve, geom.softness);
 
         let mut data = vec![0.0f32; width * height];
@@ -398,7 +453,7 @@ impl AutoBrushMask {
         // Krita: shouldSupersample usa a largura/altura efetivas
         // (effectiveSrcWidth/Height); 3×3 abaixo de 10 px, 6×6 abaixo de 1.
         let src_w = 2.0 * radius;
-        let src_h = 2.0 * radius * ratio;
+        let src_h = 2.0 * radius * shape_ratio;
         let supersample = if tip.antialias && (src_w < 10.0 || src_h < 10.0) {
             if src_w < 1.0 || src_h < 1.0 { 6 } else { 3 }
         } else {
@@ -421,7 +476,18 @@ impl AutoBrushMask {
                         // rotação do dab (Krita: MaskProcessingData cosa/sina)
                         let rx_ = cos * dx - sin * dy;
                         let ry_ = sin * dx + cos * dy;
-                        let (x, y) = fold_spikes(rx_, ry_, tip.spikes);
+                        // Krita's fixRotation is fed differently per mask:
+                        // - default rectangle: qAbs(x), qAbs(y) before folding
+                        // - circle and soft/gauss masks: signed x, qAbs(y)
+                        // Folding with signed x in the default rectangle left
+                        // the polygon asymmetric (a square with a bite).
+                        let (x, y) = if tip.mask_type == MaskType::Default
+                            && tip.shape == TipShape::Rectangle
+                        {
+                            fold_spikes(rx_.abs(), ry_.abs(), tip.spikes)
+                        } else {
+                            fold_spikes(rx_, ry_.abs(), tip.spikes)
+                        };
                         sum += match tip.mask_type {
                             MaskType::Default => match tip.shape {
                                 TipShape::Circle => {
@@ -440,7 +506,7 @@ impl AutoBrushMask {
                             MaskType::Gaussian => {
                                 // Krita: dist em px — sqrt(x² + (y/ratio)²),
                                 // depois escalado por distfactor.
-                                let ycoef_px = 1.0 / ratio.max(1e-6);
+                                let ycoef_px = 1.0 / shape_ratio.max(1e-6);
                                 let dist = (x * x + (y * ycoef_px) * (y * ycoef_px)).sqrt();
                                 gauss.value(dist)
                             }
@@ -568,14 +634,57 @@ mod tests {
     }
 
     #[test]
+    fn spikes_sao_rotacionalmente_simetricos() {
+        // Krita's fixRotation receives qAbs(y) (and qAbs(x) for the default
+        // rectangle). Folding with signed coordinates left half the polygon
+        // unfolded, producing an asymmetric shape with a "bitten" corner.
+        for shape in [TipShape::Rectangle, TipShape::Circle] {
+            for spikes in [3u32, 4, 5, 6, 7, 9, 10] {
+                let tip = BrushTip {
+                    mask_type: MaskType::Default,
+                    shape,
+                    spikes,
+                    fade_h: 1.0,
+                    fade_v: 1.0,
+                    ..Default::default()
+                };
+                let m = AutoBrushMask::with_tip(60.0, &DabGeometry::default(), &tip, 0, [0.0, 0.0]);
+                let alpha_at = |dx: f32, dy: f32| -> f32 {
+                    let x = (m.extent_x + dx).round();
+                    let y = (m.extent_y + dy).round();
+                    if x < 0.0 || y < 0.0 || x as usize >= m.width || y as usize >= m.height {
+                        return 0.0;
+                    }
+                    m.at(x as usize, y as usize)
+                };
+                for i in 0..48 {
+                    let a = i as f32 * TAU / 48.0;
+                    let b = a + TAU / spikes as f32;
+                    for radius in [12.0f32, 30.0, 50.0] {
+                        let va = alpha_at(radius * a.cos(), radius * a.sin());
+                        let vb = alpha_at(radius * b.cos(), radius * b.sin());
+                        assert!(
+                            (va - vb).abs() < 0.02,
+                            "{shape:?} spikes={spikes}: {va} != {vb} a {radius}px"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gaussiana_opaca_no_centro_e_transparente_na_borda() {
-        let m = AutoBrushMask::with_tip(
-            10.0,
-            &DabGeometry::default(),
-            &tip(MaskType::Gaussian, TipShape::Circle),
-            0,
-            [0.0, 0.0],
-        );
+        // Fade 0.5 explícito: o default do tip agora é 1.0 (borda dura, como
+        // o Fade 100 % do Krita), que na gaussiana vira quase um círculo.
+        let soft = BrushTip {
+            fade_h: 0.5,
+            fade_v: 0.5,
+            mask_type: MaskType::Gaussian,
+            shape: TipShape::Circle,
+            ..BrushTip::default()
+        };
+        let m = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &soft, 0, [0.0, 0.0]);
         assert!(m.at(10, 10) > 0.99, "centro: {}", m.at(10, 10));
         // a gaussiana tem cauda longa: cai bem, mas não zera no raio
         assert!(m.at(19, 10) < 0.5, "borda: {}", m.at(19, 10));
@@ -616,18 +725,38 @@ mod tests {
     }
 
     #[test]
-    fn spikes_ignoram_o_ratio_e_mantem_a_extensao_quadrada() {
-        let mut t = tip(MaskType::Default, TipShape::Circle);
+    fn spikes_mantem_grid_quadrado_mas_mascara_respeita_o_ratio() {
+        // KisBrush::lieAboutDabShape squares only the grid (maskWidth/Height)
+        // for spikes > 2. The mask itself is generated with setScale using the
+        // real ratio, so at ratio 0.5 the painted area must shrink.
+        let mut t = tip(MaskType::Default, TipShape::Rectangle);
         t.spikes = 5;
-        let m = AutoBrushMask::with_tip(
+        let wide = AutoBrushMask::with_tip(
+            10.0,
+            &DabGeometry { ratio: 1.0, ..Default::default() },
+            &t,
+            0,
+            [0.0, 0.0],
+        );
+        let squashed = AutoBrushMask::with_tip(
             10.0,
             &DabGeometry { ratio: 0.5, ..Default::default() },
             &t,
             0,
             [0.0, 0.0],
         );
-        assert_eq!(m.width, m.height, "spikes > 2 ignoram o ratio");
-        assert!(m.at(m.width / 2, m.height / 2) > 0.99);
+        assert_eq!(squashed.width, squashed.height, "grid continua quadrado");
+        assert_eq!(wide.width, squashed.width, "grid não depende do ratio");
+        assert!(squashed.at(squashed.width / 2, squashed.height / 2) > 0.99);
+
+        let area = |m: &AutoBrushMask| m.data.iter().sum::<f32>();
+        assert!(
+            area(&squashed) < area(&wide) * 0.99,
+            "ratio 0.5 deveria achatar a máscara: {} vs {}",
+            area(&squashed),
+            area(&wide)
+        );
+        assert_ne!(squashed.data, wide.data, "a máscara depende do ratio");
     }
 
     #[test]

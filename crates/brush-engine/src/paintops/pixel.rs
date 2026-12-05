@@ -33,7 +33,7 @@
 
 use crate::blend::alpha_darken;
 use crate::color::{mix_colors, ColorMixMode};
-use crate::mask::{dab_bounds, AutoBrushMask, BrushTip, DabGeometry};
+use crate::mask::{dab_grid_bounds, AutoBrushMask, BrushTip, DabGeometry};
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
 use crate::sensors::{wrap_value, CurveOption, MirrorOption, SensorInput, StrokeMetrics};
@@ -211,7 +211,7 @@ fn scatter_offset(
     if !option.is_checked || (!params.scatter_x && !params.scatter_y) {
         return (0.0, 0.0);
     }
-    let (_, _, width, height) = dab_bounds(radius, geometry);
+    let (_, _, width, height) = dab_grid_bounds(radius, geometry, params.tip.spikes);
     let diameter = width.max(height) as f64;
     let amount = option.size_like_value(input, metrics, true);
     let jitter = |metrics: &mut StrokeMetrics| {
@@ -297,7 +297,7 @@ fn shortest_angle(from: f64, to: f64) -> f64 {
 fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut StrokeMetrics) -> DabDynamics {
     let (mirror_h, mirror_v) = params.mirror_option.apply(input, metrics);
     let size = option_scale(&params.size_option, input, metrics);
-    let mut geometry = DabGeometry {
+    let geometry = DabGeometry {
         // Krita: shape.ratio() (paint op) × o ratio do brush tip
         ratio: option_scale(&params.ratio_option, input, metrics) * params.tip.ratio,
         // Krita: shape.rotation() (paint op, sensores/curvas) + KisBrush angle
@@ -306,10 +306,8 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
         mirror_h,
         mirror_v,
     };
-    // Krita: KisBrush::lieAboutDabShape — spikes > 2 ignoram o ratio.
-    if params.tip.spikes > 2 {
-        geometry.ratio = 1.0;
-    }
+    // Krita: KisBrush::lieAboutDabShape squares only the dab *grid* for
+    // spikes > 2; the mask still uses the real ratio (see `dab_grid_bounds`).
     let radius = (params.size * size * 0.5).max(0.5);
     let scatter = scatter_offset(params, input, metrics, radius, &geometry);
     let sharpness = if params.sharpness_option.is_checked {
@@ -408,7 +406,7 @@ impl PixelBrush {
         // Krita: a grade do dab começa em floor(centro − meia-extensão) e a
         // máscara amostra sub-células em (k+0.5)/n. A fração da posição
         // (subPixel) desloca a máscara, tirando o serrilhado de encaixe.
-        let (hx, hy, _, _) = dab_bounds(radius, &dyn_.geometry);
+        let (hx, hy, _, _) = dab_grid_bounds(radius, &dyn_.geometry, params.tip.spikes);
         let left_f = (x - hx + 0.5).floor();
         let top_f = (y - hy + 0.5).floor();
         let subpixel = [
