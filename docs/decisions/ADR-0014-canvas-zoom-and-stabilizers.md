@@ -57,3 +57,13 @@ histórico (`f57f54a`) e o ADR-0013 registra a pausa.
 - Pendências: implementar zoom/fit; portar os estabilizadores; revisar o
   preview do tip para incluir o Ratio do paint op (hoje usa só `tip.ratio`,
   como o Brush Tip do Krita); o menu nativo ainda não tem i18n.
+
+## Update 2026-12-05
+
+O buffer do canvas agora é criado em resolução física (`logical ×
+pixels_per_point`) com o pincel escalado por pp e reamostragem quando o fator
+muda (`canvas.rs`, `app.rs::sync_canvas_scale`). Isso elimina o upscale
+blocky, mas **não** substitui o item 1: ainda faltam zoom explícito e
+downsampling por área no fit. As correções de brush tip (spacing decimal,
+fade default, spikes, dirty rect do retângulo rotacionado) estão em
+ADR-0015; os estabilizadores seguem pausados.

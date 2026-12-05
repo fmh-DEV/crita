@@ -85,6 +85,15 @@ questions live in docs/decisions/ (ADRs).
 - Brush Editor: prototype UI over the implemented Pixel Engine options
   (curves/sensors, live pressure preview). Reuse `BrushOptions` as the preset
   state; do not invent parameters the core does not consume. See ADR-0010.
+- Brush Tip fidelity: spacing is decimal 0.02–10.00 (fraction of diameter) in
+  every control; `fade_h/v` default 1.0 (a new Krita tip) — the 0.5 in
+  `paintbrush.kpp` belongs to the loaded preset, not the engine default; Soft
+  swaps Fade for its softness curve; `fixRotation` takes `abs(y)` (and
+  `abs(x)` for the default rectangle), and `lieAboutDabShape` squares only the
+  dab grid for `spikes > 2`, never the mask ratio. Canvas buffers are physical
+  (`logical × pixels_per_point`) and the dirty rect pads by the tip's rotated
+  support. Rectangle curves are smooth with Rotation → Drawing angle; see
+  ADR-0015 for the remaining Soft/Gaussian rectangle masks and the AA checkbox.
 - Color selector: dedicated COLOR dock panel **composed from craft-color-ui**
   primitives (`SwatchPair` wells, `ColorWheel`, `ChannelRow` sliders with
   gradient tracks for RGB/HSB/CMYK/Lab, `SwatchPalette`; CMYK through craft-cms
