@@ -124,3 +124,4 @@ impl StrokeState {
         self.last = Some((x, y));
     }
 }
+

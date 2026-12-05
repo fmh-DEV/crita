@@ -17,6 +17,8 @@ pub mod paintops;
 pub mod pen;
 pub mod preset;
 pub mod sensors;
+pub mod smoothing;
+pub mod stroke;
 pub mod surface;
 
 pub use blend::{mix, src_over};
@@ -33,4 +35,6 @@ pub use preset::BrushPreset;
 pub use sensors::{
     CurveMode, CurveOption, MirrorOption, SensorData, SensorId, SensorInput, StrokeMetrics, ValueComponents,
 };
+pub use smoothing::{SmoothingFilter, SmoothingMode, SmoothingOptions, StrokeSample};
+pub use stroke::{finish_smoothed, paint_smoothed, StrokeSession};
 pub use surface::{Image, Rgba, Surface};
