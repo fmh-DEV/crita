@@ -19,7 +19,7 @@ use craft::ui::canvas::{
     tool_pass, Canvas, CanvasTool, NavigationOptions, PasteboardColor, RasterDisplay, ToolAction, ToolContext, ToolHost, ToolPath,
     ToolPointer,
 };
-use craft::ui::contract::{Bind, BodyCx, Show as _, ShowContainer as _, Tracked};
+use craft::ui::contract::{Bind, BodyCx, Props as _, Show as _, ShowContainer as _, Tracked};
 use craft::ui::docking::{DockConfig, DockPanels};
 use craft::ui::fonts::{I18nScripts, UiFonts};
 use craft::ui::patterns::dock::DockArea;
@@ -28,7 +28,9 @@ use craft::ui::runtime::frame::FrameInput;
 use craft::ui::runtime::{InstallError, InstallSpec};
 use craft::ui::shell::embed::{self, CloseDecision};
 use craft::window::system::SystemWindows;
+use crita_engine::{Journal, ToolState};
 use crita_brush_engine::{
+    SmoothingMode, SmoothingOptions, StrokeCommand, StrokeSample, StrokeSession,
     factory_for, registry, AutoMix, ColorMixMode, Image, PaintOp, PenSample, PixelBrush,
     PixelBrushParams, Rgba, Surface, TipType,
 };
@@ -95,7 +97,11 @@ pub struct CritaApp {
     specs: Arc<Tracked<Specs>>,
     tool: Tool,
     /// `paintopid` of the engine selected in the tool group panel.
-    engine_id: &'static str,
+    /// Tool state owned by the core: engine, brush preset and smoothing.
+    tools: ToolState,
+    /// Command journal (`tools.setBrush`, `paint.stroke`).
+    journal: Journal,
+
     /// Physical scale factor (Retina/HiDPI): canvas dimensions are multiplied
     /// by this, pointer coordinates are divided by it (golden rule 3: the
     /// brush engine works in physical pixels so anti-aliasing stays sharp).
@@ -111,8 +117,12 @@ pub struct CritaApp {
     canvas_view: CanvasView,
     /// Dirty tracking/revision the craft `RasterSource` reads.
     canvas_damage: CanvasDamage,
-    /// Active stroke's paint op (created per stroke, like Krita).
-    brush: Option<Box<dyn PaintOp>>,
+    /// Active stroke: path filter + paint op (created per stroke, like Krita).
+    stroke: Option<StrokeSession>,
+    /// Last raw input, for the normalized drawing speed the filter takes.
+    last_input: Option<(f32, f32, f64)>,
+    /// Raw samples of the active stroke: the `paint.stroke` command record.
+    stroke_points: Vec<StrokeSample>,
     last_pos: Option<(f32, f32)>,
     /// Last sample emitted this stroke: reused when the tablet feed blinks
     /// (pen lift, proximity hiccup) so a dab never jumps to full pressure.
@@ -125,8 +135,6 @@ pub struct CritaApp {
     /// pen paints as a mouse).
     #[cfg(target_os = "macos")]
     _tablet_monitor: Option<crita_input::macos::Monitor>,
-    brush_size: f32,
-    brush_opacity: f32,
     /// Working color (foreground) and the craft Color panel's settings
     /// (ADR-0009; craft-color-ui).
     brush_color: Srgba,
@@ -210,17 +218,23 @@ impl CritaApp {
                 }
             }
         };
+        let tools = ToolState::default();
+        let mut brush_editor = BrushEditor::default();
+        brush_editor.opts = tools.brush.clone();
         Self {
             dock: panels::csp_default(),
             specs: Arc::new(Tracked::new(Specs)),
             tool: Tool::Brush,
-            engine_id: "defaultbrush",
+            tools,
+            journal: Journal::default(),
             pixels_per_point,
             canvas_scale: pixels_per_point,
             canvas,
             canvas_view,
             canvas_damage: CanvasDamage::new(pixels_per_point),
-            brush: None,
+            stroke: None,
+            last_input: None,
+            stroke_points: Vec::new(),
             last_pos: None,
             stroke_sample: None,
             shot_done: false,
@@ -228,8 +242,6 @@ impl CritaApp {
             tablet,
             #[cfg(target_os = "macos")]
             _tablet_monitor: monitor,
-            brush_size: 24.0,
-            brush_opacity: 100.0,
             brush_color: Srgba::rgb(0.078, 0.078, 0.102),
             color_ctx: ColorPanelCtx::default(),
             palette: PALETTE
@@ -241,7 +253,7 @@ impl CritaApp {
                 .collect(),
             color_history: Vec::new(),
             pressure_sim: 100.0,
-            brush_editor: BrushEditor::default(),
+            brush_editor,
             frame,
             #[cfg(target_os = "macos")]
             native_menu,
@@ -274,7 +286,7 @@ impl CritaApp {
     }
 
     fn physical_brush_size(&self) -> f32 {
-        self.brush_size * self.pixels_per_point
+        self.tools.brush.size * self.pixels_per_point
     }
 
     /// Padding for the dirty rectangle of a segment: the brush radius plus
@@ -283,11 +295,11 @@ impl CritaApp {
     /// `radius` clipped its corners and left the outer edge of curves broken.
     fn dirty_radius(&self) -> f32 {
         let radius = self.physical_brush_size() * 0.5;
-        if self.engine_id == "defaultbrush" {
+        if self.tools.engine_id == "defaultbrush" {
             self.brush_editor
                 .opts
                 .tip
-                .max_alpha_half_extent(radius, self.brush_editor.opts.rotation.is_checked)
+                .max_alpha_half_extent(radius, self.brush_editor.opts.rotation_option.is_checked)
         } else {
             radius
         }
@@ -322,7 +334,7 @@ impl CritaApp {
             Point::new(CANVAS_W as f64 * 0.5, CANVAS_H as f64 * 0.5),
             CanvasView::points_per_unit(1.0, pp),
         );
-        self.brush = None;
+        self.stroke = None;
         self.last_pos = None;
         self.stroke_sample = None;
         self.canvas_damage.mark_all(self.logical_canvas_size());
@@ -332,23 +344,14 @@ impl CritaApp {
     /// it edits, like Krita's option widgets — ADR-0006, item 2). Engines
     /// without an editor in the shell yet get factory defaults.
     fn current_brush(&self) -> Box<dyn PaintOp> {
-        if self.engine_id != "defaultbrush" {
-            return factory_for(self.engine_id)
+        if self.tools.engine_id != "defaultbrush" {
+            return factory_for(&self.tools.engine_id)
                 .map(|f| (f.create)())
                 .unwrap_or_else(|| Box::new(PixelBrush::new(PixelBrushParams::default())));
         }
-        let mut params = PixelBrushParams {
-            size: self.physical_brush_size(),
-            opacity: self.brush_opacity / 100.0,
-            color: Rgba {
-                r: self.brush_color.r,
-                g: self.brush_color.g,
-                b: self.brush_color.b,
-                a: 1.0,
-            },
-            ..Default::default()
-        };
-        self.brush_editor.opts.apply(&mut params);
+        let mut params = self.tools.brush.clone();
+        params.size = self.physical_brush_size();
+        params.color = Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 };
         params.auto_mix = if self.auto_mix_on {
             Some(AutoMix {
                 amount: self.auto_mix_amount / 100.0,
@@ -386,7 +389,7 @@ impl CritaApp {
         // Mid-stroke, a feed hiccup (proximity lost, pen lift) falls back to
         // the mouse pressure; keep the last pen pressure instead so it never
         // stamps a full-size dab.
-        if fallback && self.brush.is_some() {
+        if fallback && self.stroke.is_some() {
             if let Some(prev) = self.stroke_sample {
                 s.pressure = prev.pressure;
                 s.tilt = prev.tilt;
@@ -500,18 +503,8 @@ impl CritaApp {
         // The preview strip is a logical-space thumbnail (1 px ≈ 1 point), so
         // it keeps the logical `brush_size`; the real canvas below paints in
         // physical pixels via `physical_brush_size`.
-        let mut preview = PixelBrushParams {
-            size: self.brush_size,
-            opacity: self.brush_opacity / 100.0,
-            color: Rgba {
-                r: self.brush_color.r,
-                g: self.brush_color.g,
-                b: self.brush_color.b,
-                a: 1.0,
-            },
-            ..Default::default()
-        };
-        self.brush_editor.opts.apply(&mut preview);
+        let mut preview = self.brush_editor.opts.clone();
+        preview.color = Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 };
         self.brush_editor.show(ui, &preview);
     }
 
@@ -532,16 +525,16 @@ impl CritaApp {
         ui.separator();
         for factory in registry() {
             if ui
-                .selectable_label(self.engine_id == factory.id, factory.name)
+                .selectable_label(self.tools.engine_id == factory.id, factory.name)
                 .clicked()
             {
-                self.engine_id = factory.id;
+                self.tools.engine_id = factory.id.to_string();
             }
         }
     }
 
     fn tool_settings_panel(&mut self, ui: &mut egui::Ui) {
-        if self.engine_id != "defaultbrush" {
+        if self.tools.engine_id != "defaultbrush" {
             ui.label(crate::i18n::t("No editable parameters for this engine yet"));
             return;
         }
@@ -558,22 +551,25 @@ impl CritaApp {
             }
             match id {
                 OptionId::Size => {
-                    ui.add(egui::Slider::new(&mut self.brush_size, 2.0..=120.0).text(crate::i18n::t("Brush size")));
+                    ui.add(egui::Slider::new(&mut self.brush_editor.opts.size, 2.0..=120.0).text(crate::i18n::t("Brush size")));
                 }
                 OptionId::Opacity => {
-                    ui.add(egui::Slider::new(&mut self.brush_opacity, 1.0..=100.0).text(crate::i18n::t("Opacity %")));
+                    let mut v = self.brush_editor.opts.opacity * 100.0;
+                    if ui.add(egui::Slider::new(&mut v, 1.0..=100.0).text(crate::i18n::t("Opacity %"))).changed() {
+                        self.brush_editor.opts.opacity = f64::from(v / 100.0) as f32;
+                    }
                 }
                 OptionId::Flow => {
-                    let mut v = (self.brush_editor.opts.flow.strength * 100.0) as f32;
+                    let mut v = (self.brush_editor.opts.flow_option.strength * 100.0) as f32;
                     if ui.add(egui::Slider::new(&mut v, 1.0..=100.0).text(crate::i18n::t("Flow %"))).changed() {
-                        self.brush_editor.opts.flow.strength = f64::from(v / 100.0);
+                        self.brush_editor.opts.flow_option.strength = f64::from(v / 100.0);
                     }
                 }
                 OptionId::Spacing => {
                     // Same unit as the Brush Tip field and Krita: a decimal
                     // fraction of the diameter (0.02 = 2 %, 1.00 = 100 %).
                     ui.add(
-                        egui::Slider::new(&mut self.brush_editor.opts.spacing_base, 0.02..=10.0)
+                        egui::Slider::new(&mut self.brush_editor.opts.spacing, 0.02..=10.0)
                             .fixed_decimals(2)
                             .text(crate::i18n::t("Spacing")),
                     );
@@ -586,30 +582,30 @@ impl CritaApp {
                     }
                 }
                 OptionId::Ratio => {
-                    let mut v = self.brush_editor.opts.ratio.strength as f32;
+                    let mut v = self.brush_editor.opts.ratio_option.strength as f32;
                     if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Ratio"))).changed() {
-                        self.brush_editor.opts.ratio.strength = f64::from(v);
+                        self.brush_editor.opts.ratio_option.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Softness => {
-                    let mut v = self.brush_editor.opts.softness.strength as f32;
+                    let mut v = self.brush_editor.opts.softness_option.strength as f32;
                     if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Softness"))).changed() {
-                        self.brush_editor.opts.softness.strength = f64::from(v);
+                        self.brush_editor.opts.softness_option.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Sharpness => {
-                    let mut v = self.brush_editor.opts.sharpness.strength as f32;
+                    let mut v = self.brush_editor.opts.sharpness_option.strength as f32;
                     if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Sharpness"))).changed() {
-                        self.brush_editor.opts.sharpness.strength = f64::from(v);
+                        self.brush_editor.opts.sharpness_option.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Scatter => {
-                    let mut v = self.brush_editor.opts.scatter.strength as f32;
+                    let mut v = self.brush_editor.opts.scatter_option.strength as f32;
                     if ui.add(egui::Slider::new(&mut v, 0.0..=5.0).text(crate::i18n::t("Scatter"))).changed() {
-                        self.brush_editor.opts.scatter.strength = f64::from(v);
+                        self.brush_editor.opts.scatter_option.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
@@ -617,16 +613,41 @@ impl CritaApp {
                     ui.horizontal(|ui| {
                         ui.label(crate::i18n::t("Mirror"));
                         opt_changed |= ui
-                            .checkbox(&mut self.brush_editor.opts.mirror.enable_horizontal, "H")
+                            .checkbox(&mut self.brush_editor.opts.mirror_option.enable_horizontal, "H")
                             .changed();
                         opt_changed |= ui
-                            .checkbox(&mut self.brush_editor.opts.mirror.enable_vertical, "V")
+                            .checkbox(&mut self.brush_editor.opts.mirror_option.enable_vertical, "V")
                             .changed();
                     });
                 }
             }
         }
         let _ = opt_changed;
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(crate::i18n::t("Stroke smoothing"));
+        let modes = [
+            craft::ui::contract::Entry::new(SmoothingMode::None, "None"),
+            craft::ui::contract::Entry::new(SmoothingMode::Basic, "Basic"),
+            craft::ui::contract::Entry::new(SmoothingMode::Weighted, "Weighted"),
+            craft::ui::contract::Entry::new(SmoothingMode::Stabilizer, "Stabilizer"),
+            craft::ui::contract::Entry::new(SmoothingMode::Pixel, "Pixel"),
+        ];
+        let _ = craft::ui::pickers::Select::new(
+            "Mode",
+            craft::ui::contract::Bind::bound(&mut self.tools.smoothing.mode),
+            &modes,
+        )
+        .show(ui);
+        let mut distance = f64::from(self.tools.smoothing.smoothness_distance_max);
+        craft::ui::form::SliderField::new("Distance", craft::ui::contract::Bind::bound(&mut distance), 0.0..=200.0)
+            .step(1.0)
+            .show(ui);
+        self.tools.smoothing.smoothness_distance_min = distance as f32;
+        self.tools.smoothing.smoothness_distance_max = distance as f32;
+        let _ = craft::ui::choice::Checkbox::new(craft::ui::contract::Bind::bound(&mut self.tools.smoothing.smooth_pressure))
+            .label("Smooth pressure")
+            .show(ui);
         ui.add_space(4.0);
         ui.label(crate::i18n::t("More options in the Advanced Tool Settings tab"));
         ui.add_space(6.0);
@@ -668,7 +689,7 @@ impl CritaApp {
                 let w = (CANVAS_W as f32 * self.pixels_per_point).round() as usize;
                 let h = (CANVAS_H as f32 * self.pixels_per_point).round() as usize;
                 self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
-                self.brush = None;
+                self.stroke = None;
                 self.canvas_damage.mark_all(self.logical_canvas_size());
             }
         });
@@ -733,25 +754,68 @@ impl CritaApp {
         self.canvas_view = new_view;
     }
 
-    /// Starts a brush stroke at a physical canvas position.
-    fn begin_stroke(&mut self, pos: (f32, f32)) {
+    /// Smoothing options in the engine's units (the backing buffer is
+    /// `pixels_per_point` times the logical document).
+    fn physical_smoothing(&self) -> SmoothingOptions {
+        let s = self.pixels_per_point.max(1.0);
+        let mut opts = self.tools.smoothing.clone();
+        opts.smoothness_distance_min *= s;
+        opts.smoothness_distance_max *= s;
+        opts.delay_distance *= s;
+        opts.zoom = 1.0;
+        opts
+    }
+
+    fn stroke_input(&self, pen: PenSample, time_ms: f64) -> StrokeSample {
+        let speed = match self.last_input {
+            Some((x, y, t)) => {
+                let dt = (time_ms - t).max(1.0);
+                let d = ((pen.pos.0 - x).powi(2) + (pen.pos.1 - y).powi(2)).sqrt();
+                (f64::from(d) / dt / 2.0).clamp(0.0, 1.0) as f32
+            }
+            None => 0.0,
+        };
+        StrokeSample::new(pen, speed, time_ms)
+    }
+
+    /// Starts a brush stroke at a physical canvas position. `time_s` is the
+    /// pass time; samples carry it into the smoother.
+    fn begin_stroke(&mut self, pos: (f32, f32), time_s: f64) {
         self.snapshot();
         let c = self.brush_color;
         self.color_history.retain(|h| *h != c);
         self.color_history.insert(0, c);
         self.color_history.truncate(16);
-        let mut brush = self.current_brush();
+        let brush = self.current_brush();
+        let smoothing = self.physical_smoothing();
+        let mut session = StrokeSession::new(brush, smoothing);
         self.stroke_sample = None;
+        self.last_input = None;
         let sample = self.sample(pos.0, pos.1);
-        brush.line_to(&mut self.canvas, &sample);
-        self.brush = Some(brush);
+        let time_ms = time_s * 1000.0;
+        let input = self.stroke_input(sample, time_ms);
+        self.stroke_points.clear();
+        self.stroke_points.push(input);
+        let radius = self.dirty_radius();
+        let size = [self.canvas.width, self.canvas.height];
+        let mut dirty: Option<DirtyRect> = None;
+        let mut last = pos;
+        session.point_with(&mut self.canvas, input, |p| {
+            let rect = DirtyRect::around(last, p.pos, radius, size);
+            dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
+            last = p.pos;
+        });
+        self.stroke = Some(session);
         self.stroke_sample = Some(sample);
-        self.mark_dirty(pos, pos);
+        self.last_input = Some((pos.0, pos.1, time_ms));
         self.last_pos = Some(pos);
+        if let Some(rect) = dirty {
+            self.canvas_damage.mark(rect);
+        }
     }
 
-    fn continue_stroke(&mut self, pos: (f32, f32)) {
-        if self.brush.is_none() {
+    fn continue_stroke(&mut self, pos: (f32, f32), time_s: f64) {
+        if self.stroke.is_none() {
             return;
         }
         if let Some(t) = *self.tablet.borrow() {
@@ -759,40 +823,73 @@ impl CritaApp {
                 return;
             }
         }
-        let last = self.last_pos.unwrap_or(pos);
         let sample = self.sample(pos.0, pos.1);
-        self.stroke_sample = Some(sample);
-        let brush = self.brush.as_mut().expect("checked above");
+        let time_ms = time_s * 1000.0;
+        let input = self.stroke_input(sample, time_ms);
+        self.stroke_points.push(input);
+        let radius = self.dirty_radius();
+        let size = [self.canvas.width, self.canvas.height];
+        let last = self.last_pos.unwrap_or(pos);
+        let mut dirty: Option<DirtyRect> = None;
+        let mut painted = last;
+        let session = self.stroke.as_mut().expect("checked above");
         let t0 = Instant::now();
-        brush.line_to(&mut self.canvas, &sample);
+        session.point_with(&mut self.canvas, input, |p| {
+            let rect = DirtyRect::around(painted, p.pos, radius, size);
+            dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
+            painted = p.pos;
+        });
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.line_ms_sum += ms;
         self.line_n += 1;
         if ms > self.line_ms_worst {
             self.line_ms_worst = ms;
         }
-        self.mark_dirty(last, pos);
+        self.stroke_sample = Some(sample);
+        self.last_input = Some((pos.0, pos.1, time_ms));
         self.last_pos = Some(pos);
+        if let Some(rect) = dirty {
+            self.canvas_damage.mark(rect);
+        }
     }
 
     fn end_stroke(&mut self, ctx: &egui::Context) {
+        let radius = self.dirty_radius();
+        let size = [self.canvas.width, self.canvas.height];
+        let mut dirty: Option<DirtyRect> = None;
+        if let Some(session) = self.stroke.as_mut() {
+            let mut painted = self.last_pos.unwrap_or((0.0, 0.0));
+            session.finish_with(&mut self.canvas, |p| {
+                let rect = DirtyRect::around(painted, p.pos, radius, size);
+                dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
+                painted = p.pos;
+            });
+        }
+        if let Some(rect) = dirty {
+            self.canvas_damage.mark(rect);
+        }
+        if !self.stroke_points.is_empty() {
+            let command = StrokeCommand {
+                smoothing: self.physical_smoothing(),
+                points: std::mem::take(&mut self.stroke_points),
+                brush: {
+                    let mut b = self.tools.brush.clone();
+                    b.color = Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 };
+                    b
+                },
+            };
+            self.journal.paint_stroke(command);
+        }
         if std::env::var_os("CRITA_DUMP").is_some() {
             dump_canvas(&self.canvas);
             request_window_dump(ctx);
         }
-        self.brush = None;
+        self.stroke = None;
         self.last_pos = None;
         self.stroke_sample = None;
+        self.last_input = None;
     }
 
-    fn mark_dirty(&mut self, a: (f32, f32), b: (f32, f32)) {
-        let rect = DirtyRect::around(a, b, self.dirty_radius(), self.logical_canvas_size_physical());
-        self.canvas_damage.mark(rect);
-    }
-
-    fn logical_canvas_size_physical(&self) -> [usize; 2] {
-        [self.canvas.width, self.canvas.height]
-    }
 }
 
 /// The selected tool as craft's `CanvasTool`: the host calls it for the
@@ -823,7 +920,7 @@ impl CanvasTool for BrushTool<'_> {
                 ToolAction::Done
             }
             Tool::Brush => {
-                self.app.begin_stroke(pos);
+                self.app.begin_stroke(pos, pointer.time);
                 ToolAction::Claimed
             }
             _ => ToolAction::Ignored,
@@ -832,27 +929,46 @@ impl CanvasTool for BrushTool<'_> {
 
     fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         if let Some(pos) = self.pos(cx, pointer) {
-            self.app.continue_stroke(pos);
+            self.app.continue_stroke(pos, pointer.time);
         }
     }
 
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         if let Some(pos) = self.pos(cx, pointer) {
             // The release sample is the final point of the stroke.
-            self.app.continue_stroke(pos);
+            self.app.continue_stroke(pos, pointer.time);
         }
-        if self.app.brush.is_some() {
+        if self.app.stroke.is_some() {
             self.app.end_stroke(&self.ctx);
         }
     }
 
     fn cancel(&mut self, _reason: craft::behavior::CancelReason, _cx: &mut ToolContext<'_>) {
-        if self.app.brush.is_some() {
+        if self.app.stroke.is_some() {
             self.app.end_stroke(&self.ctx);
         }
     }
 
-    fn paint(&self, _draw: &craft::ui::primitives::Draw<'_>, _cx: &ToolContext<'_>) {}
+    fn paint(&self, draw: &craft::ui::primitives::Draw<'_>, cx: &ToolContext<'_>) {
+        if self.app.tool != Tool::Brush {
+            return;
+        }
+        let (Some(pointer), Some(space)) = (cx.pointer.as_ref(), cx.space()) else {
+            return;
+        };
+        let radius = (self.app.tools.brush.size * 0.5 * space.view.zoom as f32).max(0.5);
+        let circle = craft::ui::primitives::PaintShape::Circle(pointer.pos, radius);
+        draw.stroke(
+            &circle,
+            craft::ui::primitives::DataWidth::points(1.0),
+            craft::ui::style::DataColor::new(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 170)),
+        );
+        draw.stroke(
+            &craft::ui::primitives::PaintShape::Circle(pointer.pos, radius + 1.0),
+            craft::ui::primitives::DataWidth::points(1.0),
+            craft::ui::style::DataColor::new(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
+        );
+    }
 
     fn command_form(&self) -> ToolPath {
         ToolPath::Freehand("no keyboard path: a brush stroke is pointer only")
@@ -940,6 +1056,12 @@ impl eframe::App for CritaApp {
         if let Err(e) = panels::apply(&mut self.dock, actions) {
             eprintln!("dock: {e}");
         }
+        // UI edits the draft; commit it as one `tools.setBrush` command per
+        // gesture (a drag = one command, like PhotoCraft's coalesce).
+        let coalesce = if ui.input(|i| i.pointer.any_down()) { Some("brush") } else { None };
+        self.tools
+            .set_brush(&mut self.journal, self.brush_editor.opts.clone(), coalesce);
+        self.brush_editor.opts = self.tools.brush.clone();
         self.tick_stats(ui.ctx());
     }
 }

@@ -14,7 +14,7 @@ pub enum TipType {
 
 /// Um ponto de entrada já normalizado. Paint ops consomem isto — nunca
 /// eventos de toolkit ou de plataforma.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PenSample {
     /// Posição no canvas, em px (vem da camada de janelas).
     pub pos: (f32, f32),

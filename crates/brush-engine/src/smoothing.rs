@@ -113,7 +113,7 @@ impl SmoothingOptions {
 }
 
 /// Uma amostra de entrada: pose + velocidade normalizada + timestamp.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StrokeSample {
     pub pen: PenSample,
     /// `drawingSpeed` normalizada 0..1 (0 = lento). Vem da normalização de

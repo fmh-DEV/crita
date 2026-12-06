@@ -1,0 +1,9 @@
+[package]
+name = "crita-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Crita tool/command state: tool state, brush edits and the command journal (PhotoCraft engine-core shape)."
+license = "GPL-3.0-or-later"
+
+[dependencies]
+crita-brush-engine = { path = "../brush-engine" }

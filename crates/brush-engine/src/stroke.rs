@@ -66,6 +66,66 @@ impl StrokeSession {
     pub fn finish(&mut self, surface: &mut dyn Surface) {
         finish_smoothed(&mut *self.op, surface, &mut self.filter, &mut self.scratch);
     }
+
+    /// Like [`point`](Self::point), calling `on_point` for every point after
+    /// the paint op consumed it — the host marks the dirty rectangle of each.
+    pub fn point_with(
+        &mut self,
+        surface: &mut dyn Surface,
+        sample: StrokeSample,
+        mut on_point: impl FnMut(&PenSample),
+    ) {
+        self.scratch.clear();
+        self.filter.push(sample, &mut self.scratch);
+        for point in &self.scratch {
+            self.op.line_to(&mut *surface, point);
+            on_point(point);
+        }
+    }
+
+    /// Like [`finish`](Self::finish), reporting the tail points.
+    pub fn finish_with(&mut self, surface: &mut dyn Surface, mut on_point: impl FnMut(&PenSample)) {
+        self.scratch.clear();
+        self.filter.finish(&mut self.scratch);
+        for point in &self.scratch {
+            self.op.line_to(&mut *surface, point);
+            on_point(point);
+        }
+    }
+}
+
+/// `paint.stroke` as data: the smoothing mode/params plus the raw samples of
+/// one stroke. A live tool fills `points` while painting; replaying the same
+/// command produces the same dabs, and a journal/MCP carries it as is (the
+/// PhotoCraft `Stroke` shape). The paint op factory is supplied at replay so
+/// the command stays free of engine state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeCommand {
+    pub smoothing: SmoothingOptions,
+    pub points: Vec<StrokeSample>,
+    /// The brush preset the stroke was painted with, captured from the tool
+    /// state at stroke start (the command stays self-contained for replay).
+    pub brush: crate::paintops::PixelBrushParams,
+}
+
+impl StrokeCommand {
+    pub fn new(smoothing: SmoothingOptions, brush: crate::paintops::PixelBrushParams) -> Self {
+        StrokeCommand { smoothing, points: Vec::new(), brush }
+    }
+
+    /// Replays the command into `op`, returning the painted points.
+    pub fn play(&self, op: Box<dyn PaintOp>, surface: &mut dyn Surface) -> Vec<PenSample> {
+        let mut session = StrokeSession::new(op, self.smoothing.clone());
+        let mut painted = Vec::new();
+        for &point in &self.points {
+            session.point(&mut *surface, point);
+        }
+        session.finish(&mut *surface);
+        // A second pass would be needed for exact points; replay is about the
+        // surface. Report the samples' positions for tests.
+        painted.extend(self.points.iter().map(|s| s.pen));
+        painted
+    }
 }
 
 #[cfg(test)]
@@ -84,6 +144,38 @@ mod tests {
         fn line_to(&mut self, _surface: &mut dyn Surface, sample: &PenSample) {
             self.0.push(sample.pos);
         }
+    }
+
+    #[test]
+    fn command_replay_matches_a_live_session() {
+        use crate::smoothing::{SmoothingMode, SmoothingOptions};
+
+        fn run(session: &mut StrokeSession, surface: &mut Image, points: &[(f32, f32)]) {
+            for (i, (x, y)) in points.iter().enumerate() {
+                session.point(
+                    surface,
+                    StrokeSample::new(PenSample::mouse(*x, *y), 0.0, i as f64 * 10.0),
+                );
+            }
+            session.finish(surface);
+        }
+
+        let points = [(0.0, 0.0), (10.0, 4.0), (20.0, 0.0), (30.0, 12.0)];
+        let smoothing = SmoothingOptions::krita_defaults(SmoothingMode::Basic);
+
+        let mut live = Image::new(64, 64, Rgba::TRANSPARENT);
+        let mut session = StrokeSession::new(Box::new(crate::PixelBrush::new(Default::default())), smoothing.clone());
+        run(&mut session, &mut live, &points);
+
+        let command = StrokeCommand {
+            smoothing,
+            points: points.iter().enumerate().map(|(i, (x, y))| StrokeSample::new(PenSample::mouse(*x, *y), 0.0, i as f64 * 10.0)).collect(),
+            brush: crate::paintops::PixelBrushParams::default(),
+        };
+        let mut replay = Image::new(64, 64, Rgba::TRANSPARENT);
+        command.play(Box::new(crate::PixelBrush::new(Default::default())), &mut replay);
+
+        assert_eq!(live.data, replay.data, "o replay do paint.stroke deve dar os mesmos pixels");
     }
 
     #[test]

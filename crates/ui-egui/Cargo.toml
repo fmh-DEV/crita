@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 crita-brush-engine = { path = "../brush-engine" }
 crita-input = { path = "../input" }
 crita-render = { path = "../render" }
+crita-engine = { path = "../engine" }
 # ADR-0007: dock manager and app runtime come from craft (pinned rev in the
 # workspace). "ui" = DockArea + runtime; "window" = native floating windows.
 craft = { workspace = true, features = ["ui", "window", "menu", "color-ui", "cms"] }

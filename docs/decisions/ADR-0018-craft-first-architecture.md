@@ -51,11 +51,16 @@ Regra: **core não conhece craft/egui** (já vale: `brush-engine`, `render`);
    `craft::ui::pickers::Select`, `craft::ui::choice::Checkbox` e os widgets de
    brush do craft-draw (`craft::draw::ui::brush_settings::{BrushSizeField,
    TipAngle, TipEllipse, DynamicControl, DynamicControlRow}`), como o
-   PhotoCraft faz em `panels/brush_sections.rs`.
-3. **Sem camada de comandos/`CommandSet`**: o PhotoCraft nunca escreve o brush
-   direto do painel; gera `tools.setBrush`/`paint.stroke` e o journal/MCP veem
-   o mesmo. O Crita ainda mexe em `BrushOptions` no `ui-egui`. O `StrokeSession`
-   é a porta; falta o comando e o estado no core.
+   PhotoCraft faz em `panels/brush_sections.rs`. **Parcial**: o grupo do
+   smoothing no Tool Settings já usa `Select`, `SliderField` e `Checkbox` do
+   craft; o resto do editor continua em `egui` cru.
+3. ~~Comandos~~ — feito (base): `crita-engine` tem `ToolState` (engine +
+   brush preset + smoothing), `Journal` e o comando `SetBrush` com
+   `validate_brush` + coalescing por gesto; `paint.stroke` é
+   `StrokeCommand` e captura o brush do `ToolState`. A UI agora edita um
+   **draft** e commita `tools.setBrush`; não escreve o brush direto. Falta a
+   camada `CommandSet` genérica/undo-redo e o MCP (o journal é um `Vec` de
+   entradas tipadas, sem transporte).
 4. **Curva de sensores em `egui` cru** (`curve_editor` em `brush_editor.rs`):
    o craft tem `craft::ui::graph` e o craft-draw tem os widgets de dinâmica.
 5. **Feature `draw` do craft não habilitada** em

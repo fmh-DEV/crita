@@ -78,6 +78,23 @@ esse comando vai usar, e a UI ainda não tem os controles de tool options.
    delay; o app ainda não liga zoom.
 5. O desenho do "string" (Pulled String) e airbrush ficam fora.
 
+## Ligação no app (2026-12-05)
+
+- `brush-engine::stroke::StrokeCommand` é o `paint.stroke` como **dado**
+  (`smoothing` + `points` + `brush`), com `play()` determinístico; teste
+  `command_replay_matches_a_live_session` prova que replay e sessão ao vivo
+  dão os mesmos pixels.
+- `StrokeSession::point_with`/`finish_with` reportam cada ponto após o paint
+  op, para o app marcar o dirty rect exato do que foi carimbado.
+- O `BrushTool` (craft `CanvasTool`) cria um `StrokeSession` por traço com
+  `SmoothingOptions` do Tool Settings; `drawingSpeed` vem da distância/tempo
+  entre amostras, `time_ms` do `pointer.time` do `ToolContext`.
+- O app mantém `stroke_points` durante o traço e fecha em `stroke_journal`
+  como `StrokeCommand` (ring de 100): é o registro de journal/MCP, no formato
+  do `Stroke` do PhotoCraft.
+- `BrushTool::paint` desenha o contorno do pincel (círculo diâmetro × zoom)
+  via `Draw::stroke` do craft, no overlay do canvas.
+
 ## Verification
 
 - `cargo test -p crita-brush-engine`: 61 lib + 29 core + 1 golden.

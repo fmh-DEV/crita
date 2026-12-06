@@ -1666,6 +1666,13 @@ name = "crita-brush-engine"
 version = "0.1.0"
 
 [[package]]
+name = "crita-engine"
+version = "0.1.0"
+dependencies = [
+ "crita-brush-engine",
+]
+
+[[package]]
 name = "crita-input"
 version = "0.1.0"
 dependencies = [
@@ -1699,6 +1706,7 @@ dependencies = [
  "craft",
  "craft-i18n-build",
  "crita-brush-engine",
+ "crita-engine",
  "crita-input",
  "crita-render",
  "eframe",

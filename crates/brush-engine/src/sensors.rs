@@ -592,7 +592,7 @@ impl ValueComponents {
 
 /// Opção dinâmica de um preset: strength + sensores com curvas (Krita:
 /// KisCurveOption). Uma por parâmetro dinâmico da engine (Size, Opacity...).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CurveOption {
     /// Id da opção ("Size", "Opacity"...) — prefixo das chaves no .kpp e
     /// chave do FuzzyPerStroke.
@@ -724,7 +724,7 @@ impl CurveOption {
 /// (Krita: Lukáš Tvrdý, Dmitry Kazakov). Um curve option cujo valor liga o
 /// espelhamento do dab: resultado ≥ 0.5 liga. O espelho de CANVAS (painter
 /// mirror) não existe no core — aqui é só o espelho do brush tip.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MirrorOption {
     pub option: CurveOption,
     /// Espelhar na horizontal/vertical quando o sensor ligar (Krita:

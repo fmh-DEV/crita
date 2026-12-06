@@ -25,7 +25,7 @@ pub use blend::{mix, src_over};
 pub use color::spectral::spectral_mix;
 pub use color::{mix_colors, ColorMixMode};
 pub use curve::{CurvePoint, CubicCurve};
-pub use mask::{AutoBrushMask, BrushTip, DabGeometry, MaskType, TipShape};
+pub use mask::{dab_bounds, dab_grid_bounds, dab_mask_size, AutoBrushMask, BrushTip, DabGeometry, MaskType, TipShape};
 pub use paintops::{
     factory_for, registry, ColorSmudgeBrush, ColorSmudgeParams, PaintOp, PaintOpFactory,
     PixelBrush, PixelBrushParams, StrokeState, AutoMix,
@@ -36,5 +36,5 @@ pub use sensors::{
     CurveMode, CurveOption, MirrorOption, SensorData, SensorId, SensorInput, StrokeMetrics, ValueComponents,
 };
 pub use smoothing::{SmoothingFilter, SmoothingMode, SmoothingOptions, StrokeSample};
-pub use stroke::{finish_smoothed, paint_smoothed, StrokeSession};
+pub use stroke::{finish_smoothed, paint_smoothed, StrokeCommand, StrokeSession};
 pub use surface::{Image, Rgba, Surface};

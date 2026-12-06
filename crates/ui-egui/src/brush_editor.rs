@@ -14,7 +14,7 @@
 
 use crita_brush_engine::{
     AutoBrushMask, BrushTip, CubicCurve, CurveMode, CurveOption, CurvePoint, DabGeometry, Image,
-    MaskType, MirrorOption, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba, SensorData,
+    MaskType, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba, SensorData,
     SensorId, TipShape,
 };
 use craft::ui::contract::Show as _;
@@ -93,105 +93,44 @@ impl OptionId {
     }
 }
 
-/// The curve-bearing options of `PixelBrushParams`, kept live in the app so
-/// edits persist across strokes.
-pub struct BrushOptions {
-    pub size: CurveOption,
-    pub opacity: CurveOption,
-    pub flow: CurveOption,
-    pub spacing: CurveOption,
-    pub ratio: CurveOption,
-    pub softness: CurveOption,
-    pub rotation: CurveOption,
-    pub mirror: MirrorOption,
-    pub scatter: CurveOption,
-    pub sharpness: CurveOption,
-    pub scatter_x: bool,
-    pub scatter_y: bool,
-    pub sharpness_softness: u8,
-    pub tip: BrushTip,
-    /// Base spacing (fração do diâmetro; Krita: Spacing do brush).
-    pub spacing_base: f32,
-}
-
-impl Default for BrushOptions {
-    fn default() -> Self {
-        let p = PixelBrushParams::default();
-        Self {
-            size: p.size_option,
-            opacity: p.opacity_option,
-            flow: p.flow_option,
-            spacing: p.spacing_option,
-            ratio: p.ratio_option,
-            softness: p.softness_option,
-            rotation: p.rotation_option,
-            mirror: p.mirror_option,
-            scatter: p.scatter_option,
-            sharpness: p.sharpness_option,
-            scatter_x: p.scatter_x,
-            scatter_y: p.scatter_y,
-            sharpness_softness: p.sharpness_softness,
-            tip: p.tip,
-            spacing_base: p.spacing,
-        }
+/// O preset do brush agora é estado do core (`crita-brush-engine`); o editor
+/// edita um draft desse tipo e o app commita via `tools.setBrush`
+/// (`crita-engine`). Mantemos o alias para o código do painel.
+/// Acesso à dinâmica por `OptionId` no preset do core.
+pub fn option_of<'a>(brush: &'a PixelBrushParams, id: OptionId) -> &'a CurveOption {
+    match id {
+        OptionId::Size => &brush.size_option,
+        OptionId::Ratio => &brush.ratio_option,
+        OptionId::Spacing => &brush.spacing_option,
+        OptionId::Mirror => &brush.mirror_option.option,
+        OptionId::Softness => &brush.softness_option,
+        OptionId::Rotation => &brush.rotation_option,
+        OptionId::Sharpness => &brush.sharpness_option,
+        OptionId::Scatter => &brush.scatter_option,
+        OptionId::Opacity => &brush.opacity_option,
+        OptionId::Flow => &brush.flow_option,
     }
 }
 
-impl BrushOptions {
-    pub fn get(&self, id: OptionId) -> &CurveOption {
-        match id {
-            OptionId::Size => &self.size,
-            OptionId::Ratio => &self.ratio,
-            OptionId::Spacing => &self.spacing,
-            OptionId::Mirror => &self.mirror.option,
-            OptionId::Softness => &self.softness,
-            OptionId::Rotation => &self.rotation,
-            OptionId::Sharpness => &self.sharpness,
-            OptionId::Scatter => &self.scatter,
-            OptionId::Opacity => &self.opacity,
-            OptionId::Flow => &self.flow,
-        }
-    }
-
-    pub fn get_mut(&mut self, id: OptionId) -> &mut CurveOption {
-        match id {
-            OptionId::Size => &mut self.size,
-            OptionId::Ratio => &mut self.ratio,
-            OptionId::Spacing => &mut self.spacing,
-            OptionId::Mirror => &mut self.mirror.option,
-            OptionId::Softness => &mut self.softness,
-            OptionId::Rotation => &mut self.rotation,
-            OptionId::Sharpness => &mut self.sharpness,
-            OptionId::Scatter => &mut self.scatter,
-            OptionId::Opacity => &mut self.opacity,
-            OptionId::Flow => &mut self.flow,
-        }
-    }
-
-    /// Writes the curve options into `params` (base scalars stay the app's).
-    pub fn apply(&self, params: &mut PixelBrushParams) {
-        params.size_option = self.size.clone();
-        params.opacity_option = self.opacity.clone();
-        params.flow_option = self.flow.clone();
-        params.spacing_option = self.spacing.clone();
-        params.ratio_option = self.ratio.clone();
-        params.softness_option = self.softness.clone();
-        params.rotation_option = self.rotation.clone();
-        params.mirror_option = self.mirror.clone();
-        params.scatter_option = self.scatter.clone();
-        params.sharpness_option = self.sharpness.clone();
-        params.tip = self.tip.clone();
-        params.spacing = self.spacing_base;
-        params.scatter_x = self.scatter_x;
-        params.scatter_y = self.scatter_y;
-        params.sharpness_softness = self.sharpness_softness;
+pub fn option_of_mut<'a>(brush: &'a mut PixelBrushParams, id: OptionId) -> &'a mut CurveOption {
+    match id {
+        OptionId::Size => &mut brush.size_option,
+        OptionId::Ratio => &mut brush.ratio_option,
+        OptionId::Spacing => &mut brush.spacing_option,
+        OptionId::Mirror => &mut brush.mirror_option.option,
+        OptionId::Softness => &mut brush.softness_option,
+        OptionId::Rotation => &mut brush.rotation_option,
+        OptionId::Sharpness => &mut brush.sharpness_option,
+        OptionId::Scatter => &mut brush.scatter_option,
+        OptionId::Opacity => &mut brush.opacity_option,
+        OptionId::Flow => &mut brush.flow_option,
     }
 }
 
 /// Editor state that is not part of the preset: selection, drag and the
 /// cached preview.
 pub struct BrushEditor {
-    pub opts: BrushOptions,
+    pub opts: PixelBrushParams,
     pub selected: OptionId,
     drag_point: Option<usize>,
     /// Which sensor's own curve is being edited (when not sharing one).
@@ -207,7 +146,7 @@ pub struct BrushEditor {
 impl Default for BrushEditor {
     fn default() -> Self {
         Self {
-            opts: BrushOptions::default(),
+            opts: PixelBrushParams::default(),
             selected: OptionId::Size,
             drag_point: None,
             selected_sensor: SensorId::Pressure,
@@ -264,14 +203,14 @@ impl BrushEditor {
                         ui.set_min_width(104.0);
                         ui.label(t("General"));
                         for id in OptionId::ALL {
-                            let checked = self.opts.get(id).is_checked;
+                            let checked = option_of(&self.opts, id).is_checked;
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut self.exposed[id.index()], "\u{1f441}")
                                     .on_hover_text("show this setting in Tool Settings");
                                 if id.is_checkable() {
                                     let mut on = checked;
                                     if ui.checkbox(&mut on, "").changed() {
-                                        self.opts.get_mut(id).is_checked = on;
+                                        option_of_mut(&mut self.opts, id).is_checked = on;
                                     }
                                 } else {
                                     ui.add_space(18.0);
@@ -421,7 +360,7 @@ impl BrushEditor {
                         .on_hover_text(t("Automatic spacing: coeff·√diameter"));
                     // Krita: Spacing is a decimal ratio of the diameter shown as
                     // 0.02..10.00 (not a percentage).
-                    let mut spacing = self.opts.spacing_base;
+                    let mut spacing = self.opts.spacing;
                     if ui
                         .add_enabled(
                             !tip.auto_spacing,
@@ -431,7 +370,7 @@ impl BrushEditor {
                         )
                         .changed()
                     {
-                        self.opts.spacing_base = spacing;
+                        self.opts.spacing = spacing;
                     }
                 });
             }
@@ -443,8 +382,8 @@ impl BrushEditor {
         // Mirror/Scatter/Sharpness carry extra non-CurveOption fields; read
         // them out before borrowing the option itself.
         let (mut mirror_h, mut mirror_v) = (
-            self.opts.mirror.enable_horizontal,
-            self.opts.mirror.enable_vertical,
+            self.opts.mirror_option.enable_horizontal,
+            self.opts.mirror_option.enable_vertical,
         );
         let (mut scatter_x, mut scatter_y, mut softness) = (
             self.opts.scatter_x,
@@ -453,7 +392,7 @@ impl BrushEditor {
         );
         let mut selected_sensor = self.selected_sensor;
         {
-            let opt = self.opts.get_mut(id);
+            let opt = option_of_mut(&mut self.opts, id);
             ui.label(id.label());
             if id.is_checkable() {
                 ui.checkbox(&mut opt.is_checked, "enabled");
@@ -604,8 +543,8 @@ impl BrushEditor {
         }
         self.selected_sensor = selected_sensor;
         if id == OptionId::Mirror {
-            self.opts.mirror.enable_horizontal = mirror_h;
-            self.opts.mirror.enable_vertical = mirror_v;
+            self.opts.mirror_option.enable_horizontal = mirror_h;
+            self.opts.mirror_option.enable_vertical = mirror_v;
         }
         if id == OptionId::Scatter {
             self.opts.scatter_x = scatter_x;
