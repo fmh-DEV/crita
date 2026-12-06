@@ -83,9 +83,21 @@ questions live in docs/decisions/ (ADRs).
   frame until the app draws caption buttons. `CRITA_TITLEBAR` overrides.
   Native macOS menu comes from `craft-menu` (`mac::install`), polled each
   frame; quit goes through craft-quit. See ADR-0011.
+- Stroke composition is max-coverage per stroke, like wash/clamp: the Pixel op
+  keeps `StrokeCoverage` (max mask per pixel, base alpha at first touch) and
+  applies opacity/flow once, `a = base + (opacity − base)·coverage`. Per-dab
+  alpha-darken saturates the AA/fade ramp and turns rectangle curves into
+  stairs. Effective spacing floor is 0.5 px (Krita), not 1 px.
 - Brush Editor: prototype UI over the implemented Pixel Engine options
   (curves/sensors, live pressure preview). Reuse `BrushOptions` as the preset
   state; do not invent parameters the core does not consume. See ADR-0010.
+- Reference split (ADR-0020): **PhotoCraft = architecture only** (layering,
+  commands/journal, testability, batching/parallel-with-threshold patterns);
+  **Krita = rendering math** (dab `center = hotSpot − 0.5 + subPixel`, `floor`
+  placement, supersample at `x + sx/n`, AA gated by `antialiasEdges`).
+  Never copy a PhotoCraft render/display shortcut; never improve on a Krita
+  formula without a golden test. Optimizations must be pixel-identical to the
+  serial oracle.
 - Brush Tip fidelity: spacing is decimal 0.02–10.00 (fraction of diameter) in
   every control; `fade_h/v` default 1.0 (a new Krita tip) — the 0.5 in
   `paintbrush.kpp` belongs to the loaded preset, not the engine default; Soft
@@ -95,6 +107,11 @@ questions live in docs/decisions/ (ADRs).
   (`logical × pixels_per_point`) and the dirty rect pads by the tip's rotated
   support. Rectangle curves are smooth with Rotation → Drawing angle; see
   ADR-0015 for the remaining Soft/Gaussian rectangle masks and the AA checkbox.
+- Tool state is core: `crita-engine::ToolState` owns the brush preset and
+  smoothing; the editor edits a draft and the app commits `tools.setBrush`
+  (validated, coalesced per gesture) into `Journal`, and `paint.stroke` is a
+  replayable `StrokeCommand` that captures the committed brush. UI never writes
+  `PixelBrushParams` directly. See ADR-0019.
 - Stroke smoothing is core, not UI: `brush-engine::smoothing` ports Krita's
   `KisToolFreehandHelper` (None/Basic/Weighted/Stabilizer/Pixel) and
   `brush-engine::stroke::StrokeSession` runs filter → `PaintOp::line_to`.

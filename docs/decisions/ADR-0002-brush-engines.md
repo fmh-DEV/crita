@@ -115,6 +115,23 @@ sem consumidor):
   Krita também era CPU/XSIMD. O caminho é LUT 3D por traço + bandas reduzidas +
   multithread; offload para compute shader é otimização posterior opcional.
 
+## Update 2026-12-05
+
+A fronteira com o PhotoCraft foi fixada em **ADR-0020**: arquitetura/processo
+do PhotoCraft, render/matemática do Krita, sem herdar atalhos de renderização
+dele. F1 (meio pixel) e F2 (AA) são mudanças de core em
+`paintops/pixel.rs` + `mask.rs`.
+
+## Update 2026-12-06: composição do traço (wash/clamp)
+
+O Pixel op acumula, por traço, a cobertura máxima da máscara por pixel
+(`StrokeCoverage`) e aplica opacity/flow uma vez sobre ela:
+`a = base + (opacity − base) · coverage`. Compor cada dab com alpha darken
+direto no layer levava a rampa de AA/fade a 1.0 depois de dezenas de dabs
+(spacing auto 0.10 em brush de 47 px → passo ~0.69 px), endurecendo o bordo
+e expondo os degraus geométricos do retângulo. O piso do spacing efetivo é
+0.5 px (`KisDistanceInformation::MIN_DISTANCE_SPACING`), não 1 px.
+
 ## Consequences
 - Compatibilidade com .kpp preservada por engine; o trade-off aceito é cobrir
   menos features no início (fidelidade > amplitude).

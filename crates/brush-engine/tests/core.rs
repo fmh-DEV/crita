@@ -281,8 +281,13 @@ fn spacing_option_encolhe_o_passo_dos_dabs() {
     denso.strength = 0.5;
     let cheio = paint(off);
     let denso = paint(denso);
-    assert_eq!(cheio.get(8, 35).a, 0.0, "passo 8px deixa vale fora do dab (r=4)");
-    assert!(denso.get(8, 35).a > 0.3, "passo 4px cobre (8,35): {}", denso.get(8, 35).a);
+    // Measure the shallowest point of the stroke: with step 8 (size 8) the
+    // dabs only touch, leaving a visible valley; with step 4 they overlap.
+    let valley = |img: &Image| {
+        (2..58).map(|x| img.get(x, 32).a).fold(1.0f32, f32::min)
+    };
+    assert!(valley(&cheio) < 0.5, "passo 8px deixa vale: {}", valley(&cheio));
+    assert!(valley(&denso) > 0.9, "passo 4px cobre: {}", valley(&denso));
 }
 
 #[test]
@@ -445,23 +450,47 @@ fn brush_tip_ratio_e_angle_base_compõem_com_o_paint_op() {
 
 #[test]
 fn dab_usa_posicao_subpixel() {
-    // Krita: subPixelX/Y — o dab não encaixa no pixel inteiro. Centrado no
-    // pixel 10, é simétrico entre os pixels 9 e 10; em (10.5,10.5) fica
-    // simétrico entre 9 e 11, com o pixel 10 no centro.
-    let paint = |x: f32, y: f32| {
-        let mut img = Image::new(32, 32, Rgba::TRANSPARENT);
-        let brush = PixelBrush::new(PixelBrushParams { size: 4.0, ..Default::default() });
-        brush.dab(&mut img, x, y, 1.0);
-        (img.get(9, 9).a, img.get(10, 10).a, img.get(11, 11).a)
-    };
-    let (diag, center, far) = paint(10.0, 10.0);
-    assert!((diag - center).abs() < 0.02, "centro 10: 9 e 10 simétricos: {diag} vs {center}");
-    assert!(far < diag - 0.2, "centro 10 não alcança o 11: {far}");
-    let (a, center, b) = paint(10.5, 10.5);
-    assert!(center > a + 0.1 && center > b + 0.1, "centro 10.5 domina: {a} {center} {b}");
-    assert!((a - b).abs() < 0.02, "centro 10.5 simétrico entre 9 e 11: {a} vs {b}");
+    // Krita: `center = hotSpot − 0.5 + subPixel` and `floor` placement
+    // (kis_auto_brush.cpp / KisPaintOp::splitCoordinate). So a dab at an
+    // integer cursor is centred half a pixel up-left of it, and a fractional
+    // cursor moves the whole dab by that fraction — it never snaps to pixels.
+    fn centroid(x: f32) -> (f32, (f32, f32)) {
+        let mut img = Image::new(64, 40, Rgba::TRANSPARENT);
+        // radius 10 → no supersampling (Krita: only below 10 px).
+        let brush = PixelBrush::new(PixelBrushParams { size: 20.0, ..Default::default() });
+        brush.dab(&mut img, x, 20.0, 1.0);
+        let (mut sx, mut sy, mut w) = (0.0f32, 0.0f32, 0.0f32);
+        for y in 0..img.height() {
+            for cx in 0..img.width() {
+                let a = img.get(cx, y).a;
+                if a > 0.0 {
+                    sx += cx as f32 * a;
+                    sy += y as f32 * a;
+                    w += a;
+                }
+            }
+        }
+        (w, (sx / w, sy / w))
+    }
+    let (_, integer) = centroid(30.0);
+    // Krita's intentional half-pixel: device centre at cursor − 0.5.
+    assert!((integer.0 - 29.5).abs() < 0.2, "centro inteiro em cursor−0.5: {:?}", integer);
+    let (_, half) = centroid(30.5);
+    let shift = half.0 - integer.0;
+    assert!((shift - 0.5).abs() < 0.2, "cursor 30→30.5 move o dab ~0.5px: {shift}");
 }
 
+#[test]
+fn dab_grid_cresce_com_a_fracao_subpixel() {
+    // Krita: maskWidth/maskHeight take subPixel; an even grid grows by one
+    // pixel when the fractional part pushes past the aligned rect.
+    use crita_brush_engine::dab_mask_size;
+    assert_eq!(dab_mask_size(10.0, 10.0, [0.0, 0.0]), (20, 20));
+    assert_eq!(dab_mask_size(10.0, 10.0, [0.5, 0.5]), (21, 21));
+    // `2·extent` integral stays integral (roundRect/toAlignedRect): an odd
+    // diameter keeps its size instead of growing via ceil.
+    assert_eq!(dab_mask_size(10.5, 10.5, [0.0, 0.0]), (21, 21));
+}
 
 #[test]
 fn auto_spacing_usa_raiz_do_diametro() {
@@ -591,4 +620,124 @@ fn dab_pintado_respeita_o_ratio_com_spikes() {
     let squashed = paint(0.5);
     assert!(squashed.get(100, 100).r < 0.5, "centro deve estar pintado");
     assert_ne!(wide.data, squashed.data, "o dab pintado deve depender do ratio");
+}
+
+#[test]
+fn antebraco_do_golden_usa_a_convencao_de_meio_pixel() {
+    // F1 regression: Krita's dab centre is `cursor − 0.5`. For a symmetric
+    // hard disc at an integer cursor, the pixels straddling the centre have
+    // equal alpha; a `round`-based placement made one side dominate.
+    let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+    let brush = PixelBrush::new(PixelBrushParams {
+        size: 20.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, antialias: false, ..Default::default() },
+        ..Default::default()
+    });
+    brush.dab(&mut img, 30.0, 30.0, 1.0);
+    // centre 29.5: the diagonal pixels straddling the centre are symmetric.
+    let a = img.get(29, 29).a;
+    let b = img.get(30, 30).a;
+    assert!((a - b).abs() < 0.02, "dab simétrico em cursor−0.5: {a} vs {b}");
+    // The disc stops at r = 10 from 29.5: pixel 39 at x is the last column
+    // that can be touched, pixel 40 never is.
+    assert_eq!(img.get(40, 29).a, 0.0, "fora do raio (29.5 + 10)");
+}
+
+#[test]
+fn dab_subpixel_move_a_borda_continuamente() {
+    // Deslocar o dab por frações de pixel deve redistribuir a cobertura AA,
+    // não saltar de 0 para 1. Cada offset é um dab isolado (traço novo).
+    let base = PixelBrushParams {
+        size: 20.0,
+        tip: BrushTip {
+            mask_type: MaskType::Default,
+            shape: TipShape::Rectangle,
+            antialias: true,
+            fade_h: 0.5,
+            fade_v: 0.5,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // Pixels na rampa do bordo direito do retângulo (raio 10, fade 50%).
+    let probes = [38usize, 39, 40, 41];
+    let mut previous = vec![0.0f32; probes.len()];
+    let mut sums = Vec::new();
+    let mut first = vec![0.0f32; probes.len()];
+    let mut last = vec![0.0f32; probes.len()];
+    for i in 0..=8 {
+        let f = i as f32 / 8.0;
+        let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+        PixelBrush::new(base.clone()).dab(&mut img, 30.0 + f, 32.0, 1.0);
+        sums.push(img.data.iter().map(|p| p.a).sum::<f32>());
+        for (k, &x) in probes.iter().enumerate() {
+            let a = img.get(x, 32).a;
+            if i == 0 {
+                first[k] = a;
+            }
+            last[k] = a;
+            if i > 0 {
+                assert!(
+                    (a - previous[k]).abs() < 0.15,
+                    "alfa saltou no pixel {x} ao mover o dab em 1/8 px: {} -> {a}",
+                    previous[k]
+                );
+            }
+            previous[k] = a;
+        }
+    }
+    // A área total coberta é invariante ao subpixel (AA só redistribui).
+    let min = sums.iter().cloned().fold(f32::INFINITY, f32::min);
+    let max = sums.iter().cloned().fold(0.0f32, f32::max);
+    assert!((max - min) / max < 0.01, "área total variou com o subpixel: {min}..{max}");
+    // E a borda de fato varre os pixels sonda (o dab se moveu).
+    assert!(
+        first.iter().zip(&last).any(|(a, b)| (a - b).abs() > 0.1),
+        "nenhum pixel da borda mudou ao mover o dab 1 px: {first:?} -> {last:?}"
+    );
+}
+
+#[test]
+fn traco_com_spacing_denso_preserva_a_rampa_de_antialiasing() {
+    // Regressão do serrilhado: com auto spacing 0.10 (passo subpixel), uma
+    // rampa de fade 50% não pode saturar em 1.0 por sobreposição de dabs.
+    let mut params = PixelBrushParams {
+        size: 47.0,
+        opacity: 1.0,
+        ..Default::default()
+    };
+    params.tip.mask_type = MaskType::Default;
+    params.tip.shape = TipShape::Rectangle;
+    params.tip.antialias = true;
+    params.tip.fade_h = 0.5;
+    params.tip.fade_v = 0.5;
+    params.tip.auto_spacing = true;
+    params.tip.auto_spacing_coeff = 0.10;
+
+    let mut img = Image::new(512, 256, Rgba::TRANSPARENT);
+    let mut op = PixelBrush::new(params);
+    op.reset_stroke();
+    let mut x = 80.0;
+    while x <= 430.0 {
+        op.line_to(&mut img, &PenSample::mouse(x, 128.0));
+        x += 1.0;
+    }
+
+    let profile: Vec<f32> = (96..128).map(|y| img.get(250, y).a).collect();
+    let partial = profile.iter().filter(|a| **a > 0.02 && **a < 0.98).count();
+    let max_step = profile
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        partial >= 8,
+        "fade de 50% deveria manter uma rampa de vários pixels; perfil: {profile:?}"
+    );
+    assert!(
+        max_step < 0.2,
+        "degrau de alfa na borda (saturação dos dabs sobrepostos): {max_step}"
+    );
+    // O bordo externo não chega a opaco: é a máscara que define a silhueta.
+    let outermost = profile.iter().copied().find(|a| *a > 0.0).unwrap_or(0.0);
+    assert!(outermost < 0.6, "borda externa saturada: {outermost}");
 }

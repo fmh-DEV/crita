@@ -1,11 +1,12 @@
 //! Pixel Brush — port de plugins/paintops/defaultpaintops (KisBrushOp, Krita).
 //!
 //! Comportamento do Krita, sem extensões: carimba dabs da máscara ao longo do
-//! traço com spacing × diâmetro e compõe cada dab em "alpha darken" (o modo
-//! Normal dos brushes do Krita, variante wash — ver `blend::alpha_darken`),
-//! NÃO em src-over: o alfa converge para a opacidade do dab e o flow
-//! controla a taxa de aproximação. SEM smudge — isso é outro paint op
-//! (`paintops::colorsmudge`).
+//! traço com spacing × diâmetro. O traço acumula a **cobertura máxima** por
+//! pixel (wash/clamp, ver `StrokeCoverage`) e aplica opacidade e flow uma vez
+//! sobre ela: `a = base + (opacity − base)·coverage`, nunca em src-over.
+//! Compor cada dab direto no layer saturava a rampa de AA/fade em 1.0 depois
+//! de dezenas de dabs sobrepostos e endurecia o bordo. A cor é misturada por
+//! dab. SEM smudge — isso é outro paint op (`paintops::colorsmudge`).
 //!
 //! Dinâmica (Krita: KisPressureSizeOption / KisFlowOpacityOption2): Size,
 //! Opacity e Flow são `CurveOption`s — strength + sensores com curva,
@@ -31,7 +32,6 @@
 //! `lightnessStrength` (KisAutoBrush::mask, Q_UNUSED); a opção só atua em
 //! brush tips com Lightness mode — item 4 do ADR-0002.
 
-use crate::blend::alpha_darken;
 use crate::color::{mix_colors, ColorMixMode};
 use crate::mask::{dab_grid_bounds, AutoBrushMask, BrushTip, DabGeometry};
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
@@ -48,7 +48,7 @@ pub const FACTORY: PaintOpFactory = PaintOpFactory {
 
 /// Parâmetros do Pixel Brush (subset dos que o preset .kpp expõe para
 /// `paintopid="defaultbrush"`). Crescer aqui = seguir o .kpp, não inventar.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PixelBrushParams {
     pub size: f32,     // diâmetro em px (Krita: "Size")
     pub opacity: f32,  // 0..1 (Krita: "Opacity")
@@ -103,7 +103,7 @@ pub struct PixelBrushParams {
 /// Auto-mix da cor do pincel com o canvas (modelo ColorPlus, ADR-0005).
 /// Amostra uma vez por traço, antes do primeiro dab: o traço inteiro usa a
 /// cor misturada (bordas nítidas, sem arrasto de tinta — isso é colorsmudge).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoMix {
     /// Fração da cor do canvas no resultado (0..1).
     pub amount: f32,
@@ -166,6 +166,8 @@ pub struct PixelBrush {
     /// Cor efetiva do traço atual (auto-mix já aplicado), fixada no
     /// primeiro dab — `None` fora de um traço / antes da amostragem.
     stroke_color: Option<Rgba>,
+    /// Cobertura máxima por pixel dentro do traço (wash/clamp).
+    stroke: StrokeCoverage,
 }
 
 /// Valor da opção para este dab (Krita: KisCurveOption::computeSizeLikeValue
@@ -331,6 +333,89 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
     }
 }
 
+/// Cobertura por traço: a máscara máxima que cada pixel recebeu desde o
+/// começo do traço. No modo wash/clamp do Krita, dabs sobrepostos não
+/// acumulam o alfa (senão a rampa de AA/fade satura em 1.0 depois de dezenas
+/// de dabs); o traço aplica a opacidade uma vez sobre a cobertura máxima.
+///
+/// A janela cresce com os dabs (não aloca o documento inteiro) e guarda o
+/// alfa do layer no primeiro toque, para que a composição seja
+/// `base + (opacity − base)·coverage` e não dependa de quantos dabs passaram
+/// pelo mesmo pixel.
+#[derive(Default)]
+struct StrokeCoverage {
+    origin: [i32; 2],
+    width: usize,
+    height: usize,
+    /// Alfa do destino no primeiro dab deste traço, por pixel da janela.
+    base_alpha: Vec<f32>,
+    /// Cobertura máxima (0..1); -1 = pixel ainda não tocado neste traço.
+    coverage: Vec<f32>,
+}
+
+impl StrokeCoverage {
+    fn clear(&mut self) {
+        *self = StrokeCoverage::default();
+    }
+
+    /// Expande a janela para conter `[x0, x1) × [y0, y1)` em pixels de device.
+    /// Devolve `false` para região vazia.
+    fn ensure(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        if x1 <= x0 || y1 <= y0 {
+            return false;
+        }
+        if self.width == 0 {
+            self.origin = [x0, y0];
+            self.width = (x1 - x0) as usize;
+            self.height = (y1 - y0) as usize;
+            self.base_alpha = vec![0.0; self.width * self.height];
+            self.coverage = vec![-1.0; self.width * self.height];
+            return true;
+        }
+        let mut nx0 = self.origin[0].min(x0);
+        let mut ny0 = self.origin[1].min(y0);
+        let mut nx1 = (self.origin[0] + self.width as i32).max(x1);
+        let mut ny1 = (self.origin[1] + self.height as i32).max(y1);
+        if nx0 == self.origin[0] && ny0 == self.origin[1]
+            && nx1 == self.origin[0] + self.width as i32
+            && ny1 == self.origin[1] + self.height as i32
+        {
+            return true;
+        }
+        // Cresce com margem geométrica para um traço longo não realocar a
+        // janela a cada dab (cópia amortizada O(área do traço)).
+        let margin = (self.width.max(self.height) / 2).max(32) as i32;
+        nx0 -= margin;
+        ny0 -= margin;
+        nx1 += margin;
+        ny1 += margin;
+        let nw = (nx1 - nx0) as usize;
+        let nh = (ny1 - ny0) as usize;
+        let mut base = vec![0.0; nw * nh];
+        let mut cov = vec![-1.0; nw * nh];
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let sx = self.origin[0] + x as i32;
+                let sy = self.origin[1] + y as i32;
+                let di = (sy - ny0) as usize * nw + (sx - nx0) as usize;
+                let si = y * self.width + x;
+                base[di] = self.base_alpha[si];
+                cov[di] = self.coverage[si];
+            }
+        }
+        self.origin = [nx0, ny0];
+        self.width = nw;
+        self.height = nh;
+        self.base_alpha = base;
+        self.coverage = cov;
+        true
+    }
+
+    fn index(&self, x: i32, y: i32) -> usize {
+        (y - self.origin[1]) as usize * self.width + (x - self.origin[0]) as usize
+    }
+}
+
 impl PixelBrush {
     pub fn new(params: PixelBrushParams) -> Self {
         PixelBrush {
@@ -339,6 +424,7 @@ impl PixelBrush {
             metrics: StrokeMetrics::new(0),
             stroke_seed: 0,
             stroke_color: None,
+            stroke: StrokeCoverage::default(),
         }
     }
 
@@ -383,11 +469,13 @@ impl PixelBrush {
         let dyn_ = dynamics(&self.params, &input, &mut metrics);
         let mut cached = None;
         let color = Self::resolve_color(&self.params, surface, (x, y), &mut cached);
-        Self::dab_with(&self.params, surface, x, y, &dyn_, color);
+        let mut coverage = StrokeCoverage::default();
+        Self::dab_with(&self.params, surface, x, y, &dyn_, color, &mut coverage);
     }
 
-    /// Carimba um dab em (x, y): alpha darken da cor do pincel com a máscara
-    /// (gerada na geometria do dab) × opacidade e taxa flow, pixel a pixel.
+    /// Carimba um dab em (x, y): mistura a cor do pincel com a máscara
+    /// (gerada na geometria do dab) e acumula a cobertura do traço, aplicando
+    /// opacidade × flow uma vez sobre ela, pixel a pixel.
     fn dab_with<S: ?Sized + Surface>(
         params: &PixelBrushParams,
         surface: &mut S,
@@ -395,6 +483,7 @@ impl PixelBrush {
         y: f32,
         dyn_: &DabDynamics,
         color: Rgba,
+        stroke: &mut StrokeCoverage,
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
@@ -407,12 +496,22 @@ impl PixelBrush {
         // máscara amostra sub-células em (k+0.5)/n. A fração da posição
         // (subPixel) desloca a máscara, tirando o serrilhado de encaixe.
         let (hx, hy, _, _) = dab_grid_bounds(radius, &dyn_.geometry, params.tip.spikes);
-        let left_f = (x - hx + 0.5).floor();
-        let top_f = (y - hy + 0.5).floor();
-        let subpixel = [
-            left_f + 0.5 - (x - hx),
-            top_f + 0.5 - (y - hy),
-        ];
+        // Krita: KisPaintOp::splitCoordinate on `cursor − hotSpot`: the device
+        // origin is `floor`, and the mask is generated with
+        // `center = hotSpot − 0.5 + subPixel` (kis_auto_brush.cpp). `round`
+        // here shifted the dab by half a pixel at fractional positions.
+        let pt_x = x - hx;
+        let pt_y = y - hy;
+        let left_f = pt_x.floor();
+        let top_f = pt_y.floor();
+        let subpixel = [pt_x - left_f, pt_y - top_f];
+        // The mask grid shifts by `subpixel` (Krita maskWidth/maskHeight take
+        // it), so the device origin moves by the floored subpixel to keep the
+        // mask center on the dab center (kis_dab_cache_base.cpp: `x` is the
+        // integral part of `cursor − hotSpot`).
+        let left_f = left_f + subpixel[0].floor();
+        let top_f = top_f + subpixel[1].floor();
+        let subpixel = [subpixel[0].fract(), subpixel[1].fract()];
         let mask = AutoBrushMask::with_tip(
             radius,
             &dyn_.geometry,
@@ -423,6 +522,13 @@ impl PixelBrush {
         let src = color;
         let left = left_f as i32;
         let top = top_f as i32;
+        let cx0 = left.max(0);
+        let cy0 = top.max(0);
+        let cx1 = (left + mask.width as i32).min(surface.width() as i32);
+        let cy1 = (top + mask.height as i32).min(surface.height() as i32);
+        if !stroke.ensure(cx0, cy0, cx1, cy1) {
+            return;
+        }
 
         for my in 0..mask.height {
             for mx in 0..mask.width {
@@ -436,7 +542,31 @@ impl PixelBrush {
                     continue;
                 }
                 let dst = surface.get(px as usize, py as usize);
-                surface.set_pixel(px as usize, py as usize, alpha_darken(dst, src, msk, opacity, dyn_.flow));
+                let i = stroke.index(px, py);
+                if stroke.coverage[i] < 0.0 {
+                    // Primeiro toque neste pixel: guarda o alfa do layer para
+                    // que o traço inteiro componha a partir dele.
+                    stroke.coverage[i] = 0.0;
+                    stroke.base_alpha[i] = dst.a;
+                }
+                let flow = dyn_.flow.clamp(0.0, 1.0);
+                let cov = &mut stroke.coverage[i];
+                *cov = (*cov + (msk - *cov).max(0.0) * flow).clamp(0.0, 1.0);
+                let base = stroke.base_alpha[i];
+                // Wash/clamp: opacidade aplicada uma vez sobre a cobertura
+                // máxima; nunca regride o alfa já pintado.
+                let a = dst.a.max(base + (opacity - base) * *cov).clamp(0.0, 1.0);
+                let src_alpha = (msk * opacity).clamp(0.0, 1.0);
+                let (r, g, b) = if dst.a > f32::EPSILON {
+                    (
+                        dst.r + (src.r - dst.r) * src_alpha,
+                        dst.g + (src.g - dst.g) * src_alpha,
+                        dst.b + (src.b - dst.b) * src_alpha,
+                    )
+                } else {
+                    (src.r, src.g, src.b)
+                };
+                surface.set_pixel(px as usize, py as usize, Rgba { r, g, b, a });
             }
         }
     }
@@ -449,6 +579,7 @@ impl PaintOp for PixelBrush {
 
     fn reset_stroke(&mut self) {
         self.state.reset();
+        self.stroke.clear();
         self.stroke_seed += 1;
         self.metrics = StrokeMetrics::new(self.stroke_seed);
         self.stroke_color = None;
@@ -474,7 +605,7 @@ impl PaintOp for PixelBrush {
             } else {
                 diameter * params.spacing
             };
-            (base * spacing).max(1.0)
+            (base * spacing).max(0.5)
         };
         // Krita: KisPaintInformation::mix(t, pi1, pi2) — o ângulo do traço é
         // interpolado ao longo do segmento. Sem isso a rotação fica constante
@@ -493,6 +624,7 @@ impl PaintOp for PixelBrush {
         let prev_sample = self.metrics.last_sample().unwrap_or(*sample);
         let metrics = &mut self.metrics;
         let stroke_color = &mut self.stroke_color;
+        let stroke = &mut self.stroke;
         let fan_step = fan_corners_step(&params);
         self.state.line_to(step, sample.pos.0, sample.pos.1, |dx, dy| {
             let dab_sample = PenSample { pos: (dx, dy), ..*sample };
@@ -540,13 +672,13 @@ impl PaintOp for PixelBrush {
                         let fi = metrics.register_dab_angled(&s, Some(angle));
                         let fdyn = dynamics(&params, &fi, metrics);
                         let fcolor = Self::resolve_color(&params, surface, (x, y), stroke_color);
-                        Self::dab_with(&params, surface, x, y, &fdyn, fcolor);
+                        Self::dab_with(&params, surface, x, y, &fdyn, fcolor, stroke);
                     }
                 }
             }
             let dyn_ = dynamics(&params, &input, metrics);
             let color = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
-            Self::dab_with(&params, surface, dx, dy, &dyn_, color);
+            Self::dab_with(&params, surface, dx, dy, &dyn_, color, stroke);
         });
     }
 }

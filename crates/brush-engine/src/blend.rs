@@ -33,6 +33,11 @@ pub fn src_over(dst: Rgba, src: Rgba) -> Rgba {
 /// Divergência consciente: o Krita usa averageOpacity (média móvel da
 /// opacidade do traço) na convergência quando ela muda no meio do traço;
 /// aqui averageOpacity == opacity (o branch `else` de calculateAlpha).
+///
+/// O Pixel op não compõe dabs direto com esta função: o traço acumula a
+/// cobertura máxima e aplica a opacidade uma vez (ver
+/// `paintops::pixel::StrokeCoverage`). Esta porta fica para os paint ops que
+/// compõem por dab e para os testes da fórmula do Krita.
 pub fn alpha_darken(dst: Rgba, src: Rgba, mask: f32, opacity: f32, flow: f32) -> Rgba {
     let msk = (mask * src.a).clamp(0.0, 1.0);
     let src_alpha = msk * opacity;
