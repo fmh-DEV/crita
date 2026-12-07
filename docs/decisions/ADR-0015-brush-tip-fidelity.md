@@ -48,9 +48,23 @@ regressão: é a semântica do Krita. Com Auto spacing ligado o campo é ignorad
 
 ### 3. Auto spacing
 
-O engine calcula `passo = auto_spacing_coeff * sqrt(diâmetro)`, igual a
-`KisPaintOpUtils::calcAutoSpacing` (coeff default 1.0). Para `spikes > 2` o
-passo usa o diâmetro (não o ratio), como no Krita.
+O engine calcula o passo **por eixo**, como `KisBrushBasedPaintOp::
+effectiveSpacing` com `isotropicSpacing = false` (o default do Krita):
+`passo_x = auto_spacing_coeff * sqrt(largura_doc)` e `passo_y =
+auto_spacing_coeff * sqrt(altura_doc)`, com `altura_doc = largura_doc *
+tip.ratio` (a altura intrínseca do tip). Para `spikes > 2` a métrica é
+quadrada (`lieAboutDabShape`), então `passo_x == passo_y` (max axis). O
+avanço entre dabs usa a elipse de semieixos `(passo_x, passo_y)` — num traço
+vertical anda `passo_y`, num horizontal `passo_x` (`KisDistanceInformation::
+getNextPointPositionAnisotropic`). Os valores são medidos em px de documento e
+o engine, que trabalha em px físicos, multiplica por `device_scale`; o piso é
+`0.5·device_scale` (MIN_DISTANCE_SPACING = 0.5 doc px).
+
+Isso é o que corrige as frestas de um pincel `ratio` baixo (ex.: Rectangle
+0.19): o eixo curto recebe um passo `√(altura)`, muito menor que o `√(largura)`
+isotrópico, então dabs finos se sobrepõem o suficiente para não abrir fatias
+claras num traço vertical. Com `spacing` manual (Auto desligado) o passo é o
+mesmo por eixo: `largura_doc·spacing` e `altura_doc·spacing`.
 
 ### 4. Fade default = 1.0 (borda dura)
 

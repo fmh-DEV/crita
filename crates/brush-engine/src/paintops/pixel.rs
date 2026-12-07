@@ -192,6 +192,47 @@ fn flow_scale(option: &CurveOption, input: &SensorInput, metrics: &StrokeMetrics
     option.size_like_value(input, metrics, true) as f32
 }
 
+/// `KisPaintOpUtils::calcAutoSpacing`: `coeff·(d<1 ? d : √d)`.
+fn auto_spacing_coeff(d: f32, coeff: f32) -> f32 {
+    coeff * if d < 1.0 { d } else { d.sqrt() }
+}
+
+/// Spacing por eixo em px **físicos** (Krita: `KisBrushBasedPaintOp::
+/// effectiveSpacing` com `isotropicSpacing = false`, o default). O tamanho
+/// característico do tip é medido em px de **documento** (a largura e a altura
+/// intrínsecas, então `ratio` encurta o eixo menor); spikes > 2 usam a métrica
+/// quadrada (`lieAboutDabShape`). O engine trabalha em px físicos, então o
+/// resultado é multiplicado por `device_scale` (o transform de device do
+/// Krita) e tem piso `0.5·device_scale` (MIN_DISTANCE_SPACING = 0.5 doc px).
+///
+/// A anisotropia é o que corrige as frestas de um pincel `ratio` baixo: num
+/// traço vertical o passo é `√(height)`, não `√(width)`.
+fn effective_spacing_px(
+    params: &PixelBrushParams,
+    scale: f32,
+    spacing_val: f32,
+) -> (f32, f32) {
+    let ds = params.device_scale.max(1.0);
+    let width_doc = (params.size * scale) / ds;
+    let (wx_doc, wy_doc) = if params.tip.spikes > 2 {
+        (width_doc, width_doc)
+    } else {
+        (width_doc, width_doc * params.tip.ratio.clamp(0.0, 1.0))
+    };
+    let (base_x, base_y) = if params.tip.auto_spacing {
+        // Krita: em auto spacing o valor da opção Spacing não se aplica
+        // (`calcAutoSpacing` já devolve a distância em px de documento).
+        (
+            auto_spacing_coeff(wx_doc, params.tip.auto_spacing_coeff),
+            auto_spacing_coeff(wy_doc, params.tip.auto_spacing_coeff),
+        )
+    } else {
+        (wx_doc * params.spacing * spacing_val, wy_doc * params.spacing * spacing_val)
+    };
+    let min = 0.5 * ds;
+    ((base_x * ds).max(min), (base_y * ds).max(min))
+}
+
 /// Ângulo do dab em radianos (Krita: KisRotationOption::apply com
 /// canvasRotation = 0 e sem mirror de canvas — não existem no core:
 /// normalizedBaseAngle = 0, absoluteAxesFlipped = false,
@@ -601,21 +642,12 @@ impl PaintOp for PixelBrush {
         let params = self.params.clone();
         // spacing acompanha o diâmetro corrente (Krita: spacing é fração do
         // diâmetro efetivo) — "espia" os sensores sem registrar o dab
-        let step = {
+        let (step_x, step_y) = {
             let mut peek = self.metrics.clone();
             let input = peek.register_dab(sample);
             let scale = option_scale(&params.size_option, &input, &peek);
             let spacing = option_scale(&params.spacing_option, &input, &peek);
-            let diameter = params.size * scale;
-            let base = if params.tip.auto_spacing {
-                // Krita: calcAutoSpacing = coeff·(d<1 ? d : √d)
-                params.tip.auto_spacing_coeff
-                    * if diameter < 1.0 { diameter } else { diameter.sqrt() }
-            } else {
-                diameter * params.spacing
-            };
-            // Krita: piso de 0.5 px de documento; em px físicos, 0.5·aa.
-            (base * spacing).max(0.5 * params.device_scale.max(1.0))
+            effective_spacing_px(&params, scale, spacing)
         };
         // Krita: KisPaintInformation::mix(t, pi1, pi2) — o ângulo do traço é
         // interpolado ao longo do segmento. Sem isso a rotação fica constante
@@ -636,7 +668,7 @@ impl PaintOp for PixelBrush {
         let stroke_color = &mut self.stroke_color;
         let stroke = &mut self.stroke;
         let fan_step = fan_corners_step(&params);
-        self.state.line_to(step, sample.pos.0, sample.pos.1, |dx, dy| {
+        self.state.line_to_aniso(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {
             let dab_sample = PenSample { pos: (dx, dy), ..*sample };
             let prev_pos = metrics.last_pos();
             let prev_angle = metrics.last_angle();
@@ -690,5 +722,72 @@ impl PaintOp for PixelBrush {
             let color = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
             Self::dab_with(&params, surface, dx, dy, &dyn_, color, stroke);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auto(params: &mut PixelBrushParams, size: f32, ratio: f32, ds: f32) {
+        params.size = size;
+        params.device_scale = ds;
+        params.tip.auto_spacing = true;
+        params.tip.auto_spacing_coeff = 1.0;
+        params.tip.spikes = 2;
+        params.tip.ratio = ratio;
+    }
+
+    #[test]
+    fn auto_spacing_is_per_axis_with_low_ratio() {
+        let mut p = PixelBrushParams::default();
+        auto(&mut p, 170.0, 0.19, 2.0);
+        let (sx, sy) = effective_spacing_px(&p, 1.0, 1.0);
+        // doc: largura 85, altura 85·0.19 = 16.15; √ → 9.22 / 4.02; ×ds=2.
+        assert!((sx - 2.0 * 85.0f32.sqrt()).abs() < 1e-3, "sx={sx}");
+        assert!((sy - 2.0 * 16.15f32.sqrt()).abs() < 1e-3, "sy={sy}");
+        assert!(sy < sx, "eixo curto anda menos: {sx} vs {sy}");
+    }
+
+    #[test]
+    fn auto_spacing_is_isotropic_for_a_square_tip() {
+        let mut p = PixelBrushParams::default();
+        auto(&mut p, 80.0, 1.0, 1.0);
+        let (sx, sy) = effective_spacing_px(&p, 1.0, 1.0);
+        assert!((sx - sy).abs() < 1e-5, "ratio 1 → espaçamento igual: {sx} vs {sy}");
+        assert!((sx - 80.0f32.sqrt()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn auto_spacing_squares_the_metric_above_two_spikes() {
+        let mut p = PixelBrushParams::default();
+        auto(&mut p, 80.0, 0.2, 1.0);
+        p.tip.spikes = 3;
+        let (sx, sy) = effective_spacing_px(&p, 1.0, 1.0);
+        // lieAboutDabShape: spikes > 2 usa a métrica quadrada (max axis).
+        assert!((sx - sy).abs() < 1e-5, "spikes>2 quadrado: {sx} vs {sy}");
+        assert!((sx - 80.0f32.sqrt()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn manual_spacing_uses_the_ratio_on_the_short_axis() {
+        let mut p = PixelBrushParams::default();
+        p.size = 100.0;
+        p.device_scale = 1.0;
+        p.tip.auto_spacing = false;
+        p.tip.spikes = 2;
+        p.tip.ratio = 0.25;
+        p.spacing = 0.1;
+        let (sx, sy) = effective_spacing_px(&p, 1.0, 1.0);
+        assert!((sx - 10.0).abs() < 1e-4, "sx={sx}");
+        assert!((sy - 2.5).abs() < 1e-4, "sy={sy}");
+    }
+
+    #[test]
+    fn auto_spacing_ignores_the_spacing_option_value() {
+        // Krita: com autoSpacingActive o valor da opção Spacing não multiplica.
+        let mut p = PixelBrushParams::default();
+        auto(&mut p, 64.0, 1.0, 1.0);
+        assert_eq!(effective_spacing_px(&p, 1.0, 1.0), effective_spacing_px(&p, 1.0, 4.0));
     }
 }

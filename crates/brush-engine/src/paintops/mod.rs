@@ -72,11 +72,14 @@ pub fn factory_for(id: &str) -> Option<&'static PaintOpFactory> {
 pub struct StrokeState {
     last: Option<(f32, f32)>,
     acc: f32,
+    /// Acumulador 2D do spacing anisotrópico (Krita: `accumDistance`), medido
+    /// como o vetor do último dab até o último ponto do traço.
+    acc_xy: (f32, f32),
 }
 
 impl Default for StrokeState {
     fn default() -> Self {
-        StrokeState { last: None, acc: 0.0 }
+        StrokeState { last: None, acc: 0.0, acc_xy: (0.0, 0.0) }
     }
 }
 
@@ -89,6 +92,7 @@ impl StrokeState {
     pub fn reset(&mut self) {
         self.last = None;
         self.acc = 0.0;
+        self.acc_xy = (0.0, 0.0);
     }
 
     /// Avança o traço até (x, y), disparando `dab` a cada `step` px
@@ -123,5 +127,147 @@ impl StrokeState {
         }
         self.last = Some((x, y));
     }
+
+    /// Avança o traço até (x, y) com spacing **anisotrópico** por eixo (Krita:
+    /// `KisDistanceInformation::getNextPointPositionAnisotropic`, rotação 0).
+    /// Os dabs caem na elipse de semieixos `(step_x, step_y)`: num traço
+    /// vertical o passo é `step_y`, num horizontal `step_x`. É o que evita as
+    /// frestas de um pincel de ratio baixo (a elipse é fina no eixo curto,
+    /// então os dabs ficam mais próximos no sentido do traço vertical).
+    ///
+    /// Com `step_x == step_y` delega ao caminho isotrópico, byte-idêntico ao
+    /// comportamento anterior (golden).
+    pub fn line_to_aniso(
+        &mut self,
+        step_x: f32,
+        step_y: f32,
+        x: f32,
+        y: f32,
+        mut dab: impl FnMut(f32, f32),
+    ) {
+        // Krita: MIN_DISTANCE_SPACING = 0.5 (px de dispositivo).
+        let sx = step_x.max(0.5);
+        let sy = step_y.max(0.5);
+        if (sx - sy).abs() <= 1e-6 {
+            self.acc_xy = (0.0, 0.0);
+            self.line_to(sx, x, y, dab);
+            return;
+        }
+        let (mut lx, mut ly) = match self.last {
+            None => {
+                dab(x, y);
+                self.last = Some((x, y));
+                self.acc_xy = (0.0, 0.0);
+                return;
+            }
+            Some(p) => p,
+        };
+        let (a_rev, b_rev) = (1.0 / sx, 1.0 / sy);
+        // Safety guard: a bounded number of dabs per segment.
+        let mut guard = 0u32;
+        loop {
+            let dx = x - lx;
+            let dy = y - ly;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= 1e-6 || guard > 1_000_000 {
+                break;
+            }
+            guard += 1;
+            // accumDistance = vetor do último dab até o ponto atual (lx, ly).
+            let (ax, ay) = self.acc_xy;
+            let gamma = (ax * a_rev) * (ax * a_rev) + (ay * b_rev) * (ay * b_rev) - 1.0;
+            if gamma >= 0.0 {
+                // Já passou da elipse: pinta no ponto atual e recomeça (Krita
+                // devolve t = 0).
+                dab(lx, ly);
+                self.acc_xy = (0.0, 0.0);
+                continue;
+            }
+            let alpha = (dx * a_rev) * (dx * a_rev) + (dy * b_rev) * (dy * b_rev);
+            let beta = ax * dx * a_rev * a_rev + ay * dy * b_rev * b_rev;
+            let d4 = beta * beta - alpha * gamma;
+            if d4 < 0.0 || alpha <= 1e-12 {
+                // Sem solução neste segmento: acumula e espera o próximo.
+                self.acc_xy = (ax + dx, ay + dy);
+                break;
+            }
+            let k = (-beta + d4.sqrt()) / alpha;
+            if !(0.0..=1.0).contains(&k) {
+                self.acc_xy = (ax + dx, ay + dy);
+                break;
+            }
+            let (nx, ny) = (lx + dx * k, ly + dy * k);
+            dab(nx, ny);
+            self.acc_xy = (0.0, 0.0);
+            lx = nx;
+            ly = ny;
+        }
+        self.last = Some((x, y));
+    }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aniso_vertical_uses_the_y_step() {
+        let mut s = StrokeState::default();
+        let mut ys = Vec::new();
+        s.line_to_aniso(10.0, 2.0, 0.0, 0.0, |_, y| ys.push(y));
+        s.line_to_aniso(10.0, 2.0, 0.0, 10.0, |_, y| ys.push(y));
+        // Primeiro dab na origem, depois a cada 2 px em y (não 10).
+        assert_eq!(ys[0], 0.0);
+        for w in ys.windows(2) {
+            assert!((w[1] - w[0] - 2.0).abs() < 1e-3, "passo y: {ys:?}");
+        }
+        assert!((ys.last().unwrap() - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn aniso_horizontal_uses_the_x_step() {
+        let mut s = StrokeState::default();
+        let mut xs = Vec::new();
+        s.line_to_aniso(2.0, 10.0, 0.0, 0.0, |x, _| xs.push(x));
+        s.line_to_aniso(2.0, 10.0, 10.0, 0.0, |x, _| xs.push(x));
+        assert_eq!(xs[0], 0.0);
+        for w in xs.windows(2) {
+            assert!((w[1] - w[0] - 2.0).abs() < 1e-3, "passo x: {xs:?}");
+        }
+        assert!((xs.last().unwrap() - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn aniso_diagonal_follows_the_ellipse() {
+        let mut s = StrokeState::default();
+        let mut first: Option<(f32, f32)> = None;
+        s.line_to_aniso(10.0, 2.0, 0.0, 0.0, |_, _| {});
+        s.line_to_aniso(10.0, 2.0, 10.0, 10.0, |x, y| {
+            if first.is_none() {
+                first = Some((x, y));
+            }
+        });
+        let (x, y) = first.expect("um dab no primeiro cruzamento");
+        // Elipse (x/10)² + (y/2)² = 1 na diagonal x = y = d/√2:
+        // d²·(1/200 + 1/8) = 1.
+        let d = (x * x + y * y).sqrt();
+        let expected = 1.0 / (1.0f32 / 200.0 + 1.0f32 / 8.0).sqrt();
+        assert!((d - expected).abs() < 1e-2, "d={d} esperado={expected}");
+    }
+
+    #[test]
+    fn aniso_equal_axes_matches_isotropic() {
+        let mut iso = StrokeState::default();
+        let mut aniso = StrokeState::default();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for i in 0..=12 {
+            let x = i as f32 * 3.0;
+            let y = (i as f32 * 0.6).sin() * 7.0;
+            iso.line_to(4.0, x, y, |px, py| a.push((px, py)));
+            aniso.line_to_aniso(4.0, 4.0, x, y, |px, py| b.push((px, py)));
+        }
+        assert_eq!(a, b, "spacing igual nos dois eixos = caminho antigo");
+    }
+}

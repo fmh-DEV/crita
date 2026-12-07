@@ -741,3 +741,33 @@ fn traco_com_spacing_denso_preserva_a_rampa_de_antialiasing() {
     let outermost = profile.iter().copied().find(|a| *a > 0.0).unwrap_or(0.0);
     assert!(outermost < 0.6, "borda externa saturada: {outermost}");
 }
+
+#[test]
+fn ratio_baixo_traco_vertical_sem_fresta() {
+    // Reproduz o sintoma reportado: Shape=Rectangle, Ratio=0.19, size grande.
+    // Num traço vertical os dabs precisam se sobrepor no eixo curto; com
+    // spacing isotrópico (só a largura) sobravam fatias horizontais claras.
+    // Dab pequeno (baixa pressão reduz o diâmetro): é o regime em que o
+    // spacing isotrópico √D ultrapassa a altura D·ratio e abre a fresta.
+    let mut img = Image::new(80, 200, Rgba::TRANSPARENT);
+    let mut p = PixelBrushParams::default();
+    p.size = 24.0; // px físicos; altura = 24·0.19 ≈ 4.56
+    p.device_scale = 1.0;
+    p.opacity = 1.0;
+    p.tip.auto_spacing = true;
+    p.tip.auto_spacing_coeff = 1.0;
+    p.tip.ratio = 0.19;
+    p.tip.spikes = 2;
+    let mut brush = PixelBrush::new(p);
+    for i in 0..=80 {
+        let y = 40.0 + i as f32 * 1.5;
+        brush.line_to(&mut img, &PenSample::mouse(40.0, y));
+    }
+    // A coluna central deve ficar praticamente opaca de ponta a ponta — sem
+    // "fresta" horizontal (queda de alfa) entre dabs consecutivos.
+    let mut min_a = 1.0f32;
+    for y in 45..155 {
+        min_a = min_a.min(img.get(40, y).a);
+    }
+    assert!(min_a > 0.95, "fresta no traço vertical: alfa mínimo {min_a}");
+}
