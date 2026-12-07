@@ -4,19 +4,19 @@
 //! `plugins/paintops` do Krita), este contém o runner do traço — o papel que
 //! no PhotoCraft é feito pelo runner de `paint` sobre o `Smoother` de
 //! `dynamics.rs` e, no Krita, pelo `KisToolFreehandHelper` antes do paint op.
-//! O futuro comando `paint.stroke` carrega `SmoothingOptions` e mantém um
+//! O futuro comando `paint.stroke` carrega `Stabilization` e mantém um
 //! [`StrokeSession`] por stroke.
 
 use crate::paintops::PaintOp;
 use crate::pen::PenSample;
-use crate::smoothing::{SmoothingFilter, SmoothingOptions, StrokeSample};
+use crate::stabilization::{Stabilization, StabilizationFilter, StrokeSample};
 use crate::surface::Surface;
 
 /// Passa uma amostra crua pelo filtro e entrega os pontos ao paint op.
 pub fn paint_smoothed(
     op: &mut dyn PaintOp,
     surface: &mut dyn Surface,
-    filter: &mut SmoothingFilter,
+    filter: &mut StabilizationFilter,
     sample: StrokeSample,
     scratch: &mut Vec<PenSample>,
 ) {
@@ -31,7 +31,7 @@ pub fn paint_smoothed(
 pub fn finish_smoothed(
     op: &mut dyn PaintOp,
     surface: &mut dyn Surface,
-    filter: &mut SmoothingFilter,
+    filter: &mut StabilizationFilter,
     scratch: &mut Vec<PenSample>,
 ) {
     scratch.clear();
@@ -46,13 +46,13 @@ pub fn finish_smoothed(
 /// release. Nenhum ponto cru chega ao paint op.
 pub struct StrokeSession {
     op: Box<dyn PaintOp>,
-    filter: SmoothingFilter,
+    filter: StabilizationFilter,
     scratch: Vec<PenSample>,
 }
 
 impl StrokeSession {
-    pub fn new(op: Box<dyn PaintOp>, smoothing: SmoothingOptions) -> Self {
-        StrokeSession { op, filter: SmoothingFilter::new(smoothing), scratch: Vec::new() }
+    pub fn new(op: Box<dyn PaintOp>, smoothing: Stabilization) -> Self {
+        StrokeSession { op, filter: StabilizationFilter::new(smoothing), scratch: Vec::new() }
     }
 
     pub fn op(&self) -> &dyn PaintOp {
@@ -94,28 +94,29 @@ impl StrokeSession {
     }
 }
 
-/// `paint.stroke` as data: the smoothing mode/params plus the raw samples of
+/// `paint.stroke` as data: the raw samples of
 /// one stroke. A live tool fills `points` while painting; replaying the same
 /// command produces the same dabs, and a journal/MCP carries it as is (the
 /// PhotoCraft `Stroke` shape). The paint op factory is supplied at replay so
 /// the command stays free of engine state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StrokeCommand {
-    pub smoothing: SmoothingOptions,
     pub points: Vec<StrokeSample>,
     /// The brush preset the stroke was painted with, captured from the tool
     /// state at stroke start (the command stays self-contained for replay).
+    /// It carries the brush's own stabilization (`brush.stabilization`), so
+    /// there is no separate smoothing field.
     pub brush: crate::paintops::PixelBrushParams,
 }
 
 impl StrokeCommand {
-    pub fn new(smoothing: SmoothingOptions, brush: crate::paintops::PixelBrushParams) -> Self {
-        StrokeCommand { smoothing, points: Vec::new(), brush }
+    pub fn new(brush: crate::paintops::PixelBrushParams) -> Self {
+        StrokeCommand { points: Vec::new(), brush }
     }
 
     /// Replays the command into `op`, returning the painted points.
     pub fn play(&self, op: Box<dyn PaintOp>, surface: &mut dyn Surface) -> Vec<PenSample> {
-        let mut session = StrokeSession::new(op, self.smoothing.clone());
+        let mut session = StrokeSession::new(op, self.brush.stabilization.clone());
         let mut painted = Vec::new();
         for &point in &self.points {
             session.point(&mut *surface, point);
@@ -131,7 +132,7 @@ impl StrokeCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::smoothing::{SmoothingMode, SmoothingOptions};
+    use crate::stabilization::{Stabilization, StabilizationMode};
     use crate::{Image, Rgba};
 
     struct Recorder(Vec<(f32, f32)>);
@@ -148,7 +149,7 @@ mod tests {
 
     #[test]
     fn command_replay_matches_a_live_session() {
-        use crate::smoothing::{SmoothingMode, SmoothingOptions};
+        use crate::stabilization::{Stabilization, StabilizationMode};
 
         fn run(session: &mut StrokeSession, surface: &mut Image, points: &[(f32, f32)]) {
             for (i, (x, y)) in points.iter().enumerate() {
@@ -161,16 +162,15 @@ mod tests {
         }
 
         let points = [(0.0, 0.0), (10.0, 4.0), (20.0, 0.0), (30.0, 12.0)];
-        let smoothing = SmoothingOptions::krita_defaults(SmoothingMode::Basic);
+        let smoothing = Stabilization::krita_defaults(StabilizationMode::Basic);
 
         let mut live = Image::new(64, 64, Rgba::TRANSPARENT);
         let mut session = StrokeSession::new(Box::new(crate::PixelBrush::new(Default::default())), smoothing.clone());
         run(&mut session, &mut live, &points);
 
         let command = StrokeCommand {
-            smoothing,
             points: points.iter().enumerate().map(|(i, (x, y))| StrokeSample::new(PenSample::mouse(*x, *y), 0.0, i as f64 * 10.0)).collect(),
-            brush: crate::paintops::PixelBrushParams::default(),
+            brush: crate::paintops::PixelBrushParams { stabilization: smoothing.clone(), ..Default::default() },
         };
         let mut replay = Image::new(64, 64, Rgba::TRANSPARENT);
         command.play(Box::new(crate::PixelBrush::new(Default::default())), &mut replay);
@@ -182,7 +182,7 @@ mod tests {
     fn paint_smoothed_filters_before_the_op() {
         let mut op = Recorder(Vec::new());
         let mut surface = Image::new(64, 64, Rgba::TRANSPARENT);
-        let mut filter = SmoothingFilter::new(SmoothingOptions::krita_defaults(SmoothingMode::Basic));
+        let mut filter = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Basic));
         let mut scratch = Vec::new();
         let points = [(0.0, 0.0), (10.0, 0.0), (20.0, 10.0)];
         for (i, (x, y)) in points.iter().enumerate() {

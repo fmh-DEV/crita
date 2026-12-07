@@ -1,9 +1,11 @@
-//! Filtro de caminho (smoothing) — port do `KisToolFreehandHelper` do Krita
+//! Estabilização de traço (stroke stabilization) — port do
+//! `KisToolFreehandHelper` do Krita
 //! (`libs/ui/tool/kis_tool_freehand_helper.cpp`), fora do widget e fora do
 //! paint op. O paint op recebe pontos já filtrados (`PenSample`), como no
 //! Krita o `KisPaintOp` recebe `KisPaintInformation` depois do freehand helper.
 //!
-//! Modos (`KisSmoothingOptions::SmoothingType`):
+//! Modos (Krita: `KisSmoothingOptions::SmoothingType`; aqui por-brush, como o
+//! CSP — cada preset carrega o seu, ver [`crate::paintops::PixelBrushParams`]):
 //! - `None` — passa direto;
 //! - `Basic` (SIMPLE_SMOOTHING) — Bézier por tangentes entre pontos;
 //! - `Weighted` — média gaussiana ponderada por distância/pressão + Bézier;
@@ -43,7 +45,7 @@ fn sanitize(mut pen: PenSample) -> Option<PenSample> {
 
 /// Modo de suavização, na ordem e com os nomes do Krita.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SmoothingMode {
+pub enum StabilizationMode {
     #[default]
     None,
     Basic,
@@ -52,24 +54,24 @@ pub enum SmoothingMode {
     Pixel,
 }
 
-impl SmoothingMode {
+impl StabilizationMode {
     pub fn name(self) -> &'static str {
         match self {
-            SmoothingMode::None => "None",
-            SmoothingMode::Basic => "Basic",
-            SmoothingMode::Weighted => "Weighted",
-            SmoothingMode::Stabilizer => "Stabilizer",
-            SmoothingMode::Pixel => "Pixel",
+            StabilizationMode::None => "None",
+            StabilizationMode::Basic => "Basic",
+            StabilizationMode::Weighted => "Weighted",
+            StabilizationMode::Stabilizer => "Stabilizer",
+            StabilizationMode::Pixel => "Pixel",
         }
     }
 }
 
-/// Opções de suavização — port de `KisSmoothingOptions`
+/// Opções de suavização — port de `KisStabilization`
 /// (`libs/ui/tool/kis_smoothing_options.h`) com os defaults do `KisConfig`
 /// (`libs/ui/kis_config.cc`).
 #[derive(Clone, Debug, PartialEq)]
-pub struct SmoothingOptions {
-    pub mode: SmoothingMode,
+pub struct Stabilization {
+    pub mode: StabilizationMode,
     /// `smoothnessDistanceMin` (50 px): distância com traço rápido.
     pub smoothness_distance_min: f32,
     /// `smoothnessDistanceMax` (50 px): distância com traço lento.
@@ -94,10 +96,10 @@ pub struct SmoothingOptions {
     pub zoom: f32,
 }
 
-impl Default for SmoothingOptions {
+impl Default for Stabilization {
     fn default() -> Self {
-        SmoothingOptions {
-            mode: SmoothingMode::None,
+        Stabilization {
+            mode: StabilizationMode::None,
             smoothness_distance_min: 50.0,
             smoothness_distance_max: 50.0,
             keep_aspect_ratio: true,
@@ -113,12 +115,25 @@ impl Default for SmoothingOptions {
     }
 }
 
-impl SmoothingOptions {
+impl Stabilization {
     /// Defaults de qualidade do Krita quando o usuário escolhe um modo:
     /// distância 50 px, tail 0.15, sensores estabilizados. O modo fica por
     /// conta de quem constrói (o app começa em `None` para não mudar o traço).
-    pub fn krita_defaults(mode: SmoothingMode) -> Self {
-        SmoothingOptions { mode, ..Default::default() }
+    pub fn krita_defaults(mode: StabilizationMode) -> Self {
+        Stabilization { mode, ..Default::default() }
+    }
+
+    /// Default de um brush novo, **ligado** (estilo CSP: o brush já nasce
+    /// estabilizado). `Basic` com distância suave — o suficiente para não
+    /// quebrar traços rápidos sem parecer "arrastado". Escolha do Crita,
+    /// não existe no Krita (lá o default é `None` e é global).
+    pub fn csp_default() -> Self {
+        Stabilization { mode: StabilizationMode::Basic, ..Default::default() }
+    }
+
+    /// Desligado (`None`) — para presets que não querem estabilização.
+    pub fn off() -> Self {
+        Stabilization { mode: StabilizationMode::None, ..Default::default() }
     }
 
     fn effective_distance(&self, speed: f32, stabilizer: bool) -> f32 {
@@ -160,8 +175,8 @@ impl StrokeSample {
 
 /// Filtro de caminho. Uso: `push` por amostra crua; `finish` no fim do traço.
 /// A saída é a lista de pontos que o paint op deve pintar, em ordem.
-pub struct SmoothingFilter {
-    opts: SmoothingOptions,
+pub struct StabilizationFilter {
+    opts: Stabilization,
     state: State,
 }
 
@@ -174,21 +189,21 @@ enum State {
 }
 
 impl State {
-    fn new(mode: SmoothingMode) -> State {
+    fn new(mode: StabilizationMode) -> State {
         match mode {
-            SmoothingMode::None => State::None,
-            SmoothingMode::Basic => State::Basic(Basic::default()),
-            SmoothingMode::Weighted => State::Weighted(Weighted::default()),
-            SmoothingMode::Stabilizer => State::Stabilizer(Stabilizer::default()),
-            SmoothingMode::Pixel => State::Pixel(Pixel::default()),
+            StabilizationMode::None => State::None,
+            StabilizationMode::Basic => State::Basic(Basic::default()),
+            StabilizationMode::Weighted => State::Weighted(Weighted::default()),
+            StabilizationMode::Stabilizer => State::Stabilizer(Stabilizer::default()),
+            StabilizationMode::Pixel => State::Pixel(Pixel::default()),
         }
     }
 }
 
-impl SmoothingFilter {
-    pub fn new(opts: SmoothingOptions) -> Self {
+impl StabilizationFilter {
+    pub fn new(opts: Stabilization) -> Self {
         let state = State::new(opts.mode);
-        SmoothingFilter { opts, state }
+        StabilizationFilter { opts, state }
     }
 
     /// Reinicia todos os estados para um novo traço, como o Krita cria o
@@ -197,7 +212,7 @@ impl SmoothingFilter {
         self.state = State::new(self.opts.mode);
     }
 
-    pub fn options(&self) -> &SmoothingOptions {
+    pub fn options(&self) -> &Stabilization {
         &self.opts
     }
 
@@ -296,7 +311,7 @@ struct Weighted {
 const MAX_WEIGHTED_HISTORY: usize = 512;
 
 impl Weighted {
-    fn push(&mut self, opts: &SmoothingOptions, mut input: StrokeSample, out: &mut Vec<PenSample>) {
+    fn push(&mut self, opts: &Stabilization, mut input: StrokeSample, out: &mut Vec<PenSample>) {
         let prev_speed = self.history.back().map_or(input.speed, |s| s.speed);
         let prev_pos = self.history.back().map(|s| s.pen.pos).or(self.basic.prev.map(|s| s.pen.pos)).unwrap_or(input.pen.pos);
         let distance = dist(input.pen.pos, prev_pos);
@@ -378,7 +393,7 @@ struct Stabilizer {
 const MAX_STABILIZER_SAMPLES: usize = 4096;
 
 impl Stabilizer {
-    fn push(&mut self, opts: &SmoothingOptions, input: StrokeSample, out: &mut Vec<PenSample>) {
+    fn push(&mut self, opts: &Stabilization, input: StrokeSample, out: &mut Vec<PenSample>) {
         self.last = Some(input);
         if !self.started {
             let size = (opts.effective_distance(input.speed, true).round() as usize)
@@ -412,7 +427,7 @@ impl Stabilizer {
 
     /// Krita `getStabilizedPaintInfo`: média corrente de `input` +
     /// `queue[1..]`; `stabilize_sensors` decide se pose entra.
-    fn average(&self, opts: &SmoothingOptions, last: PenSample) -> PenSample {
+    fn average(&self, opts: &Stabilization, last: PenSample) -> PenSample {
         let mut result = last;
         if self.queue.len() > 1 {
             for (i, item) in (2usize..).zip(self.queue.iter().skip(1)) {
@@ -427,7 +442,7 @@ impl Stabilizer {
         result
     }
 
-    fn finish(&mut self, opts: &SmoothingOptions, out: &mut Vec<PenSample>) {
+    fn finish(&mut self, opts: &Stabilization, out: &mut Vec<PenSample>) {
         if opts.finish_stabilized_curve {
             if let Some(last) = self.last {
                 let done = self.previous.is_some_and(|p| p.pos == last.pen.pos);
@@ -669,7 +684,7 @@ mod tests {
         StrokeSample::new(PenSample::mouse(x, y), 0.0, t)
     }
 
-    fn run(filter: &mut SmoothingFilter, points: &[(f32, f32)]) -> Vec<PenSample> {
+    fn run(filter: &mut StabilizationFilter, points: &[(f32, f32)]) -> Vec<PenSample> {
         let mut out = Vec::new();
         for (i, &(x, y)) in points.iter().enumerate() {
             filter.push(s(x, y, i as f64 * 10.0), &mut out);
@@ -680,7 +695,7 @@ mod tests {
 
     #[test]
     fn none_passes_every_point() {
-        let mut f = SmoothingFilter::new(SmoothingOptions { mode: SmoothingMode::None, ..Default::default() });
+        let mut f = StabilizationFilter::new(Stabilization { mode: StabilizationMode::None, ..Default::default() });
         let out = run(&mut f, &[(0.0, 0.0), (10.0, 0.0), (20.0, 10.0)]);
         assert_eq!(out.len(), 3);
         assert_eq!(out[2].pos, (20.0, 10.0));
@@ -688,7 +703,7 @@ mod tests {
 
     #[test]
     fn basic_emits_a_bezier_ending_on_the_previous_point() {
-        let mut f = SmoothingFilter::new(SmoothingOptions::krita_defaults(SmoothingMode::Basic));
+        let mut f = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Basic));
         let mut out = Vec::new();
         f.push(s(0.0, 0.0, 0.0), &mut out);
         assert_eq!(out.len(), 1, "first point paints immediately");
@@ -705,7 +720,7 @@ mod tests {
 
     #[test]
     fn basic_bends_at_a_corner() {
-        let mut f = SmoothingFilter::new(SmoothingOptions::krita_defaults(SmoothingMode::Basic));
+        let mut f = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Basic));
         let out = run(&mut f, &[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0)]);
         // A curva do primeiro segmento não é a reta y=0: a tangente final
         // aponta para o canto e o Bézier passa por baixo/acima dela.
@@ -714,7 +729,7 @@ mod tests {
 
     #[test]
     fn weighted_smooths_jitter() {
-        let mut f = SmoothingFilter::new(SmoothingOptions::krita_defaults(SmoothingMode::Weighted));
+        let mut f = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Weighted));
         let mut out = Vec::new();
         for i in 0..30 {
             let y = if i % 2 == 0 { 0.0 } else { 20.0 };
@@ -727,15 +742,15 @@ mod tests {
 
     #[test]
     fn stabilizer_starts_at_the_first_point_and_lags() {
-        let opts = SmoothingOptions {
-            mode: SmoothingMode::Stabilizer,
+        let opts = Stabilization {
+            mode: StabilizationMode::Stabilizer,
             smoothness_distance_min: 10.0,
             smoothness_distance_max: 10.0,
             use_delay_distance: false,
             finish_stabilized_curve: true,
             ..Default::default()
         };
-        let mut f = SmoothingFilter::new(opts);
+        let mut f = StabilizationFilter::new(opts);
         let mut out = Vec::new();
         f.push(s(0.0, 0.0, 0.0), &mut out);
         assert_eq!(out.len(), 1);
@@ -752,8 +767,8 @@ mod tests {
 
     #[test]
     fn stabilizer_delay_distance_holds_the_brush() {
-        let opts = SmoothingOptions {
-            mode: SmoothingMode::Stabilizer,
+        let opts = Stabilization {
+            mode: StabilizationMode::Stabilizer,
             smoothness_distance_min: 4.0,
             smoothness_distance_max: 4.0,
             use_delay_distance: true,
@@ -761,7 +776,7 @@ mod tests {
             finish_stabilized_curve: false,
             ..Default::default()
         };
-        let mut f = SmoothingFilter::new(opts);
+        let mut f = StabilizationFilter::new(opts);
         let mut out = Vec::new();
         f.push(s(0.0, 0.0, 0.0), &mut out);
         let n = out.len();
@@ -773,7 +788,7 @@ mod tests {
 
     #[test]
     fn pixel_perfect_snaps_and_flushes_tentative() {
-        let mut f = SmoothingFilter::new(SmoothingOptions::krita_defaults(SmoothingMode::Pixel));
+        let mut f = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Pixel));
         let mut out = Vec::new();
         f.push(s(0.1, 0.1, 0.0), &mut out);
         assert_eq!(out[0].pos, (0.5, 0.5));
@@ -789,7 +804,7 @@ mod tests {
 
     #[test]
     fn pixel_perfect_finish_flushes_a_pending_pixel() {
-        let mut f = SmoothingFilter::new(SmoothingOptions::krita_defaults(SmoothingMode::Pixel));
+        let mut f = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Pixel));
         let mut out = Vec::new();
         f.push(s(0.1, 0.1, 0.0), &mut out);
         f.push(s(1.1, 0.1, 10.0), &mut out);
@@ -817,8 +832,8 @@ mod tests {
     fn nan_and_inf_never_propagate() {
         // Input inválido deve ser sanitizado na fronteira: posição não-finita
         // descarta o ponto; pressão/tilt/rotation viram valores válidos.
-        for mode in [SmoothingMode::None, SmoothingMode::Basic, SmoothingMode::Weighted, SmoothingMode::Stabilizer] {
-            let mut f = SmoothingFilter::new(SmoothingOptions::krita_defaults(mode));
+        for mode in [StabilizationMode::None, StabilizationMode::Basic, StabilizationMode::Weighted, StabilizationMode::Stabilizer] {
+            let mut f = StabilizationFilter::new(Stabilization::krita_defaults(mode));
             let mut out = Vec::new();
             // Ponto com posição NaN: descartado (não entra em `out`).
             let bad = PenSample { pos: (f32::NAN, 5.0), ..PenSample::mouse(0.0, 0.0) };

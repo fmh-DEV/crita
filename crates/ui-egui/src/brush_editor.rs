@@ -198,6 +198,12 @@ impl BrushEditor {
                     .default_open(true)
                     .show(ui, |ui| self.tip_ui(ui));
                 ui.add_space(4.0);
+                // Estabilização sempre visível (por brush) — não usar
+                // CollapsingHeader: o usuário precisa achar o controle direto.
+                ui.separator();
+                self.stabilization_ui(ui);
+                ui.separator();
+                ui.add_space(4.0);
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_min_width(104.0);
@@ -239,6 +245,50 @@ impl BrushEditor {
                 ui.add_space(4.0);
                 self.preview(ui, preview);
             });
+    }
+
+    fn stabilization_ui(&mut self, ui: &mut egui::Ui) {
+        // Estabilização POR BRUSH (estilo CSP): cada preset carrega a sua.
+        // O algoritmo vive no engine (`crita_brush_engine::stabilization`);
+        // aqui só editamos os campos do draft.
+        use crita_brush_engine::StabilizationMode;
+        ui.label(egui::RichText::new(t("Stabilization")).strong());
+        ui.label(
+            egui::RichText::new(t("Stroke stabilization (this brush)"))
+                .small()
+                .weak(),
+        );
+        let st = &mut self.opts.stabilization;
+        let current = st.mode.name();
+        egui::ComboBox::from_id_salt("stabilization_mode")
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                for mode in [
+                    StabilizationMode::None,
+                    StabilizationMode::Basic,
+                    StabilizationMode::Weighted,
+                    StabilizationMode::Stabilizer,
+                    StabilizationMode::Pixel,
+                ] {
+                    ui.selectable_value(&mut st.mode, mode, mode.name());
+                }
+            });
+        let enabled = st.mode != StabilizationMode::None;
+        ui.add_enabled_ui(enabled, |ui| {
+            let mut distance = f64::from(st.smoothness_distance_max);
+            if ui
+                .add(
+                    egui::Slider::new(&mut distance, 0.0..=200.0)
+                        .text(t("Distance"))
+                        .step_by(1.0),
+                )
+                .changed()
+            {
+                st.smoothness_distance_min = distance as f32;
+                st.smoothness_distance_max = distance as f32;
+            }
+            ui.checkbox(&mut st.smooth_pressure, t("Smooth pressure"));
+        });
     }
 
     fn tip_ui(&mut self, ui: &mut egui::Ui) {

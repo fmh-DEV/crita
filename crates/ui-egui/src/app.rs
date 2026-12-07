@@ -19,7 +19,7 @@ use craft::ui::canvas::{
     tool_pass, Canvas, CanvasTool, NavigationOptions, PasteboardColor, RasterDisplay, ToolAction, ToolContext, ToolHost, ToolPath,
     ToolPointer,
 };
-use craft::ui::contract::{Bind, BodyCx, Props as _, Show as _, ShowContainer as _, Tracked};
+use craft::ui::contract::{Bind, BodyCx, Show as _, ShowContainer as _, Tracked};
 use craft::ui::docking::{DockConfig, DockPanels};
 use craft::ui::fonts::{I18nScripts, UiFonts};
 use craft::ui::patterns::dock::DockArea;
@@ -30,7 +30,7 @@ use craft::ui::shell::embed::{self, CloseDecision};
 use craft::window::system::SystemWindows;
 use crita_engine::{Journal, ToolState};
 use crita_brush_engine::{
-    SmoothingMode, SmoothingOptions, StrokeCommand, StrokeSample, StrokeSession,
+    Stabilization, StrokeCommand, StrokeSample, StrokeSession,
     factory_for, registry, AutoMix, ColorMixMode, Image, PaintOp, PenSample, PixelBrush,
     PixelBrushParams, Rgba, Surface, TipType,
 };
@@ -661,31 +661,6 @@ impl CritaApp {
         }
         let _ = opt_changed;
         ui.add_space(6.0);
-        ui.separator();
-        ui.label(crate::i18n::t("Stroke smoothing"));
-        let modes = [
-            craft::ui::contract::Entry::new(SmoothingMode::None, "None"),
-            craft::ui::contract::Entry::new(SmoothingMode::Basic, "Basic"),
-            craft::ui::contract::Entry::new(SmoothingMode::Weighted, "Weighted"),
-            craft::ui::contract::Entry::new(SmoothingMode::Stabilizer, "Stabilizer"),
-            craft::ui::contract::Entry::new(SmoothingMode::Pixel, "Pixel"),
-        ];
-        let _ = craft::ui::pickers::Select::new(
-            "Mode",
-            craft::ui::contract::Bind::bound(&mut self.tools.smoothing.mode),
-            &modes,
-        )
-        .show(ui);
-        let mut distance = f64::from(self.tools.smoothing.smoothness_distance_max);
-        craft::ui::form::SliderField::new("Distance", craft::ui::contract::Bind::bound(&mut distance), 0.0..=200.0)
-            .step(1.0)
-            .show(ui);
-        self.tools.smoothing.smoothness_distance_min = distance as f32;
-        self.tools.smoothing.smoothness_distance_max = distance as f32;
-        let _ = craft::ui::choice::Checkbox::new(craft::ui::contract::Bind::bound(&mut self.tools.smoothing.smooth_pressure))
-            .label("Smooth pressure")
-            .show(ui);
-        ui.add_space(4.0);
         ui.label(crate::i18n::t("More options in the Advanced Tool Settings tab"));
         ui.add_space(6.0);
 
@@ -798,9 +773,12 @@ impl CritaApp {
 
     /// Smoothing options in the engine's units (the backing buffer is
     /// `pixels_per_point` times the logical document).
-    fn physical_smoothing(&self) -> SmoothingOptions {
+    /// Stabilization of the current brush (per brush, CSP-style), in the
+    /// engine's units (the backing buffer is `pixels_per_point` times the
+    /// logical document).
+    fn physical_smoothing(&self) -> Stabilization {
         let s = self.pixels_per_point.max(1.0);
-        let mut opts = self.tools.smoothing.clone();
+        let mut opts = self.tools.brush.stabilization.clone();
         opts.smoothness_distance_min *= s;
         opts.smoothness_distance_max *= s;
         opts.delay_distance *= s;
@@ -912,7 +890,6 @@ impl CritaApp {
         }
         if !self.stroke_points.is_empty() {
             let command = StrokeCommand {
-                smoothing: self.physical_smoothing(),
                 points: std::mem::take(&mut self.stroke_points),
                 brush: {
                     let mut b = self.tools.brush.clone();

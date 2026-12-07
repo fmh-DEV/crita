@@ -38,6 +38,7 @@ use crate::color::{mix_colors, ColorMixMode};
 use crate::mask::{dab_grid_bounds, AutoBrushMask, BrushTip, DabGeometry};
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
+use crate::stabilization::Stabilization;
 use crate::sensors::{wrap_value, CurveOption, MirrorOption, SensorInput, StrokeMetrics};
 use crate::surface::{Rgba, Surface};
 
@@ -105,6 +106,11 @@ pub struct PixelBrushParams {
     /// Krita são em px de documento; `dynamics` leva este fator ao
     /// `DabGeometry`. Preview lógico = 1.0.
     pub device_scale: f32,
+    /// Estabilização do traço **deste brush** (estilo CSP; no Krita é opção
+    /// global de ferramenta). O preset carrega junto, então cada brush tem o
+    /// seu — como ao carregar um brush no CSP. O paint op não a usa; o
+    /// `StrokeSession` a aplica antes de cada `line_to`.
+    pub stabilization: Stabilization,
 }
 
 /// Auto-mix da cor do pincel com o canvas (modelo ColorPlus, ADR-0005).
@@ -162,6 +168,7 @@ impl Default for PixelBrushParams {
             tip: BrushTip::default(),
             auto_mix: None,
             device_scale: 1.0,
+            stabilization: Stabilization::csp_default(),
         }
     }
 }

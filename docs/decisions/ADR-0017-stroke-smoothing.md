@@ -1,5 +1,5 @@
-# ADR-0017: Stroke smoothing no core (None/Basic/Weighted/Stabilizer/Pixel)
-- Date: 2026-12-05 | Status: Accepted (working tree) | Related: ADR-0002, ADR-0003, ADR-0015
+# ADR-0017: Stroke stabilization no core, POR BRUSH (estilo CSP)
+- Date: 2026-12-05 (rev. 2026-12-07) | Status: Accepted | Related: ADR-0002, ADR-0003, ADR-0015
 
 ## Context
 
@@ -74,7 +74,7 @@ esse comando vai usar, e a UI ainda não tem os controles de tool options.
    Até a normalização de input calcular a velocidade, o host passa 0 (usa a
    distância máxima). Idem `time_ms` (0 → tangentes caem para diferença de
    posição por 1 ms).
-4. **Zoom**: `SmoothingOptions::zoom` replica `effectiveZoom` para distância e
+4. **Zoom**: `Stabilization::zoom` replica `effectiveZoom` para distância e
    delay; o app ainda não liga zoom.
 5. O desenho do "string" (Pulled String) e airbrush ficam fora.
 
@@ -116,3 +116,27 @@ esse comando vai usar, e a UI ainda não tem os controles de tool options.
 - `libs/ui/tool/kis_stabilized_events_sampler.*` (sampling por tempo — não
   portado)
 - PhotoCraft `crates/paint/src/dynamics.rs` (modelo de Smoother incremental)
+
+## Revision 2026-12-07: por brush, como o CSP
+
+O Krita guarda a suavização numa **opção global de ferramenta**
+(`KisSmoothingOptions` no tool, não no preset). O Crita diverge de propósito:
+como no **CLIP STUDIO PAINT**, a estabilização é **propriedade do brush** e
+vive no preset, então cada brush carrega a sua (e, no futuro, o `.cbrush`
+serializa junto).
+
+- Tipos renomeados para refletir o conceito: `smoothing::{SmoothingMode,
+  SmoothingOptions, SmoothingFilter}` → `stabilization::{StabilizationMode,
+  Stabilization, StabilizationFilter}` (módulo `crates/brush-engine/src/
+  stabilization.rs`). O algoritmo é o mesmo (port do `KisToolFreehandHelper`).
+- Campo `PixelBrushParams.stabilization: Stabilization` (por brush). O paint
+  op não a consome; quem a aplica é o `StrokeSession` antes de cada
+  `line_to`. Cada futuro `*Params` de outra engine embute o mesmo campo.
+- `ToolState` deixa de ter `smoothing` separado; `validate_brush` clampa os
+  campos de estabilização. `StrokeCommand` usa `brush.stabilization` (o
+  comando já carrega o brush), então não há mais campo de smoothing solto.
+- **Default** de um brush novo (`Stabilization::csp_default()`): **ligado**,
+  `Basic` com distância suave 50 px (escolha do Crita; no Krita o default é
+  `None` e global). `Stabilization::off()` para presets sem estabilização.
+- UI: os controles saem do Tool Settings (global) e entram no **Brush Editor**
+  (seção "Stabilization"), editando o draft e commitando via `SetBrush`.

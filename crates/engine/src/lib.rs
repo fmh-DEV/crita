@@ -10,23 +10,20 @@
 //! consome). `BrushOptions` da UI some; o editor passa a editar um draft deste
 //! tipo e o comando valida/clampa antes de aplicar.
 
-use crita_brush_engine::{PixelBrushParams, SmoothingOptions, StrokeCommand};
+use crita_brush_engine::{PixelBrushParams, StrokeCommand};
 
-/// O estado da ferramenta ativa: engine, presset do brush e opções de traço.
+/// O estado da ferramenta ativa: engine e preset do brush. A estabilização de
+/// traço é propriedade do brush (`brush.stabilization`), estilo CSP — não é
+/// mais uma opção global separada.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolState {
     pub engine_id: String,
     pub brush: PixelBrushParams,
-    pub smoothing: SmoothingOptions,
 }
 
 impl Default for ToolState {
     fn default() -> Self {
-        ToolState {
-            engine_id: "defaultbrush".to_string(),
-            brush: PixelBrushParams::default(),
-            smoothing: SmoothingOptions::default(),
-        }
+        ToolState { engine_id: "defaultbrush".to_string(), brush: PixelBrushParams::default() }
     }
 }
 
@@ -40,6 +37,13 @@ impl ToolState {
         brush.tip.fade_h = brush.tip.fade_h.clamp(0.0, 1.0);
         brush.tip.fade_v = brush.tip.fade_v.clamp(0.0, 1.0);
         brush.tip.auto_spacing_coeff = brush.tip.auto_spacing_coeff.clamp(0.05, 5.0);
+        // Estabilização por brush (estilo CSP): clamp dos campos do preset.
+        let st = &mut brush.stabilization;
+        st.smoothness_distance_min = st.smoothness_distance_min.clamp(0.0, 500.0);
+        st.smoothness_distance_max = st.smoothness_distance_max.clamp(0.0, 500.0);
+        st.delay_distance = st.delay_distance.clamp(0.0, 500.0);
+        st.tail_aggressiveness = st.tail_aggressiveness.clamp(0.0, 1.0);
+        st.zoom = if st.zoom.is_finite() { st.zoom.max(0.01) } else { 1.0 };
         brush
     }
 
@@ -169,11 +173,7 @@ mod tests {
     #[test]
     fn stroke_is_journaled() {
         let mut journal = Journal::default();
-        let stroke = StrokeCommand {
-            smoothing: SmoothingOptions::default(),
-            points: Vec::new(),
-            brush: PixelBrushParams::default(),
-        };
+        let stroke = StrokeCommand { points: Vec::new(), brush: PixelBrushParams::default() };
         journal.paint_stroke(stroke);
         assert!(matches!(journal.entries()[0], Entry::PaintStroke(_)));
     }
@@ -182,7 +182,7 @@ mod tests {
 #[cfg(test)]
 mod flow_tests {
     use super::*;
-    use crita_brush_engine::{PenSample, SmoothingOptions, StrokeSample};
+    use crita_brush_engine::{PenSample, StrokeSample};
 
     /// A UI drag edits the draft; the command coalesces it into one entry and
     /// the stroke then captures that brush, so the journal tells the whole
@@ -205,7 +205,6 @@ mod flow_tests {
         let mut brush = tool.brush.clone();
         brush.color = crita_brush_engine::Rgba::BLACK;
         journal.paint_stroke(StrokeCommand {
-            smoothing: SmoothingOptions::default(),
             points: vec![
                 StrokeSample::new(PenSample::mouse(0.0, 0.0), 0.0, 0.0),
                 StrokeSample::new(PenSample::mouse(10.0, 0.0), 0.0, 10.0),
