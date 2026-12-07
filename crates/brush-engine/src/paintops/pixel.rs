@@ -98,6 +98,11 @@ pub struct PixelBrushParams {
     /// do pincel "suja" com a cor já depositada no canvas, misturada como
     /// pigmento. `None` = comportamento fiel ao Krita.
     pub auto_mix: Option<AutoMix>,
+    /// Pixels físicos por pixel lógico (pixels per point). O buffer do canvas
+    /// é físico, mas o AA (`+1 px`) e o limiar de supersampling (`< 10 px`) do
+    /// Krita são em px de documento; `dynamics` leva este fator ao
+    /// `DabGeometry`. Preview lógico = 1.0.
+    pub device_scale: f32,
 }
 
 /// Auto-mix da cor do pincel com o canvas (modelo ColorPlus, ADR-0005).
@@ -154,6 +159,7 @@ impl Default for PixelBrushParams {
             sharpness_softness: 0,
             tip: BrushTip::default(),
             auto_mix: None,
+            device_scale: 1.0,
         }
     }
 }
@@ -307,6 +313,9 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
         softness: option_scale(&params.softness_option, input, metrics),
         mirror_h,
         mirror_v,
+        // O buffer do canvas é físico; o AA/supersampling do Krita é em px
+        // de documento. O preview lógico deixa 1.0.
+        device_scale: params.device_scale.max(1.0),
     };
     // Krita: KisBrush::lieAboutDabShape squares only the dab *grid* for
     // spikes > 2; the mask still uses the real ratio (see `dab_grid_bounds`).
@@ -605,7 +614,8 @@ impl PaintOp for PixelBrush {
             } else {
                 diameter * params.spacing
             };
-            (base * spacing).max(0.5)
+            // Krita: piso de 0.5 px de documento; em px físicos, 0.5·aa.
+            (base * spacing).max(0.5 * params.device_scale.max(1.0))
         };
         // Krita: KisPaintInformation::mix(t, pi1, pi2) — o ângulo do traço é
         // interpolado ao longo do segmento. Sem isso a rotação fica constante

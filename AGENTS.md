@@ -105,7 +105,9 @@ questions live in docs/decisions/ (ADRs).
   `abs(x)` for the default rectangle), and `lieAboutDabShape` squares only the
   dab grid for `spikes > 2`, never the mask ratio. Canvas buffers are physical
   (`logical × pixels_per_point`) and the dirty rect pads by the tip's rotated
-  support. Rectangle curves are smooth with Rotation → Drawing angle; see
+  support. AA and supersampling are measured in **document px**: the canvas
+  passes `PixelBrushParams.device_scale = pixels_per_point`; the logical
+  preview keeps 1.0 (`mask.rs` applies `+aa`, `10·aa`, `aa`). Rectangle curves are smooth with Rotation → Drawing angle; see
   ADR-0015 for the remaining Soft/Gaussian rectangle masks and the AA checkbox.
 - Tool state is core: `crita-engine::ToolState` owns the brush preset and
   smoothing; the editor edits a draft and the app commits `tools.setBrush`

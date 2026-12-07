@@ -117,6 +117,10 @@ pub struct CritaApp {
     canvas_view: CanvasView,
     /// Dirty tracking/revision the craft `RasterSource` reads.
     canvas_damage: CanvasDamage,
+    /// Box window (physical px) each display texel is averaged over when the
+    /// view minifies, so a bilinear-minified sample reads an area average
+    /// instead of a single texel and the AA ramp survives. `1` = off.
+    prefilter: u32,
     /// Active stroke: path filter + paint op (created per stroke, like Krita).
     stroke: Option<StrokeSession>,
     /// Last raw input, for the normalized drawing speed the filter takes.
@@ -201,7 +205,10 @@ impl CritaApp {
         let canvas = Image::new(canvas_w, canvas_h, Rgba::TRANSPARENT);
         let canvas_view = CanvasView::new(
             egui::Rect::NOTHING,
-            Point::new(CANVAS_W as f64 * 0.5, CANVAS_H as f64 * 0.5),
+            Point::new(canvas_w as f64 * 0.5, canvas_h as f64 * 0.5),
+            // Document = physical buffer. At 100% one physical pixel is one
+            // device pixel; the first fit keeps the sheet at the same logical
+            // size on screen (it divides by `pixels_per_point`).
             CanvasView::points_per_unit(1.0, pixels_per_point),
         );
         // Tablet monitor beside winit (ADR-0003): position comes from
@@ -231,7 +238,8 @@ impl CritaApp {
             canvas_scale: pixels_per_point,
             canvas,
             canvas_view,
-            canvas_damage: CanvasDamage::new(pixels_per_point),
+            canvas_damage: CanvasDamage::new(),
+            prefilter: 1,
             stroke: None,
             last_input: None,
             stroke_points: Vec::new(),
@@ -275,18 +283,41 @@ impl CritaApp {
     /// in physical resolution (`CANVAS_W/H × pixels_per_point`), so the dab
     /// the engine stamps must be scaled by the same factor — otherwise a
     /// "100 px" brush would paint at half size on a 2× display.
-    /// Canvas size in logical document pixels (the physical buffer is
-    /// `pixels_per_point` times larger).
-    fn logical_canvas_size(&self) -> [usize; 2] {
-        let s = self.pixels_per_point.max(1.0);
-        [
-            (self.canvas.width as f32 / s).round() as usize,
-            (self.canvas.height as f32 / s).round() as usize,
-        ]
-    }
-
     fn physical_brush_size(&self) -> f32 {
         self.tools.brush.size * self.pixels_per_point
+    }
+
+    /// Size of the physical backing buffer; dirty rects are tracked in these
+    /// and craft's document is this size (100 % = one physical px per device
+    /// px, so the view's framing and zoom stay exact).
+    fn physical_size(&self) -> [usize; 2] {
+        [self.canvas.width, self.canvas.height]
+    }
+
+    /// Window, in physical pixels, each display texel is averaged over when the
+    /// view minifies. `1` at 100 % or zoomed in. Derived from device pixels per
+    /// physical pixel (`p = zoom × ppp`): when `p < 1` one device pixel spans
+    /// `1/p` physical pixels, so a window of that size makes a bilinear sample
+    /// read a local area average — the AA ramp survives instead of collapsing
+    /// into a 1 px step. The document stays physical; only the sampled
+    /// texture is low-passed.
+    ///
+    /// Takes the zoom of the pass being drawn (after craft applies a fit or a
+    /// zoom command) so the prefilter reflects the current view in the same
+    /// frame, with no one-frame stale (sharp) render.
+    fn update_prefilter(&mut self, zoom: f64) {
+        let p = zoom * f64::from(self.pixels_per_point.max(1.0));
+        let desired = if p.is_finite() && p > 0.0 && p < 1.0 {
+            // One device pixel spans `1/p` physical px; average over that.
+            ((1.0 / p).round() as u32).clamp(2, 16)
+        } else {
+            1
+        };
+        if desired != self.prefilter {
+            self.prefilter = desired;
+            // The sampled pixels change: re-read the whole texture once.
+            self.canvas_damage.mark_all(self.physical_size());
+        }
     }
 
     /// Padding for the dirty rectangle of a segment: the brush radius plus
@@ -327,17 +358,20 @@ impl CritaApp {
         std::mem::swap(&mut self.canvas, &mut resized);
         self.pixels_per_point = pp;
         self.canvas_scale = pp;
-        self.canvas_damage.set_scale(pp);
-        self.canvas_damage.mark_all(self.logical_canvas_size());
+        self.prefilter = 1;
+        self.canvas_damage.mark_all(self.physical_size());
         self.canvas_view = CanvasView::new(
             egui::Rect::NOTHING,
-            Point::new(CANVAS_W as f64 * 0.5, CANVAS_H as f64 * 0.5),
+            Point::new(
+                (CANVAS_W as f32 * pp) as f64 * 0.5,
+                (CANVAS_H as f32 * pp) as f64 * 0.5,
+            ),
             CanvasView::points_per_unit(1.0, pp),
         );
         self.stroke = None;
         self.last_pos = None;
         self.stroke_sample = None;
-        self.canvas_damage.mark_all(self.logical_canvas_size());
+        self.canvas_damage.mark_all(self.physical_size());
     }
 
     /// Typed configuration per engine (the brush editor knows which engine
@@ -351,6 +385,9 @@ impl CritaApp {
         }
         let mut params = self.tools.brush.clone();
         params.size = self.physical_brush_size();
+        // The canvas buffer is physical; the mask's AA and supersampling are
+        // measured in document (logical) pixels, so tell the engine the scale.
+        params.device_scale = self.pixels_per_point.max(1.0);
         params.color = Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 };
         params.auto_mix = if self.auto_mix_on {
             Some(AutoMix {
@@ -673,7 +710,7 @@ impl CritaApp {
             if ui.button(crate::i18n::t("Undo")).clicked() {
                 if let Some(snap) = self.undo_stack.pop() {
                     self.canvas.data = snap;
-                    self.canvas_damage.mark_all(self.logical_canvas_size());
+                    self.canvas_damage.mark_all(self.physical_size());
                 }
             }
             if ui
@@ -690,7 +727,7 @@ impl CritaApp {
                 let h = (CANVAS_H as f32 * self.pixels_per_point).round() as usize;
                 self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
                 self.stroke = None;
-                self.canvas_damage.mark_all(self.logical_canvas_size());
+                self.canvas_damage.mark_all(self.physical_size());
             }
         });
     }
@@ -727,9 +764,8 @@ impl CritaApp {
         // turns the canvas's background press into CanvasTool calls, and the
         // picture is shown after the tool ran, in the same pass (no lag).
         let rect = ui.available_rect_before_wrap();
-        let logical = self.logical_canvas_size();
-        let document = Size::new(logical[0] as f64, logical[1] as f64);
-        let scale = self.pixels_per_point;
+        let doc = self.physical_size();
+        let document = Size::new(doc[0] as f64, doc[1] as f64);
         let ctx = ui.ctx().clone();
         let mut new_view = self.canvas_view;
         {
@@ -744,9 +780,15 @@ impl CritaApp {
                     let mut tool = BrushTool { app, ctx: ctx.clone() };
                     let _ = ToolHost::new().run(ui, &pass, &mut tool);
                 }
+                // The prefilter is derived from the view craft is showing this
+                // pass (after any fit/zoom command), so it never lags a frame.
+                let zoom = craft::ui::canvas::canvas_space(&body.env)
+                    .map_or(app.canvas_view.zoom, |space| space.view.zoom);
+                app.update_prefilter(zoom);
+                let prefilter = app.prefilter;
                 // The tool painted into the canvas above: the display reads the
-                // same pass's pixels.
-                let source = CanvasSource::new(&app.canvas, &app.canvas_damage, scale);
+                // same pass's pixels with this pass's prefilter.
+                let source = CanvasSource::new(&app.canvas, &app.canvas_damage, prefilter);
                 let display = RasterDisplay::new("canvas-display", &source as &dyn craft::ui::canvas::RasterSource);
                 let _ = display.show_at(ui, body.rect);
             });
@@ -903,9 +945,9 @@ struct BrushTool<'a> {
 impl BrushTool<'_> {
     fn pos(&self, cx: &ToolContext<'_>, pointer: &ToolPointer) -> Option<(f32, f32)> {
         let space = cx.space()?;
+        // Document = physical buffer: `to_doc` returns physical pixels.
         let p = space.view.to_doc(pointer.pos);
-        let scale = self.app.pixels_per_point;
-        Some((p.x as f32 * scale, p.y as f32 * scale))
+        Some((p.x as f32, p.y as f32))
     }
 }
 
@@ -956,7 +998,9 @@ impl CanvasTool for BrushTool<'_> {
         let (Some(pointer), Some(space)) = (cx.pointer.as_ref(), cx.space()) else {
             return;
         };
-        let radius = (self.app.tools.brush.size * 0.5 * space.view.zoom as f32).max(0.5);
+        // Document = physical buffer: the brush's radius is `size × ppp / 2`
+        // physical px; `view.zoom` is points per document unit.
+        let radius = (self.app.physical_brush_size() * 0.5 * space.view.zoom as f32).max(0.5);
         let circle = craft::ui::primitives::PaintShape::Circle(pointer.pos, radius);
         draw.stroke(
             &circle,

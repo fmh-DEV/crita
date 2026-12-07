@@ -762,6 +762,8 @@ fn brush_tip_preview(tip: &BrushTip) -> egui::ColorImage {
         softness: 1.0,
         mirror_h: false,
         mirror_v: false,
+        // The tip thumbnail is logical (1 px ≈ 1 point), like the preview strip.
+        device_scale: 1.0,
     };
     let mask = AutoBrushMask::with_tip(96.0, &geom, tip, 0, [0.0, 0.0]);
     let mut pixels = Vec::with_capacity(mask.width * mask.height);

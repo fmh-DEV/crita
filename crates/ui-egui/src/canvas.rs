@@ -6,7 +6,7 @@
 use craft::behavior::PixelSize;
 use craft::ui::canvas::{PixelRect as CraftPixelRect, RasterSource};
 use craft::ui::primitives::Revision;
-use crita_brush_engine::{Image, Rgba};
+use crita_brush_engine::{Image, Rgba, Surface};
 use crita_render::{reduce_by_factor, PixelRect as RenderPixelRect};
 use eframe::egui;
 
@@ -52,22 +52,16 @@ impl DirtyRect {
 #[derive(Default)]
 pub struct CanvasDamage {
     revision: u64,
-    /// `(revision_after_change, rect in logical document pixels)`, oldest first.
+    /// `(revision_after_change, rect in physical document pixels)`, oldest first.
     events: Vec<(u64, CraftPixelRect)>,
     /// Highest revision a display has asked about; changes at or below it can
     /// be dropped.
     seen: std::cell::Cell<u64>,
-    /// Physical backing pixels per logical document pixel (HiDPI).
-    scale: f32,
 }
 
 impl CanvasDamage {
-    pub fn new(scale: f32) -> Self {
-        CanvasDamage { scale: scale.max(1.0), ..Default::default() }
-    }
-
-    pub fn set_scale(&mut self, scale: f32) {
-        self.scale = scale.max(1.0);
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn revision(&self) -> u64 {
@@ -85,19 +79,20 @@ impl CanvasDamage {
         self.events.retain(|(revision, _)| *revision > seen);
     }
 
-    /// Marks `rect` (inclusive, physical backing pixels) as changed.
+    /// Marks `rect` (inclusive, physical document pixels) as changed.
     pub fn mark(&mut self, rect: DirtyRect) {
-        let s = self.scale;
+        // The document is the physical buffer, so the dirty rect is already in
+        // document pixels: no scaling here.
         let r = CraftPixelRect::new(
-            (rect.min[0] as f32 / s).floor() as i32,
-            (rect.min[1] as f32 / s).floor() as i32,
-            ((rect.max[0] + 1) as f32 / s).ceil() as i32,
-            ((rect.max[1] + 1) as f32 / s).ceil() as i32,
+            rect.min[0] as i32,
+            rect.min[1] as i32,
+            rect.max[0] as i32 + 1,
+            rect.max[1] as i32 + 1,
         );
         self.push(r);
     }
 
-    /// Everything changed (resize, clear, undo). `size` is logical pixels.
+    /// Everything changed (resize, clear, undo), in physical pixels.
     pub fn mark_all(&mut self, size: [usize; 2]) {
         self.push(CraftPixelRect::new(0, 0, size[0] as i32, size[1] as i32));
     }
@@ -126,26 +121,31 @@ impl CanvasDamage {
 
 /// craft `RasterSource` over the brush-engine canvas: the reduced reads are
 /// done by the core (`crita-render::reduce_by_factor`), never here.
+///
+/// The document is the **physical** backing buffer (so 100 % is one physical
+/// pixel per device pixel and the framing/zoom of the craft view stay exact).
+/// `prefilter` emulates a mip level *inside `read`*: when the view minifies,
+/// each texel is a box average of a small window of physical pixels, so a
+/// bilinear-minified sample reads a local area average instead of a single
+/// texel — the 2 px AA ramp survives instead of collapsing into a hard step.
 pub struct CanvasSource<'a> {
     image: &'a Image,
     damage: &'a CanvasDamage,
-    /// Physical backing pixels per logical document pixel.
-    scale: f32,
+    /// Box window, in physical pixels, each texel is averaged over during a
+    /// minified read. 1 = no prefilter (100 % or zoomed in).
+    prefilter: u32,
 }
 
 impl<'a> CanvasSource<'a> {
-    pub fn new(image: &'a Image, damage: &'a CanvasDamage, scale: f32) -> Self {
-        CanvasSource { image, damage, scale: scale.max(1.0) }
+    pub fn new(image: &'a Image, damage: &'a CanvasDamage, prefilter: u32) -> Self {
+        CanvasSource { image, damage, prefilter: prefilter.max(1) }
     }
 }
 
 impl RasterSource for CanvasSource<'_> {
+    /// The document is the **physical** backing buffer: 2048×1280 on Retina.
     fn size(&self) -> PixelSize {
-        let s = self.scale.max(1.0);
-        PixelSize::new(
-            (self.image.width as f32 / s).round() as u32,
-            (self.image.height as f32 / s).round() as u32,
-        )
+        PixelSize::new(self.image.width as u32, self.image.height as u32)
     }
 
     fn revision(&self) -> Revision {
@@ -157,22 +157,131 @@ impl RasterSource for CanvasSource<'_> {
     }
 
     fn read(&self, region: CraftPixelRect, factor: u32, out: &mut egui::ColorImage) {
-        // The document is in logical pixels; the backing store is `scale`
-        // times larger. One output texel covers `factor` document pixels, so
-        // the core reduces `factor * scale` backing pixels.
-        let s = self.scale.max(1.0).round() as i32;
-        let region = RenderPixelRect::new(
-            region.x0 * s,
-            region.y0 * s,
-            region.x1 * s,
-            region.y1 * s,
-        );
-        let reduced = reduce_by_factor(self.image, region, factor.saturating_mul(s as u32));
+        // `region`/`factor` are in physical document pixels.
+        let region = RenderPixelRect::new(region.x0, region.y0, region.x1, region.y1);
+        let reduced = if self.prefilter > 1 && factor <= 1 {
+            prefilter_region(self.image, region, self.prefilter)
+        } else {
+            reduce_by_factor(self.image, region, factor)
+        };
         let mut pixels = Vec::with_capacity(reduced.width * reduced.height);
         for px in &reduced.data {
             pixels.push(over_white(*px));
         }
         *out = egui::ColorImage::new([reduced.width, reduced.height], pixels);
+    }
+}
+
+/// Area-averages `region` of `image` over a `window`-wide box, reading a
+/// margin of real neighbours outside `region` and cropping it back. The
+/// margin makes a texel near a damage rect's edge average the same pixels a
+/// full-texture pass would, so incremental updates leave no seam.
+fn prefilter_region(image: &Image, region: RenderPixelRect, window: u32) -> Image {
+    let radius = (window.max(1) as i32 / 2).max(1);
+    let (iw, ih) = (image.width as i32, image.height as i32);
+    let (w, h) = (region.width() as usize, region.height() as usize);
+    // The source must fill the whole requested region (out = region/factor),
+    // writing what it has and transparency elsewhere; `region` may legally
+    // reach past the document (`Extent::Region`/`Tiled`), so never read past
+    // `image`. Copy the on-image part, blur it in place, then crop it back,
+    // leaving out-of-image texels transparent.
+    let mut out = Image::new(w.max(1), h.max(1), Rgba::TRANSPARENT);
+    let inside = region.intersect(RenderPixelRect::new(0, 0, iw, ih));
+    if inside.is_empty() || iw == 0 || ih == 0 {
+        return out;
+    }
+    let padded = RenderPixelRect::new(
+        (inside.x0 - radius).max(0),
+        (inside.y0 - radius).max(0),
+        (inside.x1 + radius).min(iw),
+        (inside.y1 + radius).min(ih),
+    );
+    if padded.is_empty() {
+        return out;
+    }
+    let (pw, ph) = (padded.width() as usize, padded.height() as usize);
+    let mut sub = Image::new(pw, ph, Rgba::TRANSPARENT);
+    for y in 0..ph {
+        for x in 0..pw {
+            sub.set_pixel(x, y, image.get((padded.x0 + x as i32) as usize, (padded.y0 + y as i32) as usize));
+        }
+    }
+    box_blur_premultiplied(&mut sub, window);
+    // Crop `inside` back into the requested region (offset within `out`).
+    let (ox, oy) = ((inside.x0 - region.x0) as usize, (inside.y0 - region.y0) as usize);
+    let (iw2, ih2) = (inside.width() as usize, inside.height() as usize);
+    let (sx, sy) = ((inside.x0 - padded.x0) as usize, (inside.y0 - padded.y0) as usize);
+    for y in 0..ih2 {
+        for x in 0..iw2 {
+            out.set_pixel(ox + x, oy + y, sub.get(sx + x, sy + y));
+        }
+    }
+    out
+}
+
+/// Separable box blur of `image` by `window` (clamped to `>=1`), done **in
+/// place** in premultiplied space with edges clamped. Keeps the dimensions
+/// (a low-pass prefilter, not a downsample), so the craft quad/UV math is
+/// unchanged. Works in place with only O(max(w, h)) scratch, so a full-document
+/// pass allocates a few KB instead of several full-image temporaries.
+fn box_blur_premultiplied(image: &mut Image, window: u32) {
+    let r = ((window.max(1) as i32) / 2).max(1);
+    let (w, h) = (image.width, image.height);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let at = |x: usize, y: usize| y * w + x;
+    // To premultiplied, in place.
+    for px in image.data.iter_mut() {
+        px.r *= px.a;
+        px.g *= px.a;
+        px.b *= px.a;
+    }
+    // Scratch: a prefix sum plus a line buffer, sized to the longer side.
+    let n_max = w.max(h) + 1;
+    let mut prefix = vec![[0.0f32; 4]; n_max];
+    let mut line = vec![[0.0f32; 4]; n_max];
+    // Horizontal pass, one row at a time (write to `line`, then copy back).
+    for y in 0..h {
+        prefix[0] = [0.0; 4];
+        for x in 0..w {
+            let p = image.data[at(x, y)];
+            let prev = prefix[x];
+            prefix[x + 1] = [prev[0] + p.r, prev[1] + p.g, prev[2] + p.b, prev[3] + p.a];
+        }
+        for (x, slot) in line.iter_mut().enumerate().take(w) {
+            let lo = (x as i32 - r).max(0) as usize;
+            let hi = ((x as i32 + r) as usize).min(w - 1);
+            let n = (hi - lo + 1) as f32;
+            let (a, b) = (prefix[hi + 1], prefix[lo]);
+            *slot = [(a[0] - b[0]) / n, (a[1] - b[1]) / n, (a[2] - b[2]) / n, (a[3] - b[3]) / n];
+        }
+        for x in 0..w {
+            let v = line[x];
+            image.data[at(x, y)] = Rgba { r: v[0], g: v[1], b: v[2], a: v[3] };
+        }
+    }
+    // Vertical pass, one column at a time.
+    for x in 0..w {
+        prefix[0] = [0.0; 4];
+        for y in 0..h {
+            let p = image.data[at(x, y)];
+            let prev = prefix[y];
+            prefix[y + 1] = [prev[0] + p.r, prev[1] + p.g, prev[2] + p.b, prev[3] + p.a];
+        }
+        for (y, slot) in line.iter_mut().enumerate().take(h) {
+            let lo = (y as i32 - r).max(0) as usize;
+            let hi = ((y as i32 + r) as usize).min(h - 1);
+            let n = (hi - lo + 1) as f32;
+            let (a, b) = (prefix[hi + 1], prefix[lo]);
+            *slot = [(a[0] - b[0]) / n, (a[1] - b[1]) / n, (a[2] - b[2]) / n, (a[3] - b[3]) / n];
+        }
+        for y in 0..h {
+            let acc = line[y];
+            let alpha = acc[3];
+            let (rr, gg, bb) = if alpha > 1e-8 { (acc[0] / alpha, acc[1] / alpha, acc[2] / alpha) } else { (0.0, 0.0, 0.0) };
+            image.data[at(x, y)] = Rgba { r: rr, g: gg, b: bb, a: alpha };
+        }
     }
 }
 
@@ -195,8 +304,82 @@ mod tests {
     use craft::ui::primitives::Revision;
 
     #[test]
+    fn source_reads_physical_pixels_without_boxing() {
+        use crita_brush_engine::Surface;
+
+        // Edge ramp of 2 physical px (the `device_scale = 2` AA). `read` must
+        // return it at factor 1, not box it down into logical texels.
+        let mut img = Image::new(16, 2, Rgba::TRANSPARENT);
+        for (x, a) in [(4, 1.0f32), (5, 0.98), (6, 0.50), (7, 0.0)] {
+            img.set_pixel(x, 0, Rgba { r: 0.0, g: 0.0, b: 0.0, a });
+        }
+        let damage = CanvasDamage::new();
+        let source = CanvasSource::new(&img, &damage, 1);
+        assert_eq!(source.size(), PixelSize::new(16, 2), "document = physical buffer");
+
+        let mut out = egui::ColorImage::default();
+        source.read(CraftPixelRect::new(4, 0, 8, 1), 1, &mut out);
+        assert_eq!(out.size, [4, 1]);
+        let gray: Vec<u8> = out.pixels.iter().map(|c| c.r()).collect();
+        // over white: alpha 1 → 0, 0.98 → 5, 0.50 → 128, 0 → 255.
+        assert!(gray[0] < 8, "opaco: {gray:?}");
+        assert!((0..=12).contains(&gray[1]), "0.98 preservado: {gray:?}");
+        assert!((118..=138).contains(&gray[2]), "0.50 preservado (não 0.25): {gray:?}");
+        assert!(gray[3] > 245, "transparente: {gray:?}");
+    }
+
+    #[test]
+    fn prefilter_low_passes_the_aa_ramp_in_place() {
+        use crita_brush_engine::Surface;
+
+        // A hard step: opaque then transparent. Without prefilter `read`
+        // returns it sharp; with a minification prefilter each texel is a
+        // local average, so intermediate values appear (the ramp survives).
+        let mut img = Image::new(8, 4, Rgba::TRANSPARENT);
+        for x in 0..4 {
+            for y in 0..4 {
+                img.set_pixel(x, y, Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
+            }
+        }
+        let damage = CanvasDamage::new();
+
+        let mut sharp = egui::ColorImage::default();
+        CanvasSource::new(&img, &damage, 1).read(CraftPixelRect::new(0, 0, 8, 4), 1, &mut sharp);
+        assert_eq!(sharp.size, [8, 4], "prefilter keeps the document size");
+        let row = |img: &egui::ColorImage| -> Vec<u8> { (0..8).map(|x| img.pixels[x].r()).collect() };
+        let s = row(&sharp);
+        // The step is a hard 0→255 in one texel.
+        assert!(s[3] < 4 && s[4] > 250, "sem prefilter é degrau: {s:?}");
+
+        let mut soft = egui::ColorImage::default();
+        CanvasSource::new(&img, &damage, 3).read(CraftPixelRect::new(0, 0, 8, 4), 1, &mut soft);
+        assert_eq!(soft.size, [8, 4]);
+        let f = row(&soft);
+        // The boundary texels now mix opaque and transparent: intermediate
+        // values instead of a single step.
+        assert!(f[3] > 20 && f[3] < 235, "pré-filtro suaviza a borda: {f:?}");
+        assert!(f[4] > 20 && f[4] < 235, "pré-filtro suaviza a borda: {f:?}");
+        assert!(s[0] != f[0] || s[7] == f[7], "pré-filtro muda só a vizinhança da borda");
+    }
+
+    #[test]
+    fn prefilter_region_outside_the_image_does_not_panic() {
+        use crita_brush_engine::Surface;
+        // A region reaching past the document (Extent::Region) must clip, not
+        // index past the buffer.
+        let mut img = Image::new(4, 4, Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
+        img.set_pixel(0, 0, Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+        let damage = CanvasDamage::new();
+        let source = CanvasSource::new(&img, &damage, 5);
+        let mut out = egui::ColorImage::default();
+        // Region starts left/above the origin and ends past the size.
+        source.read(CraftPixelRect::new(-3, -3, 6, 6), 1, &mut out);
+        assert_eq!(out.size, [9, 9], "out = tamanho pedido, transparência fora do documento");
+    }
+
+    #[test]
     fn damage_reports_changes_since_a_revision() {
-        let mut d = CanvasDamage::new(1.0);
+        let mut d = CanvasDamage::new();
         d.mark(DirtyRect { min: [1, 1], max: [3, 3] });
         assert_eq!(d.revision(), 1);
         assert_eq!(d.damage(Revision::new(0)), Some(PixelRect::new(1, 1, 4, 4)));
@@ -212,7 +395,7 @@ mod tests {
 
     #[test]
     fn damage_merges_a_frame_of_several_marks() {
-        let mut d = CanvasDamage::new(1.0);
+        let mut d = CanvasDamage::new();
         d.mark(DirtyRect { min: [0, 0], max: [1, 1] });
         d.mark(DirtyRect { min: [4, 2], max: [5, 3] });
         assert_eq!(d.damage(Revision::new(0)), Some(PixelRect::new(0, 0, 6, 4)));
@@ -220,7 +403,7 @@ mod tests {
 
     #[test]
     fn mark_all_is_the_whole_document() {
-        let mut d = CanvasDamage::new(1.0);
+        let mut d = CanvasDamage::new();
         d.mark_all([10, 8]);
         assert_eq!(d.damage(Revision::new(0)), Some(PixelRect::new(0, 0, 10, 8)));
     }

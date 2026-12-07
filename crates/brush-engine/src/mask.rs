@@ -181,11 +181,23 @@ pub struct DabGeometry {
     /// KisFixedPaintDevice::mirror).
     pub mirror_h: bool,
     pub mirror_v: bool,
+    /// Pixels físicos por pixel lógico (pixels per point). O buffer do canvas
+    /// é físico, mas o AA do Krita (`+1 px`) e o limiar de supersampling
+    /// (`< 10 px`) são em **pixels de documento**; este fator os leva para
+    /// px físicos. Preview lógico = 1.0.
+    pub device_scale: f32,
 }
 
 impl Default for DabGeometry {
     fn default() -> Self {
-        DabGeometry { ratio: 1.0, rotation: 0.0, softness: 1.0, mirror_h: false, mirror_v: false }
+        DabGeometry {
+            ratio: 1.0,
+            rotation: 0.0,
+            softness: 1.0,
+            mirror_h: false,
+            mirror_v: false,
+            device_scale: 1.0,
+        }
     }
 }
 
@@ -211,19 +223,16 @@ fn circle_value(
     ycoef: f32,
     tfade_x: f32,
     tfade_y: f32,
-    antialias: bool,
+    aa: f32,
 ) -> f32 {
     let yr = y.abs();
     let n = (x * xcoef) * (x * xcoef) + (yr * ycoef) * (yr * ycoef);
     if n > 1.0 {
         return 0.0;
     }
-    // Krita: o fade usa as coordenadas +1 px apenas com antialiasEdges.
-    let (xa, ya) = if antialias {
-        (x.abs() + 1.0, yr + 1.0)
-    } else {
-        (x.abs(), yr)
-    };
+    // Krita: o fade usa as coordenadas +1 **pixel de documento** apenas com
+    // antialiasEdges. `aa` já vem em px físicos (device_scale); 0 desliga.
+    let (xa, ya) = (x.abs() + aa, yr + aa);
     let nf = (xa * tfade_x) * (xa * tfade_x) + (ya * tfade_y) * (ya * tfade_y);
     if nf < 1.0 {
         return 1.0;
@@ -238,8 +247,8 @@ fn circle_value(
     1.0 - n * (nf - 1.0) / delta
 }
 
-/// KisRectangleMaskGenerator::valueAt. `antialias` condiciona o offset de
-/// +1 px, como no Krita (antialiasEdges).
+/// KisRectangleMaskGenerator::valueAt. `aa` é o offset de anti-alias em px
+/// físicos (0 desliga), equivalente ao `+1 px` de documento do Krita.
 fn rect_value(
     x: f32,
     y: f32,
@@ -247,7 +256,7 @@ fn rect_value(
     ycoef: f32,
     tfade_x: f32,
     tfade_y: f32,
-    antialias: bool,
+    aa: f32,
 ) -> f32 {
     let mut xr = x.abs();
     let mut yr = y.abs();
@@ -256,10 +265,8 @@ fn rect_value(
     if nxr > 1.0 || nyr > 1.0 {
         return 0.0;
     }
-    if antialias {
-        xr += 1.0;
-        yr += 1.0;
-    }
+    xr += aa;
+    yr += aa;
     let fxr = xr * tfade_x;
     let fyr = yr * tfade_y;
     let fxnorm = nxr * (fxr - 1.0) / (fxr - nxr);
@@ -338,20 +345,23 @@ struct Fade1D {
 
 impl Fade1D {
     /// `setSquareNormCoeffs`: `dist` é a norma ao quadrado (n), raio 1.
-    fn square_norm(xcoef: f32, ycoef: f32, enabled: bool) -> Fade1D {
+    /// `aa` é a banda de anti-alias em px físicos (0 desliga).
+    fn square_norm(xcoef: f32, ycoef: f32, aa: f32) -> Fade1D {
         // Krita: xf = max(0, ((1/xcoef) − 1)·xcoef) = max(0, 1 − xcoef)
         let xf = (1.0 - xcoef).max(0.0);
         let yf = (1.0 - ycoef).max(0.0);
         let base_start = (0.5 * (xf + yf)).powi(2);
-        // A rampa de AA do Krita ocupa 1 px, recuando o start nessa largura.
-        let aa_norm = xcoef.max(ycoef);
+        // A rampa de AA do Krita ocupa 1 px de documento; em normas
+        // fracionárias isso é `aa · 1/raio` (xcoef = 1/raio físico).
+        let aa_norm = xcoef.max(ycoef) * aa;
         let start = (base_start.sqrt() - aa_norm).max(0.0).powi(2);
-        Fade1D { radius: 1.0, start, enabled }
+        Fade1D { radius: 1.0, start, enabled: aa > 0.0 }
     }
 
     /// `setRadius`: `dist` em pixels (gaussiana), raio em pixels.
-    fn radius(radius: f32, enabled: bool) -> Fade1D {
-        Fade1D { radius, start: (radius - 1.0).max(0.0), enabled }
+    /// `aa` é a banda de anti-alias em px físicos (0 desliga).
+    fn radius(radius: f32, aa: f32) -> Fade1D {
+        Fade1D { radius, start: (radius - aa).max(0.0), enabled: aa > 0.0 }
     }
 
     /// Alpha na amostra: `base` recebe `dist` e devolve o alpha da máscara
@@ -368,6 +378,16 @@ impl Fade1D {
         let t = (dist - self.start) / (self.radius - self.start);
         (base_start * (1.0 - t)).clamp(0.0, 1.0)
     }
+}
+
+/// Krita: `KisMaskGenerator::shouldSupersample`/`shouldSupersample6x6`.
+/// `src_w/src_h` are physical px; `aa` is physical px per document px, so the
+/// thresholds (10 document px and 1 document px) scale with it.
+fn supersample_factor(src_w: f32, src_h: f32, aa: f32) -> u32 {
+    if aa <= 0.0 || !(src_w < 10.0 * aa || src_h < 10.0 * aa) {
+        return 1;
+    }
+    if src_w < aa || src_h < aa { 6 } else { 3 }
 }
 
 /// KisMaskGenerator::fixRotation: dobra o ângulo em setores de 2π/spikes.
@@ -550,22 +570,22 @@ impl AutoBrushMask {
         let gauss = GaussCircle::new((fade_h + fade_v) * 0.5, radius, shape_ratio);
         let soft_curve = transform_softness_curve(&tip.softness_curve, geom.softness);
 
+        // Krita mede o AA (`+1 px`) e o limiar de supersampling em **pixels
+        // de documento**. O buffer do canvas é físico; `device_scale` leva
+        // essa largura para px físicos (preview lógico = 1.0). 0 = sem AA.
+        let aa = if tip.antialias { geom.device_scale.max(1.0) } else { 0.0 };
+
         // Krita: KisAntialiasingFadeMaker1D — only with antialiasEdges.
-        let soft_fade = Fade1D::square_norm(xcoef, ycoef, tip.antialias);
-        let gauss_fade = Fade1D::radius(rx, tip.antialias);
+        let soft_fade = Fade1D::square_norm(xcoef, ycoef, aa);
+        let gauss_fade = Fade1D::radius(rx, aa);
 
         let mut data = vec![0.0f32; width * height];
-        // Krita: shouldSupersample — dabs menores que 10 px usam 3×3,
-        // menores que 1 px usam 6×6 (aplicador escalar).
-        // Krita: shouldSupersample usa a largura/altura efetivas
-        // (effectiveSrcWidth/Height); 3×3 abaixo de 10 px, 6×6 abaixo de 1.
+        // Krita: shouldSupersample — dabs menores que 10 px de documento usam
+        // 3×3, menores que 1 px usam 6×6 (aplicador escalar). Em px físicos:
+        // `10·aa` e `1·aa`.
         let src_w = 2.0 * radius;
         let src_h = 2.0 * radius * shape_ratio;
-        let supersample = if tip.antialias && (src_w < 10.0 || src_h < 10.0) {
-            if src_w < 1.0 || src_h < 1.0 { 6 } else { 3 }
-        } else {
-            1
-        };
+        let supersample = supersample_factor(src_w, src_h, aa);
         let inv = 1.0 / supersample as f32;
 
         for my in 0..height {
@@ -605,7 +625,7 @@ impl AutoBrushMask {
                                     ycoef,
                                     tfade_x,
                                     tfade_y,
-                                    tip.antialias,
+                                    aa,
                                 ),
                                 TipShape::Rectangle => rect_value(
                                     x,
@@ -614,7 +634,7 @@ impl AutoBrushMask {
                                     ycoef,
                                     tfade_x,
                                     tfade_y,
-                                    tip.antialias,
+                                    aa,
                                 ),
                             },
                             MaskType::Soft => {
@@ -934,6 +954,53 @@ mod tests {
             // O centro não muda.
             assert!((on.at(10, 10) - off.at(10, 10)).abs() < 1e-6, "{mask:?}: centro igual");
         }
+    }
+
+    #[test]
+    fn device_scale_alarga_o_aa_em_pixels_fisicos() {
+        // O AA do Krita é 1 px de documento; num buffer físico 2x a rampa tem
+        // 2 px físicos. A largura do traço (ponto de 50%) fica igual.
+        let tip = BrushTip { fade_h: 1.0, fade_v: 1.0, antialias: true, ..Default::default() };
+        let band = |scale: f32| {
+            let m = AutoBrushMask::with_tip(
+                20.0,
+                &DabGeometry { device_scale: scale, ..Default::default() },
+                &tip,
+                0,
+                [0.0, 0.0],
+            );
+            // Linha central: quantos pixels ficam estritamente entre 1% e 99%.
+            let y = m.height / 2;
+            (0..m.width).filter(|&x| {
+                let a = m.at(x, y);
+                a > 0.01 && a < 0.99
+            }).count()
+        };
+        let one = band(1.0);
+        let two = band(2.0);
+        assert!((1..=3).contains(&one), "1 px de documento → 1 rampa: {one}");
+        assert!(two >= one * 2 - 1 && two <= one * 2 + 2, "2x → rampa de ~2 px: {one} vs {two}");
+
+        // 50%: a borda fica no mesmo raio (20 px de documento) nos dois.
+        let m1 = AutoBrushMask::with_tip(20.0, &DabGeometry { device_scale: 1.0, ..Default::default() }, &tip, 0, [0.0, 0.0]);
+        let m2 = AutoBrushMask::with_tip(20.0, &DabGeometry { device_scale: 2.0, ..Default::default() }, &tip, 0, [0.0, 0.0]);
+        let edge = |m: &AutoBrushMask, y: usize| {
+            (0..m.width).find(|&x| m.at(x, y) < 0.5).map(|x| x as f32).unwrap_or(0.0)
+        };
+        let e1 = 20.0 - edge(&m1, m1.height / 2);
+        let e2 = 20.0 - edge(&m2, m2.height / 2);
+        assert!((e1 - e2).abs() < 1.0, "ponto de 50% no mesmo raio: {e1} vs {e2}");
+    }
+
+    #[test]
+    fn supersampling_usa_limiar_em_pixels_logicos() {
+        // Krita: < 10 px de documento → 3×3; < 1 px → 6×6. Em px físicos o
+        // limiar escala com device_scale.
+        assert_eq!(supersample_factor(11.0, 11.0, 1.0), 1);
+        assert_eq!(supersample_factor(11.0, 11.0, 2.0), 3);
+        assert_eq!(supersample_factor(9.0, 9.0, 1.0), 3);
+        assert_eq!(supersample_factor(1.5, 1.5, 2.0), 6);
+        assert_eq!(supersample_factor(5.0, 5.0, 0.0), 1, "AA off não supersampleia");
     }
 
     #[test]

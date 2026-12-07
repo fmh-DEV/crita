@@ -175,6 +175,64 @@ F1 e F2 feitos no core:
 Ainda em aberto (registrar em ADR futuro): as variantes `*Rect` do
 Soft/Gaussian (curva/gauss por eixo), cache de dab e paralelismo.
 
+### device_scale: AA/supersampling em pixels de documento
+
+O buffer do canvas é físico (`logical × pixels_per_point`), mas o AA do Krita
+(`+1 px` em `valueAt`), a banda do `KisAntialiasingFadeMaker1D` e o limiar de
+`shouldSupersample` (`< 10 px`, `< 1 px`) são em **pixels de documento**.
+
+- `PixelBrushParams.device_scale` (default `1.0`) leva o `pixels_per_point` do
+  canvas até o mask; `app.rs::current_brush` preenche com `pixels_per_point`.
+- `DabGeometry.device_scale` é consumido em `mask.rs`:
+  - `circle_value`/`rect_value`: `+ aa` no lugar do `+1.0`;
+  - `Fade1D::square_norm/radius`: a banda de 1 px de documento vira `aa`;
+  - `supersample_factor`: limiares `10·aa` e `1·aa`;
+  - piso de spacing: `0.5·aa` (em px físicos).
+- O preview do Brush Editor é lógico: `device_scale = 1.0`.
+
+Com isso o dab grande no canvas tem a mesma largura de AA (em documento) que o
+preview; o preview ainda parece mais macio por ser exibido **ampliado** pelo
+`pixels_per_point` com `LINEAR` — isso é o thumbnail, não o engine.
+
+#### Como conferir no dump
+
+1. `CRITA_DUMP=1 cargo run -p crita-ui-egui --example shell`; faça um traço
+   **reto horizontal** com o pincel grande a 100% de pressão.
+2. `F12` grava `/tmp/crita-canvas.ppm` (buffer físico 2048×1280) e
+   `/tmp/crita-window.ppm` (janela).
+3. No `crita-canvas.ppm`, pegue uma coluna cruzando a borda superior do traço
+   e imprima ~8 níveis de cinza em volta dela:
+   - antes: rampa curta (~2 px físicos no dab de teste);
+   - depois (Retina, `device_scale = 2`): a rampa **dobra** (~4 px físicos),
+     com valores intermediários monotônicos (ex.: `255, 210, 130, 70, 0`).
+4. Confirme que o ponto de 50% e a largura do traço (medida no 50%) não
+   mudaram além de ~0,5 px de documento.
+5. No `crita-window.ppm`, a borda deve perder os saltos de 1 px isolados. O
+   preview continua mais macio de propósito (é um thumbnail ampliado).
+
+### Documento de exibição = buffer físico (correção do adapter)
+
+Diagnóstico posterior: mesmo com `device_scale` correto, o
+`CanvasSource::read` boxava `factor × pixels_per_point` e o `RasterDisplay`
+tratava o documento como lógico (`size/scale`), exibindo com `Nearest`
+(`factor == 1`). A rampa de 2 px físicos colapsava para ~1 texel lógico
+(0.50 → 0.25) antes de chegar à tela.
+
+Correção (só UI, `canvas.rs`/`app.rs`):
+
+- `CanvasSource::size()` = `image.width/height` (buffer físico, 2048×1280);
+- `CanvasSource::read(region, factor)` usa a região/fator **já em pixels
+  físicos** e chama `reduce_by_factor` sem `× scale`;
+- `CanvasDamage` passou a marcar em pixels físicos (sem divisão por pp);
+- o documento do `Canvas` é o buffer físico; o fit inicial usa
+  `CanvasView::points_per_unit(1.0, ppp)` e o ponteiro usa `to_doc` direto;
+- o raio do cursor do pincel usa `physical_brush_size`.
+
+Resultado: com zoom < 1 o craft reduz por área no **factor** dele e mostra a
+rampa; a 100% a rampa de 2 px físicos aparece como 2 device px. O teste
+`source_reads_physical_pixels_without_boxing` garante que `read(factor=1)`
+devolve `1.0, 0.98, 0.50, 0.0` sem virar `0.25`.
+
 ## Regra de revisão
 
 1. É arquitetura/processo? Vem do PhotoCraft.
@@ -215,3 +273,29 @@ Soft/Gaussian (curva/gauss por eixo), cache de dab e paralelismo.
   exige mudar o craft (fator derivado da escala da view); substituir o canvas
   do craft por um widget próprio viola o ADR-0018. Limite registrado, não
   “corrigido” no app.
+
+### Pré-filtro de minificação no adapter (2026-12-06)
+
+Implementado **no adapter** (`ui-egui/src/canvas.rs` + `app.rs`), sem tocar no
+craft e sem mudar o documento físico (100 % e enquadramento continuam exatos):
+
+- o documento do craft segue sendo o **buffer físico** (2048×1280 no Retina);
+- `app.rs::update_prefilter()` deriva um `prefilter` (janela em px físicos) do
+  zoom de dispositivo `p = view.zoom × ppp`: `1` a 100 %+; quando `p < 1`, um
+  device pixel cobre `1/p` px físicos, então a janela é `round(1/p)` (cap 16);
+- `CanvasSource::read(region, factor)` faz `prefilter_region`: copia a
+  vizinhança real da imagem (+margem), aplica um **box blur separável em
+  espaço pré-multiplicado** (edge-clamped) e recorta a região pedida — a
+  margem evita costura nas atualizações por damage;
+- o blur usa soma prefixada, custo **O(1) por texel** (independente da janela).
+
+Resultado: no fit (< 100 %) a rampa de AA de ~2 px físicos **não colapsa** num
+único degrau, porque o sample bilinear agora lê uma média de área local em vez
+de um texel único. O teste `prefilter_low_passes_the_aa_ramp_in_place` prova que
+`prefilter>1` gera valores intermediários numa borda que, sem ele, é um degrau.
+
+Limite: é um pré-filtro **em espaço físico** (não um mip exato por nível), então
+o raio efetivo do blur é aproximado; a solução definitiva continua sendo o
+compositor/mip em device pixels do ADR-0016 (fase 4). Este passo é o interim
+fiel dentro da arquitetura atual (craft `RasterSource`), substituindo a nota
+“limite registrado, não corrigido” acima.
