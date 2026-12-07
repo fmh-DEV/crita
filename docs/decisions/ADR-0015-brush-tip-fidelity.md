@@ -66,6 +66,15 @@ isotrópico, então dabs finos se sobrepõem o suficiente para não abrir fatias
 claras num traço vertical. Com `spacing` manual (Auto desligado) o passo é o
 mesmo por eixo: `largura_doc·spacing` e `altura_doc·spacing`.
 
+**Reavaliado por dab** (Krita: `effectiveSpacing` é chamado em `paintAt`, com
+o `KisPaintInformation` daquele ponto). O engine não congela mais o passo no
+início do segmento: `StrokeState::line_to_aniso_dyn` recebe, a cada dab, o
+`(passo_x, passo_y)` recalculado com a **pressão interpolada** do ponto
+(`spacing_for` usa o diâmetro que `dynamics` já computa). Com `Size` ligado à
+pressão num traço rápido, o espaçamento acompanha o diâmetro ao longo do
+segmento, como no Krita. `line_to`/`line_to_aniso` (passo fixo) continuam
+existindo para os paint ops que não precisam disso.
+
 ### 4. Fade default = 1.0 (borda dura)
 
 `BrushTip::default()` usa `fade_h = fade_v = 1.0`, que é o default de um

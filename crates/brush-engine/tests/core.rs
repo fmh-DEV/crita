@@ -793,3 +793,48 @@ fn ratio_baixo_traco_vertical_sem_fresta() {
     }
     assert!(min_a > 0.95, "fresta no traço vertical: alfa mínimo {min_a}");
 }
+
+#[test]
+fn spacing_acompanha_a_pressao_dentro_do_segmento() {
+    // Item 2: o espaçamento é reavaliado POR DAB (Krita: effectiveSpacing em
+    // paintAt), não congelado no início do segmento. Com Size ligado à pressão
+    // e spacing manual (= diâmetro), o passo acompanha o diâmetro corrente.
+    let mut p = PixelBrushParams {
+        size: 40.0,
+        opacity: 1.0,
+        ..Default::default()
+    };
+    p.tip.auto_spacing = true;
+    p.tip.auto_spacing_coeff = 0.5;
+    p.tip.shape = TipShape::Circle;
+    p.tip.ratio = 1.0;
+    p.tip.antialias = true;
+    p.size_option = p.size_option.with_pressure_default();
+
+    // Um único segmento de 400 px cuja pressão vai de 1.0 para 0.5.
+    let mut img = Image::new(500, 200, Rgba::TRANSPARENT);
+    let mut op = PixelBrush::new(p);
+    op.reset_stroke();
+    op.line_to(&mut img, &PenSample { pressure: 1.0, ..PenSample::mouse(40.0, 100.0) });
+    op.line_to(&mut img, &PenSample { pressure: 0.5, ..PenSample::mouse(440.0, 100.0) });
+
+    // Alcança o fim (com pressão 0.5 o dab final ainda cobre a linha do eixo).
+    let mut last_nonzero = 0;
+    for x in 0..img.width {
+        if img.get(x, 100).a > 0.05 {
+            last_nonzero = x;
+        }
+    }
+    assert!(last_nonzero > 435, "traço cobre até o fim: {last_nonzero}");
+
+    // Traço contínuo (sem lacunas no miolo) e mais estreito no fim, sinal de
+    // que o spacing acompanha o diâmetro reavaliado por dab.
+    let mut min_axis = 1.0f32;
+    for x in 80..420 {
+        min_axis = min_axis.min(img.get(x, 100).a);
+    }
+    assert!(min_axis > 0.3, "traço contínuo no eixo: alfa mínimo {min_axis}");
+    let width_at = |x: usize| (0..img.height).filter(|&y| img.get(x, y).a > 0.5).count();
+    assert!(width_at(85) > width_at(430) + 2, "largura cai com a pressão");
+}
+

@@ -236,6 +236,15 @@ fn effective_spacing_px(
     ((base_x * ds).max(min), (base_y * ds).max(min))
 }
 
+/// Spacing efetivo `(step_x, step_y)` para um dab com a dinâmica corrente.
+/// Usa o diâmetro já calculado por `dynamics` (mesma fonte que o raio) e as
+/// opções de Spacing/ratio sensíveis à pressão — é o `effectiveSpacing(scale,
+/// rotation, ...)` que o Krita chama em `paintAt`, **por dab**.
+fn spacing_for(params: &PixelBrushParams, dyn_: &DabDynamics, input: &SensorInput, metrics: &StrokeMetrics) -> (f32, f32) {
+    let spacing_val = option_scale(&params.spacing_option, input, metrics);
+    effective_spacing_px(params, dyn_.size, spacing_val)
+}
+
 /// Ângulo do dab em radianos (Krita: KisRotationOption::apply com
 /// canvasRotation = 0 e sem mirror de canvas — não existem no core:
 /// normalizedBaseAngle = 0, absoluteAxesFlipped = false,
@@ -602,14 +611,14 @@ impl PaintOp for PixelBrush {
     /// paintAt com KisPaintInformation por dab).
     fn line_to(&mut self, surface: &mut dyn Surface, sample: &PenSample) {
         let params = self.params.clone();
-        // spacing acompanha o diâmetro corrente (Krita: spacing é fração do
-        // diâmetro efetivo) — "espia" os sensores sem registrar o dab
+        // Espaçamento inicial (só para o primeiro ponto): depois, cada dab
+        // devolve o step recalculado com a pressão interpolada NAQUELE ponto
+        // (Krita: effectiveSpacing é chamado em paintAt, por dab).
         let (step_x, step_y) = {
             let mut peek = self.metrics.clone();
             let input = peek.register_dab(sample);
-            let scale = option_scale(&params.size_option, &input, &peek);
-            let spacing = option_scale(&params.spacing_option, &input, &peek);
-            effective_spacing_px(&params, scale, spacing)
+            let dyn_ = dynamics(&params, &input, &mut peek);
+            spacing_for(&params, &dyn_, &input, &peek)
         };
         // Krita: KisPaintInformation::mix(t, pi1, pi2) — o ângulo do traço é
         // interpolado ao longo do segmento. Sem isso a rotação fica constante
@@ -630,7 +639,8 @@ impl PaintOp for PixelBrush {
         let stroke_color = &mut self.stroke_color;
         let average_opacity = &mut self.average_opacity;
         let fan_step = fan_corners_step(&params);
-        self.state.line_to_aniso(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {
+        let mut last_step = (step_x, step_y);
+        self.state.line_to_aniso_dyn(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {
             let dab_sample = PenSample { pos: (dx, dy), ..*sample };
             let prev_pos = metrics.last_pos();
             let prev_angle = metrics.last_angle();
@@ -677,12 +687,15 @@ impl PaintOp for PixelBrush {
                         let fdyn = dynamics(&params, &fi, metrics);
                         let fcolor = Self::resolve_color(&params, surface, (x, y), stroke_color);
                         Self::dab_with(&params, surface, x, y, &fdyn, fcolor, average_opacity);
+                        last_step = spacing_for(&params, &fdyn, &fi, metrics);
                     }
                 }
             }
             let dyn_ = dynamics(&params, &input, metrics);
+            last_step = spacing_for(&params, &dyn_, &input, metrics);
             let color = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
             Self::dab_with(&params, surface, dx, dy, &dyn_, color, average_opacity);
+            last_step
         });
     }
 }

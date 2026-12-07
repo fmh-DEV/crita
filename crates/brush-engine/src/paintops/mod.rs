@@ -204,6 +204,73 @@ impl StrokeState {
         }
         self.last = Some((x, y));
     }
+
+    /// Como [`line_to_aniso`](Self::line_to_aniso), mas o espaçamento pode
+    /// **mudar a cada dab**: o callback devolve o `(step_x, step_y)` a usar
+    /// dali para frente (Krita: `KisDistanceInformation` reavalia o spacing
+    /// por dab, com a pressão do ponto atual). A elipse é resolvida a cada
+    /// passo — com `step_x == step_y` vira o círculo (isotrópico).
+    pub fn line_to_aniso_dyn(
+        &mut self,
+        step0_x: f32,
+        step0_y: f32,
+        x: f32,
+        y: f32,
+        mut dab: impl FnMut(f32, f32) -> (f32, f32),
+    ) {
+        let (mut sx, mut sy) = (step0_x.max(0.5), step0_y.max(0.5));
+        let (mut lx, mut ly) = match self.last {
+            None => {
+                // Primeiro ponto do traço: um dab na origem; o espaçamento
+                // devolvido vale para o próximo segmento.
+                dab(x, y);
+                self.last = Some((x, y));
+                self.acc_xy = (0.0, 0.0);
+                return;
+            }
+            Some(p) => p,
+        };
+        let mut guard = 0u32;
+        loop {
+            let dx = x - lx;
+            let dy = y - ly;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= 1e-6 || guard > 1_000_000 {
+                break;
+            }
+            guard += 1;
+            let (a_rev, b_rev) = (1.0 / sx, 1.0 / sy);
+            let (ax, ay) = self.acc_xy;
+            let gamma = (ax * a_rev) * (ax * a_rev) + (ay * b_rev) * (ay * b_rev) - 1.0;
+            if gamma >= 0.0 {
+                let (nsx, nsy) = dab(lx, ly);
+                sx = nsx.max(0.5);
+                sy = nsy.max(0.5);
+                self.acc_xy = (0.0, 0.0);
+                continue;
+            }
+            let alpha = (dx * a_rev) * (dx * a_rev) + (dy * b_rev) * (dy * b_rev);
+            let beta = ax * dx * a_rev * a_rev + ay * dy * b_rev * b_rev;
+            let d4 = beta * beta - alpha * gamma;
+            if d4 < 0.0 || alpha <= 1e-12 {
+                self.acc_xy = (ax + dx, ay + dy);
+                break;
+            }
+            let k = (-beta + d4.sqrt()) / alpha;
+            if !(0.0..=1.0).contains(&k) {
+                self.acc_xy = (ax + dx, ay + dy);
+                break;
+            }
+            let (nx, ny) = (lx + dx * k, ly + dy * k);
+            let (nsx, nsy) = dab(nx, ny);
+            sx = nsx.max(0.5);
+            sy = nsy.max(0.5);
+            self.acc_xy = (0.0, 0.0);
+            lx = nx;
+            ly = ny;
+        }
+        self.last = Some((x, y));
+    }
 }
 
 
@@ -270,4 +337,28 @@ mod tests {
         }
         assert_eq!(a, b, "spacing igual nos dois eixos = caminho antigo");
     }
+
+    #[test]
+    fn aniso_dyn_recomputes_the_step_per_dab() {
+        // Item 2 (Krita: effectiveSpacing em paintAt): o passo muda a cada dab.
+        // Começa em 8, cai geometricamente até 1; o espaçamento entre dabs no
+        // fim do traço deve ser ~1 (não congelado em 8).
+        let mut s = StrokeState::default();
+        let mut xs = Vec::new();
+        let mut step = 8.0f32;
+        let mut dab = |x: f32| {
+            xs.push(x);
+            step = (step * 0.95).max(1.0);
+            (step, step)
+        };
+        s.line_to_aniso_dyn(8.0, 8.0, 0.0, 0.0, |x, _| dab(x));
+        s.line_to_aniso_dyn(8.0, 8.0, 300.0, 0.0, |x, _| dab(x));
+        assert!(xs.len() > 40, "muitos dabs: {}", xs.len());
+        let gaps: Vec<f32> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+        // Os primeiros dabs andam ~8 px; os últimos, ~1 px.
+        assert!(gaps[0] > 5.0, "início com passo grande: {}", gaps[0]);
+        assert!(*gaps.last().unwrap() < 1.5, "fim com passo pequeno: {:?}", gaps.last());
+        assert!((xs.last().unwrap() - 300.0).abs() < 2.0, "alcança o fim: {:?}", xs.last());
+    }
+
 }
