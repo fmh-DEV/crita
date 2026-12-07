@@ -14,6 +14,8 @@ crita-engine = { path = "../engine" }
 # workspace). "ui" = DockArea + runtime; "window" = native floating windows.
 craft = { workspace = true, features = ["ui", "window", "menu", "color-ui", "cms"] }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu"] }
+# Diagnostic dumps: PNG encoder (already in the lockfile transitively).
+png = "0.17"
 
 [build-dependencies]
 craft-i18n-build = { workspace = true }

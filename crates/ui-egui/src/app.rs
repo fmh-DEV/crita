@@ -1175,23 +1175,53 @@ fn dump_dir() -> std::path::PathBuf {
     workspace.join("target").join("tmp")
 }
 
-/// Writes an RGB PPM (no deps). Used by the F12 diagnostic to compare the
-/// canvas image with the pixels the window actually shows.
+/// Writes `stem` as both `target/tmp/<stem>.ppm` (binary P6, exact) and
+/// `target/tmp/<stem>.png` (opens directly in any image viewer — no `sips`
+/// needed). The PPM is the byte-exact diagnostic; the PNG is a convenience
+/// copy of the same pixels. Both paths are logged to stderr.
+pub(crate) fn write_dumps(stem: &str, width: usize, height: usize, rgb: impl Iterator<Item = [u8; 3]> + Clone) {
+    let dir = dump_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("dump {}: {e}", dir.display());
+        return;
+    }
+    write_ppm(&dir.join(format!("{stem}.ppm")), width, height, rgb.clone());
+    write_png(&dir.join(format!("{stem}.png")), width, height, rgb);
+}
+
+/// Writes a binary PPM (P6) with no external dep.
 fn write_ppm(path: &std::path::Path, width: usize, height: usize, rgb: impl Iterator<Item = [u8; 3]>) {
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
     for p in rgb {
         out.extend_from_slice(&p);
     }
-    if let Some(dir) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            eprintln!("dump {}: {e}", dir.display());
+    match std::fs::write(path, out) {
+        Ok(()) => eprintln!("dump: {}", path.display()),
+        Err(e) => eprintln!("dump {}: {e}", path.display()),
+    }
+}
+
+/// Writes an RGB8 PNG via the `png` crate (a small, well-tested encoder, same
+/// as the `image` crate uses). Any image viewer can open it.
+fn write_png(path: &std::path::Path, width: usize, height: usize, rgb: impl Iterator<Item = [u8; 3]>) {
+    let mut data = Vec::with_capacity(width * height * 3);
+    for p in rgb {
+        data.extend_from_slice(&p);
+    }
+    let file = match std::fs::File::create(path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("dump {}: {e}", path.display());
             return;
         }
-    }
-    if let Err(e) = std::fs::write(path, out) {
-        eprintln!("dump {}: {e}", path.display());
-    } else {
-        eprintln!("dump: {}", path.display());
+    };
+    let w = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    match encoder.write_header().and_then(|mut writer| writer.write_image_data(&data)) {
+        Ok(()) => eprintln!("dump: {}", path.display()),
+        Err(e) => eprintln!("dump {}: {e}", path.display()),
     }
 }
 
@@ -1200,12 +1230,128 @@ fn dump_canvas(image: &Image) {
         let c = |v: f32| ((v * p.a + (1.0 - p.a)).clamp(0.0, 1.0) * 255.0) as u8;
         [c(p.r), c(p.g), c(p.b)]
     });
-    write_ppm(&dump_dir().join("crita-canvas.ppm"), image.width, image.height, rgb);
+    write_dumps("crita-canvas", image.width, image.height, rgb);
 }
 
 fn request_window_dump(ctx: &egui::Context) {
     ctx.request_screenshot(|image| {
         let rgb = image.pixels.iter().map(|p| [p.r(), p.g(), p.b()]);
-        write_ppm(&dump_dir().join("crita-window.ppm"), image.width(), image.height(), rgb);
+        write_dumps("crita-window", image.width(), image.height(), rgb);
     });
+}
+
+/// Verifies a PPM written by [`write_ppm`]: checks the `P6` magic, the
+/// `width height`, the `255` maxval and that the file is exactly
+/// `header + width·height·3` bytes (no truncation). Cheap sanity check used by
+/// the tests and usable from a terminal diagnostic.
+#[cfg(test)]
+fn verify_ppm_header(bytes: &[u8], width: usize, height: usize) -> Result<(), String> {
+    // Parse the four header tokens, honoring `#` comments like netpbm.
+    let mut pos = 0;
+    let mut tokens: Vec<&[u8]> = Vec::new();
+    let len = bytes.len();
+    while tokens.len() < 4 {
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < len && bytes[pos] == b'#' {
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        let start = pos;
+        while pos < len && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start == pos {
+            return Err("header truncado".into());
+        }
+        tokens.push(&bytes[start..pos]);
+    }
+    pos += 1; // single whitespace separating the header from the raster
+    if tokens[0] != b"P6" {
+        return Err(format!("magic não é P6: {:?}", tokens[0]));
+    }
+    let parse = |t: &[u8]| std::str::from_utf8(t).ok().and_then(|s| s.parse::<usize>().ok());
+    if parse(tokens[1]) != Some(width) || parse(tokens[2]) != Some(height) {
+        return Err(format!(
+            "dimensões no header != {width}×{height}: {:?} {:?}",
+            tokens[1], tokens[2]
+        ));
+    }
+    if parse(tokens[3]) != Some(255) {
+        return Err(format!("maxval != 255: {:?}", tokens[3]));
+    }
+    let expected = pos + width * height * 3;
+    if bytes.len() != expected {
+        return Err(format!(
+            "tamanho {} != esperado {} (header {pos} + {}×{}×3)",
+            bytes.len(),
+            expected,
+            width,
+            height
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod dump_tests {
+    use super::*;
+
+    fn sample_pixels() -> Vec<[u8; 3]> {
+        // 3×2 RGB image with distinct colors.
+        vec![
+            [255, 0, 0], [0, 255, 0], [0, 0, 255],
+            [10, 20, 30], [40, 50, 60], [70, 80, 90],
+        ]
+    }
+
+    #[test]
+    fn dumps_round_trip_ppm_and_png() {
+        let pixels = sample_pixels();
+        let (w, h) = (3usize, 2usize);
+        let stem = "crita-test-verify";
+        write_dumps(stem, w, h, pixels.iter().copied());
+
+        let dir = dump_dir();
+        let ppm = dir.join(format!("{stem}.ppm"));
+        let png_path = dir.join(format!("{stem}.png"));
+
+        // PPM: header + exact byte count.
+        let bytes = std::fs::read(&ppm).expect("ppm escrito");
+        verify_ppm_header(&bytes, w, h).expect("PPM válido");
+        // Pixels after the header match the input exactly.
+        let offset = bytes.len() - w * h * 3;
+        assert_eq!(&bytes[offset..], pixels.concat().as_slice());
+
+        // PNG: decodes back to the same size and pixels.
+        let file = std::fs::File::open(&png_path).expect("png escrito");
+        let decoder = png::Decoder::new(file);
+        let mut reader = decoder.read_info().expect("png info");
+        let info = reader.info();
+        assert_eq!((info.width as usize, info.height as usize), (w, h));
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let frame = reader.next_frame(&mut buf).expect("png frame");
+        assert_eq!(&buf[..frame.buffer_size()], pixels.concat().as_slice());
+
+        let _ = std::fs::remove_file(&ppm);
+        let _ = std::fs::remove_file(&png_path);
+    }
+
+    #[test]
+    fn verify_rejects_truncated_and_wrong_dims() {
+        let pixels = sample_pixels();
+        let mut bytes = b"P6\n3 2\n255\n".to_vec();
+        for p in &pixels {
+            bytes.extend_from_slice(p);
+        }
+        verify_ppm_header(&bytes, 3, 2).expect("válido");
+
+        let mut truncated = bytes.clone();
+        truncated.truncate(bytes.len() - 1);
+        assert!(verify_ppm_header(&truncated, 3, 2).is_err(), "truncado deve falhar");
+        assert!(verify_ppm_header(&bytes, 4, 2).is_err(), "dimensão errada deve falhar");
+    }
 }

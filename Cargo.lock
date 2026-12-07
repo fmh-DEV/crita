@@ -1710,6 +1710,7 @@ dependencies = [
  "crita-input",
  "crita-render",
  "eframe",
+ "png 0.17.16",
 ]
 
 [[package]]
