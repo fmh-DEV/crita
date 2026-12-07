@@ -34,10 +34,10 @@ pub fn src_over(dst: Rgba, src: Rgba) -> Rgba {
 /// opacidade do traço) na convergência quando ela muda no meio do traço;
 /// aqui averageOpacity == opacity (o branch `else` de calculateAlpha).
 ///
-/// O Pixel op não compõe dabs direto com esta função: o traço acumula a
-/// cobertura máxima e aplica a opacidade uma vez (ver
-/// `paintops::pixel::StrokeCoverage`). Esta porta fica para os paint ops que
-/// compõem por dab e para os testes da fórmula do Krita.
+/// O Pixel op usa a mesma fórmula por dab (ver `paintops::pixel::
+/// alpha_darken_alpha`, que acrescenta a média móvel `averageOpacity` do
+/// traço). Esta porta genérica (averageOpacity == opacity) fica para os
+/// outros paint ops que compõem por dab e para os testes da fórmula.
 pub fn alpha_darken(dst: Rgba, src: Rgba, mask: f32, opacity: f32, flow: f32) -> Rgba {
     let msk = (mask * src.a).clamp(0.0, 1.0);
     let src_alpha = msk * opacity;

@@ -122,15 +122,26 @@ do PhotoCraft, render/matemática do Krita, sem herdar atalhos de renderização
 dele. F1 (meio pixel) e F2 (AA) são mudanças de core em
 `paintops/pixel.rs` + `mask.rs`.
 
-## Update 2026-12-06: composição do traço (wash/clamp)
+## Update 2026-12-07: composição do traço (AlphaDarken Creamy por dab)
 
-O Pixel op acumula, por traço, a cobertura máxima da máscara por pixel
-(`StrokeCoverage`) e aplica opacity/flow uma vez sobre ela:
-`a = base + (opacity − base) · coverage`. Compor cada dab com alpha darken
-direto no layer levava a rampa de AA/fade a 1.0 depois de dezenas de dabs
-(spacing auto 0.10 em brush de 47 px → passo ~0.69 px), endurecendo o bordo
-e expondo os degraus geométricos do retângulo. O piso do spacing efetivo é
-0.5 px (`KisDistanceInformation::MIN_DISTANCE_SPACING`), não 1 px.
+> Substitui o "Update 2026-12-06: wash/clamp" (cobertura máxima por traço,
+> `StrokeCoverage`), revertido.
+
+O Pixel op compõe **cada dab direto no layer** com a `KoCompositeOpAlphaDarken`
+variante **Creamy** (o modo Normal do Krita): a cor é `lerp(dst, src,
+mask·opacity)` e o ALFA é a **união** dos dabs em direção a `averageOpacity`
+(média móvel do traço, `KoCompositeOp::ParameterInfo::updateOpacityAndAverage`,
+exponent 0.1), com `flow` como taxa de aproximação (`calculateAlpha`). Fonte:
+`KoCompositeOpAlphaDarken.h` + `KoAlphaDarkenParamsWrapperCreamy`.
+
+Por que o wash/clamp estava errado: ele prendia o alfa de borda no máximo de
+um único dab, ficando **mais fino/claro e duro** que o Krita; a medição
+mostrou `max|muitos−1| = 0`. O Creamy une (`0.5 → 0.75` em dois dabs de
+borda 0.5) e converge para a opacidade — a suavidade do bordo passa a ser
+controlada pelo **Flow** (flow=1 satura; flow baixo dá rampa), como no Krita.
+Bônus: sem o buffer do traço inteiro (`StrokeCoverage`), o custo é O(área do
+dab)/dab e a memória cai. O piso do spacing efetivo continua 0.5 px
+(`KisDistanceInformation::MIN_DISTANCE_SPACING`).
 
 ## Consequences
 - Compatibilidade com .kpp preservada por engine; o trade-off aceito é cobrir

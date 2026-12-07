@@ -261,10 +261,12 @@ devolve `1.0, 0.98, 0.50, 0.0` sem virar `0.25`.
   de 1 px no Soft/Gauss — não um SDF de 1.5–2 px. Aumentar a rampa seria uma
   “melhoria” fora da regra deste ADR e foi revertida antes (teste dourado da
   fórmula). O serrilhado real vinha da composição: ver abaixo.
-- **Composição**: `alpha_darken` por dab saturava a máscara em 1.0 (um fade
-  de 50% virava borda dura). O Pixel op agora acumula cobertura máxima por
-  traço (`StrokeCoverage`) e aplica a opacidade uma vez; teste novo:
-  `traco_com_spacing_denso_preserva_a_rampa_de_antialiasing`.
+- **Composição** (atualizado 2026-12-07): o Pixel op compõe cada dab com a
+  `KoCompositeOpAlphaDarken` **Creamy** (união em direção a `averageOpacity`,
+  `flow` como taxa), como o Krita. O wash/clamp anterior (cobertura máxima,
+  `StrokeCoverage`) deixava a borda mais fina/dura que o Krita e foi revertido.
+  A suavidade do bordo passa a vir do **Flow** (ver ADR-0002). Testes:
+  `traco_com_spacing_denso_nao_passa_da_opacidade` e `flow_baixo_abre_a_rampa_do_bordo`.
 - **Minificação na exibição**: `CanvasSource::read` liga
   `crita-render::reduce_by_factor`, mas quem escolhe o `factor` é o
   `craft::ui::canvas::RasterDisplay`; ele só reduz quando o documento excede

@@ -1,12 +1,14 @@
 //! Pixel Brush — port de plugins/paintops/defaultpaintops (KisBrushOp, Krita).
 //!
 //! Comportamento do Krita, sem extensões: carimba dabs da máscara ao longo do
-//! traço com spacing × diâmetro. O traço acumula a **cobertura máxima** por
-//! pixel (wash/clamp, ver `StrokeCoverage`) e aplica opacidade e flow uma vez
-//! sobre ela: `a = base + (opacity − base)·coverage`, nunca em src-over.
-//! Compor cada dab direto no layer saturava a rampa de AA/fade em 1.0 depois
-//! de dezenas de dabs sobrepostos e endurecia o bordo. A cor é misturada por
-//! dab. SEM smudge — isso é outro paint op (`paintops::colorsmudge`).
+//! traço com spacing × diâmetro. Cada dab compõe direto no layer com a
+//! `KoCompositeOpAlphaDarken` **Creamy** (modo Normal do Pixel Brush): a cor
+//! é `lerp(dst, src, mask·opacity)` e o alfa é a união dos dabs em direção a
+//! `averageOpacity` (média móvel do traço, `alpha_darken_alpha`), com `flow`
+//! como taxa de aproximação. É o que dá a sensação orgânica do Krita em
+//! espaçamento denso (a borda acumula para a opacidade; não fica presa no
+//! máximo de um dab). SEM smudge — isso é outro paint op
+//! (`paintops::colorsmudge`).
 //!
 //! Dinâmica (Krita: KisPressureSizeOption / KisFlowOpacityOption2): Size,
 //! Opacity e Flow são `CurveOption`s — strength + sensores com curva,
@@ -172,8 +174,9 @@ pub struct PixelBrush {
     /// Cor efetiva do traço atual (auto-mix já aplicado), fixada no
     /// primeiro dab — `None` fora de um traço / antes da amostragem.
     stroke_color: Option<Rgba>,
-    /// Cobertura máxima por pixel dentro do traço (wash/clamp).
-    stroke: StrokeCoverage,
+    /// Média móvel da opacidade do traço (Krita: `averageOpacity`), usada
+    /// pela composite Creamy (`alpha_darken_alpha`).
+    average_opacity: f32,
 }
 
 /// Valor da opção para este dab (Krita: KisCurveOption::computeSizeLikeValue
@@ -383,93 +386,53 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
     }
 }
 
-/// Cobertura por traço: a máscara máxima que cada pixel recebeu desde o
-/// começo do traço. No modo wash/clamp do Krita, dabs sobrepostos não
-/// acumulam o alfa (senão a rampa de AA/fade satura em 1.0 depois de dezenas
-/// de dabs); o traço aplica a opacidade uma vez sobre a cobertura máxima.
-///
-/// A janela cresce com os dabs (não aloca o documento inteiro) e guarda o
-/// alfa do layer no primeiro toque, para que a composição seja
-/// `base + (opacity − base)·coverage` e não dependa de quantos dabs passaram
-/// pelo mesmo pixel.
-#[derive(Default)]
-struct StrokeCoverage {
-    origin: [i32; 2],
-    width: usize,
-    height: usize,
-    /// Alfa do destino no primeiro dab deste traço, por pixel da janela.
-    base_alpha: Vec<f32>,
-    /// Cobertura máxima (0..1); -1 = pixel ainda não tocado neste traço.
-    coverage: Vec<f32>,
+/// Média móvel da opacidade do traço (Krita: `KoCompositeOp::ParameterInfo::
+/// updateOpacityAndAverage`, exponent = 0.1). Quando o dab vem com opacidade
+/// maior ou igual à média corrente, a média salta para a opacidade atual;
+/// senão converge geometricamente. É o `averageOpacity` da composite Creamy.
+fn update_average_opacity(average: &mut f32, opacity: f32) -> f32 {
+    const EXPONENT: f32 = 0.1;
+    if *average < opacity {
+        *average = opacity;
+    } else {
+        *average = EXPONENT * opacity + (1.0 - EXPONENT) * *average;
+    }
+    *average
 }
 
-impl StrokeCoverage {
-    fn clear(&mut self) {
-        *self = StrokeCoverage::default();
-    }
-
-    /// Expande a janela para conter `[x0, x1) × [y0, y1)` em pixels de device.
-    /// Devolve `false` para região vazia.
-    fn ensure(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
-        if x1 <= x0 || y1 <= y0 {
-            return false;
+/// `KoCompositeOpAlphaDarken<Creamy>::calculateAlpha` (o modo Normal do
+/// Pixel Brush). `src_alpha = mask·opacity`; a cor já foi interpolada por
+/// `src_alpha`. O alfa é a **união** dos dabs em direção a `averageOpacity`
+/// (wash), com `flow` como taxa de aproximação — e não o máximo de cobertura.
+/// Esse é o comportamento do Krita com espaçamento denso: a borda acumula
+/// para a opacidade em vez de ficar presa no `max` de um único dab.
+fn alpha_darken_alpha(
+    flow: f32,
+    opacity: f32,
+    average_opacity: f32,
+    src_alpha: f32,
+    dst_alpha: f32,
+    mask: f32,
+) -> f32 {
+    let full_flow_alpha = if average_opacity > opacity {
+        // reverseBlend = dstAlpha / averageOpacity
+        let reverse_blend = if average_opacity > 0.0 { dst_alpha / average_opacity } else { 0.0 };
+        if average_opacity > dst_alpha {
+            src_alpha + (average_opacity - src_alpha) * reverse_blend.clamp(0.0, 1.0)
+        } else {
+            dst_alpha
         }
-        if self.width == 0 {
-            self.origin = [x0, y0];
-            self.width = (x1 - x0) as usize;
-            self.height = (y1 - y0) as usize;
-            self.base_alpha = vec![0.0; self.width * self.height];
-            self.coverage = vec![-1.0; self.width * self.height];
-            return true;
-        }
-        let mut nx0 = self.origin[0].min(x0);
-        let mut ny0 = self.origin[1].min(y0);
-        let mut nx1 = (self.origin[0] + self.width as i32).max(x1);
-        let mut ny1 = (self.origin[1] + self.height as i32).max(y1);
-        if nx0 == self.origin[0] && ny0 == self.origin[1]
-            && nx1 == self.origin[0] + self.width as i32
-            && ny1 == self.origin[1] + self.height as i32
-        {
-            return true;
-        }
-        // Cresce com margem geométrica para um traço longo não realocar a
-        // janela a cada dab (cópia amortizada O(área do traço)).
-        let margin = (self.width.max(self.height) / 2).max(32) as i32;
-        nx0 -= margin;
-        ny0 -= margin;
-        nx1 += margin;
-        ny1 += margin;
-        let nw = (nx1 - nx0) as usize;
-        let nh = (ny1 - ny0) as usize;
-        let mut base = vec![0.0; nw * nh];
-        let mut cov = vec![-1.0; nw * nh];
-        // Copy the old window into the new one. Capture the OLD dimensions and
-        // origin first: the loop below must index the source with the old
-        // width, not the already-updated `self.width` (that mismatch copied
-        // garbage/whitespace into the grown window and painted spurious
-        // coverage where nothing had been painted — visible as a hard alpha
-        // step at the seam after the coverage window grows).
-        let (old_w, old_h, old_origin) = (self.width, self.height, self.origin);
-        for y in 0..old_h {
-            for x in 0..old_w {
-                let sx = old_origin[0] + x as i32;
-                let sy = old_origin[1] + y as i32;
-                let di = (sy - ny0) as usize * nw + (sx - nx0) as usize;
-                let si = y * old_w + x;
-                base[di] = self.base_alpha[si];
-                cov[di] = self.coverage[si];
-            }
-        }
-        self.origin = [nx0, ny0];
-        self.width = nw;
-        self.height = nh;
-        self.base_alpha = base;
-        self.coverage = cov;
-        true
-    }
-
-    fn index(&self, x: i32, y: i32) -> usize {
-        (y - self.origin[1]) as usize * self.width + (x - self.origin[0]) as usize
+    } else if opacity > dst_alpha {
+        dst_alpha + (opacity - dst_alpha) * mask.clamp(0.0, 1.0)
+    } else {
+        dst_alpha
+    };
+    let flow = flow.clamp(0.0, 1.0);
+    if flow >= 1.0 {
+        full_flow_alpha
+    } else {
+        // Creamy: calculateZeroFlowAlphaLegacy = dstAlpha.
+        dst_alpha + (full_flow_alpha - dst_alpha) * flow
     }
 }
 
@@ -481,7 +444,7 @@ impl PixelBrush {
             metrics: StrokeMetrics::new(0),
             stroke_seed: 0,
             stroke_color: None,
-            stroke: StrokeCoverage::default(),
+            average_opacity: 0.0,
         }
     }
 
@@ -526,13 +489,14 @@ impl PixelBrush {
         let dyn_ = dynamics(&self.params, &input, &mut metrics);
         let mut cached = None;
         let color = Self::resolve_color(&self.params, surface, (x, y), &mut cached);
-        let mut coverage = StrokeCoverage::default();
-        Self::dab_with(&self.params, surface, x, y, &dyn_, color, &mut coverage);
+        let mut avg = 0.0;
+        Self::dab_with(&self.params, surface, x, y, &dyn_, color, &mut avg);
     }
 
-    /// Carimba um dab em (x, y): mistura a cor do pincel com a máscara
-    /// (gerada na geometria do dab) e acumula a cobertura do traço, aplicando
-    /// opacidade × flow uma vez sobre ela, pixel a pixel.
+    /// Carimba um dab em (x, y) compondo direto no surface com a
+    /// `KoCompositeOpAlphaDarken` Creamy do Krita: a cor é interpolada por
+    /// `mask·opacity` e o alfa é a união dos dabs em direção a `averageOpacity`
+    /// (média móvel do traço). Sem buffer por-traço: custo O(área do dab).
     fn dab_with<S: ?Sized + Surface>(
         params: &PixelBrushParams,
         surface: &mut S,
@@ -540,7 +504,7 @@ impl PixelBrush {
         y: f32,
         dyn_: &DabDynamics,
         color: Rgba,
-        stroke: &mut StrokeCoverage,
+        average_opacity: &mut f32,
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
@@ -579,19 +543,20 @@ impl PixelBrush {
         let src = color;
         let left = left_f as i32;
         let top = top_f as i32;
-        let cx0 = left.max(0);
-        let cy0 = top.max(0);
-        let cx1 = (left + mask.width as i32).min(surface.width() as i32);
-        let cy1 = (top + mask.height as i32).min(surface.height() as i32);
-        if !stroke.ensure(cx0, cy0, cx1, cy1) {
+        let (sw, sh) = (surface.width() as i32, surface.height() as i32);
+        if left >= sw || top >= sh || left + mask.width as i32 <= 0 || top + mask.height as i32 <= 0 {
             return;
         }
+        // Krita: averageOpacity entra com a opacidade deste dab ANTES de
+        // compor (KoCompositeOp::ParameterInfo::updateOpacityAndAverage).
+        let average_opacity = update_average_opacity(average_opacity, opacity);
+        let flow = dyn_.flow.clamp(0.0, 1.0);
 
         for my in 0..mask.height {
             for mx in 0..mask.width {
                 let px = left + mx as i32;
                 let py = top + my as i32;
-                if px < 0 || py < 0 || px >= surface.width() as i32 || py >= surface.height() as i32 {
+                if px < 0 || py < 0 || px >= sw || py >= sh {
                     continue;
                 }
                 let msk = apply_sharpness(mask.at(mx, my), dyn_.sharpness, params.sharpness_softness);
@@ -599,21 +564,8 @@ impl PixelBrush {
                     continue;
                 }
                 let dst = surface.get(px as usize, py as usize);
-                let i = stroke.index(px, py);
-                if stroke.coverage[i] < 0.0 {
-                    // Primeiro toque neste pixel: guarda o alfa do layer para
-                    // que o traço inteiro componha a partir dele.
-                    stroke.coverage[i] = 0.0;
-                    stroke.base_alpha[i] = dst.a;
-                }
-                let flow = dyn_.flow.clamp(0.0, 1.0);
-                let cov = &mut stroke.coverage[i];
-                *cov = (*cov + (msk - *cov).max(0.0) * flow).clamp(0.0, 1.0);
-                let base = stroke.base_alpha[i];
-                // Wash/clamp: opacidade aplicada uma vez sobre a cobertura
-                // máxima; nunca regride o alfa já pintado.
-                let a = dst.a.max(base + (opacity - base) * *cov).clamp(0.0, 1.0);
-                let src_alpha = (msk * opacity).clamp(0.0, 1.0);
+                // Cor: lerp(dst, src, msk·opacity·src.a)
+                let src_alpha = (msk * opacity * src.a).clamp(0.0, 1.0);
                 let (r, g, b) = if dst.a > f32::EPSILON {
                     (
                         dst.r + (src.r - dst.r) * src_alpha,
@@ -623,6 +575,9 @@ impl PixelBrush {
                 } else {
                     (src.r, src.g, src.b)
                 };
+                // Alfa: alpha-darken Creamy (união), não máx-cobertura.
+                let a = alpha_darken_alpha(flow, opacity, average_opacity, src_alpha, dst.a, msk)
+                    .clamp(0.0, 1.0);
                 surface.set_pixel(px as usize, py as usize, Rgba { r, g, b, a });
             }
         }
@@ -636,7 +591,7 @@ impl PaintOp for PixelBrush {
 
     fn reset_stroke(&mut self) {
         self.state.reset();
-        self.stroke.clear();
+        self.average_opacity = 0.0;
         self.stroke_seed += 1;
         self.metrics = StrokeMetrics::new(self.stroke_seed);
         self.stroke_color = None;
@@ -673,7 +628,7 @@ impl PaintOp for PixelBrush {
         let prev_sample = self.metrics.last_sample().unwrap_or(*sample);
         let metrics = &mut self.metrics;
         let stroke_color = &mut self.stroke_color;
-        let stroke = &mut self.stroke;
+        let average_opacity = &mut self.average_opacity;
         let fan_step = fan_corners_step(&params);
         self.state.line_to_aniso(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {
             let dab_sample = PenSample { pos: (dx, dy), ..*sample };
@@ -721,13 +676,13 @@ impl PaintOp for PixelBrush {
                         let fi = metrics.register_dab_angled(&s, Some(angle));
                         let fdyn = dynamics(&params, &fi, metrics);
                         let fcolor = Self::resolve_color(&params, surface, (x, y), stroke_color);
-                        Self::dab_with(&params, surface, x, y, &fdyn, fcolor, stroke);
+                        Self::dab_with(&params, surface, x, y, &fdyn, fcolor, average_opacity);
                     }
                 }
             }
             let dyn_ = dynamics(&params, &input, metrics);
             let color = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
-            Self::dab_with(&params, surface, dx, dy, &dyn_, color, stroke);
+            Self::dab_with(&params, surface, dx, dy, &dyn_, color, average_opacity);
         });
     }
 }
@@ -839,39 +794,46 @@ mod tests {
             }
         }
         assert!(soft_edge > 0, "a borda densa continua suave (há pixels de alfa parcial)");
-        // The fully-covered centre is identical to a single dab (wash/clamp):
-        // overlapping dabs do not build alpha past the target.
+        // The centre reaches the opacity and never exceeds it: the Creamy
+        // alpha-darken unions overlapping dabs toward `opacity` without
+        // overshoot.
         assert!((many.get(80, 80).a - one.get(80, 80).a).abs() < 1e-4);
     }
 
+    // ---- item 1: composição AlphaDarken Creamy (união) ----
+
     #[test]
-    fn stroke_coverage_growth_preserves_the_window() {
-        let mut cov = StrokeCoverage::default();
-        assert!(cov.ensure(10, 10, 20, 20));
-        // Simulate painted state on the old window.
-        for i in 0..cov.coverage.len() {
-            cov.coverage[i] = 0.25;
-            cov.base_alpha[i] = 0.5;
-        }
-        let (old_origin, old_w, old_h) = (cov.origin, cov.width, cov.height);
-        let old_cov = cov.coverage.clone();
-        let old_base = cov.base_alpha.clone();
-        // Force a large growth (adds a margin).
-        assert!(cov.ensure(-50, -50, 200, 200));
-        assert!(cov.width > old_w && cov.height > old_h, "a janela cresceu");
-        // Every old cell keeps its base/coverage at its new index; the new
-        // margin is untouched (-1 / 0). This is the invariant that prevents a
-        // hard alpha step / light seam when the stroke window reallocates.
-        for y in 0..old_h {
-            for x in 0..old_w {
-                let sx = old_origin[0] + x as i32;
-                let sy = old_origin[1] + y as i32;
-                let i = cov.index(sx, sy);
-                let si = y * old_w + x;
-                assert_eq!(cov.coverage[i], old_cov[si], "coverage preservada em ({sx},{sy})");
-                assert_eq!(cov.base_alpha[i], old_base[si], "base preservada em ({sx},{sy})");
-            }
-        }
+    fn alpha_darken_union_of_two_edge_dabs() {
+        // Dois dabs de borda com msk·opacity = 0.5 sobrepostos, opacidade 1,
+        // averageOpacity == opacity (opacidade constante). Antes (máx) ficava
+        // 0.5; o Krita une para 0.5 + 0.5·(1−0.5) = 0.75.
+        let first = alpha_darken_alpha(1.0, 1.0, 1.0, 0.5, 0.0, 0.5);
+        let second = alpha_darken_alpha(1.0, 1.0, 1.0, 0.5, first, 0.5);
+        assert!((first - 0.5).abs() < 1e-4, "primeiro dab: {first}");
+        assert!((second - 0.75).abs() < 1e-4, "união do segundo dab: {second}");
+    }
+
+    #[test]
+    fn alpha_darken_never_exceeds_opacity_and_zero_flow_keeps_dst() {
+        // Krita: dst já acima da opacidade (averageOpacity == opacity) fica
+        // inalterado — o alpha-darken nunca reduz o alfa existente.
+        let kept = alpha_darken_alpha(1.0, 0.6, 0.6, 1.0, 0.95, 1.0);
+        assert!((kept - 0.95).abs() < 1e-6, "dst acima da opacidade é preservado: {kept}");
+        // Dab que aumenta vai no máximo até a opacidade.
+        let a = alpha_darken_alpha(1.0, 0.6, 0.6, 1.0, 0.2, 1.0);
+        assert!(a <= 0.6 + 1e-4, "não passa da opacidade: {a}");
+        let z = alpha_darken_alpha(0.0, 1.0, 1.0, 1.0, 0.3, 1.0);
+        assert!((z - 0.3).abs() < 1e-6, "flow 0 mantém o destino: {z}");
+    }
+
+    #[test]
+    fn average_opacity_jumps_up_then_eases_down() {
+        let mut avg = 0.0f32;
+        // Sobe para a opacidade atual quando é maior.
+        assert!((update_average_opacity(&mut avg, 0.8) - 0.8).abs() < 1e-6);
+        // Já está acima do próximo valor → converge geometricamente (0.1).
+        let v = update_average_opacity(&mut avg, 0.2);
+        assert!((v - (0.1 * 0.2 + 0.9 * 0.8)).abs() < 1e-6, "média móvel: {v}");
     }
 
 }
