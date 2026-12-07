@@ -715,7 +715,7 @@ impl CritaApp {
             }
             if ui
                 .button(crate::i18n::t("Save diagnostic dump"))
-                .on_hover_text(crate::i18n::t("Writes the canvas and window pixels to /tmp"))
+                .on_hover_text(crate::i18n::t("Writes the canvas and window pixels to target/tmp"))
                 .clicked()
             {
                 dump_canvas(&self.canvas);
@@ -1162,17 +1162,36 @@ fn sample_bilinear(src: &Image, x: f32, y: f32) -> Rgba {
     }
 }
 
+/// Directory diagnostics are written to: `<workspace>/target/tmp`. Derived
+/// from the crate's manifest dir (the workspace member), so it does not depend
+/// on the process' working directory.
+fn dump_dir() -> std::path::PathBuf {
+    // `crates/ui-egui` → `crates` → workspace root.
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    workspace.join("target").join("tmp")
+}
+
 /// Writes an RGB PPM (no deps). Used by the F12 diagnostic to compare the
 /// canvas image with the pixels the window actually shows.
-fn write_ppm(path: &str, width: usize, height: usize, rgb: impl Iterator<Item = [u8; 3]>) {
+fn write_ppm(path: &std::path::Path, width: usize, height: usize, rgb: impl Iterator<Item = [u8; 3]>) {
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
     for p in rgb {
         out.extend_from_slice(&p);
     }
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("dump {}: {e}", dir.display());
+            return;
+        }
+    }
     if let Err(e) = std::fs::write(path, out) {
-        eprintln!("dump {path}: {e}");
+        eprintln!("dump {}: {e}", path.display());
     } else {
-        eprintln!("dump: {path}");
+        eprintln!("dump: {}", path.display());
     }
 }
 
@@ -1181,12 +1200,12 @@ fn dump_canvas(image: &Image) {
         let c = |v: f32| ((v * p.a + (1.0 - p.a)).clamp(0.0, 1.0) * 255.0) as u8;
         [c(p.r), c(p.g), c(p.b)]
     });
-    write_ppm("/tmp/crita-canvas.ppm", image.width, image.height, rgb);
+    write_ppm(&dump_dir().join("crita-canvas.ppm"), image.width, image.height, rgb);
 }
 
 fn request_window_dump(ctx: &egui::Context) {
     ctx.request_screenshot(|image| {
         let rgb = image.pixels.iter().map(|p| [p.r(), p.g(), p.b()]);
-        write_ppm("/tmp/crita-window.ppm", image.width(), image.height(), rgb);
+        write_ppm(&dump_dir().join("crita-window.ppm"), image.width(), image.height(), rgb);
     });
 }

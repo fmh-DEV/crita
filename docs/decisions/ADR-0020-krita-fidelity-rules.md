@@ -198,8 +198,8 @@ preview; o preview ainda parece mais macio por ser exibido **ampliado** pelo
 
 1. `CRITA_DUMP=1 cargo run -p crita-ui-egui --example shell`; faça um traço
    **reto horizontal** com o pincel grande a 100% de pressão.
-2. `F12` grava `/tmp/crita-canvas.ppm` (buffer físico 2048×1280) e
-   `/tmp/crita-window.ppm` (janela).
+2. `F12` grava `target/tmp/crita-canvas.ppm` (buffer físico 2048×1280) e
+   `target/tmp/crita-window.ppm` (janela).
 3. No `crita-canvas.ppm`, pegue uma coluna cruzando a borda superior do traço
    e imprima ~8 níveis de cinza em volta dela:
    - antes: rampa curta (~2 px físicos no dab de teste);

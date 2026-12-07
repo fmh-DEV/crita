@@ -155,8 +155,8 @@ discutida e **adiada**; hoje a UI não liga Rotation sozinha.
 - `cargo test -p crita-brush-engine`: 78 testes (48 lib + 29 core + 1 golden).
 - `cargo check --workspace`: OK.
 - Shell: `cargo run -p crita-ui-egui --example shell`.
-- Dumps: `CRITA_DUMP=1` grava `/tmp/crita-canvas.ppm` e
-  `/tmp/crita-window.ppm`; F12 salva screenshot; "Save diagnostic dump" no
+- Dumps: `CRITA_DUMP=1` grava `target/tmp/crita-canvas.ppm` e
+  `target/tmp/crita-window.ppm`; F12 salva screenshot; "Save diagnostic dump" no
   Tool Settings.
 - Testes de regressão relevantes:
   - `mask::tests::spikes_sao_rotacionalmente_simetricos`

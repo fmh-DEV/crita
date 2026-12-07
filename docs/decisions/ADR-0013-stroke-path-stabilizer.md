@@ -56,8 +56,8 @@ e o `StrokeState` liga amostras por retas — os cantos eram os frames.
   visível em movimentos muito lentos); é o trade-off de qualquer stabilizer.
 - Pendência: modo "pressionar e segurar" (delay) e predição para reduzir o
   lag, além de um preset por ferramenta. Diagnóstico: F12 salva
-  `/tmp/crita-canvas.ppm` e `/tmp/crita-window.ppm` para comparar a imagem do
-  canvas com os pixels mostrados.
+  `target/tmp/crita-canvas.ppm` e `target/tmp/crita-window.ppm` para comparar a
+  imagem do canvas com os pixels mostrados.
 
 ## Referências
 

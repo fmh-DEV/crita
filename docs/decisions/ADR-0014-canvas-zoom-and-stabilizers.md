@@ -5,7 +5,7 @@
 
 Traços com pincel grande (size ≥ 60) num canvas de 1024 parecem "serrilhados".
 A investigação com dumps do próprio app (`CRITA_DUMP=1` grava
-`/tmp/crita-canvas.ppm` e `/tmp/crita-window.ppm` a cada traço; há também o
+`target/tmp/crita-canvas.ppm` e `target/tmp/crita-window.ppm` a cada traço; há também o
 botão "Save diagnostic dump" no Tool Settings) mostrou:
 
 - Canvas: a borda tem AA de ~6 px (`255→251→218→142→83→46→28→20`) e o

@@ -78,7 +78,7 @@
 	Length (px)	Comprimento (px)
 	Duration (ms)	Duração (ms)
 	Save diagnostic dump	Salvar dump de diagnóstico
-	Writes the canvas and window pixels to /tmp	Grava a imagem do canvas e os pixels da janela em /tmp
+	Writes the canvas and window pixels to target/tmp	Grava a imagem do canvas e os pixels da janela em target/tmp
 	Mask Type	Tipo de máscara
 	Antialias edges	Suavizar bordas
 	Softness curve	Curva de suavidade
