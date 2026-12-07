@@ -1164,3 +1164,105 @@ mod aa_tests {
         assert!(levels(&hi, 0) >= levels(&base, 0), "supersampling opt-in refina a rampa");
     }
 }
+
+#[cfg(test)]
+mod angle_tests {
+    use super::*;
+
+    /// Physical major/minor semi-axes of the rasterized shape (alpha > 0.5),
+    /// via second moments — rotation-invariant. For a filled rectangle with
+    /// half-length A and half-width B: var_major = A²/3, var_minor = B²/3.
+    fn axes(m: &AutoBrushMask) -> (f32, f32) {
+        let mut w = 0.0f64;
+        let (mut cx, mut cy) = (0.0f64, 0.0f64);
+        for y in 0..m.height {
+            for x in 0..m.width {
+                if m.at(x, y) > 0.5 {
+                    w += 1.0;
+                    cx += x as f64;
+                    cy += y as f64;
+                }
+            }
+        }
+        assert!(w > 0.0, "máscara vazia");
+        cx /= w;
+        cy /= w;
+        let (mut sxx, mut syy, mut sxy) = (0.0f64, 0.0, 0.0);
+        for y in 0..m.height {
+            for x in 0..m.width {
+                if m.at(x, y) > 0.5 {
+                    let dx = x as f64 - cx;
+                    let dy = y as f64 - cy;
+                    sxx += dx * dx;
+                    syy += dy * dy;
+                    sxy += dx * dy;
+                }
+            }
+        }
+        sxx /= w;
+        syy /= w;
+        sxy /= w;
+        let tr = sxx + syy;
+        let det = sxx * syy - sxy * sxy;
+        let disc = (tr * tr * 0.25 - det).max(0.0).sqrt();
+        let l1 = tr * 0.5 + disc;
+        let l2 = (tr * 0.5 - disc).max(0.0);
+        ((3.0 * l1).sqrt() as f32, (3.0 * l2).sqrt() as f32)
+    }
+
+    fn make(shape: TipShape, ratio: f32, angle: f32, radius: f32) -> AutoBrushMask {
+        let tip = BrushTip {
+            shape,
+            mask_type: MaskType::Default,
+            ratio,
+            angle,
+            antialias: true,
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..BrushTip::default()
+        };
+        let geom = DabGeometry { ratio, rotation: angle, softness: 1.0, device_scale: 1.0, ..Default::default() };
+        AutoBrushMask::with_tip(radius, &geom, &tip, 0, [0.0, 0.0])
+    }
+
+    #[test]
+    fn shape_is_rotation_invariant_only_the_aabb_grows() {
+        let r = 50.0f32;
+        for (ratio, label) in [(0.22f32, "rect .22"), (1.0, "circle")] {
+            let shape = if ratio < 1.0 { TipShape::Rectangle } else { TipShape::Circle };
+            let (ma0, mi0) = axes(&make(shape, ratio, 0.0, r));
+            let (ma45, mi45) = axes(&make(shape, ratio, std::f32::consts::FRAC_PI_4, r));
+            // Físico invariante (tolerância subpixel + amostragem dos momentos).
+            assert!((ma0 - ma45).abs() < 1.0, "{label}: eixo maior mudou com o ângulo: {ma0} vs {ma45}");
+            assert!((mi0 - mi45).abs() < 1.0, "{label}: eixo menor mudou com o ângulo: {mi0} vs {mi45}");
+            if ratio < 1.0 {
+                // Retângulo preenchido: semieixo maior = r (var = A²/3).
+                assert!((ma0 - r).abs() < 3.0, "{label}: eixo maior ~ raio: {ma0}");
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_aabb_follows_the_formula() {
+        let r = 50.0f32;
+        let ratio = 0.22f32;
+        // w_rot = 2r(|cos| + ratio·|sin|), h_rot = 2r(|sin| + ratio·|cos|).
+        let expect = |angle: f32| {
+            let (s, c) = angle.sin_cos();
+            let wr = 2.0 * r * (c.abs() + ratio * s.abs());
+            let hr = 2.0 * r * (s.abs() + ratio * c.abs());
+            (wr, hr)
+        };
+        for (angle, label) in [(0.0f32, "0°"), (std::f32::consts::FRAC_PI_4, "45°")] {
+            let m = make(TipShape::Rectangle, ratio, angle, r);
+            let (wr, hr) = expect(angle);
+            // Buffer = ceil(AABB); tolerância de 1 px (alinhamento).
+            assert!((m.width as f32 - wr).abs() <= 1.0, "{label}: w {} vs AABB {wr}", m.width);
+            assert!((m.height as f32 - hr).abs() <= 1.0, "{label}: h {} vs AABB {hr}", m.height);
+        }
+        // O AABB cresce de 0° para 45° (a forma é que não muda).
+        let m0 = make(TipShape::Rectangle, ratio, 0.0, r);
+        let m45 = make(TipShape::Rectangle, ratio, std::f32::consts::FRAC_PI_4, r);
+        assert!(m45.height > m0.height && m45.width < m0.width, "AABB deve girar: {}x{} -> {}x{}", m0.width, m0.height, m45.width, m45.height);
+    }
+}

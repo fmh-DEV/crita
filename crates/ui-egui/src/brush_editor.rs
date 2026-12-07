@@ -806,6 +806,7 @@ fn curve_editor(ui: &mut egui::Ui, curve: &mut CubicCurve, drag: &mut Option<usi
 /// tip's ratio and angle, so the preview shows shape, fade, spikes and
 /// randomness. Black with alpha, over the Picture's checker.
 fn brush_tip_preview(tip: &BrushTip) -> egui::ColorImage {
+    const RADIUS: f32 = 96.0;
     let geom = DabGeometry {
         ratio: tip.ratio,
         rotation: tip.angle,
@@ -815,13 +816,24 @@ fn brush_tip_preview(tip: &BrushTip) -> egui::ColorImage {
         // The tip thumbnail is logical (1 px ≈ 1 point), like the preview strip.
         device_scale: 1.0,
     };
-    let mask = AutoBrushMask::with_tip(96.0, &geom, tip, 0, [0.0, 0.0]);
-    let mut pixels = Vec::with_capacity(mask.width * mask.height);
+    let mask = AutoBrushMask::with_tip(RADIUS, &geom, tip, 0, [0.0, 0.0]);
+    // Canvas of CONSTANT side, based only on the base diameter (never on the
+    // rotated AABB): rotating the tip grows its bounding box, but must not
+    // rescale the shape. A fixed side keeps 1 mask texel = 1 preview pixel for
+    // every Angle, and the square image is shown without distortion by the
+    // square thumbnail. `sqrt(2)` covers the worst case (square tip at 45°).
+    let side = (2.0 * RADIUS * std::f32::consts::SQRT_2).ceil() as usize + 2;
+    let ox = side.saturating_sub(mask.width) / 2;
+    let oy = side.saturating_sub(mask.height) / 2;
+    let mut pixels = vec![egui::Color32::TRANSPARENT; side * side];
     for y in 0..mask.height {
         for x in 0..mask.width {
             let a = (mask.at(x, y).clamp(0.0, 1.0) * 255.0).round() as u8;
-            pixels.push(egui::Color32::from_rgba_unmultiplied(0, 0, 0, a));
+            if a > 0 {
+                pixels[(oy + y) * side + (ox + x)] =
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, a);
+            }
         }
     }
-    egui::ColorImage::new([mask.width, mask.height], pixels)
+    egui::ColorImage::new([side, side], pixels)
 }
