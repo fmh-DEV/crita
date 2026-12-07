@@ -443,12 +443,19 @@ impl StrokeCoverage {
         let nh = (ny1 - ny0) as usize;
         let mut base = vec![0.0; nw * nh];
         let mut cov = vec![-1.0; nw * nh];
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let sx = self.origin[0] + x as i32;
-                let sy = self.origin[1] + y as i32;
+        // Copy the old window into the new one. Capture the OLD dimensions and
+        // origin first: the loop below must index the source with the old
+        // width, not the already-updated `self.width` (that mismatch copied
+        // garbage/whitespace into the grown window and painted spurious
+        // coverage where nothing had been painted — visible as a hard alpha
+        // step at the seam after the coverage window grows).
+        let (old_w, old_h, old_origin) = (self.width, self.height, self.origin);
+        for y in 0..old_h {
+            for x in 0..old_w {
+                let sx = old_origin[0] + x as i32;
+                let sy = old_origin[1] + y as i32;
                 let di = (sy - ny0) as usize * nw + (sx - nx0) as usize;
-                let si = y * self.width + x;
+                let si = y * old_w + x;
                 base[di] = self.base_alpha[si];
                 cov[di] = self.coverage[si];
             }
@@ -790,4 +797,81 @@ mod tests {
         auto(&mut p, 64.0, 1.0, 1.0);
         assert_eq!(effective_spacing_px(&p, 1.0, 1.0), effective_spacing_px(&p, 1.0, 4.0));
     }
+
+    // ---- A/B/C coverage: composição em espaçamento denso e realocação ----
+
+    #[test]
+    fn dense_spacing_does_not_overshoot_opacity_or_darken() {
+        use crate::{Image, TipShape};
+        // Red brush, opacity 1: a single dab vs a dense short stroke through the
+        // same center. Alpha must stay a soft ramp (no >1), and every painted
+        // pixel must keep the brush colour (no artificial darkening).
+        let mut p = PixelBrushParams::default();
+        p.size = 60.0;
+        p.opacity = 1.0;
+        p.spacing = 0.05;
+        p.device_scale = 1.0;
+        p.color = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        p.tip.shape = TipShape::Circle;
+        p.tip.auto_spacing = false;
+
+        let mut one = Image::new(160, 160, Rgba::TRANSPARENT);
+        PixelBrush::new(p.clone()).dab(&mut one, 80.0, 80.0, 1.0);
+
+        let mut many = Image::new(160, 160, Rgba::TRANSPARENT);
+        let mut b = PixelBrush::new(p);
+        for i in 0..=80 {
+            b.line_to(&mut many, &PenSample::mouse(80.0, 76.0 + i as f32 * 0.1));
+        }
+
+        let mut soft_edge = 0;
+        for y in 0..160 {
+            for x in 0..160 {
+                let c = many.get(x, y);
+                assert!(c.a <= 1.0 + 1e-5, "alfa não pode passar de 1 em ({x},{y})");
+                if c.a > 0.02 {
+                    // Colour stays the brush red — dense overlaps never darken it.
+                    assert!((c.r - 1.0).abs() < 1e-3 && c.g.abs() < 1e-3, "cor contaminada em ({x},{y}): {c:?}");
+                }
+                if c.a > 0.05 && c.a < 0.95 {
+                    soft_edge += 1;
+                }
+            }
+        }
+        assert!(soft_edge > 0, "a borda densa continua suave (há pixels de alfa parcial)");
+        // The fully-covered centre is identical to a single dab (wash/clamp):
+        // overlapping dabs do not build alpha past the target.
+        assert!((many.get(80, 80).a - one.get(80, 80).a).abs() < 1e-4);
+    }
+
+    #[test]
+    fn stroke_coverage_growth_preserves_the_window() {
+        let mut cov = StrokeCoverage::default();
+        assert!(cov.ensure(10, 10, 20, 20));
+        // Simulate painted state on the old window.
+        for i in 0..cov.coverage.len() {
+            cov.coverage[i] = 0.25;
+            cov.base_alpha[i] = 0.5;
+        }
+        let (old_origin, old_w, old_h) = (cov.origin, cov.width, cov.height);
+        let old_cov = cov.coverage.clone();
+        let old_base = cov.base_alpha.clone();
+        // Force a large growth (adds a margin).
+        assert!(cov.ensure(-50, -50, 200, 200));
+        assert!(cov.width > old_w && cov.height > old_h, "a janela cresceu");
+        // Every old cell keeps its base/coverage at its new index; the new
+        // margin is untouched (-1 / 0). This is the invariant that prevents a
+        // hard alpha step / light seam when the stroke window reallocates.
+        for y in 0..old_h {
+            for x in 0..old_w {
+                let sx = old_origin[0] + x as i32;
+                let sy = old_origin[1] + y as i32;
+                let i = cov.index(sx, sy);
+                let si = y * old_w + x;
+                assert_eq!(cov.coverage[i], old_cov[si], "coverage preservada em ({sx},{sy})");
+                assert_eq!(cov.base_alpha[i], old_base[si], "base preservada em ({sx},{sy})");
+            }
+        }
+    }
+
 }

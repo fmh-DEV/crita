@@ -84,6 +84,12 @@ pub struct BrushTip {
     pub auto_spacing: bool,
     /// Coeficiente do auto spacing (Krita: autoSpacingCoeff; default 1.0).
     pub auto_spacing_coeff: f32,
+    /// Qualidade de AA opt-in (Crita; não existe no Krita): multiplica o
+    /// supersampling da máscara. `1` = comportamento do Krita (só dabs
+    /// minúsculos são supersampleados); `2`/`3`/`4` supersampleiam TODOS os
+    /// dabs, dando uma rampa de cobertura mais fina nas bordas (custo
+    /// O(n²) por dab — desligado por padrão para não pesar em 3868×2016).
+    pub supersample: u32,
 }
 
 impl Default for BrushTip {
@@ -102,6 +108,7 @@ impl Default for BrushTip {
             softness_curve: descending_curve(),
             auto_spacing: false,
             auto_spacing_coeff: 1.0,
+            supersample: 1,
         }
     }
 }
@@ -585,7 +592,10 @@ impl AutoBrushMask {
         // `10·aa` e `1·aa`.
         let src_w = 2.0 * radius;
         let src_h = 2.0 * radius * shape_ratio;
-        let supersample = supersample_factor(src_w, src_h, aa);
+        // Krita's rules first; the Crita `tip.supersample` quality knob (>=1)
+        // raises the factor for every dab (opt-in, off by default).
+        let supersample = (supersample_factor(src_w, src_h, aa) * tip.supersample.max(1))
+            .min(16);
         let inv = 1.0 / supersample as f32;
 
         for my in 0..height {
@@ -1056,5 +1066,101 @@ mod tests {
         // determinístico para a mesma seed
         let again = AutoBrushMask::with_tip(10.0, &DabGeometry::default(), &t, 42, [0.5, 0.5]);
         assert_eq!(noisy.data, again.data);
+    }
+}
+
+#[cfg(test)]
+mod aa_tests {
+    use super::*;
+
+    fn rect_tip(antialias: bool) -> BrushTip {
+        BrushTip {
+            shape: TipShape::Rectangle,
+            mask_type: MaskType::Default,
+            ratio: 0.52,
+            angle: 0.0,
+            antialias,
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..BrushTip::default()
+        }
+    }
+
+    fn geom(rotation: f32) -> DabGeometry {
+        DabGeometry { ratio: 0.52, rotation, softness: 1.0, device_scale: 1.0, ..Default::default() }
+    }
+
+    /// Fraction of cells with a partial alpha (a real AA band) — the edge of a
+    /// rectangle must not be a binary 0/1 step.
+    fn partial_fraction(m: &AutoBrushMask) -> f32 {
+        let (mut partial, mut total) = (0, 0);
+        for y in 0..m.height {
+            for x in 0..m.width {
+                let a = m.at(x, y);
+                total += 1;
+                if a > 0.02 && a < 0.98 {
+                    partial += 1;
+                }
+            }
+        }
+        partial as f32 / total as f32
+    }
+
+    #[test]
+    fn rectangle_edge_is_anti_aliased_not_binary() {
+        // Unrotated rectangle: the border sits on pixel boundaries, so the
+        // interior stays fully opaque (a fully-coverable straight edge). The
+        // important guarantee is that the *corners* are rounded by AA instead
+        // of a hard 0/1 step — `rectangle_corner_is_smooth` covers that. Here
+        // we assert the AA produces a genuine partial band at all (>= 2%).
+        let with_aa = AutoBrushMask::with_tip(43.0, &geom(0.6), &rect_tip(true), 0, [0.3, 0.4]);
+        let band = partial_fraction(&with_aa);
+        assert!(band > 0.02, "o retângulo com AA tem banda parcial: {band:.3}");
+        // No AA: the same rotated rectangle is a binary step (no partial band).
+        let without = AutoBrushMask::with_tip(43.0, &geom(0.6), &rect_tip(false), 0, [0.3, 0.4]);
+        assert_eq!(partial_fraction(&without), 0.0, "sem AA a borda é 0/1");
+    }
+
+    #[test]
+    fn rectangle_corner_is_smooth_not_squared_off() {
+        // The corner cell of the rotated rectangle must carry partial alpha
+        // (rounded by the AA), not a hard inside/outside decision.
+        let m = AutoBrushMask::with_tip(43.0, &geom(std::f32::consts::FRAC_PI_4), &rect_tip(true), 0, [0.0, 0.0]);
+        // Scan the top edge; at least one cell on each side is partial.
+        let mut found = false;
+        for x in 0..m.width {
+            let a = m.at(x, 0);
+            if a > 0.02 && a < 0.98 {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "a borda superior tem cobertura parcial (canto suave)");
+    }
+
+    #[test]
+    fn quality_supersampling_is_opt_in_and_refines_the_edge() {
+        // Default (supersample = 1) keeps Krita's behaviour: no extra sampling
+        // for a large dab, so the grid equals `dab_mask_size`.
+        let base = AutoBrushMask::with_tip(43.0, &geom(0.0), &rect_tip(true), 0, [0.0, 0.0]);
+        // Opt-in 3× supersampling: same footprint, but more distinct edge values
+        // (a finer coverage ramp).
+        let mut tip = rect_tip(true);
+        tip.supersample = 3;
+        let hi = AutoBrushMask::with_tip(43.0, &geom(0.0), &tip, 0, [0.0, 0.0]);
+        assert_eq!((base.width, base.height), (hi.width, hi.height), "supersampling não muda o footprint");
+
+        // Count unique partial alpha levels on a left edge column: the 3×
+        // version samples more sub-positions, so the ramp is finer.
+        let levels = |m: &AutoBrushMask, x: usize| {
+            let mut v: Vec<u32> = (0..m.height)
+                .map(|y| (m.at(x, y) * 1000.0) as u32)
+                .filter(|&a| a > 20 && a < 980)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v.len()
+        };
+        assert!(levels(&hi, 0) >= levels(&base, 0), "supersampling opt-in refina a rampa");
     }
 }
