@@ -20,7 +20,26 @@
 //! normalizada — a velocidade chega pronta em [`StrokeSample::speed`] (0..1),
 //! calculada na normalização de input (ADR-0002).
 
+use std::collections::VecDeque;
+
 use crate::pen::PenSample;
+
+/// Sanitiza uma amostra na fronteira do filtro: posição inválida volta
+/// `None` (o ponto é descartado), e `pressure/tilt/rotation` são limitados
+/// para não propagar NaN/Inf para os sensores (size/opacity/ratio). Input
+/// válido passa inalterado — sem mudança de pixel.
+fn sanitize(mut pen: PenSample) -> Option<PenSample> {
+    if !(pen.pos.0.is_finite() && pen.pos.1.is_finite()) {
+        return None;
+    }
+    pen.pressure = if pen.pressure.is_finite() { pen.pressure.clamp(0.0, 1.0) } else { 1.0 };
+    pen.tilt = (
+        if pen.tilt.0.is_finite() { pen.tilt.0.clamp(-1.0, 1.0) } else { 0.0 },
+        if pen.tilt.1.is_finite() { pen.tilt.1.clamp(-1.0, 1.0) } else { 0.0 },
+    );
+    pen.rotation = if pen.rotation.is_finite() { pen.rotation } else { 0.0 };
+    Some(pen)
+}
 
 /// Modo de suavização, na ordem e com os nomes do Krita.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -183,10 +202,11 @@ impl SmoothingFilter {
     }
 
     /// Alimenta uma amostra. Devolve em `out` os pontos a pintar.
-    pub fn push(&mut self, input: StrokeSample, out: &mut Vec<PenSample>) {
-        if !(input.pen.pos.0.is_finite() && input.pen.pos.1.is_finite()) {
+    pub fn push(&mut self, mut input: StrokeSample, out: &mut Vec<PenSample>) {
+        let Some(pen) = sanitize(input.pen) else {
             return;
-        }
+        };
+        input.pen = pen;
         match &mut self.state {
             State::None => out.push(input.pen),
             State::Basic(basic) => basic.push(input, out),
@@ -268,8 +288,8 @@ impl Basic {
 
 #[derive(Default)]
 struct Weighted {
-    history: Vec<StrokeSample>,
-    distances: Vec<f32>,
+    history: VecDeque<StrokeSample>,
+    distances: VecDeque<f32>,
     basic: Basic,
 }
 
@@ -277,14 +297,14 @@ const MAX_WEIGHTED_HISTORY: usize = 512;
 
 impl Weighted {
     fn push(&mut self, opts: &SmoothingOptions, mut input: StrokeSample, out: &mut Vec<PenSample>) {
-        let prev_speed = self.history.last().map_or(input.speed, |s| s.speed);
-        let prev_pos = self.history.last().map(|s| s.pen.pos).or(self.basic.prev.map(|s| s.pen.pos)).unwrap_or(input.pen.pos);
+        let prev_speed = self.history.back().map_or(input.speed, |s| s.speed);
+        let prev_pos = self.history.back().map(|s| s.pen.pos).or(self.basic.prev.map(|s| s.pen.pos)).unwrap_or(input.pen.pos);
         let distance = dist(input.pen.pos, prev_pos);
-        self.history.push(input);
-        self.distances.push(distance);
+        self.history.push_back(input);
+        self.distances.push_back(distance);
         if self.history.len() > MAX_WEIGHTED_HISTORY {
-            self.history.remove(0);
-            self.distances.remove(0);
+            self.history.pop_front();
+            self.distances.pop_front();
         }
 
         if (opts.smoothness_distance_min > 0.0 || opts.smoothness_distance_max > 0.0)
@@ -330,7 +350,7 @@ impl Weighted {
                         input.pen.pressure = pressure;
                     }
                     input.pen.pos = (x, y);
-                    if let Some(last) = self.history.last_mut() {
+                    if let Some(last) = self.history.back_mut() {
                         last.pen = input.pen;
                     }
                 }
@@ -349,7 +369,7 @@ impl Weighted {
 
 #[derive(Default)]
 struct Stabilizer {
-    queue: Vec<PenSample>,
+    queue: VecDeque<PenSample>,
     previous: Option<PenSample>,
     last: Option<StrokeSample>,
     started: bool,
@@ -375,7 +395,9 @@ impl Stabilizer {
             let r = opts.delay_distance / opts.zoom.max(0.01);
             if dist(input.pen.pos, previous.pos) <= r {
                 // Krita: a deque inteira volta a ser o último ponto pintado.
-                self.queue.fill(previous);
+                for slot in self.queue.iter_mut() {
+                    *slot = previous;
+                }
                 return;
             }
         }
@@ -383,9 +405,9 @@ impl Stabilizer {
         out.push(stabilized);
         self.previous = Some(stabilized);
         if !self.queue.is_empty() {
-            self.queue.remove(0);
+            self.queue.pop_front();
         }
-        self.queue.push(input.pen);
+        self.queue.push_back(input.pen);
     }
 
     /// Krita `getStabilizedPaintInfo`: média corrente de `input` +
@@ -790,4 +812,48 @@ mod tests {
         let deg = m.rotation.to_degrees();
         assert!(deg.abs() < 1e-3 || (deg - 360.0).abs() < 1e-3, "{deg}");
     }
+
+    #[test]
+    fn nan_and_inf_never_propagate() {
+        // Input inválido deve ser sanitizado na fronteira: posição não-finita
+        // descarta o ponto; pressão/tilt/rotation viram valores válidos.
+        for mode in [SmoothingMode::None, SmoothingMode::Basic, SmoothingMode::Weighted, SmoothingMode::Stabilizer] {
+            let mut f = SmoothingFilter::new(SmoothingOptions::krita_defaults(mode));
+            let mut out = Vec::new();
+            // Ponto com posição NaN: descartado (não entra em `out`).
+            let bad = PenSample { pos: (f32::NAN, 5.0), ..PenSample::mouse(0.0, 0.0) };
+            f.push(StrokeSample::new(bad, 0.0, 0.0), &mut out);
+            assert!(out.iter().all(|p| p.pos.0.is_finite() && p.pos.1.is_finite()), "{mode:?}: posição NaN vazou");
+            // Ponto válido com sensores inválidos: ainda pinta, com valores finitos.
+            let weird = PenSample {
+                pos: (10.0, 10.0),
+                pressure: f32::INFINITY,
+                tilt: (f32::NAN, f32::NEG_INFINITY),
+                rotation: f32::NAN,
+                ..PenSample::mouse(10.0, 10.0)
+            };
+            f.push(StrokeSample::new(weird, 0.0, 10.0), &mut out);
+            f.finish(&mut out);
+            for p in &out {
+                assert!(p.pos.0.is_finite() && p.pos.1.is_finite(), "{mode:?}: posição não finita");
+                assert!(p.pressure.is_finite() && (0.0..=1.0).contains(&p.pressure), "{mode:?}: pressão {}", p.pressure);
+                assert!(p.tilt.0.is_finite() && p.tilt.0.abs() <= 1.0, "{mode:?}: tilt {}", p.tilt.0);
+                assert!(p.tilt.1.is_finite() && p.tilt.1.abs() <= 1.0, "{mode:?}: tilt {}", p.tilt.1);
+                assert!(p.rotation.is_finite(), "{mode:?}: rotação {}", p.rotation);
+            }
+            assert!(!out.is_empty(), "{mode:?}: o ponto válido foi pintado");
+        }
+    }
+
+    #[test]
+    fn valid_input_is_unchanged_by_sanitizing() {
+        // Input válido passa inalterado (garante que a sanitização não muda pixels).
+        let p = PenSample { pos: (3.0, 4.0), pressure: 0.37, tilt: (-0.5, 0.9), rotation: 1.2, ..PenSample::mouse(3.0, 4.0) };
+        assert_eq!(sanitize(p), Some(p));
+        // E valores fora da faixa válida são clampados.
+        let hi = PenSample { pressure: 5.0, tilt: (2.0, -3.0), ..PenSample::mouse(0.0, 0.0) };
+        let c = sanitize(hi).unwrap();
+        assert_eq!((c.pressure, c.tilt), (1.0, (1.0, -1.0)));
+    }
+
 }
