@@ -975,6 +975,15 @@ impl CanvasTool for BrushTool<'_> {
         }
     }
 
+    /// The brush is a freehand tool: it needs EVERY pointer move of the pass,
+    /// not just the latest position. With the default (`false`) the host hands
+    /// the tool one sample per frame, so a fast stroke degenerates into a
+    /// polyline (straight chords between sparse samples). Taking every move
+    /// feeds the real high-rate samples, so fast curves stay smooth.
+    fn takes_every_move(&self) -> bool {
+        self.app.tool == Tool::Brush
+    }
+
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         if let Some(pos) = self.pos(cx, pointer) {
             // The release sample is the final point of the stroke.
