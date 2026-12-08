@@ -401,6 +401,22 @@ impl BrushEditor {
                 ] {
                     ui.radio_value(&mut cd.source_mode, m, t(m.label()));
                 }
+                // Descrição curta da opção escolhida (Krita mostra o tooltip).
+                let desc = match cd.source_mode {
+                    SourceMode::PlainColor => "Foreground colour.",
+                    SourceMode::Gradient => "Foreground -> background by the source curve.",
+                    SourceMode::UniformRandom => "Random colour per dab.",
+                    SourceMode::TotalRandom => "Per-pixel random noise.",
+                    SourceMode::Pattern => "Canvas pattern (canvas-aligned).",
+                    SourceMode::LockedPattern => "Pattern locked to the dab.",
+                };
+                ui.small(t(desc));
+                // Gradient usa a curva do fator "source" (0=fg, 1=bg).
+                if cd.source_mode == SourceMode::Gradient {
+                    let mut opt = self.opts.color_dynamics.source.clone();
+                    self.curve_panel(ui, &mut opt, &t("Source curve"));
+                    self.opts.color_dynamics.source = opt;
+                }
             }
             ColorItem::Darken => {
                 let mut opt = self.opts.color_dynamics.darken.clone();

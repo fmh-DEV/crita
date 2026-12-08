@@ -150,3 +150,10 @@
 	Override Spacing	Sobrepõe espaçamento
 	Hue / Saturation / Value	Matiz / Saturação / Valor
 	Curves calculation mode	Modo de cálculo das curvas
+	Source curve	Curva da fonte
+	Foreground colour.	Cor de primeiro plano.
+	Foreground -> background by the source curve.	Primeiro plano → fundo pela curva da fonte.
+	Random colour per dab.	Cor aleatória por dab.
+	Per-pixel random noise.	Ruído aleatório por pixel.
+	Canvas pattern (canvas-aligned).	Padrão alinhado ao canvas.
+	Pattern locked to the dab.	Padrão travado ao dab.

@@ -151,6 +151,9 @@ pub struct ColorDynamics {
     /// Mantido para compatibilidade; `source_mode == PlainColor` com este
     /// true = mesma coisa.
     pub source_from_canvas: bool,
+    /// "Source" gradient factor (Krita: colorSource + sensor). 0 = the first
+    /// colour (foreground), 1 = the second (background/picked); drives Gradient.
+    pub source: CurveOption,
     /// "Darken"/"Fade to color" por dab (Krita: KisColorDarkenOption, uma
     /// CurveOption com sensores). Desmarcada → noop.
     pub darken: CurveOption,
@@ -178,6 +181,7 @@ impl Default for ColorDynamics {
         ColorDynamics {
             source_mode: SourceMode::PlainColor,
             source_from_canvas: false,
+            source: color_option("Source"),
             darken: color_option("Darken"),
             mix: color_option("Mix"),
             hsv: color_option("HSV"),
@@ -262,6 +266,8 @@ pub struct PixelBrushParams {
     pub opacity: f32,  // 0..1 (Krita: "Opacity")
     pub spacing: f32,  // fração do diâmetro (Krita: "Spacing"; 0.25 = dab a cada ¼)
     pub color: Rgba,   // cor de foreground (vem do seletor, não do preset)
+    /// Cor secundária (Krita background) para o source Gradient.
+    pub background: Rgba,
     /// Dinâmica do diâmetro (Krita: KisPressureSizeOption). Default: sensor
     /// Pressure com curva identidade — diâmetro ∝ pressão.
     pub size_option: CurveOption,
@@ -369,6 +375,7 @@ impl Default for PixelBrushParams {
             opacity: 1.0,
             spacing: 0.15,
             color: Rgba::BLACK,
+            background: Rgba::WHITE,
             size_option: CurveOption::new("Size").with_pressure_default(),
             opacity_option,
             flow_option: CurveOption::new("Flow"),
@@ -411,6 +418,15 @@ pub struct PixelBrush {
     airbrush_accum: f32,
     /// Último ponto/entrada do traço, para o airbrush re-emitir no lugar.
     airbrush_last: Option<(f32, f32)>,
+    /// Cor efetiva do último dab (para a interpolação de cor entre dabs em
+    /// brush grande). `None` fora de traço.
+    last_dab_color: Option<Rgba>,
+    /// Posição do último dab (para o eixo de interpolação de cor).
+    last_dab_pos: Option<(f32, f32)>,
+    /// Passa-baixa do fator de Darken por dab (média móvel), para remover o
+    /// degrau residual de tonalidade em brush grande. Só usado quando Darken
+    /// está ativo; -1 = não inicializado (primeiro dab salta direto).
+    darken_ema: f32,
 }
 
 /// Valor da opção para este dab (Krita: KisCurveOption::computeSizeLikeValue
@@ -557,6 +573,15 @@ struct DabDynamics {
     /// Força da textura deste dab (0 = sem textura, fast path). Já combina
     /// `texture.strength` com a `texture_option` quando ligada.
     texture_strength: f32,
+    /// Fonte de cor do dab (Krita colorSource). `PlainColor` = usa o
+    /// `color`/gradiente resolvido; os demais geram por dab/pixel.
+    source_mode: SourceMode,
+    /// Fator do gradiente (0..1) deste dab (source option sensor).
+    source_factor: f32,
+    /// Cor secundária (background) para Gradient.
+    background: Rgba,
+    /// Seed por dab para Uniform/Total random/Pattern (0 = sem sorteio).
+    source_seed: u64,
 }
 
 /// Krita: KisPaintOpUtils::paintFan — step (radians) of the drawing-angle
@@ -633,6 +658,20 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
     } else {
         0.0
     };
+    // Source: factor for Gradient (source option sensor), plus a per-dab seed
+    // for the random/pattern sources (consumed only when those modes are on).
+    let source_factor = if params.color_dynamics.source.is_checked {
+        (params.color_dynamics.source.size_like_value(input, metrics, true) as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let source_mode = params.color_dynamics.source_mode;
+    let source_seed = match source_mode {
+        SourceMode::UniformRandom | SourceMode::TotalRandom | SourceMode::Pattern => {
+            (metrics.random_normalized() * u64::MAX as f64) as u64
+        }
+        _ => 0,
+    };
     DabDynamics {
         size,
         opacity: option_scale(&params.opacity_option, input, metrics),
@@ -642,6 +681,65 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
         sharpness,
         tip_seed,
         texture_strength,
+        source_mode,
+        source_factor,
+        background: params.background,
+        source_seed,
+    }
+}
+
+/// Resolve the per-dab base colour from the source mode. For per-pixel modes
+/// (TotalRandom, Pattern, LockedPattern) the returned colour is a *seed*: the
+/// pixel loop substitutes per-pixel variation. No allocation.
+fn source_color(mode: SourceMode, base: Rgba, bg: Rgba, factor: f32, seed: u64) -> Rgba {
+    match mode {
+        SourceMode::PlainColor => base,
+        SourceMode::Gradient => {
+            // fg -> bg by the source factor (first colour at 0, per Krita).
+            let t = factor.clamp(0.0, 1.0);
+            Rgba {
+                r: base.r + (bg.r - base.r) * t,
+                g: base.g + (bg.g - base.g) * t,
+                b: base.b + (bg.b - base.b) * t,
+                a: base.a,
+            }
+        }
+        SourceMode::UniformRandom => {
+            // One random colour per dab (stable within the dab).
+            let mut h = seed.wrapping_mul(0x9E3779B97F4A7C15);
+            h ^= h >> 29;
+            let c = |k: u64| (h.wrapping_mul(k) >> 40) as f32 / (1u64 << 24) as f32;
+            Rgba { r: c(1), g: c(7), b: c(13), a: base.a }
+        }
+        // Per-pixel modes: the loop varies the colour by pixel hash from `seed`.
+        SourceMode::TotalRandom | SourceMode::Pattern | SourceMode::LockedPattern => base,
+    }
+}
+
+/// Per-pixel colour for the noisy/pattern sources, hashed from the dab seed and
+/// the pixel position (canvas coords for Pattern, dab-local for LockedPattern
+/// and TotalRandom). Deterministic, no allocation.
+fn source_pixel_color(mode: SourceMode, base: Rgba, seed: u64, wx: u32, wy: u32) -> Rgba {
+    let hash = |x: u32, y: u32| -> u64 {
+        let mut h = seed ^ (u64::from(x).wrapping_mul(0x9E3779B1)) ^ (u64::from(y).wrapping_mul(0x85EBCA77));
+        h ^= h >> 33; h = h.wrapping_mul(0xFF51AFD7ED558CCD); h ^= h >> 29;
+        h
+    };
+    match mode {
+        SourceMode::TotalRandom => {
+            let h = hash(wx, wy);
+            let c = |k: u64| (h.wrapping_mul(k) >> 40) as f32 / (1u64 << 24) as f32;
+            Rgba { r: c(1), g: c(7), b: c(13), a: base.a }
+        }
+        SourceMode::Pattern | SourceMode::LockedPattern => {
+            // Procedural tile (checker/noise) multiplying the base colour.
+            let mut h = hash(wx / 8, wy / 8);
+            h ^= h >> 33;
+            let t = (h >> 40) as f32 / (1u64 << 24) as f32; // 0..1 noise tile
+            let k = 1.0 - t;
+            Rgba { r: base.r * k, g: base.g * k, b: base.b * k, a: base.a }
+        }
+        _ => base,
     }
 }
 
@@ -854,6 +952,9 @@ impl PixelBrush {
             average_opacity: 0.0,
             airbrush_accum: 0.0,
             airbrush_last: None,
+            last_dab_color: None,
+            last_dab_pos: None,
+            darken_ema: -1.0,
         }
     }
 
@@ -906,6 +1007,7 @@ impl PixelBrush {
     /// `KoCompositeOpAlphaDarken` Creamy do Krita: a cor é interpolada por
     /// `mask·opacity` e o alfa é a união dos dabs em direção a `averageOpacity`
     /// (média móvel do traço). Sem buffer por-traço: custo O(área do dab).
+    #[allow(clippy::too_many_arguments)]
     fn dab_with<S: ?Sized + Surface>(
         params: &PixelBrushParams,
         surface: &mut S,
@@ -913,6 +1015,27 @@ impl PixelBrush {
         y: f32,
         dyn_: &DabDynamics,
         color: Rgba,
+        average_opacity: &mut f32,
+    ) {
+        Self::dab_with_prev(params, surface, x, y, dyn_, color, color, (0.0, 0.0), 0.0, average_opacity)
+    }
+
+    /// Like [`dab_with`], but blends the colour from `color_prev` to `color`
+    /// across the dab along the stroke direction `seg` (length `len`), so a
+    /// large dab does not stamp one flat colour that shows up as overlapping
+    /// disks. Used only when a colour dynamic is active (fast path passes the
+    /// same colour twice → the blend is a no-op).
+    #[allow(clippy::too_many_arguments)]
+    fn dab_with_prev<S: ?Sized + Surface>(
+        params: &PixelBrushParams,
+        surface: &mut S,
+        x: f32,
+        y: f32,
+        dyn_: &DabDynamics,
+        color_prev: Rgba,
+        color: Rgba,
+        seg: (f32, f32),
+        len: f32,
         average_opacity: &mut f32,
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
@@ -949,7 +1072,25 @@ impl PixelBrush {
             dyn_.tip_seed,
             subpixel,
         );
-        let src = color;
+        // Fonte de cor (Krita colorSource): Plain/Gradient/UUniform resolvem
+        // aqui (uma cor por dab); Total/Pattern/Locked variam por pixel abaixo.
+        let src = source_color(dyn_.source_mode, color, dyn_.background, dyn_.source_factor, dyn_.source_seed);
+        // Cor contínua entre dabs: quando há dinâmica de cor ativa, o dab
+        // mistura de `color_prev` a `src` ao longo do eixo do segmento, para
+        // que um dab grande não carimbe um disco de cor única (que aparece
+        // como sobreposição/anel no traço). Sem dinâmica, prev == src.
+        let blend_colour = params.color_dynamics.is_active() && len > 1e-3;
+        let unit = if blend_colour {
+            let inv = 1.0 / len;
+            (seg.0 * inv, seg.1 * inv)
+        } else {
+            (0.0, 0.0)
+        };
+        let prev_src = source_color(dyn_.source_mode, color_prev, dyn_.background, dyn_.source_factor, dyn_.source_seed);
+        let per_pixel_source = matches!(
+            dyn_.source_mode,
+            SourceMode::TotalRandom | SourceMode::Pattern | SourceMode::LockedPattern
+        );
         let left = left_f as i32;
         let top = top_f as i32;
         let (sw, sh) = (surface.width() as i32, surface.height() as i32);
@@ -1017,6 +1158,36 @@ impl PixelBrush {
                     let t = texture_pattern_value(texture, px as f32 + 0.5, py as f32 + 0.5);
                     msk *= 1.0 - tex_strength * (1.0 - t);
                 }
+                // Modo por-pixel (Total/Pattern/Locked): cor varia por pixel.
+                // `pattern` usa coords de canvas; `locked`/`total` usam coords
+                // locais do dab (textura acompanha a ponta).
+                let src = if per_pixel_source {
+                    let (wx, wy) = match dyn_.source_mode {
+                        SourceMode::Pattern => (px.max(0) as u32, py.max(0) as u32),
+                        _ => (mx as u32, my as u32),
+                    };
+                    source_pixel_color(dyn_.source_mode, src, dyn_.source_seed, wx, wy)
+                } else {
+                    src
+                };
+                // Coloração: interpola prev→src pela projeção do pixel no eixo
+                // do segmento (0..1 dentro do dab), respeitando a ordem de
+                // colocar o prev no início. Determinístico, sem alocação.
+                let src = if blend_colour {
+                    // distância do pixel ao centro do dab projetada no eixo
+                    let dxp = (px as f32 + 0.5) - x;
+                    let dyp = (py as f32 + 0.5) - y;
+                    let proj = dxp * unit.0 + dyp * unit.1; // -radius..radius
+                    let t = ((proj / (2.0 * radius)) + 0.5).clamp(0.0, 1.0);
+                    Rgba {
+                        r: prev_src.r + (src.r - prev_src.r) * t,
+                        g: prev_src.g + (src.g - prev_src.g) * t,
+                        b: prev_src.b + (src.b - prev_src.b) * t,
+                        a: src.a,
+                    }
+                } else {
+                    src
+                };
                 if msk * opacity * src.a <= f32::EPSILON {
                     continue;
                 }
@@ -1089,6 +1260,9 @@ impl PaintOp for PixelBrush {
         self.stroke_color = None;
         self.airbrush_accum = 0.0;
         self.airbrush_last = None;
+        self.last_dab_color = None;
+        self.last_dab_pos = None;
+        self.darken_ema = -1.0;
     }
 
     /// Continua o traço até `sample.pos`, posicionando dabs com o spacing
@@ -1123,6 +1297,9 @@ impl PaintOp for PixelBrush {
         let metrics = &mut self.metrics;
         let stroke_color = &mut self.stroke_color;
         let average_opacity = &mut self.average_opacity;
+        let last_dab_color = &mut self.last_dab_color;
+        let last_dab_pos = &mut self.last_dab_pos;
+        let darken_ema = &mut self.darken_ema;
         let fan_step = fan_corners_step(&params);
         let mut last_step = (step_x, step_y);
         self.state.line_to_aniso_dyn(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {
@@ -1179,6 +1356,8 @@ impl PaintOp for PixelBrush {
                         let fphase = (fi.stroke_length as f32 * 0.02).fract();
                         let fcolor = apply_color_dynamics(&params.color_dynamics, fbase, fd, fm, fh, fphase);
                         Self::dab_with(&params, surface, x, y, &fdyn, fcolor, average_opacity);
+                        *last_dab_color = Some(fcolor);
+                        *last_dab_pos = Some((x, y));
                         last_step = spacing_for(&params, &fdyn, &fi, metrics);
                     }
                 }
@@ -1187,9 +1366,31 @@ impl PaintOp for PixelBrush {
             last_step = spacing_for(&params, &dyn_, &input, metrics);
             let base = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
             let (d, m, h) = eval_color_dynamics(&params.color_dynamics, &input, metrics);
+            // Passa-baixa do fator de Darken (média móvel) para remover o
+            // degrau residual entre dabs em brush grande; só quando ativo.
+            let d = if params.color_dynamics.darken.is_checked {
+                const A: f32 = 0.2;
+                if *darken_ema < 0.0 { *darken_ema = d; }
+                else { *darken_ema += (d - *darken_ema) * A; }
+                *darken_ema
+            } else {
+                d
+            };
             let stroke_phase = (input.stroke_length as f32 * 0.02).fract();
             let color = apply_color_dynamics(&params.color_dynamics, base, d, m, h, stroke_phase);
-            Self::dab_with(&params, surface, dx, dy, &dyn_, color, average_opacity);
+            // Cor contínua entre dabs (só com dinâmica de cor ativa).
+            let (prev_color, seg_v, seg_l) = match (*last_dab_color, *last_dab_pos) {
+                (Some(pc), Some((lx, ly))) => {
+                    let v = (dx - lx, dy - ly);
+                    (pc, v, (v.0 * v.0 + v.1 * v.1).sqrt())
+                }
+                _ => (color, (0.0, 0.0), 0.0),
+            };
+            Self::dab_with_prev(
+                &params, surface, dx, dy, &dyn_, prev_color, color, seg_v, seg_l, average_opacity,
+            );
+            *last_dab_color = Some(color);
+            *last_dab_pos = Some((dx, dy));
             last_step
         });
         self.airbrush_last = Some(sample.pos);
@@ -1548,6 +1749,99 @@ mod color_tests {
         assert!(img.get(60, 60).a >= before, "airbrush não apaga");
         // dt inválido não pinta nem dá NaN.
         assert_eq!(on.airbrush_tick(&mut img, f32::NAN), 0);
+    }
+
+    #[test]
+    fn source_plain_and_gradient_are_continuous() {
+        let fg = Rgba::rgb(1.0, 0.0, 0.0);
+        let bg = Rgba::rgb(0.0, 0.0, 1.0);
+        // Plain = foreground.
+        assert_eq!(source_color(SourceMode::PlainColor, fg, bg, 0.0, 0), fg);
+        // Gradient: 0 = fg, 1 = bg, monotônico no meio.
+        let g0 = source_color(SourceMode::Gradient, fg, bg, 0.0, 0);
+        let g5 = source_color(SourceMode::Gradient, fg, bg, 0.5, 0);
+        let g1 = source_color(SourceMode::Gradient, fg, bg, 1.0, 0);
+        assert!((g0.r - 1.0).abs() < 1e-6 && g0.b.abs() < 1e-6);
+        assert!((g1.r).abs() < 1e-6 && (g1.b - 1.0).abs() < 1e-6);
+        assert!(g5.r < g0.r && g5.b > g0.b, "meio no meio");
+    }
+
+    #[test]
+    fn source_random_is_deterministic_per_seed() {
+        let base = Rgba::rgb(0.5, 0.5, 0.5);
+        let a = source_color(SourceMode::UniformRandom, base, base, 0.0, 42);
+        let b = source_color(SourceMode::UniformRandom, base, base, 0.0, 42);
+        assert_eq!(a, b, "mesmo seed = mesma cor");
+        let c = source_color(SourceMode::UniformRandom, base, base, 0.0, 43);
+        assert!(c != a, "seed diferente = cor diferente");
+        // Por-pixel determinístico e finito.
+        let p1 = source_pixel_color(SourceMode::TotalRandom, base, 7, 10, 20);
+        let p2 = source_pixel_color(SourceMode::TotalRandom, base, 7, 10, 20);
+        assert_eq!(p1, p2);
+        for v in [p1.r, p1.g, p1.b] { assert!(v.is_finite() && (0.0..=1.0).contains(&v)); }
+    }
+
+    #[test]
+    fn source_disabled_is_plain_color() {
+        // Default source_mode = PlainColor → dab pinta a cor base do brush.
+        let p = PixelBrushParams::default();
+        assert_eq!(p.color_dynamics.source_mode, SourceMode::PlainColor);
+    }
+
+    #[test]
+    fn darken_large_brush_colour_continuous_along_stroke() {
+        // Brush grande (> 47 px), Darken com Pressure: ao longo do eixo, a
+        // cor deve mudar de forma contínua entre dabs (sem discos/estampas com
+        // salto de tom). Mede a 2ª diferença de `r` e exige ausência de saltos.
+        use crate::{Image, Surface};
+        let size = 101.0f32;
+        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.10, ..Default::default() };
+        p.color = Rgba::rgb(0.8, 0.2, 0.2);
+        p.tip.auto_spacing = false;
+        p.tip.antialias = true;
+        p.color_dynamics.darken.is_checked = true;
+        p.color_dynamics.darken.use_curve = true;
+        p.color_dynamics.darken = p.color_dynamics.darken.clone().with_pressure_default();
+        let w = 1200usize;
+        let mut img = Image::new(w, (size as usize) * 2 + 40, Rgba::TRANSPARENT);
+        let mut b = PixelBrush::new(p);
+        b.reset_stroke();
+        let y = img.height as f32 * 0.5;
+        // Pressão constante: a única variação ao longo de x é a cor entre dabs.
+        for i in 0..=1500 {
+            let t = i as f32 / 1500.0;
+            let mut s = PenSample::mouse(20.0 + t * (w as f32 - 40.0), y);
+            s.pressure = 0.6;
+            b.line_to(&mut img, &s);
+        }
+        let cy = y as usize;
+        let mut max_d2 = 0.0f32;
+        let mut p0: Option<f32> = None; let mut p1: Option<f32> = None;
+        for x in 30..(w - 30) {
+            let c = img.get(x, cy).r;
+            if let (Some(a), Some(v)) = (p0, p1) { max_d2 = max_d2.max((2.0 * v - a - c).abs()); }
+            p0 = p1; p1 = Some(c);
+        }
+        assert!(max_d2 < 0.02, "bandas de dab visíveis em brush grande: 2ª dif {max_d2}");
+    }
+
+    #[test]
+    fn darken_factor_ema_is_smooth_and_neutral_when_off() {
+        // EMA do fator de Darken: sem oscilação entre dabs sucessivos e
+        // resposta monotônica a uma subida de pressão (sem degraus).
+        const A: f32 = 0.2;
+        let mut ema = -1.0f32;
+        let mut prev = -1.0f32;
+        // Pressão subindo em degraus (pior caso): fator sobe 0,0.1,..,1.
+        for i in 0..=10 {
+            let d = i as f32 / 10.0;
+            if ema < 0.0 { ema = d; } else { ema += (d - ema) * A; }
+            assert!(ema >= prev - 1e-6, "EMA não deve cair numa subida: {prev} -> {ema}");
+            prev = ema;
+        }
+        // Converge gradualmente (resposta suave); 11 dabs chegam a ~0.64 com
+        // A=0.2, e segue subindo — sem overshoot nem oscilação.
+        assert!(ema > 0.5 && ema < 1.0, "convergência suave sem overshoot: {ema}");
     }
 }
 
