@@ -25,6 +25,16 @@ pub struct PenSample {
     pub tilt: (f32, f32),
     /// Rotação da caneta em torno do próprio eixo, em radianos.
     pub rotation: f32,
+    /// Pressão tangencial (roda de airbrush), -1..1; 0 quando o dispositivo
+    /// não a reporta (Krita: KisPaintInformation::tangentialPressure()).
+    pub tangential_pressure: f32,
+    /// Perspectiva no ponto (Krita: KisPaintInformation::perspective()), 0..1.
+    /// 1 no centro/padrão quando não há grade de perspectiva (neutro).
+    pub perspective: f32,
+    /// Timestamp monotônico do evento em ms (Krita: currentTime). 0 quando o
+    /// host não fornece; a engine deriva `dt` daqui para os sensores
+    /// Speed/Time, com guarda para dt <= 0.
+    pub time_ms: f64,
     pub tip_type: TipType,
 }
 
@@ -36,6 +46,11 @@ impl PenSample {
             pressure: 1.0,
             tilt: (0.0, 0.0),
             rotation: 0.0,
+            // Neutros: sem roda de airbrush, perspectiva padrão (1 = sem
+            // distorção na grade de perspectiva do Krita).
+            tangential_pressure: 0.0,
+            perspective: 1.0,
+            time_ms: 0.0,
             tip_type: TipType::Pen,
         }
     }

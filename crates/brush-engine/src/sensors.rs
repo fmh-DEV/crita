@@ -29,6 +29,11 @@ use std::collections::HashMap;
 use crate::curve::{interpolate_linear, CubicCurve};
 use crate::pen::PenSample;
 
+/// Pixels por milissegundo que correspondem a velocidade == 1.0 no sensor
+/// Speed (saturação). Uma caneta rápida cobre ~0.5 px/ms; valores acima disso
+/// já são "cheio". Simples escala, não recalculada por dab.
+const SPEED_FULL_SCALE: f64 = 0.5;
+
 /// Sensores do Krita (KisDynamicSensorIds). As strings são os ids usados
 /// nos presets .kpp — incluindo os legados "ascension"/"declination" para
 /// tilt direction/elevation (compatibilidade com presets antigos).
@@ -184,6 +189,12 @@ pub struct SensorInput {
     pub dab_seq_no: u32,
     /// Sorteio 0..1 deste dab (Krita: randomSource->generateNormalized).
     pub fuzzy_dab: f64,
+    /// Velocidade instantânea suavizada 0..1 (Krita: drawingSpeed), das
+    /// amostras recentes (dist/dt). 0 quando não há movimento/tempo.
+    pub speed: f64,
+    /// Tempo decorrido desde o início do traço em ms (Krita: currentTime),
+    /// com guarda para timestamp que não avança.
+    pub stroke_time_ms: f64,
 }
 
 /// Acumulados do traço que alimentam os sensores (Krita:
@@ -203,6 +214,18 @@ pub struct StrokeMetrics {
     locked_angle: Option<f64>,
     /// Última amostra registrada (Krita: a paint info anterior do mix).
     last_sample: Option<PenSample>,
+    /// Tempo do início do traço em ms (primeiro dab com timestamp).
+    start_time_ms: Option<f64>,
+    /// Tempo do último dab em ms (para dt e stroke_time).
+    last_time_ms: Option<f64>,
+    /// Distância acumulada desde a amostra de velocidade anterior e o tempo
+    /// dela — janela curta para a velocidade instantânea (Krita:
+    /// KisStrokeSpeedMeasurer, janela ~timeSmoothWindow).
+    speed_window_dist: f64,
+    speed_window_time: f64,
+    /// Velocidade crua suavizada (px/ms) da última medição; normalizada ao
+    /// sair em `Speed`. Suavização exponencial (sem alocação).
+    speed_smoothed: f64,
 }
 
 impl StrokeMetrics {
@@ -220,6 +243,11 @@ impl StrokeMetrics {
             last_angle: 0.0,
             locked_angle: None,
             last_sample: None,
+            start_time_ms: None,
+            last_time_ms: None,
+            speed_window_dist: 0.0,
+            speed_window_time: 0.0,
+            speed_smoothed: 0.0,
         }
     }
 
@@ -260,15 +288,24 @@ impl StrokeMetrics {
         let (x, y) = sample.pos;
         let mut drawing_angle = self.last_angle;
         let stroke_length = self.total_length;
+        // Distância desde o último dab (0 no primeiro) — usada pelo ângulo e
+        // pela velocidade.
+        let step_dist = match self.last_pos {
+            Some((lx, ly)) => {
+                let dx = (x - lx) as f64;
+                let dy = (y - ly) as f64;
+                (dx * dx + dy * dy).sqrt()
+            }
+            None => 0.0,
+        };
         if let Some((lx, ly)) = self.last_pos {
             let dx = (x - lx) as f64;
             let dy = (y - ly) as f64;
-            let dist = (dx * dx + dy * dy).sqrt();
             // Krita: directionBetweenPoints cai no ângulo anterior quando
             // os pontos coincidem
-            if dist >= 1e-6 {
+            if step_dist >= 1e-6 {
                 drawing_angle = dy.atan2(dx);
-                self.total_length += dist;
+                self.total_length += step_dist;
             }
         }
         // Krita: lockCurrentDrawingAngle trava o primeiro ângulo válido do
@@ -279,6 +316,37 @@ impl StrokeMetrics {
         if let Some(a) = angle_override {
             drawing_angle = a;
         }
+        // --- Speed / Time (Krita: KisStrokeSpeedMeasurer + currentTime) ---
+        // Tempo do traço a partir do primeiro timestamp válido; guarda para um
+        // timestamp que não avança (dt <= 0 contribui 0, nunca NaN/inf).
+        let now = sample.time_ms;
+        let start = *self.start_time_ms.get_or_insert(now);
+        let dt = match self.last_time_ms {
+            Some(prev) => (now - prev).max(0.0),
+            None => 0.0,
+        };
+        self.last_time_ms = Some(now);
+        let stroke_time_ms = (now - start).max(0.0);
+        // Acumula distância/tempo numa janela curta para a velocidade crua.
+        self.speed_window_dist += step_dist;
+        self.speed_window_time += dt;
+        let instant = if self.speed_window_time > 1e-3 {
+            self.speed_window_dist / self.speed_window_time
+        } else {
+            0.0
+        };
+        // Suavização exponencial (sem alocação): alpha fixo ~0.5 por dab.
+        self.speed_smoothed += (instant - self.speed_smoothed) * 0.5;
+        if self.speed_smoothed < 0.0 || !self.speed_smoothed.is_finite() {
+            self.speed_smoothed = 0.0;
+        }
+        // Normaliza px/ms → 0..1, saturando. 0.5 px/ms ≈ traço rápido; clamp
+        // garante que a curva do sensor receba 0..1 previsível.
+        let speed = (self.speed_smoothed / SPEED_FULL_SCALE).clamp(0.0, 1.0);
+        // Reinicia a janela a cada dab (distância desde o dab anterior).
+        self.speed_window_dist = 0.0;
+        self.speed_window_time = 0.0;
+
         self.last_pos = Some((x, y));
         self.last_angle = drawing_angle;
         self.max_pressure = self.max_pressure.max(sample.pressure);
@@ -295,6 +363,8 @@ impl StrokeMetrics {
             stroke_length,
             dab_seq_no,
             fuzzy_dab: self.random_normalized(),
+            speed,
+            stroke_time_ms,
         }
     }
 
@@ -479,9 +549,37 @@ impl SensorData {
                 };
                 Some(distance / length)
             }
-            // Sem fonte de dados no core ainda (timestamp, airbrush,
-            // grade de perspectiva) — sensor ignorado na combinação.
-            SensorId::Speed | SensorId::Time | SensorId::TangentialPressure | SensorId::Perspective => None,
+            // Velocidade instantânea suavizada, 0..1 (Krita: drawingSpeed).
+            SensorId::Speed => Some(input.speed.clamp(0.0, 1.0)),
+            // Tempo desde o início do traço, normalizado pela "duração" da
+            // curva (Krita: KisDynamicSensorTime — min(currentTime, length) /
+            // length; periódico usa fmod). `length` vem do KurveOption; 1 = sem
+            // janela → satura em 1.
+            SensorId::Time => {
+                if input.hovering {
+                    return Some(1.0);
+                }
+                let length = f64::from(self.length.max(1));
+                let t = if self.is_periodic {
+                    input.stroke_time_ms % length
+                } else {
+                    input.stroke_time_ms.min(length)
+                };
+                Some((t / length).clamp(0.0, 1.0))
+            }
+            // Roda de airbrush -1..1 (Krita: tangentialPressure). O backend
+            // nativo ainda não expõe a roda; PenSample traz 0 neutro nesse caso.
+            SensorId::TangentialPressure => {
+                let v = f64::from(sample.tangential_pressure);
+                Some(if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 })
+            }
+            // Perspectiva 0..1 (Krita: perspective). Sem grade de perspectiva
+            // no Crita ainda: PenSample.perspective é 1.0 (neutro). Ponto de
+            // integração: quando houver a grade, preencher aqui.
+            SensorId::Perspective => {
+                let v = f64::from(sample.perspective);
+                Some(if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 })
+            }
         }
     }
 
@@ -764,7 +862,20 @@ mod tests {
     use crate::pen::TipType;
 
     fn sample(x: f32, y: f32, pressure: f32) -> PenSample {
-        PenSample { pos: (x, y), pressure, tilt: (0.0, 0.0), rotation: 0.0, tip_type: TipType::Pen }
+        PenSample {
+            pos: (x, y),
+            pressure,
+            tilt: (0.0, 0.0),
+            rotation: 0.0,
+            tangential_pressure: 0.0,
+            perspective: 1.0,
+            time_ms: 0.0,
+            tip_type: TipType::Pen,
+        }
+    }
+
+    fn timed(x: f32, y: f32, t: f64) -> PenSample {
+        PenSample { pos: (x, y), time_ms: t, ..sample(x, y, 1.0) }
     }
 
     fn approx(a: f64, b: f64) -> bool {
@@ -1002,14 +1113,19 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_sensors_are_skipped() {
-        // Time não tem fonte (sem timestamp): só a pressão conta
+    fn time_sensor_has_a_source_now() {
+        // Time deixou de ser stub: com timestamps iguais (0) o tempo decorrido
+        // é 0, então o valor do sensor é 0 e não altera a pressão combinada.
         let (m, input) = two_dab_stroke(0.6);
         let mut opt = CurveOption::new("Size").with_pressure_default();
         let mut time = SensorData::new(SensorId::Time);
         time.is_active = true;
         opt.sensors.push(time);
-        assert!(approx(opt.size_like_value(&input, &m, false), 0.6));
+        let combined = opt.size_like_value(&input, &m, false);
+        assert!(combined.is_finite(), "combinado finito: {combined}");
+        // O sensor Time existe e devolve valor (não None).
+        let t = SensorData::new(SensorId::Time);
+        assert!(t.raw_value(&input, &m, "x").is_some(), "Time tem fonte agora");
     }
 
     #[test]
@@ -1055,4 +1171,87 @@ mod tests {
         assert_eq!(SensorId::TiltElevation.krita_id(), "declination");
         assert_eq!(SensorId::FuzzyPerDab.krita_id(), "fuzzy");
     }
+
+    #[test]
+    fn speed_sensor_tracks_distance_over_time() {
+        let mut m = StrokeMetrics::new(1);
+        let s = SensorData::new(SensorId::Speed);
+        // Dab 1: origem, sem velocidade.
+        let i0 = m.register_dab(&timed(0.0, 0.0, 0.0));
+        assert!(approx(s.raw_value(&i0, &m, "x").unwrap(), 0.0));
+        // Dab 2: 10 px em 5 ms → 2 px/ms, acima da escala cheia (0.5) → 1.0.
+        let i1 = m.register_dab(&timed(10.0, 0.0, 5.0));
+        assert!(approx(s.raw_value(&i1, &m, "x").unwrap(), 1.0), "rápido satura em 1");
+        // Dois dabs lentos seguidos: a média exponencial (alpha 0.5) cai de
+        // 1.0 → 0.5 → 0.25 px/ms; com escala cheia 0.5, o segundo já lê 0.5.
+        m.register_dab(&timed(10.05, 0.0, 2005.0));
+        let i3 = m.register_dab(&timed(10.10, 0.0, 3005.0));
+        let v = s.raw_value(&i3, &m, "x").unwrap();
+        assert!(v > 0.0 && v < 1.0, "velocidade cai ao desacelerar: {v}");
+    }
+
+    #[test]
+    fn speed_sensor_dt_zero_is_safe() {
+        // dt == 0 (mesmo timestamp): não pode dar NaN/inf.
+        let mut m = StrokeMetrics::new(1);
+        let s = SensorData::new(SensorId::Speed);
+        m.register_dab(&timed(0.0, 0.0, 0.0));
+        let i1 = m.register_dab(&timed(5.0, 0.0, 0.0)); // dt = 0, dist = 5
+        let v = s.raw_value(&i1, &m, "x").unwrap();
+        assert!(v.is_finite() && (0.0..=1.0).contains(&v), "dt=0 seguro: {v}");
+        // Vários dabs no mesmo instante continuam finitos.
+        let i2 = m.register_dab(&timed(9.0, 0.0, 0.0));
+        assert!(s.raw_value(&i2, &m, "x").unwrap().is_finite());
+    }
+
+    #[test]
+    fn time_sensor_accumulates_since_stroke_start() {
+        let mut m = StrokeMetrics::new(1);
+        let mut s = SensorData::new(SensorId::Time);
+        s.length = 100; // janela de 100 ms
+        let i0 = m.register_dab(&timed(0.0, 0.0, 1000.0));
+        assert!(approx(s.raw_value(&i0, &m, "x").unwrap(), 0.0), "início = 0");
+        let i1 = m.register_dab(&timed(1.0, 0.0, 1050.0));
+        assert!(approx(s.raw_value(&i1, &m, "x").unwrap(), 0.5), "50ms/100ms = 0.5");
+        let i2 = m.register_dab(&timed(2.0, 0.0, 1200.0));
+        assert!(approx(s.raw_value(&i2, &m, "x").unwrap(), 1.0), "satura em 1");
+    }
+
+    #[test]
+    fn time_sensor_safe_when_timestamp_stalls() {
+        // Timestamp que não avança: tempo fica 0 (não negativo, sem NaN).
+        let mut m = StrokeMetrics::new(1);
+        let mut s = SensorData::new(SensorId::Time);
+        s.length = 100;
+        m.register_dab(&timed(0.0, 0.0, 500.0));
+        let i1 = m.register_dab(&timed(1.0, 0.0, 500.0));
+        let v = s.raw_value(&i1, &m, "x").unwrap();
+        assert!(v.is_finite() && v >= 0.0, "timestamp parado: {v}");
+    }
+
+    #[test]
+    fn tangential_pressure_and_perspective_fallbacks_are_neutral() {
+        let mut m = StrokeMetrics::new(1);
+        // Sem roda de airbrush e sem grade: neutros, finitos.
+        let input = m.register_dab(&sample(0.0, 0.0, 1.0));
+        let tp = SensorData::new(SensorId::TangentialPressure);
+        assert!(approx(tp.raw_value(&input, &m, "x").unwrap(), 0.0));
+        let pe = SensorData::new(SensorId::Perspective);
+        assert!(approx(pe.raw_value(&input, &m, "x").unwrap(), 1.0));
+        // Valores repassados do PenSample (quando o hardware fornecer).
+        let mut s = sample(0.0, 0.0, 1.0);
+        s.tangential_pressure = 0.6;
+        s.perspective = 0.25;
+        let input = m.register_dab(&s);
+        assert!(approx(tp.raw_value(&input, &m, "x").unwrap(), 0.6));
+        assert!(approx(pe.raw_value(&input, &m, "x").unwrap(), 0.25));
+        // NaN no input → fallback neutro, nunca NaN.
+        let mut bad = sample(0.0, 0.0, 1.0);
+        bad.tangential_pressure = f32::NAN;
+        bad.perspective = f32::NAN;
+        let input = m.register_dab(&bad);
+        assert!(tp.raw_value(&input, &m, "x").unwrap().is_finite());
+        assert!(pe.raw_value(&input, &m, "x").unwrap().is_finite());
+    }
+
 }

@@ -163,6 +163,9 @@ impl PlaygroundApp {
                     pressure: t.pressure,
                     tilt: t.tilt,
                     rotation: t.rotation,
+                    tangential_pressure: 0.0,
+                    perspective: 1.0,
+                    time_ms: 0.0,
                     tip_type: if t.eraser { TipType::Eraser } else { TipType::Pen },
                 };
             }

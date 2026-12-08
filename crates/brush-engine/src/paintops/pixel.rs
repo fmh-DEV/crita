@@ -675,6 +675,10 @@ impl PaintOp for PixelBrush {
                     prev.tilt.1 + (sample.tilt.1 - prev.tilt.1) * tf,
                 ),
                 rotation: prev.rotation + (sample.rotation - prev.rotation) * tf,
+                tangential_pressure: prev.tangential_pressure
+                    + (sample.tangential_pressure - prev.tangential_pressure) * tf,
+                perspective: prev.perspective + (sample.perspective - prev.perspective) * tf,
+                time_ms: prev.time_ms + (sample.time_ms - prev.time_ms) * f64::from(tf),
                 tip_type: sample.tip_type,
             };
             let input = metrics.register_dab_angled(&mixed, angle);

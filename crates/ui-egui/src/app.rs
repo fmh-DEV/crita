@@ -411,6 +411,9 @@ impl CritaApp {
                     pressure: t.pressure,
                     tilt: t.tilt,
                     rotation: t.rotation,
+                    tangential_pressure: 0.0,
+                    perspective: 1.0,
+                    time_ms: 0.0, // set by StrokeSample::new from the pass time
                     tip_type: if t.eraser { TipType::Eraser } else { TipType::Pen },
                 },
                 false,
@@ -627,10 +630,11 @@ impl CritaApp {
                 OptionId::Spacing => {
                     // Same unit as the Brush Tip field and Krita: a decimal
                     // fraction of the diameter (0.02 = 2 %, 1.00 = 100 %).
-                    ui.add(
-                        egui::Slider::new(&mut self.brush_editor.opts.spacing, 0.02..=10.0)
-                            .fixed_decimals(2)
-                            .text(crate::i18n::t("Spacing")),
+                    // Non-linear bar (see brush_editor::spacing_slider).
+                    crate::brush_editor::spacing_slider(
+                        ui,
+                        &mut self.brush_editor.opts.spacing,
+                        &crate::i18n::t("Spacing"),
                     );
                 }
                 OptionId::Rotation => {

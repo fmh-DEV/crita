@@ -164,24 +164,26 @@ impl Default for BrushEditor {
     }
 }
 
-/// Supported sensors (name, has an input source today).
-const SENSORS: [(SensorId, &str, bool); 16] = [
-    (SensorId::Pressure, "Pressure", true),
-    (SensorId::PressureIn, "Pressure in", true),
-    (SensorId::TangentialPressure, "Tangential pressure", false),
-    (SensorId::DrawingAngle, "Drawing angle", true),
-    (SensorId::XTilt, "X-Tilt", true),
-    (SensorId::YTilt, "Y-Tilt", true),
-    (SensorId::TiltDirection, "Tilt direction", true),
-    (SensorId::TiltElevation, "Tilt elevation", true),
-    (SensorId::Rotation, "Rotation", true),
-    (SensorId::FuzzyPerDab, "Fuzzy dab", true),
-    (SensorId::FuzzyPerStroke, "Fuzzy stroke", true),
-    (SensorId::Speed, "Speed", false),
-    (SensorId::Fade, "Fade", true),
-    (SensorId::Distance, "Distance", true),
-    (SensorId::Time, "Time", false),
-    (SensorId::Perspective, "Perspective", false),
+/// SENSORS: todos têm fonte de input no engine hoje (Speed/Time vêm do
+/// StrokeMetrics; Tangential/Perspective do PenSample, com fallback neutro),
+/// então todos usam o mesmo checkbox habilitado.
+const SENSORS: [(SensorId, &str); 16] = [
+    (SensorId::Pressure, "Pressure"),
+    (SensorId::PressureIn, "Pressure in"),
+    (SensorId::TangentialPressure, "Tangential pressure"),
+    (SensorId::DrawingAngle, "Drawing angle"),
+    (SensorId::XTilt, "X-Tilt"),
+    (SensorId::YTilt, "Y-Tilt"),
+    (SensorId::TiltDirection, "Tilt direction"),
+    (SensorId::TiltElevation, "Tilt elevation"),
+    (SensorId::Rotation, "Rotation"),
+    (SensorId::FuzzyPerDab, "Fuzzy dab"),
+    (SensorId::FuzzyPerStroke, "Fuzzy stroke"),
+    (SensorId::Speed, "Speed"),
+    (SensorId::Fade, "Fade"),
+    (SensorId::Distance, "Distance"),
+    (SensorId::Time, "Time"),
+    (SensorId::Perspective, "Perspective"),
 ];
 
 impl BrushEditor {
@@ -547,14 +549,7 @@ impl BrushEditor {
                     } else {
                         self.opts.spacing
                     };
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut spacing, 0.02..=10.0)
-                                .fixed_decimals(2)
-                                .text(t("Spacing")),
-                        )
-                        .changed()
-                    {
+                    if spacing_slider(ui, &mut spacing, &t("Spacing")) {
                         if tip.auto_spacing {
                             // fraction → coeff so auto spacing uses it.
                             tip.auto_spacing_coeff = (spacing * sqrt_d).clamp(0.05, 5.0);
@@ -599,16 +594,12 @@ impl BrushEditor {
                 // Krita: each sensor row is selectable on its own; the name
                 // highlights in blue and edits THAT sensor's curve, whether or
                 // not the checkbox (activation) is ticked.
-                for (sid, name, supported) in SENSORS {
+                for (sid, name) in SENSORS {
                     let mut active = opt.sensors.iter().any(|s| s.id == sid && s.is_active);
                     ui.horizontal(|ui| {
-                        let resp =
-                            ui.add_enabled(supported, egui::Checkbox::new(&mut active, ""));
-                        if resp.changed() {
+                        // Every sensor has the same enabled checkbox and styling.
+                        if ui.checkbox(&mut active, "").changed() {
                             set_sensor(opt, sid, active);
-                        }
-                        if !supported {
-                            resp.on_disabled_hover_text("no input source yet");
                         }
                         // The row itself selects the sensor for curve editing
                         // (blue when selected, Krita style) even if the
@@ -649,8 +640,8 @@ impl BrushEditor {
                     if let Some(i) = opt.sensors.iter().position(|s| s.id == selected_sensor) {
                         let name = SENSORS
                             .iter()
-                            .find(|(sid, _, _)| *sid == selected_sensor)
-                            .map(|(_, n, _)| *n)
+                            .find(|(sid, _)| *sid == selected_sensor)
+                            .map(|(_, n)| *n)
                             .unwrap_or("sensor");
                         ui.label(format!("{} {name}", t("Curve:")));
                         curve_editor(ui, &mut opt.sensors[i].curve, &mut self.drag_point);
@@ -945,6 +936,51 @@ fn curve_editor(ui: &mut egui::Ui, curve: &mut CubicCurve, drag: &mut Option<usi
 /// `KisAutoBrush::image()`): the mask is generated at a fixed radius with the
 /// tip's ratio and angle, so the preview shows shape, fade, spikes and
 /// randomness. Black with alpha, over the Picture's checker.
+/// Spacing slider bounds and curve. The real value stays the decimal fraction
+/// (0.02..=10.00, the engine/preset unit); only the bar POSITION is remapped
+/// through a power curve so the low range gets most of the travel: with
+/// `SPACING_POW = 0.30`, 1.00 sits at ~50 % of the bar, 5.00 at ~81 % and 10.00
+/// at the end — the Krita-like non-linear feel. Because the value is derived
+/// from the fraction and the fraction from the value, drag and typed input
+/// agree and the number applied to the brush is exact.
+pub(crate) const SPACING_MIN: f64 = 0.02;
+pub(crate) const SPACING_MAX: f64 = 10.0;
+const SPACING_POW: f64 = 0.30;
+
+/// Bar fraction (0..=1) for a spacing value (the inverse mapping).
+fn spacing_curve_frac(value: f64) -> f64 {
+    let norm = ((value.clamp(SPACING_MIN, SPACING_MAX) - SPACING_MIN)
+        / (SPACING_MAX - SPACING_MIN))
+        .clamp(0.0, 1.0);
+    norm.powf(SPACING_POW)
+}
+
+/// Spacing value for a bar fraction (0..=1).
+fn spacing_from_frac(frac: f64) -> f64 {
+    let frac = frac.clamp(0.0, 1.0);
+    SPACING_MIN + frac.powf(1.0 / SPACING_POW) * (SPACING_MAX - SPACING_MIN)
+}
+
+/// Non-linear Spacing slider. Draws over the bar fraction (linear thumb travel)
+/// but shows and parses the real value: `custom_formatter` prints
+/// `spacing_from_frac`, `custom_parser` maps a typed value back to the fraction.
+/// Returns `true` when the value changed.
+pub(crate) fn spacing_slider(ui: &mut egui::Ui, value: &mut f32, label: &str) -> bool {
+    let mut frac = spacing_curve_frac(*value as f64);
+    let response = ui.add(
+        egui::Slider::new(&mut frac, 0.0..=1.0)
+            .custom_formatter(|f, _| format!("{:.2}", spacing_from_frac(f)))
+            .custom_parser(|s| s.trim().parse::<f64>().ok().map(spacing_curve_frac))
+            .text(label),
+    );
+    if response.changed() {
+        *value = spacing_from_frac(frac) as f32;
+        true
+    } else {
+        false
+    }
+}
+
 fn brush_tip_preview(tip: &BrushTip) -> egui::ColorImage {
     const RADIUS: f32 = 96.0;
     let geom = DabGeometry {
@@ -976,4 +1012,25 @@ fn brush_tip_preview(tip: &BrushTip) -> egui::ColorImage {
         }
     }
     egui::ColorImage::new([side, side], pixels)
+}
+
+#[cfg(test)]
+mod spacing_curve_tests {
+    use super::{spacing_curve_frac, spacing_from_frac};
+
+    #[test]
+    fn spacing_curve_round_trips_and_places_one_near_the_middle() {
+        // Idempotência valor→fração→valor em toda a faixa.
+        for v in [0.02_f64, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 5.0, 10.0] {
+            let back = spacing_from_frac(spacing_curve_frac(v));
+            assert!((back - v).abs() < 1e-3, "round-trip {v} -> {back}");
+        }
+        // Curva não linear: 1.00 perto do meio; 5.00 bem acima; extremos fixos.
+        assert!((spacing_curve_frac(1.0) - 0.5).abs() < 0.05, "1.00 ~ meio");
+        assert!(spacing_curve_frac(5.0) > 0.75, "5.00 bem acima do meio");
+        assert!(spacing_curve_frac(0.02) < 1e-6);
+        assert!((spacing_curve_frac(10.0) - 1.0).abs() < 1e-6);
+        // Mais resolução na faixa baixa: 0.02..=1.00 ocupa ~metade da barra.
+        assert!(spacing_curve_frac(1.0) > 0.45, "faixa baixa ocupa ~metade");
+    }
 }

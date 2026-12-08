@@ -187,6 +187,8 @@ pub struct StrokeSample {
 
 impl StrokeSample {
     pub fn new(pen: PenSample, speed: f32, time_ms: f64) -> Self {
+        let mut pen = pen;
+        pen.time_ms = time_ms;
         StrokeSample {
             pen,
             speed: if speed.is_finite() { speed.clamp(0.0, 1.0) } else { 0.0 },
@@ -578,6 +580,9 @@ fn mix_pen(a: &PenSample, b: &PenSample, t: f32) -> PenSample {
             a.tilt.1 + (b.tilt.1 - a.tilt.1) * t,
         ),
         rotation: a.rotation + wrap_angle(b.rotation - a.rotation) * t,
+        tangential_pressure: a.tangential_pressure + (b.tangential_pressure - a.tangential_pressure) * t,
+        perspective: a.perspective + (b.perspective - a.perspective) * t,
+        time_ms: a.time_ms + (b.time_ms - a.time_ms) * f64::from(t),
         tip_type: b.tip_type,
     }
 }
