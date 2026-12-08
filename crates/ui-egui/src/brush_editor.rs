@@ -294,7 +294,14 @@ impl BrushEditor {
     /// Weighted: distância em velocidade máx/mín (com link), cauda, suavizar
     /// pressão e distância escalável. Todos ligados no `Weighted` do engine.
     fn stabilization_weighted_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
-        ui.checkbox(&mut st.keep_aspect_ratio, t("Link distance min/max"));
+        // Compact link toggle: an icon between the two values, always on its
+        // own row so it never gets clipped by a long label in a narrow panel.
+        ui.horizontal(|ui| {
+            ui.label(t("Distance by speed"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                Self::link_toggle(ui, &mut st.keep_aspect_ratio, "stabilization_link_distance");
+            });
+        });
         let linked = st.keep_aspect_ratio;
         let mut max = st.smoothness_distance_max;
         if ui
@@ -306,11 +313,15 @@ impl BrushEditor {
                 st.smoothness_distance_min = max;
             }
         }
-        let mut min = st.smoothness_distance_min;
-        if ui
-            .add_enabled(!linked, egui::Slider::new(&mut min, 0.0..=200.0).text(t("Distance at Min Speed")).step_by(1.0))
-            .changed()
-        {
+        // Min follows Max while linked (Krita's KeepAspectRatio default true),
+        // so show the shared value; only grey when linked, with a hint.
+        let mut min = if linked { st.smoothness_distance_max } else { st.smoothness_distance_min };
+        let mut resp = ui
+            .add_enabled(!linked, egui::Slider::new(&mut min, 0.0..=200.0).text(t("Distance at Min Speed")).step_by(1.0));
+        if linked {
+            resp = resp.on_disabled_hover_text(t("Linked to Distance at Max Speed"));
+        }
+        if resp.changed() && !linked {
             st.smoothness_distance_min = min;
         }
         let mut tail = st.tail_aggressiveness * 100.0;
@@ -327,7 +338,12 @@ impl BrushEditor {
     /// Stabilizer: contagem de amostras (velocidade máx/mín, com link),
     /// delay (px), fechar a curva no fim e estabilizar sensores.
     fn stabilization_stabilizer_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
-        ui.checkbox(&mut st.keep_stabilizer_aspect, t("Link samples min/max"));
+        ui.horizontal(|ui| {
+            ui.label(t("Samples by speed"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                Self::link_toggle(ui, &mut st.keep_stabilizer_aspect, "stabilization_link_samples");
+            });
+        });
         let linked = st.keep_stabilizer_aspect;
         let mut max = st.stabilizer_samples_max;
         if ui
@@ -343,14 +359,15 @@ impl BrushEditor {
                 st.stabilizer_samples_min = max;
             }
         }
-        let mut min = st.stabilizer_samples_min;
-        if ui
-            .add_enabled(
-                !linked,
-                egui::Slider::new(&mut min, 1..=200).text(t("Sample Count at Min Speed")),
-            )
-            .changed()
-        {
+        let mut min = if linked { st.stabilizer_samples_max } else { st.stabilizer_samples_min };
+        let mut resp = ui.add_enabled(
+            !linked,
+            egui::Slider::new(&mut min, 1..=200).text(t("Sample Count at Min Speed")),
+        );
+        if linked {
+            resp = resp.on_disabled_hover_text(t("Linked to Sample Count at Max Speed"));
+        }
+        if resp.changed() && !linked {
             st.stabilizer_samples_min = min.min(st.stabilizer_samples_max);
             st.stabilizer_use_samples = true;
         }
@@ -368,6 +385,26 @@ impl BrushEditor {
     /// Pixel: só o "Snap to Assistants" (Krita).
     fn stabilization_pixel_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
         ui.checkbox(&mut st.snap_to_assistants, t("Snap to Assistants"));
+    }
+
+    /// A compact chain/link toggle (icon + tooltip) for a min/max pair, on its
+    /// own row so it is always visible in a narrow panel.
+    fn link_toggle(ui: &mut egui::Ui, linked: &mut bool, id: &str) {
+        // Text label, never an emoji: a glyph missing from the default font
+        // drew nothing, so the button "vanished" when toggled. Both states use
+        // plain font text, always visible; the button frame marks "linked".
+        let (label, tip) = if *linked {
+            (t("Linked"), t("Linked: min follows max"))
+        } else {
+            (t("Unlinked"), t("Unlinked: min and max independent"))
+        };
+        let button = egui::Button::new(egui::RichText::new(label).size(12.0))
+            .frame(*linked)
+            .small();
+        if ui.add(button).on_hover_text(tip).clicked() {
+            *linked = !*linked;
+        }
+        let _ = id;
     }
 
     /// Mirrors the linked pair in the model so the preset never holds an
@@ -495,19 +532,35 @@ impl BrushEditor {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut tip.auto_spacing, t("Auto"))
                         .on_hover_text(t("Automatic spacing: coeff·√diameter"));
-                    // Krita: Spacing is a decimal ratio of the diameter shown as
-                    // 0.02..10.00 (not a percentage).
-                    let mut spacing = self.opts.spacing;
+                    // Krita: Spacing stays editable with Auto on (it is not
+                    // greyed out). The engine ignores `params.spacing` while
+                    // auto drives the step, so with Auto we edit the *effective
+                    // fraction* (coeff/√diameter) and write it back into the auto
+                    // coefficient — dragging always changes the painted stroke
+                    // and nothing is overwritten on the next frame. With Auto
+                    // off, the same field is the manual fraction.
+                    let d = self.opts.size.max(1.0);
+                    let sqrt_d = d.sqrt();
+                    let mut spacing = if tip.auto_spacing {
+                        // coeff/√d is the equivalent fraction of the diameter.
+                        (tip.auto_spacing_coeff / sqrt_d).clamp(0.02, 10.0)
+                    } else {
+                        self.opts.spacing
+                    };
                     if ui
-                        .add_enabled(
-                            !tip.auto_spacing,
+                        .add(
                             egui::Slider::new(&mut spacing, 0.02..=10.0)
                                 .fixed_decimals(2)
                                 .text(t("Spacing")),
                         )
                         .changed()
                     {
-                        self.opts.spacing = spacing;
+                        if tip.auto_spacing {
+                            // fraction → coeff so auto spacing uses it.
+                            tip.auto_spacing_coeff = (spacing * sqrt_d).clamp(0.05, 5.0);
+                        } else {
+                            self.opts.spacing = spacing;
+                        }
                     }
                 });
             }
