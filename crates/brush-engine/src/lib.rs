@@ -28,7 +28,8 @@ pub use curve::{CurvePoint, CubicCurve};
 pub use mask::{dab_bounds, dab_grid_bounds, dab_mask_size, AutoBrushMask, BrushTip, DabGeometry, MaskType, TipShape};
 pub use paintops::{
     factory_for, registry, ColorSmudgeBrush, ColorSmudgeParams, PaintOp, PaintOpFactory,
-    PixelBrush, PixelBrushParams, StrokeState, AutoMix,
+    PixelBrush, PixelBrushParams, StrokeState, AutoMix, Airbrush, ColorDynamics, MaskedBrush,
+    PaintingMode, SourceMode, Texture, TexturePattern,
 };
 pub use pen::{PenSample, TipType};
 pub use preset::BrushPreset;
@@ -37,4 +38,4 @@ pub use sensors::{
 };
 pub use stabilization::{Stabilization, StabilizationFilter, StabilizationMode, StrokeSample};
 pub use stroke::{finish_smoothed, paint_smoothed, StrokeCommand, StrokeSession};
-pub use surface::{Image, Rgba, Surface};
+pub use surface::{Image, Rgba, SampleMode, Surface};

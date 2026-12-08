@@ -22,7 +22,10 @@ use crate::pen::PenSample;
 use crate::surface::Surface;
 
 pub use colorsmudge::{ColorSmudgeBrush, ColorSmudgeParams};
-pub use pixel::{AutoMix, PixelBrush, PixelBrushParams};
+pub use pixel::{
+    Airbrush, AutoMix, ColorDynamics, MaskedBrush, PaintingMode, PixelBrush, PixelBrushParams,
+    SourceMode, Texture, TexturePattern,
+};
 
 /// Interface de uma paint op (Krita: `KisPaintOp`). Object-safe: chamadores
 /// conhecem só `Box<dyn PaintOp>` — a engine concreta fica atrás do

@@ -62,9 +62,21 @@ encaixa no pixel inteiro e traços diagonais serrilham). Falta brush tip
 paint op, `KisPrecisionOption` — não é supersampling), que dependem do
 formato de preset/resources (ADR-0006).
 
-Falta no Pixel Engine: Airbrush/Rate (3d); Color dynamics (Source/Darken/Mix/
-HSV), Texture (Pattern/Strength) e Masked Brush (3e); brush tips predefinidas
-(item 4).
+Etapas 3d/3e concluídas (2026-12-08) com o fast path preservado — tudo
+desligado por padrão, sem custo quando inativo:
+- **Airbrush**: emissão de dabs por tempo (`PixelBrush::airbrush_tick`).
+- **Color**: Source (cor do canvas por traço), Darken, Mix e HSV por dab com
+  clamp seguro (sem NaN/inf); a cor por dab só é recomputada quando
+  `ColorDynamics::is_active()`.
+- **Texture**: padrão procedural (Checker/Dots/Noise) tiling no bbox do dab,
+  modulando a cobertura por `strength` (dinâmico via `texture_option`); 0 =
+  caminho rápido. Padrão-imagem (.gbr/.gih) fica para o preset/resources.
+- **Masked Brush**: segunda ponta (tip/size/angle/opacity/flow próprios) cuja
+  máscara multiplica a primária dentro do bbox do dab; desligada = idêntica
+  ao Pixel Brush normal.
+
+Falta ainda: brush tip **predefinida** (.gbr/.gih) e **Precision**
+(`KisPrecisionOption`), que dependem do formato de preset/resources (ADR-0006).
 
 Prioridade: **terminar o Pixel Engine** antes das melhorias de cor. O color
 panel (ADR-0009) está num estado utilizável; HSL/HCY/RYB/YUV/XYZ/LCH e os

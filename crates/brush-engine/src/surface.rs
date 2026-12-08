@@ -118,6 +118,67 @@ pub trait Surface {
         }
         Some(Rgba { r: r / w, g: g / w, b: b / w, a: 1.0 })
     }
+
+    /// Color sampled under the dab disc with a chosen [`SampleMode`].
+    /// `RegionMean` is exactly [`Surface::sampled_color`] (the current
+    /// auto-mix path); `Grid(n)` averages `n×n` sub-samples inside the disc
+    /// (per-pixel-ish reading) for A/B comparison. No allocation: scalar
+    /// accumulators only, so it stays O(radius²) per dab on large canvases.
+    fn sampled_color_mode(&self, cx: f32, cy: f32, radius: f32, mode: SampleMode) -> Option<Rgba> {
+        match mode {
+            SampleMode::RegionMean => self.sampled_color(cx, cy, radius),
+            SampleMode::Grid(n) => {
+                let n = n.clamp(1, 16);
+                let mut w_sum = 0.0f32;
+                let mut acc = [0.0f32; 3];
+                // Area of the disc, for the minimum-coverage gate (same 5%).
+                let area = std::f32::consts::PI * radius * radius;
+                let side = 2.0 * radius;
+                let step = side / n as f32;
+                for gy in 0..n {
+                    for gx in 0..n {
+                        let sx = cx - radius + (gx as f32 + 0.5) * step;
+                        let sy = cy - radius + (gy as f32 + 0.5) * step;
+                        // Keep the sample inside the disc.
+                        if (sx - cx).powi(2) + (sy - cy).powi(2) > radius * radius {
+                            continue;
+                        }
+                        let x = sx.floor() as i64;
+                        let y = sy.floor() as i64;
+                        if x < 0 || y < 0 || x >= self.width() as i64 || y >= self.height() as i64 {
+                            continue;
+                        }
+                        let c = self.get(x as usize, y as usize);
+                        if c.a <= 0.0 {
+                            continue;
+                        }
+                        // Weight by alpha; each sub-sample stands for step² px.
+                        w_sum += c.a;
+                        acc[0] += c.r * c.a;
+                        acc[1] += c.g * c.a;
+                        acc[2] += c.b * c.a;
+                    }
+                }
+                // Same coverage gate as the region mean: painted area (sum of
+                // alpha over the n×n samples) below 5% of the disc → None.
+                let painted_px = w_sum * step * step;
+                if w_sum <= 0.0 || painted_px < 0.05 * area.max(1.0) {
+                    return None;
+                }
+                Some(Rgba { r: acc[0] / w_sum, g: acc[1] / w_sum, b: acc[2] / w_sum, a: 1.0 })
+            }
+        }
+    }
+}
+
+/// How the auto-mix collects the canvas colour under the dab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SampleMode {
+    /// Average every pixel in the dab disc (current behaviour, `sampled_color`).
+    #[default]
+    RegionMean,
+    /// Average `n×n` sub-samples spread over the disc (per-pixel style).
+    Grid(u32),
 }
 
 /// Surface em memória contígua (linha-major). Equivalente simples de QImage.

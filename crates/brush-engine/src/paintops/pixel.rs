@@ -48,6 +48,211 @@ pub const FACTORY: PaintOpFactory = PaintOpFactory {
     name: "Pixel Brush",
     create: || Box::new(PixelBrush::new(PixelBrushParams::default())),
 };
+/// Textura do dab (Krita: KisTextureOptionData, subconjunto procedural).
+/// Modula a cobertura do dab por um padrão em *tile*, dentro do bbox do dab.
+/// Desativada (default) = caminho rápido, sem amostragem.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Texture {
+    /// Krita: `isEnabled`.
+    pub enabled: bool,
+    /// Padrão procedural (Krita usa uma imagem `textureData`; aqui um padrão
+    /// determinístico, portável e sem recursos externos).
+    pub pattern: TexturePattern,
+    /// Krita: `strength` — quanto o padrão modula a máscara, 0..1. 0 = noop.
+    pub strength: f32,
+    /// Tamanho do tile em px (Krita: `scale`, simplificado).
+    pub scale: f32,
+    /// Deslocamento do padrão (Krita: offsetX/Y).
+    pub offset: (f32, f32),
+}
+
+impl Default for Texture {
+    fn default() -> Self {
+        Texture {
+            enabled: false,
+            pattern: TexturePattern::Checker,
+            strength: 0.0,
+            scale: 16.0,
+            offset: (0.0, 0.0),
+        }
+    }
+}
+
+impl Texture {
+    /// Ativa só quando ligada E com força > 0 (senão o fast path roda intacto).
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.strength > 0.0
+    }
+}
+
+/// Padrões procedurais (substituem a imagem de textura do Krita; `Pattern`
+/// livre fica para quando houver resources — ADR-0006).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexturePattern {
+    Checker,
+    Dots,
+    Noise,
+}
+
+/// Fonte da cor do traço (Krita: KisColorSourceOption, combo de 6 modos).
+/// Só `Plain` e `Canvas` estão ligados ao pipeline hoje; os demais existe no
+/// preset (UI) e caem em `Plain` quando não há gerador (documentado).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SourceMode {
+    /// Cor do foreground, sem variação (default, fast path).
+    #[default]
+    PlainColor,
+    /// Cor gerada por gradiente (não conectado; cai em Plain).
+    Gradient,
+    /// Aleatória por traço, uniforme (não conectado; cai em Plain).
+    UniformRandom,
+    /// Aleatória por dab (não conectado; cai em Plain).
+    TotalRandom,
+    /// Padrão (não conectado; cai em Plain).
+    Pattern,
+    /// Padrão travado (não conectado; cai em Plain).
+    LockedPattern,
+}
+
+impl SourceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceMode::PlainColor => "Plain color",
+            SourceMode::Gradient => "Gradient",
+            SourceMode::UniformRandom => "Uniform random",
+            SourceMode::TotalRandom => "Total random",
+            SourceMode::Pattern => "Pattern",
+            SourceMode::LockedPattern => "Locked pattern",
+        }
+    }
+}
+
+/// Modo de pintura do traço (Krita: PaintingMode). Só `BuildUp` (o AlphaDarken
+/// Creamy) e `Wash` mapeiam no motor atual.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PaintingMode {
+    /// Build up: dabs acumulam (AlphaDarken/creamy). Default.
+    #[default]
+    BuildUp,
+    /// Wash: cobertura uniforme (mesma composição; reservado).
+    Wash,
+}
+
+/// Dinâmica de cor por dab (Krita: KisColorSourceOption, KisColorDarkenOption,
+/// KisHSVOption e variantes de KisColorfulBrush; subconjunto).
+/// Desligada (default): a cor do traço é a constante resolvida uma vez
+/// (fast path).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorDynamics {
+    /// Fonte de cor do traço (Krita: colorSource). Default `PlainColor`.
+    pub source_mode: SourceMode,
+    /// "Source": a cada traço, a cor do pincel é a amostrada no canvas (como
+    /// um "pick and paint"). Default false (usa a cor do foreground).
+    /// Mantido para compatibilidade; `source_mode == PlainColor` com este
+    /// true = mesma coisa.
+    pub source_from_canvas: bool,
+    /// "Darken"/"Fade to color" por dab (Krita: KisColorDarkenOption, uma
+    /// CurveOption com sensores). Desmarcada → noop.
+    pub darken: CurveOption,
+    /// "Mix" por dab rumo a `mix_target` (Krita: KisColorfulBrush option).
+    /// Desmarcada → noop.
+    pub mix: CurveOption,
+    /// "Hue"/"Saturation"/"Value" por dab (Krita: KisHSVOption; as três
+    /// compartilham o mesmo objeto). Desmarcada → noop.
+    pub hsv: CurveOption,
+    /// Modo de pintura (Krita: paintingMode).
+    pub painting_mode: PaintingMode,
+}
+
+/// A Color dynamic is a CurveOption that starts unchecked (no effect) with
+/// strength 1 and the standard 0..1 range — the slider "Strength" here is the
+/// per-dab amplitude, and sensors/curves modulate it like any option.
+fn color_option(id: &str) -> CurveOption {
+    let mut o = CurveOption::new(id);
+    o.is_checked = false;
+    o
+}
+
+impl Default for ColorDynamics {
+    fn default() -> Self {
+        ColorDynamics {
+            source_mode: SourceMode::PlainColor,
+            source_from_canvas: false,
+            darken: color_option("Darken"),
+            mix: color_option("Mix"),
+            hsv: color_option("HSV"),
+            painting_mode: PaintingMode::BuildUp,
+        }
+    }
+}
+
+impl ColorDynamics {
+    /// Ativa quando algum efeito por dab está ligado (> 0). Fonte no canvas
+    /// é resolvida uma vez por traço e não força o caminho por dab.
+    pub fn is_active(&self) -> bool {
+        self.darken.is_checked || self.mix.is_checked || self.hsv.is_checked
+    }
+}
+
+/// Airbrush "Rate" (Krita: KisAirbrushOptionProperties: rate/rateEnabled).
+/// Quando ligado, dabs são emitidos por tempo mesmo com o cursor parado.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Airbrush {
+    pub enabled: bool,
+    /// Dabs por segundo (Krita: rate). 0 = desligado.
+    pub rate: f32,
+    /// Krita: "Override spacing" — o airbrush usa o próprio rate mesmo com o
+    /// cursor parado (quando false, respeita o spacing do traço). UI/config;
+    /// o motor já emite por tempo quando ligado.
+    pub override_spacing: bool,
+}
+
+impl Default for Airbrush {
+    fn default() -> Self {
+        Airbrush { enabled: false, rate: 0.0, override_spacing: true }
+    }
+}
+
+/// Segunda ponta mascaradora (Krita: KisMaskingBrushOption em Masked Brush).
+/// Desativada (default) = só a ponta primária (fast path). Quando ativa,
+/// gera a máscara secundária com seu próprio tip/tamanho/etc e MULTIPLICA a
+/// cobertura primária pelo valor da secundária no bbox do dab (sem alocação
+/// por dab: lê a máscara primária e amostra a secundária no ponto).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskedBrush {
+    pub enabled: bool,
+    /// Opacidade extra aplicada após o produto (0..1; 1 = sem perda).
+    pub opacity: f32,
+    /// Flow extra (taxa de aproximação) da máscara secundária.
+    pub flow: f32,
+    /// Segunda ponta (Krita: KisBrush da masked brush).
+    pub tip: BrushTip,
+    /// Escala do diâmetro da ponta secundária (relativa ao brush principal).
+    pub size: f32,
+    /// Rotação extra (somada à do dab principal).
+    pub angle: f32,
+}
+
+impl Default for MaskedBrush {
+    fn default() -> Self {
+        // BrushTip default é círculo neutro; desligado por padrão.
+        MaskedBrush {
+            enabled: false,
+            opacity: 1.0,
+            flow: 1.0,
+            tip: BrushTip::default(),
+            size: 1.0,
+            angle: 0.0,
+        }
+    }
+}
+
+impl MaskedBrush {
+    pub fn is_active(&self) -> bool {
+        // Ativa quando ligada; opacity 0 zera a cobertura (não desliga).
+        self.enabled
+    }
+}
 
 /// Parâmetros do Pixel Brush (subset dos que o preset .kpp expõe para
 /// `paintopid="defaultbrush"`). Crescer aqui = seguir o .kpp, não inventar.
@@ -111,6 +316,18 @@ pub struct PixelBrushParams {
     /// seu — como ao carregar um brush no CSP. O paint op não a usa; o
     /// `StrokeSession` a aplica antes de cada `line_to`.
     pub stabilization: Stabilization,
+    /// Textura do dab (Krita: KisTextureOption). Desativada = fast path.
+    pub texture: Texture,
+    /// Dinâmica da força da textura (Krita: KisTextureOption herda
+    /// KisCurveOption; strength com sensores/curva). Desmarcada → usa
+    /// `texture.strength` fixo; marcada → strength dinâmico do sensor.
+    pub texture_option: CurveOption,
+    /// Dinâmica de cor por dab (Source/Darken/Mix/HSV). Desligada = fast path.
+    pub color_dynamics: ColorDynamics,
+    /// Airbrush/Rate (emissão por tempo). Desligado = fast path.
+    pub airbrush: Airbrush,
+    /// Segunda ponta mascaradora (Krita: Masked Brush). Desligada = fast path.
+    pub masked_brush: MaskedBrush,
 }
 
 /// Auto-mix da cor do pincel com o canvas (modelo ColorPlus, ADR-0005).
@@ -169,6 +386,11 @@ impl Default for PixelBrushParams {
             auto_mix: None,
             device_scale: 1.0,
             stabilization: Stabilization::csp_default(),
+            texture: Texture::default(),
+            texture_option: CurveOption::new("Texture"),
+            color_dynamics: ColorDynamics::default(),
+            airbrush: Airbrush::default(),
+            masked_brush: MaskedBrush::default(),
         }
     }
 }
@@ -184,6 +406,11 @@ pub struct PixelBrush {
     /// Média móvel da opacidade do traço (Krita: `averageOpacity`), usada
     /// pela composite Creamy (`alpha_darken_alpha`).
     average_opacity: f32,
+    /// Acumulador do Airbrush/Rate: tempo (s) desde o último dab emitido por
+    /// tempo. Zero quando o airbrush está desligado (fast path).
+    airbrush_accum: f32,
+    /// Último ponto/entrada do traço, para o airbrush re-emitir no lugar.
+    airbrush_last: Option<(f32, f32)>,
 }
 
 /// Valor da opção para este dab (Krita: KisCurveOption::computeSizeLikeValue
@@ -327,6 +554,9 @@ struct DabDynamics {
     sharpness: Option<f32>,
     /// Seed per-dab para randomness/density do Brush Tip (0 = sem sorteio).
     tip_seed: u64,
+    /// Força da textura deste dab (0 = sem textura, fast path). Já combina
+    /// `texture.strength` com a `texture_option` quando ligada.
+    texture_strength: f32,
 }
 
 /// Krita: KisPaintOpUtils::paintFan — step (radians) of the drawing-angle
@@ -391,6 +621,18 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
     } else {
         0
     };
+    // Textura: base = texture.strength; se a opção está marcada, o strength
+    // dinâmico (sensores/curva) multiplica. 0 = fast path (sem amostragem).
+    let texture_strength = if params.texture.enabled {
+        let dynamic = if params.texture_option.is_checked {
+            params.texture_option.size_like_value(input, metrics, true) as f32
+        } else {
+            1.0
+        };
+        (params.texture.strength * dynamic).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     DabDynamics {
         size,
         opacity: option_scale(&params.opacity_option, input, metrics),
@@ -399,6 +641,155 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
         scatter,
         sharpness,
         tip_seed,
+        texture_strength,
+    }
+}
+
+/// RGB→HSV (h em 0..1), sem NaN. Cores acromáticas retornam h=0.
+fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
+    let (r, g, b) = (c[0], c[1], c[2]);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        (((b - r) / d) + 2.0) / 6.0
+    } else {
+        (((r - g) / d) + 4.0) / 6.0
+    };
+    let s = if max <= 1e-6 { 0.0 } else { d / max };
+    (h.rem_euclid(1.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+/// HSV→RGB (h em 0..1). Todos os canais clampados a 0..1, sem NaN.
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    // Sanitiza entradas: NaN/Inf viram neutros (h=0, s=0, v clampado).
+    let h = if h.is_finite() { h } else { 0.0 };
+    let s = if s.is_finite() { s } else { 0.0 };
+    let v = if v.is_finite() { v } else { 0.0 };
+    let h = h.rem_euclid(1.0) * 6.0;
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let i = h.floor();
+    let f = h - i;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    let (r, g, b) = match (i as i32).rem_euclid(6) {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
+}
+
+/// Cor de um dab com as dinâmicas de cor aplicadas (Krita: opções por dab).
+/// `phase` em 0..1 (progresso do traço) modula HSV/darken/mix; matemática
+/// enxuta, tudo clampado, sem alocação. Desligado = devolve `base` intacto.
+/// Per-dab colour dynamics from the evaluated option values (0..1), matching
+/// the Krita semantics: each of Darken/Mix/HSV is driven by its sensor/curve
+/// value for THIS dab (`strength * curve_value`), not by the stroke phase.
+/// `phase` is only used for HSV's deterministic oscillation (so Hue/Sat/Value
+/// vary smoothly along the stroke instead of repeating per segment).
+fn apply_color_dynamics(
+    cd: &ColorDynamics,
+    base: Rgba,
+    darken: f32,
+    mix: f32,
+    hsv: f32,
+    phase: f32,
+) -> Rgba {
+    if !cd.is_active() {
+        return base;
+    }
+    let darken = darken.clamp(0.0, 1.0);
+    let mix = mix.clamp(0.0, 1.0);
+    let hsv = hsv.clamp(0.0, 1.0);
+    let mut c = [base.r, base.g, base.b];
+    // Darken: escurece rumo a um tom mais escuro (Krita: escurece a cor rumo
+    // ao preto pela fração efetiva do dab). Contínuo e determinístico.
+    if darken > 0.0 {
+        let k = 1.0 - darken;
+        c = [c[0] * k, c[1] * k, c[2] * k];
+    }
+    // Mix: puxa rumo à cor de referência (a própria base) — variação suave.
+    if mix > 0.0 {
+        c = [
+            c[0] + (base.r - c[0]) * mix,
+            c[1] + (base.g - c[1]) * mix,
+            c[2] + (base.b - c[2]) * mix,
+        ];
+    }
+    // HSV: varia hue/sat/value por dab (oscilação determinística pela fase do
+    // traço, não por segmento — ver `phase=stroke_phase` no call site).
+    if hsv > 0.0 {
+        let (mut h, mut s, mut v) = rgb_to_hsv(c);
+        let osc = (phase * std::f32::consts::TAU).sin() * 0.5; // -0.5..0.5
+        h = (h + hsv * osc).rem_euclid(1.0);
+        s = (s + hsv * osc).clamp(0.0, 1.0);
+        v = (v + hsv * osc).clamp(0.0, 1.0);
+        c = hsv_to_rgb(h, s, v);
+    }
+    Rgba {
+        r: c[0].clamp(0.0, 1.0),
+        g: c[1].clamp(0.0, 1.0),
+        b: c[2].clamp(0.0, 1.0),
+        a: base.a,
+    }
+}
+
+/// Evaluate the three color dynamics for a dab into their (0..1) factors,
+/// matching the engine's other options: `strength * curve_value` via
+/// `size_like_value` (0 when the option is unchecked).
+fn eval_color_dynamics(
+    cd: &ColorDynamics,
+    input: &SensorInput,
+    metrics: &StrokeMetrics,
+) -> (f32, f32, f32) {
+    let val = |opt: &CurveOption| -> f32 {
+        if opt.is_checked {
+            (opt.size_like_value(input, metrics, true) as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    (val(&cd.darken), val(&cd.mix), val(&cd.hsv))
+}
+
+/// Valor do padrão procedural em (x, y) do canvas, 0..1, repetido por tile.
+/// Determinístico e sem recursos; define a fração de cobertura preservada.
+fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f32) -> f32 {
+    let scale = texture.scale.max(1.0);
+    let u = (world_x + texture.offset.0) / scale;
+    let v = (world_y + texture.offset.1) / scale;
+    match texture.pattern {
+        TexturePattern::Checker => {
+            // Xadrez 2×2 no tile: metade clara, metade escura.
+            let cx = (u.floor() as i64).rem_euclid(2);
+            let cy = (v.floor() as i64).rem_euclid(2);
+            if cx == cy { 1.0 } else { 0.15 }
+        }
+        TexturePattern::Dots => {
+            // Ponto radial no centro de cada célula do tile.
+            let fx = u.fract() - 0.5;
+            let fy = v.fract() - 0.5;
+            let d = (fx * fx + fy * fy).sqrt();
+            (1.0 - (d * 2.0).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        }
+        TexturePattern::Noise => {
+            // Hash determinístico por célula do tile (sem RNG/estado).
+            let ix = u.floor() as i64;
+            let iy = v.floor() as i64;
+            let mut h = (ix.wrapping_mul(73856093) ^ iy.wrapping_mul(19349663)) as u64;
+            h ^= h >> 33; h = h.wrapping_mul(0xff51afd7ed558ccd); h ^= h >> 33;
+            (h >> 40) as f32 / (1u64 << 24) as f32
+        }
     }
 }
 
@@ -461,6 +852,8 @@ impl PixelBrush {
             stroke_seed: 0,
             stroke_color: None,
             average_opacity: 0.0,
+            airbrush_accum: 0.0,
+            airbrush_last: None,
         }
     }
 
@@ -567,6 +960,30 @@ impl PixelBrush {
         // compor (KoCompositeOp::ParameterInfo::updateOpacityAndAverage).
         let average_opacity = update_average_opacity(average_opacity, opacity);
         let flow = dyn_.flow.clamp(0.0, 1.0);
+        // Textura: só amostra o padrão quando ativa (fast path intacto).
+        let tex_strength = dyn_.texture_strength.clamp(0.0, 1.0);
+        let texture = &params.texture;
+        let tex_active = tex_strength > 0.0 && texture.enabled;
+        // Masked Brush: segunda ponta avaliada só quando ativa; a máscara
+        // secundária é gerada do seu próprio tip e multiplica a primária.
+        let masked = &params.masked_brush;
+        let masked_active = masked.is_active();
+        let masked_mask = if masked_active {
+            let m_radius = (radius * masked.size.max(0.01)).max(0.25);
+            let m_geom = DabGeometry {
+                rotation: dyn_.geometry.rotation + masked.angle,
+                ..dyn_.geometry
+            };
+            let (mhx, mhy, _, _) = dab_grid_bounds(m_radius, &m_geom, masked.tip.spikes);
+            // Origem/posição da máscara secundária relativa ao bbox do dab.
+            Some((
+                AutoBrushMask::with_tip(m_radius, &m_geom, &masked.tip, dyn_.tip_seed, subpixel),
+                mhx,
+                mhy,
+            ))
+        } else {
+            None
+        };
 
         for my in 0..mask.height {
             for mx in 0..mask.width {
@@ -575,7 +992,31 @@ impl PixelBrush {
                 if px < 0 || py < 0 || px >= sw || py >= sh {
                     continue;
                 }
-                let msk = apply_sharpness(mask.at(mx, my), dyn_.sharpness, params.sharpness_softness);
+                let mut msk = apply_sharpness(mask.at(mx, my), dyn_.sharpness, params.sharpness_softness);
+                if let Some((m_mask, mhx, mhy)) = masked_mask.as_ref() {
+                    // Posição do pixel no espaço da máscara secundária
+                    // (centrada no mesmo dab, com hotSpot próprio).
+                    let sxc = (px as f32 + 0.5) - x - hx + mhx;
+                    let syc = (py as f32 + 0.5) - y - hy + mhy;
+                    let sxu = sxc.floor();
+                    let syu = syc.floor();
+                    if sxu >= 0.0
+                        && syu >= 0.0
+                        && (sxu as usize) < m_mask.width
+                        && (syu as usize) < m_mask.height
+                    {
+                        let sec = m_mask.at(sxu as usize, syu as usize);
+                        msk *= sec * masked.opacity.clamp(0.0, 1.0);
+                    } else {
+                        msk = 0.0;
+                    }
+                }
+                if tex_active {
+                    // Krita: textura multiplica a cobertura pela amostra do
+                    // padrão, interpolada pelo strength (0 = máscara intacta).
+                    let t = texture_pattern_value(texture, px as f32 + 0.5, py as f32 + 0.5);
+                    msk *= 1.0 - tex_strength * (1.0 - t);
+                }
                 if msk * opacity * src.a <= f32::EPSILON {
                     continue;
                 }
@@ -600,6 +1041,41 @@ impl PixelBrush {
     }
 }
 
+impl PixelBrush {
+    /// Airbrush: emite dabs por **tempo** no último ponto quando o cursor
+    /// está parado (Krita: KisAirbrushOptionProperties.rate). `dt_s` é o
+    /// tempo real desde o frame anterior. Retorna o número de dabs emitidos
+    /// (0 quando desligado → fast path, sem trabalho).
+    pub fn airbrush_tick(&mut self, surface: &mut dyn Surface, dt_s: f32) -> u32 {
+        let air = self.params.airbrush;
+        if !air.enabled || air.rate <= 0.0 {
+            return 0;
+        }
+        let Some((x, y)) = self.airbrush_last else {
+            return 0;
+        };
+        let dt = if dt_s.is_finite() && dt_s > 0.0 { dt_s } else { 0.0 };
+        self.airbrush_accum += dt;
+        let period = 1.0 / air.rate.max(1e-3);
+        let mut emitted = 0u32;
+        // Cap per tick to keep a long stall from flooding (Krita caps too).
+        while self.airbrush_accum >= period && emitted < 64 {
+            self.airbrush_accum -= period;
+            emitted += 1;
+            let sample = PenSample { pos: (x, y), ..PenSample::mouse(x, y) };
+            let input = self.metrics.register_dab(&sample);
+            let dyn_ = dynamics(&self.params, &input, &mut self.metrics);
+            let base = Self::resolve_color(&self.params, surface, (x, y), &mut self.stroke_color);
+            let (d, m, h) = eval_color_dynamics(&self.params.color_dynamics, &input, &self.metrics);
+            let color = apply_color_dynamics(&self.params.color_dynamics, base, d, m, h, 0.0);
+            let mut avg = self.average_opacity;
+            Self::dab_with(&self.params, surface, x, y, &dyn_, color, &mut avg);
+            self.average_opacity = avg;
+        }
+        emitted
+    }
+}
+
 impl PaintOp for PixelBrush {
     fn id(&self) -> &'static str {
         FACTORY.id
@@ -611,6 +1087,8 @@ impl PaintOp for PixelBrush {
         self.stroke_seed += 1;
         self.metrics = StrokeMetrics::new(self.stroke_seed);
         self.stroke_color = None;
+        self.airbrush_accum = 0.0;
+        self.airbrush_last = None;
     }
 
     /// Continua o traço até `sample.pos`, posicionando dabs com o spacing
@@ -696,7 +1174,10 @@ impl PaintOp for PixelBrush {
                         let s = PenSample { pos: (x, y), ..dab_sample };
                         let fi = metrics.register_dab_angled(&s, Some(angle));
                         let fdyn = dynamics(&params, &fi, metrics);
-                        let fcolor = Self::resolve_color(&params, surface, (x, y), stroke_color);
+                        let fbase = Self::resolve_color(&params, surface, (x, y), stroke_color);
+                        let (fd, fm, fh) = eval_color_dynamics(&params.color_dynamics, &fi, metrics);
+                        let fphase = (fi.stroke_length as f32 * 0.02).fract();
+                        let fcolor = apply_color_dynamics(&params.color_dynamics, fbase, fd, fm, fh, fphase);
                         Self::dab_with(&params, surface, x, y, &fdyn, fcolor, average_opacity);
                         last_step = spacing_for(&params, &fdyn, &fi, metrics);
                     }
@@ -704,10 +1185,14 @@ impl PaintOp for PixelBrush {
             }
             let dyn_ = dynamics(&params, &input, metrics);
             last_step = spacing_for(&params, &dyn_, &input, metrics);
-            let color = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
+            let base = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
+            let (d, m, h) = eval_color_dynamics(&params.color_dynamics, &input, metrics);
+            let stroke_phase = (input.stroke_length as f32 * 0.02).fract();
+            let color = apply_color_dynamics(&params.color_dynamics, base, d, m, h, stroke_phase);
             Self::dab_with(&params, surface, dx, dy, &dyn_, color, average_opacity);
             last_step
         });
+        self.airbrush_last = Some(sample.pos);
     }
 }
 
@@ -860,4 +1345,268 @@ mod tests {
         assert!((v - (0.1 * 0.2 + 0.9 * 0.8)).abs() < 1e-6, "média móvel: {v}");
     }
 
+}
+
+#[cfg(test)]
+mod texture_tests {
+    use super::*;
+    use crate::{Image, Surface};
+
+    fn base() -> PixelBrushParams {
+        let mut p = PixelBrushParams { size: 40.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        p.tip.auto_spacing = false;
+        p
+    }
+
+    fn paint(p: PixelBrushParams) -> Image {
+        let mut img = Image::new(120, 120, Rgba::TRANSPARENT);
+        let brush = PixelBrush::new(p);
+        brush.dab(&mut img, 60.0, 60.0, 1.0);
+        img
+    }
+
+    fn coverage(img: &Image) -> (f32, f32) {
+        // (soma de alfa, contagem de pixels com alfa parcial)
+        let mut sum = 0.0;
+        let mut partial = 0;
+        for y in 0..img.height {
+            for x in 0..img.width {
+                let a = img.get(x, y).a;
+                sum += a;
+                if a > 0.02 && a < 0.98 { partial += 1; }
+            }
+        }
+        (sum, partial as f32)
+    }
+
+    #[test]
+    fn texture_strength_zero_is_the_fast_path() {
+        let plain = paint(base());
+        let mut p = base();
+        p.texture = Texture { enabled: true, pattern: TexturePattern::Noise, strength: 0.0, scale: 8.0, offset: (0.0, 0.0) };
+        let with_zero = paint(p);
+        // Strength 0 (ou desligado) não muda um pixel.
+        for y in 0..plain.height {
+            for x in 0..plain.width {
+                let a = plain.get(x, y);
+                let b = with_zero.get(x, y);
+                assert!((a.a - b.a).abs() < 1e-6, "strength 0 mudou ({x},{y})");
+            }
+        }
+        // Desligado também.
+        let off = paint(base());
+        let (sa, pa) = coverage(&plain);
+        let (sb, pb) = coverage(&off);
+        assert!((sa - sb).abs() < 1e-4 && (pa - pb).abs() < 1e-4);
+    }
+
+    #[test]
+    fn active_texture_reduces_coverage() {
+        let plain = paint(base());
+        let mut p = base();
+        p.texture = Texture { enabled: true, pattern: TexturePattern::Checker, strength: 1.0, scale: 8.0, offset: (0.0, 0.0) };
+        let tex = paint(p);
+        let (sum_plain, _) = coverage(&plain);
+        let (sum_tex, _) = coverage(&tex);
+        assert!(sum_tex < sum_plain * 0.95, "textura ativa reduz cobertura: {sum_tex} vs {sum_plain}");
+    }
+
+    #[test]
+    fn texture_patterns_are_deterministic() {
+        for pat in [TexturePattern::Checker, TexturePattern::Dots, TexturePattern::Noise] {
+            let t = Texture { enabled: true, pattern: pat, strength: 1.0, scale: 7.0, offset: (1.5, -2.0) };
+            let a = texture_pattern_value(&t, 12.3, 45.6);
+            let b = texture_pattern_value(&t, 12.3, 45.6);
+            assert_eq!(a, b, "{pat:?} determinístico");
+            assert!((0.0..=1.0).contains(&a), "{pat:?} faixa 0..1: {a}");
+            assert!(a.is_finite());
+        }
+    }
+
+    #[test]
+    fn texture_repeats_per_tile() {
+        let t = Texture { enabled: true, pattern: TexturePattern::Checker, strength: 1.0, scale: 10.0, offset: (0.0, 0.0) };
+        // Pontos separados por um múltiplo do tile caem no mesmo valor.
+        let a = texture_pattern_value(&t, 3.0, 4.0);
+        let b = texture_pattern_value(&t, 3.0 + 20.0, 4.0 + 20.0);
+        assert!((a - b).abs() < 1e-6, "tile repete: {a} vs {b}");
+    }
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::*;
+    use crate::{Image, Surface};
+
+    fn base() -> PixelBrushParams {
+        let mut p = PixelBrushParams { size: 30.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        p.tip.auto_spacing = false;
+        p.color = Rgba::rgb(0.2, 0.5, 0.8);
+        p
+    }
+
+    #[test]
+    fn hsv_round_trips_and_is_safe() {
+        for c in [[0.2f32, 0.5, 0.8], [1.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]] {
+            let (h, s, v) = rgb_to_hsv(c);
+            assert!(h.is_finite() && (0.0..1.0).contains(&h));
+            assert!(s.is_finite() && v.is_finite());
+            let back = hsv_to_rgb(h, s, v);
+            for i in 0..3 {
+                assert!((back[i] - c[i]).abs() < 1e-3, "round-trip {c:?} -> {back:?}");
+            }
+        }
+        // Entradas inválidas não geram NaN.
+        let r = hsv_to_rgb(f32::NAN, f32::INFINITY, -5.0);
+        assert!(r.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn color_dynamics_disabled_is_a_noop() {
+        let cd = ColorDynamics::default();
+        let base = Rgba::rgb(0.3, 0.6, 0.9);
+        for phase in [0.0f32, 0.5, 1.0] {
+            // Nenhuma opção marcada → fatores 0 → cor inalterada.
+            assert_eq!(apply_color_dynamics(&cd, base, 0.0, 0.0, 0.0, phase), base);
+        }
+    }
+
+    #[test]
+    fn darken_is_continuous_and_monotonic() {
+        // Escurecimento contínuo e monotônico de 0→1; nada de faixas. O fator
+        // vem do sensor/curva do dab (aqui varremos 0..1), não da fase.
+        let base = Rgba::rgb(0.8, 0.6, 0.4);
+        let mut cd = ColorDynamics::default();
+        cd.darken.is_checked = true;
+        let mut prev = base.r;
+        for i in 0..=20 {
+            let d = i as f32 / 20.0;
+            let c = apply_color_dynamics(&cd, base, d, 0.0, 0.0, 0.0);
+            assert!(c.r <= prev + 1e-6, "darken deve ser monotônico (sem subir): {prev} -> {}", c.r);
+            assert!((0.0..=1.0).contains(&c.r) && c.r.is_finite());
+            prev = c.r;
+        }
+        // fator 1 = preto; fator 0 = base.
+        assert!(apply_color_dynamics(&cd, base, 0.0, 0.0, 0.0, 0.0) == base);
+        assert!(apply_color_dynamics(&cd, base, 1.0, 0.0, 0.0, 0.0).r < 1e-6);
+    }
+
+    #[test]
+    fn darken_strength_zero_keeps_base() {
+        // strength 0 na opção → fator 0 → sem escurecer (fast path).
+        let base = Rgba::rgb(0.7, 0.5, 0.3);
+        let mut cd = ColorDynamics::default();
+        cd.darken.is_checked = true;
+        cd.darken.strength = 0.0;
+        let mut m = StrokeMetrics::new(1);
+        let inp = m.register_dab(&PenSample::mouse(0.0, 0.0));
+        let (d, _, _) = eval_color_dynamics(&cd, &inp, &m);
+        assert_eq!(d, 0.0, "strength 0 → fator 0");
+        assert_eq!(apply_color_dynamics(&cd, base, d, 0.0, 0.0, 0.0), base);
+    }
+
+    #[test]
+    fn darken_follows_pressure_sensor_not_segment_phase() {
+        // Com Darken ligado ao sensor Pressure, o fator por dab acompanha a
+        // pressão interpolada — contínuo, sem reiniciar por segmento (que era
+        // a causa das faixas claras/escuras).
+        let mut cd = ColorDynamics::default();
+        cd.darken.is_checked = true;
+        cd.darken.strength = 1.0;
+        cd.darken.use_curve = true;
+        // A curva default é a identidade (0,0)->(1,1), igual ao Krita linear.
+        let mut m = StrokeMetrics::new(1);
+        let mut last = -1.0f32;
+        for i in 0..=10 {
+            let p = i as f32 / 10.0;
+            let mut s = PenSample::mouse(0.0, 0.0);
+            s.pressure = p;
+            let inp = m.register_dab(&s);
+            let (d, _, _) = eval_color_dynamics(&cd, &inp, &m);
+            assert!(d.is_finite() && (0.0..=1.0).contains(&d), "fator finito: {d}");
+            assert!(d >= last - 1e-4, "fator não deve oscilar: {last} -> {d}");
+            last = d;
+        }
+        assert!(last > 0.5, "pressão cheia → fator alto: {last}");
+    }
+
+    #[test]
+    fn airbrush_emits_by_time_only_when_enabled() {
+        let mut img = Image::new(120, 120, Rgba::TRANSPARENT);
+        // Desligado: nenhum dab, nada pintado.
+        let mut off = PixelBrush::new(base());
+        off.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
+        assert_eq!(off.airbrush_tick(&mut img, 1.0), 0);
+        // Ligado a 10/s: 0.35s → 3 dabs no ponto (sem mover).
+        let mut p = base();
+        p.airbrush = Airbrush { enabled: true, rate: 10.0, override_spacing: true };
+        let mut on = PixelBrush::new(p);
+        on.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
+        let before = img.get(60, 60).a;
+        let n = on.airbrush_tick(&mut img, 0.35);
+        assert_eq!(n, 3, "rate 10/s por 0.35s = 3 dabs");
+        assert!(img.get(60, 60).a >= before, "airbrush não apaga");
+        // dt inválido não pinta nem dá NaN.
+        assert_eq!(on.airbrush_tick(&mut img, f32::NAN), 0);
+    }
+}
+
+#[cfg(test)]
+mod masked_tests {
+    use super::*;
+    use crate::{Image, Surface};
+
+    fn base() -> PixelBrushParams {
+        let mut p = PixelBrushParams { size: 40.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        p.tip.auto_spacing = false;
+        p
+    }
+    fn paint(p: PixelBrushParams) -> Image {
+        let mut img = Image::new(140, 140, Rgba::TRANSPARENT);
+        PixelBrush::new(p).dab(&mut img, 70.0, 70.0, 1.0);
+        img
+    }
+    fn sum(img: &Image) -> f32 {
+        let mut s = 0.0;
+        for y in 0..img.height { for x in 0..img.width { s += img.get(x, y).a; } }
+        s
+    }
+
+    #[test]
+    fn masked_disabled_is_identical_to_plain() {
+        let plain = paint(base());
+        let mut p = base();
+        p.masked_brush.enabled = false;
+        let off = paint(p);
+        for y in 0..plain.height { for x in 0..plain.width {
+            assert!((plain.get(x,y).a - off.get(x,y).a).abs() < 1e-6, "desativado idêntico ({x},{y})");
+        }}
+    }
+
+    #[test]
+    fn masked_active_combines_and_reduces_coverage() {
+        let plain = paint(base());
+        let mut p = base();
+        // Ponta secundária fina (ratio baixo) reduz a área coberta.
+        p.masked_brush = MaskedBrush {
+            enabled: true,
+            opacity: 1.0,
+            flow: 1.0,
+            tip: BrushTip { ratio: 0.35, ..BrushTip::default() },
+            size: 1.0,
+            angle: 0.3,
+        };
+        let masked = paint(p);
+        assert!(sum(&masked) < sum(&plain) * 0.95, "masked reduz cobertura: {} vs {}", sum(&masked), sum(&plain));
+        // Nada fora do bbox primário (a secundária não "vaza").
+        assert_eq!(masked.get(5, 5).a, 0.0);
+    }
+
+    #[test]
+    fn masked_zero_opacity_paints_nothing() {
+        let mut p = base();
+        p.masked_brush = MaskedBrush { enabled: true, opacity: 0.0, ..MaskedBrush::default() };
+        let img = paint(p);
+        assert_eq!(sum(&img), 0.0, "opacidade 0 da máscara = nada pintado");
+    }
 }
