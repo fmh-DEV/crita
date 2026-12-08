@@ -389,6 +389,9 @@ impl CritaApp {
         // measured in document (logical) pixels, so tell the engine the scale.
         params.device_scale = self.pixels_per_point.max(1.0);
         params.color = Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 };
+        // Background colour feeds Mix/Gradient sources in Color dynamics.
+        let bg = self.color_ctx.background();
+        params.background = Rgba { r: bg.r, g: bg.g, b: bg.b, a: 1.0 };
         params.auto_mix = if self.auto_mix_on {
             Some(AutoMix {
                 amount: self.auto_mix_amount / 100.0,

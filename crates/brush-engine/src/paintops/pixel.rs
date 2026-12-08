@@ -798,6 +798,7 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
 fn apply_color_dynamics(
     cd: &ColorDynamics,
     base: Rgba,
+    bg: Rgba,
     darken: f32,
     mix: f32,
     hsv: f32,
@@ -816,12 +817,16 @@ fn apply_color_dynamics(
         let k = 1.0 - darken;
         c = [c[0] * k, c[1] * k, c[2] * k];
     }
-    // Mix: puxa rumo à cor de referência (a própria base) — variação suave.
-    if mix > 0.0 {
+    // Mix: Krita mapeia o valor da curva como 1.0 = foreground e 0.0 =
+    // background, então a fração rumo ao background é `1 - mix`. Roda sempre
+    // que a opção está ativa (inclusive mix==0 → cor de background).
+    // Exige strength > 0 (strength 0 = sem mistura, preserva o foreground).
+    if cd.mix.is_checked && cd.mix.strength > 0.0 {
+        let t = 1.0 - mix.clamp(0.0, 1.0);
         c = [
-            c[0] + (base.r - c[0]) * mix,
-            c[1] + (base.g - c[1]) * mix,
-            c[2] + (base.b - c[2]) * mix,
+            c[0] + (bg.r - c[0]) * t,
+            c[1] + (bg.g - c[1]) * t,
+            c[2] + (bg.b - c[2]) * t,
         ];
     }
     // HSV: varia hue/sat/value por dab (oscilação determinística pela fase do
@@ -1238,7 +1243,7 @@ impl PixelBrush {
             let dyn_ = dynamics(&self.params, &input, &mut self.metrics);
             let base = Self::resolve_color(&self.params, surface, (x, y), &mut self.stroke_color);
             let (d, m, h) = eval_color_dynamics(&self.params.color_dynamics, &input, &self.metrics);
-            let color = apply_color_dynamics(&self.params.color_dynamics, base, d, m, h, 0.0);
+            let color = apply_color_dynamics(&self.params.color_dynamics, base, self.params.background, d, m, h, 0.0);
             let mut avg = self.average_opacity;
             Self::dab_with(&self.params, surface, x, y, &dyn_, color, &mut avg);
             self.average_opacity = avg;
@@ -1354,7 +1359,7 @@ impl PaintOp for PixelBrush {
                         let fbase = Self::resolve_color(&params, surface, (x, y), stroke_color);
                         let (fd, fm, fh) = eval_color_dynamics(&params.color_dynamics, &fi, metrics);
                         let fphase = (fi.stroke_length as f32 * 0.02).fract();
-                        let fcolor = apply_color_dynamics(&params.color_dynamics, fbase, fd, fm, fh, fphase);
+                        let fcolor = apply_color_dynamics(&params.color_dynamics, fbase, params.background, fd, fm, fh, fphase);
                         Self::dab_with(&params, surface, x, y, &fdyn, fcolor, average_opacity);
                         *last_dab_color = Some(fcolor);
                         *last_dab_pos = Some((x, y));
@@ -1377,7 +1382,7 @@ impl PaintOp for PixelBrush {
                 d
             };
             let stroke_phase = (input.stroke_length as f32 * 0.02).fract();
-            let color = apply_color_dynamics(&params.color_dynamics, base, d, m, h, stroke_phase);
+            let color = apply_color_dynamics(&params.color_dynamics, base, params.background, d, m, h, stroke_phase);
             // Cor contínua entre dabs (só com dinâmica de cor ativa).
             let (prev_color, seg_v, seg_l) = match (*last_dab_color, *last_dab_pos) {
                 (Some(pc), Some((lx, ly))) => {
@@ -1668,7 +1673,7 @@ mod color_tests {
         let base = Rgba::rgb(0.3, 0.6, 0.9);
         for phase in [0.0f32, 0.5, 1.0] {
             // Nenhuma opção marcada → fatores 0 → cor inalterada.
-            assert_eq!(apply_color_dynamics(&cd, base, 0.0, 0.0, 0.0, phase), base);
+            assert_eq!(apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.0, phase), base);
         }
     }
 
@@ -1682,14 +1687,14 @@ mod color_tests {
         let mut prev = base.r;
         for i in 0..=20 {
             let d = i as f32 / 20.0;
-            let c = apply_color_dynamics(&cd, base, d, 0.0, 0.0, 0.0);
+            let c = apply_color_dynamics(&cd, base, base, d, 0.0, 0.0, 0.0);
             assert!(c.r <= prev + 1e-6, "darken deve ser monotônico (sem subir): {prev} -> {}", c.r);
             assert!((0.0..=1.0).contains(&c.r) && c.r.is_finite());
             prev = c.r;
         }
         // fator 1 = preto; fator 0 = base.
-        assert!(apply_color_dynamics(&cd, base, 0.0, 0.0, 0.0, 0.0) == base);
-        assert!(apply_color_dynamics(&cd, base, 1.0, 0.0, 0.0, 0.0).r < 1e-6);
+        assert!(apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.0, 0.0) == base);
+        assert!(apply_color_dynamics(&cd, base, base, 1.0, 0.0, 0.0, 0.0).r < 1e-6);
     }
 
     #[test]
@@ -1703,7 +1708,7 @@ mod color_tests {
         let inp = m.register_dab(&PenSample::mouse(0.0, 0.0));
         let (d, _, _) = eval_color_dynamics(&cd, &inp, &m);
         assert_eq!(d, 0.0, "strength 0 → fator 0");
-        assert_eq!(apply_color_dynamics(&cd, base, d, 0.0, 0.0, 0.0), base);
+        assert_eq!(apply_color_dynamics(&cd, base, base, d, 0.0, 0.0, 0.0), base);
     }
 
     #[test]
@@ -1842,6 +1847,51 @@ mod color_tests {
         // Converge gradualmente (resposta suave); 11 dabs chegam a ~0.64 com
         // A=0.2, e segue subindo — sem overshoot nem oscilação.
         assert!(ema > 0.5 && ema < 1.0, "convergência suave sem overshoot: {ema}");
+    }
+
+    #[test]
+    fn mix_interpolates_foreground_to_background() {
+        let fg = Rgba::rgb(0.9, 0.1, 0.1); // foreground (base)
+        let bg = Rgba::rgb(0.1, 0.1, 0.9); // background
+        let mut cd = ColorDynamics::default();
+        cd.mix.is_checked = true;
+        cd.mix.strength = 1.0;
+        // Krita: 1.0 (curva) = foreground, 0.0 = background.
+        let c_fg = apply_color_dynamics(&cd, fg, bg, 0.0, 1.0, 0.0, 0.0);
+        let c_bg = apply_color_dynamics(&cd, fg, bg, 0.0, 0.0, 0.0, 0.0);
+        let c_mid = apply_color_dynamics(&cd, fg, bg, 0.0, 0.5, 0.0, 0.0);
+        assert!((c_fg.r - fg.r).abs() < 1e-6 && (c_fg.b - fg.b).abs() < 1e-6, "1=fundo do fg: {c_fg:?}");
+        assert!((c_bg.r - bg.r).abs() < 1e-6 && (c_bg.b - bg.b).abs() < 1e-6, "0=bg: {c_bg:?}");
+        assert!(c_mid.r < c_fg.r && c_mid.b > c_fg.b, "meio entre fg e bg: {c_mid:?}");
+        // Monotônico de fg para bg ao variar o fator 1→0.
+        let mut prev_r = c_fg.r;
+        for i in 0..=10 {
+            let m = 1.0 - i as f32 / 10.0;
+            let c = apply_color_dynamics(&cd, fg, bg, 0.0, m, 0.0, 0.0);
+            assert!(c.r <= prev_r + 1e-6 && (0.0..=1.0).contains(&c.r) && c.r.is_finite());
+            prev_r = c.r;
+        }
+    }
+
+    #[test]
+    fn mix_disabled_preserves_foreground() {
+        let fg = Rgba::rgb(0.7, 0.4, 0.2);
+        let bg = Rgba::rgb(0.1, 0.9, 0.1);
+        // Opção desmarcada: nenhum efeito, mesmo com fator 1.
+        let cd = ColorDynamics::default();
+        assert_eq!(apply_color_dynamics(&cd, fg, bg, 0.0, 1.0, 0.0, 0.0), fg);
+        // strength 0: o eval dá fator 0, mas a opção marcada com strength 0
+        // ainda deve preservar o foreground (1 - 0 = 1 → fg).
+        let mut cd = ColorDynamics::default();
+        cd.mix.is_checked = true;
+        cd.mix.strength = 0.0;
+        let mut m = StrokeMetrics::new(1);
+        let inp = m.register_dab(&PenSample::mouse(0.0, 0.0));
+        let (_, mix, _) = eval_color_dynamics(&cd, &inp, &m);
+        assert_eq!(mix, 0.0, "strength 0 → fator 0");
+        // strength 0 → sem mistura: preserva o foreground.
+        let c = apply_color_dynamics(&cd, fg, bg, 0.0, mix, 0.0, 0.0);
+        assert!((c.r - fg.r).abs() < 1e-6, "strength 0 preserva fg: {c:?}");
     }
 }
 

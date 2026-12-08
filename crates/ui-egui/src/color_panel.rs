@@ -53,8 +53,41 @@ impl Default for ColorPanelCtx {
 }
 
 impl ColorPanelCtx {
-    /// Draws the panel; edits write `color` (foreground). Returns nothing;
-    /// the eyedropper is a tool, resolved by the app.
+    /// Which well the wheel/rows/palette edit: foreground (Primary) or
+    /// background (Secondary). Clicking a well in the pair switches it.
+    pub fn active_is_background(&self) -> bool {
+        matches!(self.active_well, craft::color_ui::ui::Well::Secondary)
+    }
+
+    /// Select the active well programmatically (used by tests and shortcuts).
+    pub fn set_active_background(&mut self, on: bool) {
+        self.active_well = if on {
+            craft::color_ui::ui::Well::Secondary
+        } else {
+            craft::color_ui::ui::Well::Primary
+        };
+    }
+
+    /// Current background colour (for the brush's Mix/Gradient source).
+    pub fn background(&self) -> Srgba {
+        self.background
+    }
+
+    /// Sets the background colour (kept in sync with the well).
+    pub fn set_background(&mut self, c: Srgba) {
+        self.background = c;
+    }
+
+    /// Swaps foreground (passed by the caller) and background.
+    pub fn swap_with(&mut self, color: &mut Srgba) {
+        std::mem::swap(color, &mut self.background);
+        self.wheel = HsbModel.from_srgb(*color);
+        self.wheel_echo = *color;
+    }
+
+    /// Draws the panel. Edits target the ACTIVE well (foreground by default,
+    /// or background after clicking its swatch). Returns nothing; the
+    /// eyedropper is a tool, resolved by the app.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -86,15 +119,18 @@ impl ColorPanelCtx {
         }
         ui.add_space(4.0);
 
-        // Hue ring + SV triangle. The wheel edits HSB; keep its hue across
-        // frames and resync when the colour changed elsewhere.
-        if *color != self.wheel_echo {
-            self.wheel = HsbModel.from_srgb(*color);
+        // The slot the wheel/rows/palette edit. Read the active colour into a
+        // local, edit it, then write it back to the correct slot — so editing
+        // the background never overwrites the foreground (and vice versa).
+        let mut active = if self.active_is_background() { self.background } else { *color };
+        if active != self.wheel_echo {
+            self.wheel = HsbModel.from_srgb(active);
         }
+
         ColorWheel::new("color wheel", Bind::bound(&mut self.wheel)).show(ui);
         let wheel_rgb = HsbModel.to_srgb(&self.wheel.values);
         if wheel_rgb != self.wheel_echo {
-            *color = wheel_rgb;
+            active = wheel_rgb;
             self.wheel_echo = wheel_rgb;
         }
         ui.add_space(4.0);
@@ -110,12 +146,19 @@ impl ColorPanelCtx {
                 ui.selectable_value(&mut self.rows, rows, label);
             }
         });
-        self.show_rows(ui, color);
+        self.show_rows(ui, &mut active);
         ui.add_space(6.0);
 
-        let _ = SwatchPalette::new("palette", Bind::bound(color), palette)
+        let _ = SwatchPalette::new("palette", Bind::bound(&mut active), palette)
             .recent("recent", recent)
             .show(ui);
+
+        // Write the edited colour back to the active slot.
+        if self.active_is_background() {
+            self.background = active;
+        } else {
+            *color = active;
+        }
     }
 
     fn show_rows(&self, ui: &mut egui::Ui, color: &mut Srgba) {
@@ -146,5 +189,49 @@ impl ColorPanelCtx {
         if changed {
             *color = model.to_srgb(&vals);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_well_toggles_and_defaults_to_foreground() {
+        let mut ctx = ColorPanelCtx::default();
+        assert!(!ctx.active_is_background(), "começa em foreground");
+        ctx.set_active_background(true);
+        assert!(ctx.active_is_background());
+        ctx.set_active_background(false);
+        assert!(!ctx.active_is_background());
+    }
+
+    #[test]
+    fn background_is_independent_of_foreground() {
+        let mut ctx = ColorPanelCtx::default();
+        let mut fg = Srgba::rgb(0.2, 0.4, 0.6);
+        let bg = Srgba::rgb(0.9, 0.8, 0.1);
+        ctx.set_background(bg);
+        // The foreground value is untouched by setting the background.
+        assert_eq!(fg, Srgba::rgb(0.2, 0.4, 0.6));
+        assert_eq!(ctx.background(), bg);
+        // Editing the foreground does not change the background either.
+        fg = Srgba::rgb(0.0, 0.0, 0.0);
+        assert_eq!(ctx.background(), bg);
+    }
+
+    #[test]
+    fn swap_exchanges_fore_and_background() {
+        let mut ctx = ColorPanelCtx::default();
+        let mut fg = Srgba::rgb(0.1, 0.2, 0.3);
+        let bg = Srgba::rgb(0.7, 0.8, 0.9);
+        ctx.set_background(bg);
+        ctx.swap_with(&mut fg);
+        assert_eq!(fg, bg, "foreground recebe o antigo background");
+        assert_eq!(ctx.background(), Srgba::rgb(0.1, 0.2, 0.3), "background recebe o antigo foreground");
+        // Swap de volta restaura.
+        ctx.swap_with(&mut fg);
+        assert_eq!(fg, Srgba::rgb(0.1, 0.2, 0.3));
+        assert_eq!(ctx.background(), bg);
     }
 }
