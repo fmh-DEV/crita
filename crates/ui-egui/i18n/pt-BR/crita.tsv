@@ -112,3 +112,41 @@
 	Samples by speed	Amostras por velocidade
 	Linked	Vinculado
 	Unlinked	Desvinculado
+	Enabled	Ativado
+	Checker	Xadrez
+	Dots	Pontos
+	Noise	Ruído
+	Strength %	Força %
+	Scale px	Escala px
+	Source (pick from canvas)	Fonte (pegar do canvas)
+	Per stroke: use the canvas colour under the first dab	Por traço: usa a cor do canvas sob o primeiro dab
+	Darken	Escurecer
+	Mix	Misturar
+	Hue	Matiz
+	Saturation	Saturação
+	Value	Valor
+	Airbrush	Aerógrafo
+	Emit dabs by time while the cursor is still	Emite dabs por tempo com o cursor parado
+	Rate /s	Taxa /s
+	Second tip multiplied into the dab coverage	Segunda ponta multiplicada na cobertura do dab
+	Size ×	Tamanho ×
+	Tip ratio %	Proporção da ponta %
+	Edit response curve	Editar curva de resposta
+	show this setting in Tool Settings	mostrar esta opção nas Configurações da Ferramenta
+	Source	Fonte
+	Plain color	Cor sólida
+	Gradient	Gradiente
+	Uniform random	Aleatório uniforme
+	Total random	Aleatório total
+	Pattern	Padrão
+	Locked pattern	Padrão travado
+	Foreground	Primeiro plano
+	Background	Fundo
+	Painting Mode	Modo de pintura
+	Build up	Acúmulo
+	Wash	Wash
+	Accumulate dabs (creamy build-up).	Acumula dabs (build-up cremoso).
+	Uniform coverage without build-up.	Cobertura uniforme sem acúmulo.
+	Override Spacing	Sobrepõe espaçamento
+	Hue / Saturation / Value	Matiz / Saturação / Valor
+	Curves calculation mode	Modo de cálculo das curvas

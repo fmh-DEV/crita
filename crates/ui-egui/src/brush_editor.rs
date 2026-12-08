@@ -21,7 +21,7 @@ use craft::ui::contract::Show as _;
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::list::ThumbSize;
 use craft::ui::primitives::Revision;
-use eframe::egui::{self, Color32, Pos2, Sense, Stroke, Vec2};
+use eframe::egui::{self, Pos2, Sense, Stroke, Vec2};
 
 use crate::canvas::color_image;
 use crate::i18n::t;
@@ -127,6 +127,49 @@ pub fn option_of_mut<'a>(brush: &'a mut PixelBrushParams, id: OptionId) -> &'a m
     }
 }
 
+/// Items listed under the `Color` section in the tree (Krita order). Each
+/// opens a specific right-panel editor; `None` selection means the General
+/// option panel is shown instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorItem {
+    Source,
+    Darken,
+    Mix,
+    Hue,
+    Saturation,
+    Value,
+    Airbrush,
+    Rate,
+    PaintingMode,
+}
+
+impl ColorItem {
+    pub const ALL: [ColorItem; 9] = [
+        ColorItem::Source,
+        ColorItem::Darken,
+        ColorItem::Mix,
+        ColorItem::Hue,
+        ColorItem::Saturation,
+        ColorItem::Value,
+        ColorItem::Airbrush,
+        ColorItem::Rate,
+        ColorItem::PaintingMode,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorItem::Source => "Source",
+            ColorItem::Darken => "Darken",
+            ColorItem::Mix => "Mix",
+            ColorItem::Hue => "Hue",
+            ColorItem::Saturation => "Saturation",
+            ColorItem::Value => "Value",
+            ColorItem::Airbrush => "Airbrush",
+            ColorItem::Rate => "Rate",
+            ColorItem::PaintingMode => "Painting Mode",
+        }
+    }
+}
+
 /// Editor state that is not part of the preset: selection, drag and the
 /// cached preview.
 pub struct BrushEditor {
@@ -141,6 +184,8 @@ pub struct BrushEditor {
     soft_drag: Option<usize>,
     /// CSP "eye": whether the option is mirrored in the Tool Settings window.
     pub exposed: [bool; 10],
+    /// Which Color item is selected in the tree (`None` = General option panel).
+    selected_color: Option<ColorItem>,
 }
 
 impl Default for BrushEditor {
@@ -160,6 +205,7 @@ impl Default for BrushEditor {
                 e[OptionId::Opacity.index()] = true;
                 e
             },
+            selected_color: None,
         }
     }
 }
@@ -196,56 +242,264 @@ impl BrushEditor {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::CollapsingHeader::new(t("Brush Tip"))
+                egui::CollapsingHeader::new(egui::RichText::new(t("Brush Tip")).color(ui.visuals().text_color()))
                     .default_open(true)
                     .show(ui, |ui| self.tip_ui(ui));
                 ui.add_space(4.0);
                 // Mesmo padrão recolhível do "Brush Tip" (setinha/disclosure).
-                egui::CollapsingHeader::new(t("Stabilization"))
+                egui::CollapsingHeader::new(egui::RichText::new(t("Stabilization")).color(ui.visuals().text_color()))
                     .default_open(true)
                     .show(ui, |ui| self.stabilization_ui(ui));
                 ui.add_space(4.0);
+                // Krita order in the brush settings tree: General, Color,
+                // Texture, Masked Brush. Every section is a CollapsingHeader
+                // (same triangle); General starts open. All text uses the
+                // craft/egui theme colours — no hardcoded dark background, so
+                // the tree matches the active (light) theme with readable
+                // high-contrast labels; muted is reserved for disabled items.
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_min_width(104.0);
-                        ui.label(t("General"));
-                        for id in OptionId::ALL {
-                            let checked = option_of(&self.opts, id).is_checked;
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.exposed[id.index()], "\u{1f441}")
-                                    .on_hover_text("show this setting in Tool Settings");
-                                if id.is_checkable() {
-                                    let mut on = checked;
-                                    if ui.checkbox(&mut on, "").changed() {
-                                        option_of_mut(&mut self.opts, id).is_checked = on;
-                                    }
-                                } else {
-                                    ui.add_space(18.0);
-                                }
-                                if ui
-                                    .selectable_label(self.selected == id, t(id.label()))
-                                    .clicked()
-                                {
-                                    self.selected = id;
-                                    self.drag_point = None;
+                        // Fixed width: with_right_to_left rows below would
+                        // otherwise expand the column to the whole panel and
+                        // squeeze the curve/sensor editor (right column) to
+                        // zero width ("editor disappeared").
+                        ui.set_width(170.0);
+                        egui::CollapsingHeader::new(egui::RichText::new(t("General")).color(ui.visuals().text_color()))
+                            .id_salt("general_section")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                for id in OptionId::ALL {
+                                    let checked = option_of(&self.opts, id).is_checked;
+                                    ui.horizontal(|ui| {
+                                        // Visibility "eye": just the checkbox
+                                        // (no placeholder text); hover says it.
+                                        ui.checkbox(&mut self.exposed[id.index()], "")
+                                            .on_hover_text(t("show this setting in Tool Settings"));
+                                        if id.is_checkable() {
+                                            let mut on = checked;
+                                            if ui.checkbox(&mut on, "").changed() {
+                                                option_of_mut(&mut self.opts, id).is_checked = on;
+                                            }
+                                        } else {
+                                            ui.add_space(18.0);
+                                        }
+                                        // Explicit primary-text colour always
+                                        // (dark on the light theme): readable
+                                        // in both states. Disabled (unchecked)
+                                        // options are the only muted ones.
+                                        // `selectable_label` paints the
+                                        // selection fill BEHIND the text, so
+                                        // the label stays visible when selected
+                                        // (the manual rect after the label
+                                        // covered "Size" before).
+                                        let ink = ui.visuals().text_color();
+                                        let text = if checked {
+                                            egui::RichText::new(t(id.label())).color(ink)
+                                        } else {
+                                            egui::RichText::new(t(id.label()))
+                                                .color(ink.gamma_multiply(0.45))
+                                        };
+                                        if ui
+                                            .selectable_label(self.selected == id && self.selected_color.is_none(), text)
+                                            .clicked()
+                                        {
+                                            self.selected = id;
+                                            self.selected_color = None;
+                                            self.drag_point = None;
+                                        }
+                                    });
                                 }
                             });
-                        }
-                        ui.add_space(6.0);
-                        ui.label(t("Not ported"));
-                        for label in ["Color", "Texture", "Masked Brush"] {
-                            ui.add_enabled(false, egui::Label::new(label));
-                        }
+                        egui::CollapsingHeader::new(egui::RichText::new(t("Color")).color(ui.visuals().text_color()))
+                            .id_salt("color_section")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                let ink = ui.visuals().text_color();
+                                for item in ColorItem::ALL {
+                                    let text = egui::RichText::new(t(item.label())).color(ink);
+                                    if ui
+                                        .selectable_label(self.selected_color == Some(item), text)
+                                        .clicked()
+                                    {
+                                        self.selected_color = Some(item);
+                                        self.drag_point = None;
+                                    }
+                                }
+                            });
+                        egui::CollapsingHeader::new(egui::RichText::new(t("Texture")).color(ui.visuals().text_color()))
+                            .id_salt("texture_section")
+                            .default_open(false)
+                            .show(ui, |ui| self.texture_ui(ui));
+                        egui::CollapsingHeader::new(egui::RichText::new(t("Masked Brush")).color(ui.visuals().text_color()))
+                            .id_salt("masked_section")
+                            .default_open(false)
+                            .show(ui, |ui| self.masked_ui(ui));
                     });
                     ui.separator();
                     ui.vertical(|ui| {
                         ui.set_min_width(150.0);
-                        self.option_panel(ui);
+                        match self.selected_color {
+                            Some(item) => self.color_item_panel(ui, item),
+                            None => self.option_panel(ui),
+                        }
                     });
                 });
                 ui.add_space(4.0);
                 self.preview(ui, preview);
             });
+    }
+
+    fn texture_ui(&mut self, ui: &mut egui::Ui) {
+        use crita_brush_engine::TexturePattern;
+        let tex = &mut self.opts.texture;
+        ui.checkbox(&mut tex.enabled, t("Enabled"));
+        ui.add_enabled_ui(tex.enabled, |ui| {
+            egui::ComboBox::from_id_salt("texture_pattern")
+                .selected_text(match tex.pattern {
+                    TexturePattern::Checker => t("Checker"),
+                    TexturePattern::Dots => t("Dots"),
+                    TexturePattern::Noise => t("Noise"),
+                })
+                .show_ui(ui, |ui| {
+                    for p in [TexturePattern::Checker, TexturePattern::Dots, TexturePattern::Noise] {
+                        let label = match p {
+                            TexturePattern::Checker => t("Checker"),
+                            TexturePattern::Dots => t("Dots"),
+                            TexturePattern::Noise => t("Noise"),
+                        };
+                        ui.selectable_value(&mut tex.pattern, p, label);
+                    }
+                });
+            let mut strength = tex.strength * 100.0;
+            if ui
+                .add(egui::Slider::new(&mut strength, 0.0..=100.0).text(t("Strength %")))
+                .changed()
+            {
+                tex.strength = strength / 100.0;
+            }
+            ui.add(egui::Slider::new(&mut tex.scale, 2.0..=64.0).text(t("Scale px")).fixed_decimals(0));
+        });
+    }
+
+    /// Right-panel editor for the selected `Color` item. The dynamics
+    /// (Darken/Mix/Hue/Saturation/Value/Rate) open the same curve/sensor
+    /// editor as the General options (`curve_panel`); Source and Painting
+    /// Mode are radio groups; Airbrush shows rate + override.
+    fn color_item_panel(&mut self, ui: &mut egui::Ui, item: ColorItem) {
+        use crita_brush_engine::{PaintingMode, SourceMode};
+        match item {
+            ColorItem::Source => {
+                let cd = &mut self.opts.color_dynamics;
+                ui.label(t("Source"));
+                for m in [
+                    SourceMode::PlainColor,
+                    SourceMode::Gradient,
+                    SourceMode::UniformRandom,
+                    SourceMode::TotalRandom,
+                    SourceMode::Pattern,
+                    SourceMode::LockedPattern,
+                ] {
+                    ui.radio_value(&mut cd.source_mode, m, t(m.label()));
+                }
+            }
+            ColorItem::Darken => {
+                let mut opt = self.opts.color_dynamics.darken.clone();
+                self.curve_panel(ui, &mut opt, &t("Darken"));
+                self.opts.color_dynamics.darken = opt;
+            }
+            ColorItem::Mix => {
+                ui.horizontal(|ui| {
+                    ui.small(t("Foreground"));
+                    ui.add_space(6.0);
+                    ui.small(t("Background"));
+                });
+                let mut opt = self.opts.color_dynamics.mix.clone();
+                self.curve_panel(ui, &mut opt, &t("Mix"));
+                self.opts.color_dynamics.mix = opt;
+            }
+            ColorItem::Hue => {
+                ui.horizontal(|ui| {
+                    ui.small("+180°");
+                    ui.add_space(6.0);
+                    ui.small("-180°");
+                });
+                let mut opt = self.opts.color_dynamics.hsv.clone();
+                self.curve_panel(ui, &mut opt, &t("Hue / Saturation / Value"));
+                self.opts.color_dynamics.hsv = opt;
+            }
+            ColorItem::Saturation => {
+                ui.horizontal(|ui| {
+                    ui.small("+100%");
+                    ui.add_space(6.0);
+                    ui.small("-100%");
+                });
+                let mut opt = self.opts.color_dynamics.hsv.clone();
+                self.curve_panel(ui, &mut opt, &t("Hue / Saturation / Value"));
+                self.opts.color_dynamics.hsv = opt;
+            }
+            ColorItem::Value => {
+                ui.horizontal(|ui| {
+                    ui.small("+100%");
+                    ui.add_space(6.0);
+                    ui.small("-100%");
+                });
+                let mut opt = self.opts.color_dynamics.hsv.clone();
+                self.curve_panel(ui, &mut opt, &t("Hue / Saturation / Value"));
+                self.opts.color_dynamics.hsv = opt;
+            }
+            ColorItem::Rate => {
+                let mut opt = self.opts.color_dynamics.mix.clone();
+                self.curve_panel(ui, &mut opt, &t("Rate"));
+                self.opts.color_dynamics.mix = opt;
+            }
+            ColorItem::Airbrush => {
+                let air = &mut self.opts.airbrush;
+                ui.checkbox(&mut air.enabled, t("Airbrush"))
+                    .on_hover_text(t("Emit dabs by time while the cursor is still"));
+                ui.add_enabled_ui(air.enabled, |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut air.rate, 1.0..=60.0)
+                            .text(t("Rate /s"))
+                            .fixed_decimals(0),
+                    );
+                    ui.checkbox(&mut air.override_spacing, t("Override Spacing"));
+                });
+            }
+            ColorItem::PaintingMode => {
+                let cd = &mut self.opts.color_dynamics;
+                ui.label(t("Painting Mode"));
+                ui.radio_value(&mut cd.painting_mode, PaintingMode::BuildUp, t("Build up"));
+                ui.small(t("Accumulate dabs (creamy build-up)."));
+                ui.radio_value(&mut cd.painting_mode, PaintingMode::Wash, t("Wash"));
+                ui.small(t("Uniform coverage without build-up."));
+            }
+        }
+    }
+
+    fn masked_ui(&mut self, ui: &mut egui::Ui) {
+        let mb = &mut self.opts.masked_brush;
+        ui.checkbox(&mut mb.enabled, t("Enabled"))
+            .on_hover_text(t("Second tip multiplied into the dab coverage"));
+        ui.add_enabled_ui(mb.enabled, |ui| {
+            let mut op = mb.opacity * 100.0;
+            if ui.add(egui::Slider::new(&mut op, 0.0..=100.0).text(t("Opacity %"))).changed() {
+                mb.opacity = op / 100.0;
+            }
+            let mut flow = mb.flow * 100.0;
+            if ui.add(egui::Slider::new(&mut flow, 0.0..=100.0).text(t("Flow %"))).changed() {
+                mb.flow = flow / 100.0;
+            }
+            ui.add(egui::Slider::new(&mut mb.size, 0.1..=4.0).text(t("Size ×")).fixed_decimals(2));
+            let mut ang = mb.angle.to_degrees();
+            if ui.add(egui::Slider::new(&mut ang, -180.0..=180.0).text(t("Angle °"))).changed() {
+                mb.angle = ang.to_radians();
+            }
+            // Tip secundário: shape/ratio (o resto herda o do brush principal).
+            let mut ratio = mb.tip.ratio * 100.0;
+            if ui.add(egui::Slider::new(&mut ratio, 5.0..=100.0).text(t("Tip ratio %"))).changed() {
+                mb.tip.ratio = ratio / 100.0;
+            }
+        });
     }
 
     fn stabilization_ui(&mut self, ui: &mut egui::Ui) {
@@ -562,7 +816,72 @@ impl BrushEditor {
         }
     }
 
-        fn option_panel(&mut self, ui: &mut egui::Ui) {
+        /// Shared curve/sensor editor body used by both the General options and
+    /// the Color dynamics (Krita: KisCurveOption widget). Renders strength,
+    /// "Enable Pen Settings", the sensor list, the curve-mode picker, the
+    /// shared curve and the per-sensor curve — exactly the existing widgets.
+    fn curve_panel(&mut self, ui: &mut egui::Ui, opt: &mut CurveOption, title: &str) {
+        ui.label(title);
+        ui.checkbox(&mut opt.is_checked, "enabled");
+        let max = opt.strength_max.max(opt.strength);
+        ui.add(egui::Slider::new(&mut opt.strength, opt.strength_min..=max).text(t("Strength")));
+        ui.checkbox(&mut opt.use_curve, t("Enable Pen Settings"));
+        if !opt.use_curve {
+            return;
+        }
+        ui.checkbox(&mut opt.use_same_curve, t("Share curve across all settings"));
+        ui.add_space(4.0);
+        ui.label(t("Sensors"));
+        let mut selected_sensor = self.selected_sensor;
+        for (sid, name) in SENSORS {
+            let mut active = opt.sensors.iter().any(|s| s.id == sid && s.is_active);
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut active, "").changed() {
+                    set_sensor(opt, sid, active);
+                }
+                let selected = selected_sensor == sid;
+                if ui.selectable_label(selected, t(name)).clicked() {
+                    selected_sensor = sid;
+                    ensure_sensor(opt, sid);
+                }
+            });
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(t("Curves calculation mode"));
+            egui::ComboBox::from_id_salt("curve-mode-color")
+                .selected_text(curve_mode_label(opt.curve_mode))
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        CurveMode::Multiply,
+                        CurveMode::Add,
+                        CurveMode::Max,
+                        CurveMode::Min,
+                        CurveMode::Difference,
+                    ] {
+                        ui.selectable_value(&mut opt.curve_mode, mode, curve_mode_label(mode));
+                    }
+                });
+        });
+        ui.add_space(4.0);
+        if opt.use_same_curve {
+            curve_editor(ui, &mut opt.common_curve, &mut self.drag_point);
+        } else {
+            ensure_sensor(opt, selected_sensor);
+            if let Some(i) = opt.sensors.iter().position(|s| s.id == selected_sensor) {
+                let name = SENSORS
+                    .iter()
+                    .find(|(sid, _)| *sid == selected_sensor)
+                    .map(|(_, n)| *n)
+                    .unwrap_or("sensor");
+                ui.label(format!("{} {name}", t("Curve:")));
+                curve_editor(ui, &mut opt.sensors[i].curve, &mut self.drag_point);
+            }
+        }
+        self.selected_sensor = selected_sensor;
+    }
+
+    fn option_panel(&mut self, ui: &mut egui::Ui) {
         let id = self.selected;
         // Mirror/Scatter/Sharpness carry extra non-CurveOption fields; read
         // them out before borrowing the option itself.
@@ -891,43 +1210,37 @@ fn curve_editor(ui: &mut egui::Ui, curve: &mut CubicCurve, drag: &mut Option<usi
         }
     }
 
-    painter.rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_gray(28));
+    // Theme-driven curve editor: the canvas uses the theme's sunken background,
+    // the grid the weak text colour, the curve the primary text colour — so it
+    // reads on the light craft theme instead of a hardcoded dark box.
+    let visuals = ui.visuals();
+    let bg = visuals.extreme_bg_color;
+    let grid = visuals.weak_text_color().gamma_multiply(0.5);
+    let curve_ink = visuals.text_color();
+    let accent = visuals.selection.bg_fill;
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, bg);
     for i in 1..4 {
         let f = i as f32 / 4.0;
-        painter.line_segment(
-            [to_screen(f, 0.0), to_screen(f, 1.0)],
-            Stroke::new(1.0, Color32::from_gray(55)),
-        );
-        painter.line_segment(
-            [to_screen(0.0, f), to_screen(1.0, f)],
-            Stroke::new(1.0, Color32::from_gray(55)),
-        );
+        painter.line_segment([to_screen(f, 0.0), to_screen(f, 1.0)], Stroke::new(1.0, grid));
+        painter.line_segment([to_screen(0.0, f), to_screen(1.0, f)], Stroke::new(1.0, grid));
     }
     painter.line_segment(
         [to_screen(0.0, 0.0), to_screen(1.0, 1.0)],
-        Stroke::new(1.0, Color32::from_gray(70)),
-    );
-    painter.line_segment(
-        [to_screen(0.0, 0.0), to_screen(1.0, 0.0)],
-        Stroke::new(1.0, Color32::from_gray(90)),
-    );
-    painter.line_segment(
-        [to_screen(0.0, 1.0), to_screen(1.0, 1.0)],
-        Stroke::new(1.0, Color32::from_gray(90)),
+        Stroke::new(1.0, grid),
     );
 
     let mut prev = to_screen(0.0, curve.value(0.0) as f32);
     for i in 1..=64 {
         let x = i as f64 / 64.0;
         let p = to_screen(x as f32, curve.value(x) as f32);
-        painter.line_segment([prev, p], Stroke::new(2.0, Color32::WHITE));
+        painter.line_segment([prev, p], Stroke::new(2.0, curve_ink));
         prev = p;
     }
     for (i, q) in curve.points().iter().enumerate() {
         let p = to_screen(q.x as f32, q.y as f32);
         let r = if *drag == Some(i) { 5.5 } else { 4.0 };
-        painter.circle_filled(p, r, Color32::WHITE);
-        painter.circle_stroke(p, r, Stroke::new(1.5, Color32::from_gray(30)));
+        painter.circle_filled(p, r, accent);
+        painter.circle_stroke(p, r, Stroke::new(1.5, curve_ink));
     }
     ui.label("drag points · double-click adds · right-click removes");
 }
