@@ -140,3 +140,27 @@ serializa junto).
   `None` e global). `Stabilization::off()` para presets sem estabilização.
 - UI: os controles saem do Tool Settings (global) e entram no **Brush Editor**
   (seção "Stabilization"), editando o draft e commitando via `SetBrush`.
+
+## Revision 2026-12-07 (2): UI por modo (Basic/Weighted/Stabilizer/Pixel)
+
+A UI de estabilização agora espelha os controles por modo do Krita, cada um
+numa sub-função (`stabilization_basic_ui`, `..._weighted_ui`, `..._stabilizer_ui`,
+`..._pixel_ui`) em vez de um if/else único. O modelo (`Stabilization`) ganhou
+campos por modo, com defaults sensatos.
+
+Conectado ao pipeline de stroke hoje:
+- **Weighted**: `smoothnessDistanceMin/Max` (com link), `tailAggressiveness`
+  (Stroke Ending), `smoothPressure`, `useScalableDistance`. Idem anterior.
+- **Stabilizer**: `sampleCountMin/Max` novos — o `effective_distance` passou a
+  devolver o nº de amostras (em vez de px) quando `stabilizer_use_samples`
+  (default on), então a fila do estabilizador mede pontos como no Krita;
+  `useDelayDistance`/`delayDistance`, `finishStabilizedCurve`,
+  `stabilizeSensors` continuam ligados.
+- **Basic/Pixel**: `snapToAssistants` é só configuração (não há sistema de
+  assistentes no engine ainda); o Bézier/Pixel funcionam sem ele.
+
+Config pronta (campo existe no preset, sem efeito completo no motor por ora):
+`snap_to_assistants` (precisa do sistema de assistentes); `keep_aspect_ratio`
+e `keep_stabilizer_aspect` são vínculos de UI (o `validate_brush` mantém o par
+consistente). `#[serde(default)]` entra quando a serialização de preset
+existir — o crate brush-engine hoje tem zero dependências por design.

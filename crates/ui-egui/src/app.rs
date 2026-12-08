@@ -481,13 +481,28 @@ impl CritaApp {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        // macOS integrated frame: leave room for the traffic lights and let
-        // the bar drag the window (AppKit's title bar is hidden).
+        // macOS integrated frame: the native title bar is hidden (full-size
+        // content view), so the app's bar IS the title bar. It has to be a
+        // window-drag region: drag to move, double-click to maximize/restore.
+        // (The previous code only sent StartDrag on the panel's own
+        // `drag_started`, which never fired for a drag over the bar's widgets,
+        // so the window could not be moved or maximized.)
         let inset = match &self.frame {
             crate::window::Frame::Inset(inset) => Some(*inset),
             _ => None,
         };
+        let is_inset = inset.is_some();
         let panel = egui::Panel::top("top_bar").show(ui, |ui| {
+            let bar_rect = ui.max_rect();
+            // A window-drag surface over the whole bar, registered BEFORE the
+            // widgets: egui picks the last (topmost) hit, so the menus and
+            // buttons drawn afterwards win the pointer where they sit, and the
+            // bar only sees the empty area (icon, title spacing).
+            let drag = ui.interact(
+                bar_rect,
+                ui.scope_id().with("titlebar_drag"),
+                egui::Sense::click_and_drag(),
+            );
             ui.horizontal(|ui| {
                 if let Some(inset) = &inset {
                     ui.add_space(inset.leading);
@@ -524,10 +539,17 @@ impl CritaApp {
                     }
                 });
             });
+            if is_inset {
+                if drag.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    let maximized = ui.ctx().input(|i| i.viewport().maximized).unwrap_or(false);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+            }
         });
-        if inset.is_some() && panel.response.drag_started() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
+        let _ = panel;
     }
 
     /// Color panel: composited craft pieces (ADRs 0009) — persistent wheel,

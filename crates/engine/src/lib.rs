@@ -43,6 +43,12 @@ impl ToolState {
         st.smoothness_distance_max = st.smoothness_distance_max.clamp(0.0, 500.0);
         st.delay_distance = st.delay_distance.clamp(0.0, 500.0);
         st.tail_aggressiveness = st.tail_aggressiveness.clamp(0.0, 1.0);
+        st.stabilizer_samples_min = st.stabilizer_samples_min.clamp(1, 1000);
+        st.stabilizer_samples_max = st.stabilizer_samples_max.clamp(1, 1000);
+        // Linked pair, or min above max: keep min <= max (and equal when linked).
+        if st.keep_stabilizer_aspect || st.stabilizer_samples_min > st.stabilizer_samples_max {
+            st.stabilizer_samples_min = st.stabilizer_samples_max;
+        }
         st.zoom = if st.zoom.is_finite() { st.zoom.max(0.01) } else { 1.0 };
         brush
     }

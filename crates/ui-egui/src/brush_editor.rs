@@ -15,7 +15,7 @@
 use crita_brush_engine::{
     AutoBrushMask, BrushTip, CubicCurve, CurveMode, CurveOption, CurvePoint, DabGeometry, Image,
     MaskType, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba, SensorData,
-    SensorId, TipShape,
+    SensorId, Stabilization, TipShape,
 };
 use craft::ui::contract::Show as _;
 use craft::ui::display::{Picture, PictureSize};
@@ -198,11 +198,10 @@ impl BrushEditor {
                     .default_open(true)
                     .show(ui, |ui| self.tip_ui(ui));
                 ui.add_space(4.0);
-                // Estabilização sempre visível (por brush) — não usar
-                // CollapsingHeader: o usuário precisa achar o controle direto.
-                ui.separator();
-                self.stabilization_ui(ui);
-                ui.separator();
+                // Mesmo padrão recolhível do "Brush Tip" (setinha/disclosure).
+                egui::CollapsingHeader::new(t("Stabilization"))
+                    .default_open(true)
+                    .show(ui, |ui| self.stabilization_ui(ui));
                 ui.add_space(4.0);
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
@@ -249,17 +248,15 @@ impl BrushEditor {
 
     fn stabilization_ui(&mut self, ui: &mut egui::Ui) {
         // Estabilização POR BRUSH (estilo CSP): cada preset carrega a sua.
-        // O algoritmo vive no engine (`crita_brush_engine::stabilization`);
-        // aqui só editamos os campos do draft.
+        // O modelo vive no engine (`crita_brush_engine::Stabilization`); aqui
+        // só editamos o draft, com um grupo de controles por modo.
         use crita_brush_engine::StabilizationMode;
-        ui.label(egui::RichText::new(t("Stabilization")).strong());
         ui.label(
             egui::RichText::new(t("Stroke stabilization (this brush)"))
                 .small()
                 .weak(),
         );
-        let st = &mut self.opts.stabilization;
-        let current = st.mode.name();
+        let current = self.opts.stabilization.mode.name();
         egui::ComboBox::from_id_salt("stabilization_mode")
             .selected_text(current)
             .show_ui(ui, |ui| {
@@ -270,25 +267,115 @@ impl BrushEditor {
                     StabilizationMode::Stabilizer,
                     StabilizationMode::Pixel,
                 ] {
-                    ui.selectable_value(&mut st.mode, mode, mode.name());
+                    ui.selectable_value(&mut self.opts.stabilization.mode, mode, mode.name());
                 }
             });
-        let enabled = st.mode != StabilizationMode::None;
-        ui.add_enabled_ui(enabled, |ui| {
-            let mut distance = f64::from(st.smoothness_distance_max);
-            if ui
-                .add(
-                    egui::Slider::new(&mut distance, 0.0..=200.0)
-                        .text(t("Distance"))
-                        .step_by(1.0),
-                )
-                .changed()
-            {
-                st.smoothness_distance_min = distance as f32;
-                st.smoothness_distance_max = distance as f32;
+        let st = &mut self.opts.stabilization;
+        match st.mode {
+            StabilizationMode::None => {
+                ui.label(egui::RichText::new(t("Stabilization is off")).weak());
             }
-            ui.checkbox(&mut st.smooth_pressure, t("Smooth pressure"));
-        });
+            StabilizationMode::Basic => Self::stabilization_basic_ui(ui, st),
+            StabilizationMode::Weighted => Self::stabilization_weighted_ui(ui, st),
+            StabilizationMode::Stabilizer => Self::stabilization_stabilizer_ui(ui, st),
+            StabilizationMode::Pixel => Self::stabilization_pixel_ui(ui, st),
+        }
+        // Link kept in the preset but not a stroke input; mirror here so the
+        // two-value modes never hold mismatched pairs on screen.
+        Self::apply_stabilizer_link(st);
+    }
+
+    /// Basic: só o "Snap to Assistants" (Krita). O Bézier usa a distância
+    /// interna padrão; não expomos distância neste modo, como no Krita.
+    fn stabilization_basic_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
+        ui.checkbox(&mut st.snap_to_assistants, t("Snap to Assistants"));
+    }
+
+    /// Weighted: distância em velocidade máx/mín (com link), cauda, suavizar
+    /// pressão e distância escalável. Todos ligados no `Weighted` do engine.
+    fn stabilization_weighted_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
+        ui.checkbox(&mut st.keep_aspect_ratio, t("Link distance min/max"));
+        let linked = st.keep_aspect_ratio;
+        let mut max = st.smoothness_distance_max;
+        if ui
+            .add(egui::Slider::new(&mut max, 0.0..=200.0).text(t("Distance at Max Speed")).step_by(1.0))
+            .changed()
+        {
+            st.smoothness_distance_max = max;
+            if linked {
+                st.smoothness_distance_min = max;
+            }
+        }
+        let mut min = st.smoothness_distance_min;
+        if ui
+            .add_enabled(!linked, egui::Slider::new(&mut min, 0.0..=200.0).text(t("Distance at Min Speed")).step_by(1.0))
+            .changed()
+        {
+            st.smoothness_distance_min = min;
+        }
+        let mut tail = st.tail_aggressiveness * 100.0;
+        if ui
+            .add(egui::Slider::new(&mut tail, 0.0..=100.0).text(t("Stroke Ending")).suffix(" %"))
+            .changed()
+        {
+            st.tail_aggressiveness = tail / 100.0;
+        }
+        ui.checkbox(&mut st.smooth_pressure, t("Smooth pressure"));
+        ui.checkbox(&mut st.scalable_distance, t("Scalable distance"));
+    }
+
+    /// Stabilizer: contagem de amostras (velocidade máx/mín, com link),
+    /// delay (px), fechar a curva no fim e estabilizar sensores.
+    fn stabilization_stabilizer_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
+        ui.checkbox(&mut st.keep_stabilizer_aspect, t("Link samples min/max"));
+        let linked = st.keep_stabilizer_aspect;
+        let mut max = st.stabilizer_samples_max;
+        if ui
+            .add(
+                egui::Slider::new(&mut max, 1..=200)
+                    .text(t("Sample Count at Max Speed")),
+            )
+            .changed()
+        {
+            st.stabilizer_samples_max = max;
+            st.stabilizer_use_samples = true;
+            if linked {
+                st.stabilizer_samples_min = max;
+            }
+        }
+        let mut min = st.stabilizer_samples_min;
+        if ui
+            .add_enabled(
+                !linked,
+                egui::Slider::new(&mut min, 1..=200).text(t("Sample Count at Min Speed")),
+            )
+            .changed()
+        {
+            st.stabilizer_samples_min = min.min(st.stabilizer_samples_max);
+            st.stabilizer_use_samples = true;
+        }
+        ui.checkbox(&mut st.use_delay_distance, t("Delay"));
+        ui.add_enabled(
+            st.use_delay_distance,
+            egui::Slider::new(&mut st.delay_distance, 0.0..=200.0)
+                .text(t("Delay distance"))
+                .suffix(" px"),
+        );
+        ui.checkbox(&mut st.finish_stabilized_curve, t("Finish line"));
+        ui.checkbox(&mut st.stabilize_sensors, t("Stabilize sensors"));
+    }
+
+    /// Pixel: só o "Snap to Assistants" (Krita).
+    fn stabilization_pixel_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
+        ui.checkbox(&mut st.snap_to_assistants, t("Snap to Assistants"));
+    }
+
+    /// Mirrors the linked pair in the model so the preset never holds an
+    /// inconsistent min/max pair while linked.
+    fn apply_stabilizer_link(st: &mut Stabilization) {
+        if st.keep_stabilizer_aspect {
+            st.stabilizer_samples_min = st.stabilizer_samples_max;
+        }
     }
 
     fn tip_ui(&mut self, ui: &mut egui::Ui) {

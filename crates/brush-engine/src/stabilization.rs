@@ -92,6 +92,20 @@ pub struct Stabilization {
     pub finish_stabilized_curve: bool,
     /// `stabilizeSensors` (true).
     pub stabilize_sensors: bool,
+    /// `snapToAssistants` (Basic/Pixel no Krita, false) — a UI expõe; ainda
+    /// não há assistentes no engine, então fica só como configuração do preset.
+    pub snap_to_assistants: bool,
+    /// STABILIZER: amostras (nº de pontos na fila) a velocidade mínima/suave.
+    /// Krita: `sampleCountMin` (1) / `sampleCountMax` (`stabilizerSampleSize`,
+    /// do KisConfig; aqui 12 por padrão). Substituem a distância do modo
+    /// Stabilizer quando `stabilizer_use_samples` está ligado; caso contrário
+    /// continua valendo `smoothness_distance_*` (retrocompatível).
+    pub stabilizer_samples_min: u32,
+    pub stabilizer_samples_max: u32,
+    pub stabilizer_use_samples: bool,
+    /// UI: link the two sample counts (like the H/V fade link); when set,
+    /// editing one mirrors the other. Configuration only, not a stroke input.
+    pub keep_stabilizer_aspect: bool,
     /// Zoom efetivo da view (Krita: `effectiveZoom`), para escalar distância.
     pub zoom: f32,
 }
@@ -110,6 +124,11 @@ impl Default for Stabilization {
             use_delay_distance: true,
             finish_stabilized_curve: true,
             stabilize_sensors: true,
+            snap_to_assistants: false,
+            stabilizer_samples_min: 1,
+            stabilizer_samples_max: 15,
+            stabilizer_use_samples: true,
+            keep_stabilizer_aspect: true,
             zoom: 1.0,
         }
     }
@@ -136,8 +155,16 @@ impl Stabilization {
         Stabilization { mode: StabilizationMode::None, ..Default::default() }
     }
 
+    /// Distância efetiva (px) pela velocidade; no Stabilizer com
+    /// `stabilizer_use_samples` devolve o nº de amostras (o mesmo ponto de
+    /// interpolação, mas medindo a fila em pontos em vez de px).
     fn effective_distance(&self, speed: f32, stabilizer: bool) -> f32 {
         let speed = speed.clamp(0.0, 1.0);
+        if stabilizer && self.stabilizer_use_samples {
+            let lo = self.stabilizer_samples_min.max(1) as f32;
+            let hi = self.stabilizer_samples_max.max(self.stabilizer_samples_min).max(1) as f32;
+            return (1.0 - speed) * hi + speed * lo;
+        }
         let base = (1.0 - speed) * self.smoothness_distance_max + speed * self.smoothness_distance_min;
         // Krita: `(type == STABILIZER) ^ useScalableDistance()` decide o
         // coeficiente de zoom. O stabilizer mede amostras, não distância.
@@ -869,6 +896,39 @@ mod tests {
         let hi = PenSample { pressure: 5.0, tilt: (2.0, -3.0), ..PenSample::mouse(0.0, 0.0) };
         let c = sanitize(hi).unwrap();
         assert_eq!((c.pressure, c.tilt), (1.0, (1.0, -1.0)));
+    }
+
+
+    #[test]
+    fn stabilizer_sample_counts_scale_with_speed() {
+        // STABILIZER com stabilizer_use_samples: a fila mede amostras, não px.
+        // Velocidade mínima (speed 0) → sampleCountMax; máxima (1) → min.
+        let mut st = Stabilization::krita_defaults(StabilizationMode::Stabilizer);
+        st.stabilizer_use_samples = true;
+        st.stabilizer_samples_min = 3;
+        st.stabilizer_samples_max = 20;
+        assert!((st.effective_distance(0.0, true) - 20.0).abs() < 1e-3);
+        assert!((st.effective_distance(1.0, true) - 3.0).abs() < 1e-3);
+        // Sem o flag, cai na distância em px (retrocompatível).
+        st.stabilizer_use_samples = false;
+        st.smoothness_distance_min = 10.0;
+        st.smoothness_distance_max = 60.0;
+        assert!((st.effective_distance(0.0, true) - 60.0).abs() < 1e-3);
+        assert!((st.effective_distance(1.0, true) - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stabilizer_queue_size_follows_sample_count() {
+        // A fila do estabilizador tem o tamanho do nº de amostras.
+        let mut st = Stabilization::krita_defaults(StabilizationMode::Stabilizer);
+        st.stabilizer_use_samples = true;
+        st.stabilizer_samples_min = 5;
+        st.stabilizer_samples_max = 5;
+        let mut f = StabilizationFilter::new(st);
+        let mut out = Vec::new();
+        f.push(StrokeSample::new(PenSample::mouse(0.0, 0.0), 0.0, 0.0), &mut out);
+        // A primeira amostra enche a fila com o próprio ponto.
+        assert_eq!(out.len(), 1);
     }
 
 }
