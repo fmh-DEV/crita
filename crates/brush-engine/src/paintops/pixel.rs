@@ -423,10 +423,10 @@ pub struct PixelBrush {
     last_dab_color: Option<Rgba>,
     /// Posição do último dab (para o eixo de interpolação de cor).
     last_dab_pos: Option<(f32, f32)>,
-    /// Passa-baixa do fator de Darken por dab (média móvel), para remover o
-    /// degrau residual de tonalidade em brush grande. Só usado quando Darken
-    /// está ativo; -1 = não inicializado (primeiro dab salta direto).
-    darken_ema: f32,
+    /// Passa-baixa (média móvel) dos fatores de dinâmica de cor por dab
+    /// `[darken, mix, hsv]`, para remover o degrau residual entre dabs em
+    /// brush grande. -1 = não inicializado (primeiro dab salta direto).
+    color_ema: [f32; 3],
 }
 
 /// Valor da opção para este dab (Krita: KisCurveOption::computeSizeLikeValue
@@ -865,6 +865,36 @@ fn eval_color_dynamics(
     (val(&cd.darken), val(&cd.mix), val(&cd.hsv))
 }
 
+/// One-pole low-pass (exponential moving average) of the per-dab color
+/// factors. Deterministic, in-place (`ema` = [darken, mix, hsv]), no
+/// allocation. Only active dynamics are smoothed; inactive keep their raw
+/// value (disabling one never perturbs the others).
+fn smooth_color_factors(
+    ema: &mut [f32; 3],
+    cd: &ColorDynamics,
+    d: f32,
+    m: f32,
+    h: f32,
+) -> (f32, f32, f32) {
+    const A: f32 = 0.2;
+    let ema_one = |slot: &mut f32, raw: f32, active: bool| -> f32 {
+        if !active {
+            *slot = -1.0; // reset when the dynamic is off
+            return raw;
+        }
+        if *slot < 0.0 {
+            *slot = raw;
+        } else {
+            *slot += (raw - *slot) * A;
+        }
+        *slot
+    };
+    let d = ema_one(&mut ema[0], d, cd.darken.is_checked);
+    let m = ema_one(&mut ema[1], m, cd.mix.is_checked);
+    let h = ema_one(&mut ema[2], h, cd.hsv.is_checked);
+    (d, m, h)
+}
+
 /// Valor do padrão procedural em (x, y) do canvas, 0..1, repetido por tile.
 /// Determinístico e sem recursos; define a fração de cobertura preservada.
 fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f32) -> f32 {
@@ -959,7 +989,7 @@ impl PixelBrush {
             airbrush_last: None,
             last_dab_color: None,
             last_dab_pos: None,
-            darken_ema: -1.0,
+            color_ema: [-1.0, -1.0, -1.0],
         }
     }
 
@@ -1267,7 +1297,7 @@ impl PaintOp for PixelBrush {
         self.airbrush_last = None;
         self.last_dab_color = None;
         self.last_dab_pos = None;
-        self.darken_ema = -1.0;
+        self.color_ema = [-1.0, -1.0, -1.0];
     }
 
     /// Continua o traço até `sample.pos`, posicionando dabs com o spacing
@@ -1304,7 +1334,7 @@ impl PaintOp for PixelBrush {
         let average_opacity = &mut self.average_opacity;
         let last_dab_color = &mut self.last_dab_color;
         let last_dab_pos = &mut self.last_dab_pos;
-        let darken_ema = &mut self.darken_ema;
+        let color_ema = &mut self.color_ema;
         let fan_step = fan_corners_step(&params);
         let mut last_step = (step_x, step_y);
         self.state.line_to_aniso_dyn(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {
@@ -1371,16 +1401,11 @@ impl PaintOp for PixelBrush {
             last_step = spacing_for(&params, &dyn_, &input, metrics);
             let base = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
             let (d, m, h) = eval_color_dynamics(&params.color_dynamics, &input, metrics);
-            // Passa-baixa do fator de Darken (média móvel) para remover o
-            // degrau residual entre dabs em brush grande; só quando ativo.
-            let d = if params.color_dynamics.darken.is_checked {
-                const A: f32 = 0.2;
-                if *darken_ema < 0.0 { *darken_ema = d; }
-                else { *darken_ema += (d - *darken_ema) * A; }
-                *darken_ema
-            } else {
-                d
-            };
+            // Passa-baixa dos fatores de cor (média móvel) para remover o
+            // degrau residual entre dabs em brush grande; só nas dinâmicas
+            // ativas. A mesma constante das três (suavidade uniforme, sem
+            // alterar o sentido da curva).
+            let (d, m, h) = smooth_color_factors(color_ema, &params.color_dynamics, d, m, h);
             let stroke_phase = (input.stroke_length as f32 * 0.02).fract();
             let color = apply_color_dynamics(&params.color_dynamics, base, params.background, d, m, h, stroke_phase);
             // Cor contínua entre dabs (só com dinâmica de cor ativa).
@@ -1892,6 +1917,69 @@ mod color_tests {
         // strength 0 → sem mistura: preserva o foreground.
         let c = apply_color_dynamics(&cd, fg, bg, 0.0, mix, 0.0, 0.0);
         assert!((c.r - fg.r).abs() < 1e-6, "strength 0 preserva fg: {c:?}");
+    }
+
+    #[test]
+    fn mix_ema_is_smooth_and_neutral_when_off() {
+        // Passa-baixa dos fatores: subida em degraus não oscila nem cai;
+        // convergência suave. Desligado mantém o fator cru (sem perturbar).
+        let mut ema = [-1.0f32; 3];
+        let mut cd = ColorDynamics::default();
+        cd.mix.is_checked = true;
+        cd.darken.is_checked = false;
+        cd.hsv.is_checked = false;
+        let mut prev = -1.0f32;
+        for i in 0..=10 {
+            let raw = i as f32 / 10.0;
+            let (_, m, _) = smooth_color_factors(&mut ema, &cd, 0.0, raw, 0.0);
+            assert!(m >= prev - 1e-6, "EMA do Mix não deve cair: {prev} -> {m}");
+            prev = m;
+        }
+        assert!(prev > 0.5 && prev < 1.0, "convergência suave: {prev}");
+        // Dinâmicas inativas passam cru (sem suavização).
+        let (d, _, h) = smooth_color_factors(&mut ema, &cd, 0.9, 0.3, 0.8);
+        // d=darken, h=hsv — inativos, então crus.
+        assert!((d - 0.9).abs() < 1e-6);
+        assert!((h - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mix_factor_smoothed_along_stroke_large_brush() {
+        // Brush 81 px, Spacing .15, Mix com Pressure: a cor muda continuamente
+        // (sem degraus de dab). 2ª diferença do canal azul abaixo do limiar.
+        use crate::{Image, Surface};
+        let size = 81.0f32;
+        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.15, ..Default::default() };
+        p.color = Rgba::rgb(0.9, 0.1, 0.1);
+        p.background = Rgba::rgb(0.1, 0.1, 0.9);
+        p.tip.auto_spacing = false;
+        p.tip.antialias = true;
+        p.color_dynamics.mix.is_checked = true;
+        p.color_dynamics.mix = p.color_dynamics.mix.clone().with_pressure_default();
+        let w = 1200usize;
+        let mut img = Image::new(w, (size as usize) * 2 + 40, Rgba::TRANSPARENT);
+        let mut b = PixelBrush::new(p);
+        b.reset_stroke();
+        let y = img.height as f32 * 0.5;
+        for i in 0..=2000 {
+            let t = i as f32 / 2000.0;
+            let mut s = PenSample::mouse(20.0 + t * (w as f32 - 40.0), y);
+            s.pressure = 0.2 + 0.8 * t;
+            b.line_to(&mut img, &s);
+        }
+        let cy = y as usize;
+        let mut max_d2 = 0.0f32;
+        let mut p0: Option<f32> = None;
+        let mut p1: Option<f32> = None;
+        for x in 30..(w - 30) {
+            let c = img.get(x, cy).b;
+            if let (Some(a), Some(v)) = (p0, p1) {
+                max_d2 = max_d2.max((2.0 * v - a - c).abs());
+            }
+            p0 = p1;
+            p1 = Some(c);
+        }
+        assert!(max_d2 < 0.01, "degraus de dab no Mix em brush grande: 2ª dif {max_d2}");
     }
 }
 

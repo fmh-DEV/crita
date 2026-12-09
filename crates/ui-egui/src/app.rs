@@ -127,6 +127,9 @@ pub struct CritaApp {
     last_input: Option<(f32, f32, f64)>,
     /// Raw samples of the active stroke: the `paint.stroke` command record.
     stroke_points: Vec<StrokeSample>,
+    /// Physical brush captured at stroke start, recorded into the
+    /// `StrokeCommand` so replay reproduces the same dabs (DPI-independent).
+    stroke_brush: Option<PixelBrushParams>,
     last_pos: Option<(f32, f32)>,
     /// Last sample emitted this stroke: reused when the tablet feed blinks
     /// (pen lift, proximity hiccup) so a dab never jumps to full pressure.
@@ -243,6 +246,7 @@ impl CritaApp {
             stroke: None,
             last_input: None,
             stroke_points: Vec::new(),
+            stroke_brush: None,
             last_pos: None,
             stroke_sample: None,
             shot_done: false,
@@ -383,6 +387,15 @@ impl CritaApp {
                 .map(|f| (f.create)())
                 .unwrap_or_else(|| Box::new(PixelBrush::new(PixelBrushParams::default())));
         }
+        Box::new(PixelBrush::new(self.physical_brush_params()))
+    }
+
+    /// The brush exactly as the canvas paints with it: physical size,
+    /// `device_scale` = DPI, foreground/background colours, auto-mix and the
+    /// stabilization in physical units. Used both to build the live paint op
+    /// and to record `StrokeCommand.brush`, so a replay reproduces the same
+    /// dabs on any DPI (logical vs physical divergence was the replay bug).
+    fn physical_brush_params(&self) -> PixelBrushParams {
         let mut params = self.tools.brush.clone();
         params.size = self.physical_brush_size();
         // The canvas buffer is physical; the mask's AA and supersampling are
@@ -401,7 +414,9 @@ impl CritaApp {
         } else {
             None
         };
-        Box::new(PixelBrush::new(params))
+        // Stabilization in physical units (the replay must not re-scale).
+        params.stabilization = self.physical_smoothing();
+        params
     }
 
     fn sample(&self, cx: f32, cy: f32) -> PenSample {
@@ -836,6 +851,9 @@ impl CritaApp {
         self.color_history.insert(0, c);
         self.color_history.truncate(16);
         let brush = self.current_brush();
+        // The recorded command carries the PHYSICAL brush (size/device_scale/
+        // stabilization), so replay is deterministic regardless of DPI.
+        self.stroke_brush = Some(self.physical_brush_params());
         let smoothing = self.physical_smoothing();
         let mut session = StrokeSession::new(brush, smoothing);
         self.stroke_sample = None;
@@ -918,13 +936,13 @@ impl CritaApp {
             self.canvas_damage.mark(rect);
         }
         if !self.stroke_points.is_empty() {
+            let brush = self
+                .stroke_brush
+                .take()
+                .unwrap_or_else(|| self.physical_brush_params());
             let command = StrokeCommand {
                 points: std::mem::take(&mut self.stroke_points),
-                brush: {
-                    let mut b = self.tools.brush.clone();
-                    b.color = Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 };
-                    b
-                },
+                brush,
             };
             self.journal.paint_stroke(command);
         }

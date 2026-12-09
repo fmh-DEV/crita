@@ -114,6 +114,17 @@ impl StrokeCommand {
         StrokeCommand { points: Vec::new(), brush }
     }
 
+    /// Replays the command into a fresh `PixelBrush` built from its own
+    /// recorded brush (physical size + device_scale + stabilization). This is
+    /// the deterministic replay: the same command paints the same pixels
+    /// regardless of the current UI/DPI, because nothing logical is
+    /// re-derived. Returns the points the paint op actually consumed.
+    pub fn play_from_brush(&self, surface: &mut dyn Surface) -> Vec<PenSample> {
+        use crate::paintops::PixelBrush;
+        let op: Box<dyn PaintOp> = Box::new(PixelBrush::new(self.brush.clone()));
+        self.play(op, surface)
+    }
+
     /// Replays the command into `op`, returning the painted points.
     pub fn play(&self, op: Box<dyn PaintOp>, surface: &mut dyn Surface) -> Vec<PenSample> {
         let mut session = StrokeSession::new(op, self.brush.stabilization.clone());
@@ -197,5 +208,44 @@ mod tests {
         finish_smoothed(&mut op, &mut surface, &mut filter, &mut scratch);
         assert!(op.0.len() > points.len(), "Basic emite a curva amostrada");
         assert_eq!(op.0.last().copied(), Some((20.0, 10.0)));
+    }
+
+    #[test]
+    fn replay_is_deterministic_at_device_scale_two() {
+        // The recorded brush is PHYSICAL (size already doubled, device_scale=2,
+        // stabilization in physical units). Live and replay must paint the
+        // same pixels; a logical/physical mismatch would halve the dabs.
+        use crate::paintops::PixelBrushParams;
+        use crate::stabilization::{Stabilization, StabilizationMode};
+
+        let mut brush = PixelBrushParams::default();
+        brush.size = 40.0; // physical (a 20 px logical brush at 2x)
+        brush.device_scale = 2.0;
+        brush.spacing = 0.15;
+        brush.color = Rgba::rgb(0.2, 0.3, 0.4);
+        brush.stabilization = Stabilization::krita_defaults(StabilizationMode::Basic);
+
+        let points: Vec<(f32, f32)> = (0..12).map(|i| (20.0 + i as f32 * 3.0, 40.0 + (i as f32 * 0.5).sin() * 8.0)).collect();
+        let samples: Vec<StrokeSample> = points
+            .iter()
+            .enumerate()
+            .map(|(i, (x, y))| StrokeSample::new(PenSample::mouse(*x, *y), 0.0, i as f64 * 10.0))
+            .collect();
+
+        let mut live = Image::new(120, 120, Rgba::TRANSPARENT);
+        let mut session = StrokeSession::new(Box::new(crate::PixelBrush::new(brush.clone())), brush.stabilization.clone());
+        for s in &samples {
+            session.point(&mut live, *s);
+        }
+        session.finish(&mut live);
+
+        let command = StrokeCommand { points: samples, brush: brush.clone() };
+        let mut replay = Image::new(120, 120, Rgba::TRANSPARENT);
+        command.play_from_brush(&mut replay);
+
+        assert_eq!(live.data, replay.data, "replay físico (device_scale=2) deve casar com a sessão viva");
+        // E o brush gravado carrega o estado físico (não o lógico):
+        assert_eq!(command.brush.device_scale, 2.0);
+        assert_eq!(command.brush.size, 40.0);
     }
 }
