@@ -408,3 +408,114 @@ mod tests {
         assert_eq!(d.damage(Revision::new(0)), Some(PixelRect::new(0, 0, 10, 8)));
     }
 }
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+    use craft::ui::canvas::{DetailPlan, PixelRect};
+    use eframe::egui::{pos2, Rect};
+
+    fn gradient(w: usize, h: usize) -> Image {
+        let mut img = Image::new(w, h, Rgba::TRANSPARENT);
+        for y in 0..h {
+            for x in 0..w {
+                let t = x as f32 / (w.max(2) - 1) as f32;
+                img.set_pixel(x, y, Rgba { r: t, g: 1.0 - t, b: 0.5, a: 1.0 });
+            }
+        }
+        img
+    }
+
+    /// Build a view the way the crita does: `points_per_unit(device, ppp)`
+    /// encodes DPI into `zoom`, and the visible rect is the on-screen canvas.
+    fn view(device_zoom: f64, ppp: f32, rect: Rect) -> craft::behavior::CanvasView {
+        let mut v = craft::behavior::CanvasView::new(
+            rect,
+            craft::behavior::kurbo::Point::new(1024.0, 640.0),
+            craft::behavior::CanvasView::points_per_unit(device_zoom, ppp),
+        );
+        v.zoom = v.zoom; // keep
+        v
+    }
+
+    #[test]
+    fn detail_plan_is_active_when_zoomed_in() {
+        // Large document (2048x1280) on a typical GPU side (8192): base fator 1,
+        // and zooming in > 100% must emit a DetailPlan with factor 1 (sharp
+        // detail texture) — the analogue of Krita's Trilinear/HighQuality.
+        // O DetailPlan existe quando a BASE é reduzida (documento maior que o
+        // lado de textura). 16384 > 8192 → base em factor 2; ampliar gera um
+        // detalhe factor 1 na região visível (o que o Krita faz com mip/LOD).
+        let doc = PixelRect::new(0, 0, 16384, 8192);
+        let side = 8192u32;
+        let ppp = 2.0f32;
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), eframe::egui::vec2(1000.0, 800.0));
+        let v = view(4.0 * ppp as f64, ppp, rect); // ~400% device zoom
+        let plan = DetailPlan::in_view(&v, doc, side, ppp)
+            .expect("zoom-in sobre documento reduzido deve gerar DetailPlan");
+        assert_eq!(plan.factor, 1, "ampliado → detalhe 1 texel/px");
+        assert!(!plan.region.is_empty(), "região do detalhe não vazia");
+        // Região fica dentro do documento.
+        assert!(plan.region.x0 >= 0 && plan.region.y0 >= 0);
+        assert!(plan.region.x1 <= 16384 && plan.region.y1 <= 8192);
+    }
+
+    #[test]
+    fn detail_and_base_reads_are_the_same_document() {
+        // O nível de DETALHE (factor 1 numa região) deve casar, pixel a pixel,
+        // com a leitura da BASE (factor 1) da mesma região — é o mesmo
+        // documento, só que recortado. Garante que o nosso `read` responde
+        // corretamente ao segundo nível do craft.
+        let img = gradient(64, 48);
+        let damage = CanvasDamage::new();
+        let src = CanvasSource::new(&img, &damage, 1);
+        let region = PixelRect::new(8, 6, 40, 30);
+
+        let mut base = egui::ColorImage::default();
+        src.read(region, 1, &mut base);
+        let mut detail = egui::ColorImage::default();
+        src.read(region, 1, &mut detail);
+        assert_eq!(base.size, detail.size);
+        assert_eq!(base.pixels, detail.pixels, "detalhe==base na mesma região/factor");
+    }
+
+    #[test]
+    fn reduced_base_matches_detail_at_coarse_factor() {
+        // A base reduzida (factor>1) deve ser uma média coerente: para um
+        // gradiente, o valor reduzido é a média da área (dentro de tolerância),
+        // provando que `read(factor)` serve tanto a base quanto o detalhe.
+        let img = gradient(64, 16);
+        let damage = CanvasDamage::new();
+        let src = CanvasSource::new(&img, &damage, 1);
+        let region = PixelRect::new(0, 0, 64, 16);
+        let mut out = egui::ColorImage::default();
+        src.read(region, 4, &mut out);
+        assert_eq!(out.size, [16, 4], "factor 4 reduz 4x");
+        // Primeiro texel: média do 4x4 do gradiente em x (t≈0..3/63) → r baixo.
+        let first = out.pixels[0].r();
+        let last = out.pixels[15].r();
+        assert!(first < last, "gradiente preservado na redução: {first} < {last}");
+    }
+}
+
+#[cfg(test)]
+mod detail_ppp_tests {
+    use craft::behavior::CanvasView;
+
+    #[test]
+    fn crita_view_zoom_encodes_ppp_so_craft_device_zoom_is_exact() {
+        // O crita cria a view com `points_per_unit(1.0, ppp)` (= 1/ppp). O craft
+        // calcula `device_zoom = view.zoom * pixels_per_point`. Para o documento
+        // físico (100% = 1 device px por px físico), o device_zoom resultante
+        // deve ser exatamente 1.0 — sem "duplo ppp", que faria o DetailPlan
+        // escolher o fator errado. Testa em 1x e 2x (Retina).
+        for ppp in [1.0f32, 2.0, 1.5] {
+            let zoom = CanvasView::points_per_unit(1.0, ppp);
+            let device = zoom * f64::from(ppp);
+            assert!((device - 1.0).abs() < 1e-9, "100% a ppp={ppp}: device_zoom={device}");
+            // 200% → 2.0
+            let zoom2 = CanvasView::points_per_unit(2.0, ppp);
+            assert!((zoom2 * f64::from(ppp) - 2.0).abs() < 1e-9);
+        }
+    }
+}

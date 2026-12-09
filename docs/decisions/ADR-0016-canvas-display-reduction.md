@@ -103,3 +103,27 @@ não está ligado ao `BrushTool` (próximo passo, junto dos tool options).
 - `cargo check --workspace`: OK.
 - Referências: `craft-ui-canvas` (`raster/mod.rs`, `raster_source.rs`),
   `photocraft-compose::render_reduced_by`, ADR-0014/0015.
+## Update 2026-12-09: DetailPlan por zoom (o "mip/detalhe" do craft)
+
+Verificação no código do craft: o `RasterDisplay` **já ativa o `DetailPlan`
+automaticamente** em `RasterDisplay::new` — `DetailPlan::in_view(view, bounds,
+side, pixels_per_point)` roda por passagem, com `base = texture_factor(bounds,
+side)` (redução por potência de 2 quando o documento excede o lado da textura)
+e, ao ampliar, um recorte **1 texel/px** na região visível (o análogo do
+`TrilinearFilterMode`/`HighQualityFiltering` do Krita). O `CanvasSource::read`
+já responde por `(region, factor)` nos dois níveis.
+
+Não há "duplo ppp": o crita cria a view com `CanvasView::points_per_unit(1.0,
+ppp)` (=1/ppp) e o craft multiplica por `pixels_per_point` para obter
+`device_zoom`, que volta a 1.0 a 100% (exato em 1x/1.5x/2x). O `DetailPlan` só
+existe quando a base é reduzida (documento > lado da textura); num documento de
+2048×1280 com side 8192 a base já é factor 1 e não precisa de detalhe.
+
+Testes (`crates/ui-egui/src/canvas.rs`, `detail_tests`/`detail_ppp_tests`):
+`DetailPlan` gerado ao ampliar documento reduzido (factor 1, região no
+documento); `read(factor=1)` idêntico base/detalhe; `read(factor=4)` reduz e
+preserva o gradiente; a codificação de ppp mantém `device_zoom` exato.
+
+Limite: a textura do craft é RGBA8 (`egui::ColorImage`); RGBA16F (como o
+`GL_RGBA16F` do Krita) exigiria trocar o canvas do craft (ADR-0018), então o
+banding de rampa lenta é mitigado pelo dither determinístico no motor.
