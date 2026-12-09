@@ -423,6 +423,9 @@ pub struct PixelBrush {
     last_dab_color: Option<Rgba>,
     /// Posição do último dab (para o eixo de interpolação de cor).
     last_dab_pos: Option<(f32, f32)>,
+    /// Valor da curva de Hue no último dab (para interpolar o matiz por pixel
+    /// ao longo do segmento — continuidade do Hue em brush grande).
+    last_dab_h: Option<f32>,
     /// Passa-baixa (média móvel) dos fatores de dinâmica de cor por dab
     /// `[darken, mix, hsv]`, para remover o degrau residual entre dabs em
     /// brush grande. -1 = não inicializado (primeiro dab salta direto).
@@ -829,16 +832,18 @@ fn apply_color_dynamics(
             c[2] + (bg.b - c[2]) * t,
         ];
     }
-    // HSV: varia hue/sat/value por dab (oscilação determinística pela fase do
-    // traço, não por segmento — ver `phase=stroke_phase` no call site).
-    if hsv > 0.0 {
-        let (mut h, mut s, mut v) = rgb_to_hsv(c);
-        let osc = (phase * std::f32::consts::TAU).sin() * 0.5; // -0.5..0.5
-        h = (h + hsv * osc).rem_euclid(1.0);
-        s = (s + hsv * osc).clamp(0.0, 1.0);
-        v = (v + hsv * osc).clamp(0.0, 1.0);
-        c = hsv_to_rgb(h, s, v);
+    // Hue (Krita: KisHSVOption, ramo "h"): ROTAÇÃO de matiz pelo valor do
+    // sensor, SEM oscilação e SEM mexer em saturação/valor. O valor da curva
+    // (0..1) mapeia ±180° com 0.5 neutro: desloc = (valor-0.5)·2 → ±1 → ±0.5
+    // volta (=±180°). O antigo sin(phase) criava anéis repetitivos e a
+    // dependência do comprimento do traço causava diferença entre traços.
+    if cd.hsv.is_checked && cd.hsv.strength > 0.0 {
+        let (h, s, v) = rgb_to_hsv(c);
+        let shift = (hsv.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1 (±180°)
+        let h2 = (h + shift * 0.5).rem_euclid(1.0);
+        c = hsv_to_rgb(h2, s, v);
     }
+    let _ = phase;
     Rgba {
         r: c[0].clamp(0.0, 1.0),
         g: c[1].clamp(0.0, 1.0),
@@ -1005,6 +1010,7 @@ impl PixelBrush {
             airbrush_last: None,
             last_dab_color: None,
             last_dab_pos: None,
+            last_dab_h: None,
             color_ema: [-1.0, -1.0, -1.0],
         }
     }
@@ -1068,7 +1074,7 @@ impl PixelBrush {
         color: Rgba,
         average_opacity: &mut f32,
     ) {
-        Self::dab_with_prev(params, surface, x, y, dyn_, color, color, (0.0, 0.0), 0.0, average_opacity)
+        Self::dab_with_prev(params, surface, x, y, dyn_, color, color, 0.0, 0.0, (0.0, 0.0), (0.0, 0.0), 0.0, average_opacity)
     }
 
     /// Like [`dab_with`], but blends the colour from `color_prev` to `color`
@@ -1085,8 +1091,11 @@ impl PixelBrush {
         dyn_: &DabDynamics,
         color_prev: Rgba,
         color: Rgba,
-        seg: (f32, f32),
-        len: f32,
+        h_prev: f32,
+        h_cur: f32,
+        seg_start: (f32, f32),
+        seg_dir: (f32, f32),
+        seg_len: f32,
         average_opacity: &mut f32,
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
@@ -1130,14 +1139,7 @@ impl PixelBrush {
         // mistura de `color_prev` a `src` ao longo do eixo do segmento, para
         // que um dab grande não carimbe um disco de cor única (que aparece
         // como sobreposição/anel no traço). Sem dinâmica, prev == src.
-        let blend_colour = params.color_dynamics.is_active() && len > 1e-3;
-        let unit = if blend_colour {
-            let inv = 1.0 / len;
-            (seg.0 * inv, seg.1 * inv)
-        } else {
-            (0.0, 0.0)
-        };
-        let prev_src = source_color(dyn_.source_mode, color_prev, dyn_.background, dyn_.source_factor, dyn_.source_seed);
+        let blend_colour = params.color_dynamics.is_active() && seg_len > 1e-3;
         let per_pixel_source = matches!(
             dyn_.source_mode,
             SourceMode::TotalRandom | SourceMode::Pattern | SourceMode::LockedPattern
@@ -1224,20 +1226,38 @@ impl PixelBrush {
                 } else {
                     src
                 };
-                // Coloração: interpola prev→src pela projeção do pixel no eixo
-                // do segmento (0..1 dentro do dab), respeitando a ordem de
-                // colocar o prev no início. Determinístico, sem alocação.
+                // Hue CONTÍNUO por posição: o valor da curva de Hue é
+                // interpolado por pixel entre as extremidades do segmento
+                // (h_prev → h_cur pela projeção `t` no eixo). Qualquer dab que
+                // cubra o mesmo pixel enxerga o mesmo `t`/`h`, então a
+                // sobreposição de dabs não salta de matiz — era a causa do
+                // degrau/faceta quando o Hue variava. Ancorado na cor base
+                // (`src`, que leva só darken/mix; sem ler o canvas).
                 let src = if blend_colour {
-                    // distância do pixel ao centro do dab projetada no eixo
-                    let dxp = (px as f32 + 0.5) - x;
-                    let dyp = (py as f32 + 0.5) - y;
-                    let proj = dxp * unit.0 + dyp * unit.1; // -radius..radius
-                    let t = ((proj / (2.0 * radius)) + 0.5).clamp(0.0, 1.0);
-                    Rgba {
-                        r: prev_src.r + (src.r - prev_src.r) * t,
-                        g: prev_src.g + (src.g - prev_src.g) * t,
-                        b: prev_src.b + (src.b - prev_src.b) * t,
-                        a: src.a,
+                    let dxp = (px as f32 + 0.5) - seg_start.0;
+                    let dyp = (py as f32 + 0.5) - seg_start.1;
+                    let along = dxp * seg_dir.0 + dyp * seg_dir.1;
+                    let t = (along / seg_len).clamp(0.0, 1.0);
+                    if params.color_dynamics.hsv.is_checked {
+                        // HUE: rotação de matiz por PIXEL pela posição absoluta
+                        // no segmento (mesmo t/h p/ qualquer dab que cubra o
+                        // pixel → sem banda na sobreposição). Mais o valor da
+                        // curva interpolado h_prev→h_cur.
+                        let hv = (h_prev + (h_cur - h_prev) * t).clamp(0.0, 1.0);
+                        let (h0, s0, v0) = rgb_to_hsv([src.r, src.g, src.b]);
+                        let shift = (hv - 0.5) * 2.0;
+                        let hh = (h0 + shift * 0.5).rem_euclid(1.0);
+                        let cc = hsv_to_rgb(hh, s0, v0);
+                        Rgba { r: cc[0], g: cc[1], b: cc[2], a: src.a }
+                    } else {
+                        // MIX/DARKEN: interpolação prev→src (RGB) por posição,
+                        // como antes, para suavizar a cor entre dabs.
+                        Rgba {
+                            r: color_prev.r + (src.r - color_prev.r) * t,
+                            g: color_prev.g + (src.g - color_prev.g) * t,
+                            b: color_prev.b + (src.b - color_prev.b) * t,
+                            a: src.a,
+                        }
                     }
                 } else {
                     src
@@ -1366,6 +1386,7 @@ impl PaintOp for PixelBrush {
         let average_opacity = &mut self.average_opacity;
         let last_dab_color = &mut self.last_dab_color;
         let last_dab_pos = &mut self.last_dab_pos;
+        let last_dab_h = &mut self.last_dab_h;
         let color_ema = &mut self.color_ema;
         let fan_step = fan_corners_step(&params);
         let mut last_step = (step_x, step_y);
@@ -1439,7 +1460,9 @@ impl PaintOp for PixelBrush {
             // alterar o sentido da curva).
             let (d, m, h) = smooth_color_factors(color_ema, &params.color_dynamics, d, m, h);
             let stroke_phase = (input.stroke_length as f32 * 0.02).fract();
-            let color = apply_color_dynamics(&params.color_dynamics, base, params.background, d, m, h, stroke_phase);
+            // Hue é aplicado por PIXEL em `dab_with_prev` (contínuo por
+            // posição); aqui a cor leva só darken/mix (hue neutro = 0.5).
+            let color = apply_color_dynamics(&params.color_dynamics, base, params.background, d, m, 0.5, stroke_phase);
             // Cor contínua entre dabs (só com dinâmica de cor ativa).
             let (prev_color, seg_v, seg_l) = match (*last_dab_color, *last_dab_pos) {
                 (Some(pc), Some((lx, ly))) => {
@@ -1448,11 +1471,25 @@ impl PaintOp for PixelBrush {
                 }
                 _ => (color, (0.0, 0.0), 0.0),
             };
+            // Hue contínuo por pixel: interpola o VALOR da curva entre o dab
+            // anterior e o atual ao longo do segmento (mesmo `t` de qualquer
+            // dab que cubra o pixel → mesmo matiz na sobreposição).
+            let h_prev = last_dab_h.unwrap_or(h);
+            // Direção e comprimento do SEGMENTO inteiro (não do par de dabs),
+            // para o t absoluto do Hue por pixel.
+            let seg_dir = if seg_len > 1e-6 {
+                (seg_dx / seg_len, seg_dy / seg_len)
+            } else {
+                (0.0, 0.0)
+            };
+            let _ = (seg_v, seg_l);
             Self::dab_with_prev(
-                &params, surface, dx, dy, &dyn_, prev_color, color, seg_v, seg_l, average_opacity,
+                &params, surface, dx, dy, &dyn_, prev_color, color, h_prev, h,
+                seg_start, seg_dir, seg_len, average_opacity,
             );
             *last_dab_color = Some(color);
             *last_dab_pos = Some((dx, dy));
+            *last_dab_h = Some(h);
             last_step
         });
         self.airbrush_last = Some(sample.pos);
@@ -2078,6 +2115,116 @@ mod color_tests {
             prev = v;
         }
         assert!(rever <= 2, "rampa contínua (janela), poucas reversões: {rever}");
+    }
+
+    #[test]
+    fn hue_neutral_at_half_and_no_effect_when_off() {
+        let base = Rgba::rgb(0.8, 0.3, 0.3);
+        let mut cd = ColorDynamics::default();
+        cd.hsv.is_checked = false;
+        assert_eq!(apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.9, 0.3), base);
+        let mut cd = ColorDynamics::default();
+        cd.hsv.is_checked = true;
+        cd.hsv.strength = 0.0;
+        assert_eq!(apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.9, 0.3), base);
+        let mut cd = ColorDynamics::default();
+        cd.hsv.is_checked = true;
+        cd.hsv.strength = 1.0;
+        let c = apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.5, 0.7);
+        assert!((c.r - base.r).abs() < 1e-3 && (c.g - base.g).abs() < 1e-3 && (c.b - base.b).abs() < 1e-3,
+            "0.5 = neutro: {c:?}");
+    }
+
+    #[test]
+    fn hue_is_deterministic_and_independent_of_stroke_phase() {
+        let base = Rgba::rgb(0.7, 0.5, 0.2);
+        let mut cd = ColorDynamics::default();
+        cd.hsv.is_checked = true;
+        cd.hsv.strength = 1.0;
+        let v = 0.85;
+        let a = apply_color_dynamics(&cd, base, base, 0.0, 0.0, v, 0.0);
+        let b = apply_color_dynamics(&cd, base, base, 0.0, 0.0, v, 0.37);
+        let c = apply_color_dynamics(&cd, base, base, 0.0, 0.0, v, 0.91);
+        assert_eq!(a, b, "não depende da fase");
+        assert_eq!(a, c, "não depende da fase");
+    }
+
+    #[test]
+    fn hue_rotation_is_continuous_and_preserves_saturation_value() {
+        let base = Rgba::rgb(0.9, 0.2, 0.2);
+        let mut cd = ColorDynamics::default();
+        cd.hsv.is_checked = true;
+        cd.hsv.strength = 1.0;
+        let (_, _, v0) = rgb_to_hsv([base.r, base.g, base.b]);
+        let mut prev_h: Option<f32> = None;
+        for i in 0..=20 {
+            let val = i as f32 / 20.0;
+            let c = apply_color_dynamics(&cd, base, base, 0.0, 0.0, val, 0.0);
+            let (h, s, v) = rgb_to_hsv([c.r, c.g, c.b]);
+            assert!((v - v0).abs() < 0.02, "valor preservado: {v} vs {v0}");
+            assert!(s.is_finite() && (0.0..=1.0).contains(&s));
+            if let Some(ph) = prev_h {
+                let mut d = (h - ph).abs();
+                if d > 0.5 { d = 1.0 - d; }
+                assert!(d < 0.1, "salto de matiz: {ph} -> {h}");
+            }
+            prev_h = Some(h);
+        }
+    }
+
+    #[test]
+    fn hue_follows_fast_pressure_changes_without_jumps() {
+        // Variação RÁPIDA de pressão (senoide): o matiz acompanha de forma
+        // contínua entre dabs (sem saltos bruscos de cor), e dois traços com a
+        // mesma sequência de pressão saem idênticos (determinismo).
+        use crate::{Image, Surface};
+        let size = 80.0f32;
+        let mk = |p: &PixelBrushParams| -> Image {
+            let w = 1200usize;
+            let mut img = Image::new(w, (size as usize) * 2 + 20, Rgba::TRANSPARENT);
+            let mut b = PixelBrush::new(p.clone());
+            b.reset_stroke();
+            let y = img.height as f32 * 0.5;
+            for i in 0..=1500 {
+                let t = i as f32 / 1500.0;
+                let mut s = PenSample::mouse(20.0 + t * (w as f32 - 40.0), y);
+                s.pressure = 0.3 + 0.5 * (t * std::f32::consts::PI * 2.0).sin().abs();
+                b.line_to(&mut img, &s);
+            }
+            img
+        };
+        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.10, ..Default::default() };
+        p.color = Rgba::rgb(0.9, 0.15, 0.15);
+        p.tip.auto_spacing = false;
+        p.tip.antialias = true;
+        p.color_dynamics.hsv.is_checked = true;
+        p.color_dynamics.hsv = p.color_dynamics.hsv.clone().with_pressure_default();
+        let a = mk(&p);
+        let b = mk(&p);
+        assert_eq!(a.data, b.data, "determinístico sob variação de pressão");
+        // Nenhum pixel fica não-finito; e o matiz não dá saltos de > 90° entre
+        // pixels vizinhos do eixo (continuidade).
+        let cy = (a.height as f32 * 0.5) as usize;
+        let hue = |c: Rgba| {
+            let (r, g, bl) = (c.r, c.g, c.b);
+            let mx = r.max(g).max(bl);
+            let mn = r.min(g).min(bl);
+            let d = mx - mn;
+            if d < 1e-6 { 0.0 } else if mx == r { ((g - bl) / d).rem_euclid(6.0) / 6.0 } else if mx == g { (((bl - r) / d) + 2.0) / 6.0 } else { (((r - g) / d) + 4.0) / 6.0 }
+        };
+        let mut prev: Option<f32> = None;
+        for x in 40..(a.width - 40) {
+            let c = a.get(x, cy);
+            assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite());
+            if c.a < 0.9 { continue; }
+            let h = hue(c);
+            if let Some(pv) = prev {
+                let mut d = (h - pv).abs();
+                if d > 0.5 { d = 1.0 - d; }
+                assert!(d < 0.25, "salto de matiz entre pixels vizinhos: {pv}->{h}");
+            }
+            prev = Some(h);
+        }
     }
 }
 
