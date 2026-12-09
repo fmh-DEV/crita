@@ -66,8 +66,44 @@ const PALETTE: [[f32; 3]; 16] = [
     [0.98, 0.95, 0.85],
 ];
 
-const CANVAS_W: usize = 1024;
-const CANVAS_H: usize = 640;
+/// A4 document size at a print dpi: the canvas buffer is the physical document
+/// (A4 = 210×297 mm), so 300 dpi = 2480×3508 px etc. The sheet aspect is A4
+/// (portrait). `dpi` also drives the print intent; the on-screen `pixels_per_point`
+/// stays a separate display factor (`device_scale`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DocPreset {
+    /// A4 portrait at 300 dpi: 2480×3508 px (~139 MB f32 buffer).
+    #[default]
+    A4_300,
+    /// A4 portrait at 450 dpi: 3721×5262 px (~313 MB f32 buffer).
+    A4_450,
+    /// A4 portrait at 600 dpi: 4961×7016 px (~557 MB f32 buffer).
+    A4_600,
+}
+
+impl DocPreset {
+    pub const ALL: [DocPreset; 3] = [DocPreset::A4_300, DocPreset::A4_450, DocPreset::A4_600];
+    /// Physical document size in pixels (A4 = 8.27×11.69 in).
+    pub fn size(self) -> (usize, usize) {
+        match self {
+            // 210 mm = 8.2677 in; 297 mm = 11.6929 in.
+            DocPreset::A4_300 => (2480, 3508),
+            DocPreset::A4_450 => (3721, 5262),
+            DocPreset::A4_600 => (4961, 7016),
+        }
+    }
+    pub fn dpi(self) -> u32 {
+        match self {
+            DocPreset::A4_300 => 300,
+            DocPreset::A4_450 => 450,
+            DocPreset::A4_600 => 600,
+        }
+    }
+    pub fn label(self) -> String {
+        let (w, h) = self.size();
+        format!("A4 {} dpi ({}×{})", self.dpi(), w, h)
+    }
+}
 
 /// Tools in the left toolbar. The comic production set grows over time
 /// (pen, pencil, decoration rulers, panel tools).
@@ -113,6 +149,9 @@ pub struct CritaApp {
     /// new factor so it is never upscaled blocky on screen.
     canvas_scale: f32,
     canvas: Image,
+    /// Document size preset (A4 at 300/450/600 dpi). Changing it rebuilds the
+    /// canvas at the new physical size.
+    doc: DocPreset,
     /// The craft canvas view (fit/zoom/pan are craft's, ADR-0016/0018).
     canvas_view: CanvasView,
     /// Dirty tracking/revision the craft `RasterSource` reads.
@@ -203,8 +242,8 @@ impl CritaApp {
         crate::i18n::set_current(lang);
         let host = crate::i18n::build_host(lang);
         let pixels_per_point = cc.egui_ctx.pixels_per_point();
-        let canvas_w = (CANVAS_W as f32 * pixels_per_point).round() as usize;
-        let canvas_h = (CANVAS_H as f32 * pixels_per_point).round() as usize;
+        let doc = DocPreset::default();
+        let (canvas_w, canvas_h) = doc.size();
         let canvas = Image::new(canvas_w, canvas_h, Rgba::TRANSPARENT);
         let canvas_view = CanvasView::new(
             egui::Rect::NOTHING,
@@ -238,6 +277,7 @@ impl CritaApp {
             tools,
             journal: Journal::default(),
             pixels_per_point,
+            doc,
             canvas_scale: pixels_per_point,
             canvas,
             canvas_view,
@@ -283,12 +323,13 @@ impl CritaApp {
         }
     }
 
-    /// Brush diameter in physical canvas pixels. The canvas buffer is created
-    /// in physical resolution (`CANVAS_W/H × pixels_per_point`), so the dab
-    /// the engine stamps must be scaled by the same factor — otherwise a
-    /// "100 px" brush would paint at half size on a 2× display.
+    /// Brush diameter in document pixels. The canvas buffer IS the physical
+    /// document (A4 at 300/450/600 dpi), so the brush `size` is already in
+    /// document px — it is NOT multiplied by `pixels_per_point` (that is the
+    /// on-screen display factor, fed to the engine as `device_scale` for the
+    /// dab's AA width).
     fn physical_brush_size(&self) -> f32 {
-        self.tools.brush.size * self.pixels_per_point
+        self.tools.brush.size
     }
 
     /// Size of the physical backing buffer; dirty rects are tracked in these
@@ -347,35 +388,38 @@ impl CritaApp {
     /// real scale factor was known is never shown upscaled (which is what
     /// made large strokes look blocky). No-op when the scale is unchanged.
     fn sync_canvas_scale(&mut self, ctx: &egui::Context) {
+        // The canvas buffer is the PHYSICAL document (A4 at its dpi), so the
+        // display scale factor no longer resizes it — `pixels_per_point` only
+        // feeds `device_scale` (the dab's AA width in device px) and the
+        // display zoom. We just track the live factor; the buffer is untouched.
         let pp = ctx.pixels_per_point();
         if (pp - self.canvas_scale).abs() <= 1e-3 || pp <= 0.0 {
             return;
         }
-        let new_w = ((CANVAS_W as f32 * pp).round() as usize).max(1);
-        let new_h = ((CANVAS_H as f32 * pp).round() as usize).max(1);
-        let mut resized = resample_image(&self.canvas, new_w, new_h);
-        // Undo snapshots were sized for the old scale; drop them so a later
-        // undo cannot restore a mismatched buffer.
-        if new_w != self.canvas.width || new_h != self.canvas.height {
-            self.undo_stack.clear();
-        }
-        std::mem::swap(&mut self.canvas, &mut resized);
         self.pixels_per_point = pp;
         self.canvas_scale = pp;
+        // AA width depends on device px: re-read the texture once so the edges
+        // stay sharp when the monitor's scale factor changes.
         self.prefilter = 1;
         self.canvas_damage.mark_all(self.physical_size());
-        self.canvas_view = CanvasView::new(
-            egui::Rect::NOTHING,
-            Point::new(
-                (CANVAS_W as f32 * pp) as f64 * 0.5,
-                (CANVAS_H as f32 * pp) as f64 * 0.5,
-            ),
-            CanvasView::points_per_unit(1.0, pp),
-        );
+    }
+
+    /// Rebuilds the canvas for a new document preset (A4 300/450/600 dpi),
+    /// clearing undo (old snapshots were a different size).
+    fn set_document(&mut self, preset: DocPreset) {
+        let (w, h) = preset.size();
+        self.doc = preset;
+        self.canvas = Image::new(w.max(1), h.max(1), Rgba::TRANSPARENT);
+        self.undo_stack.clear();
         self.stroke = None;
         self.last_pos = None;
         self.stroke_sample = None;
         self.canvas_damage.mark_all(self.physical_size());
+        self.canvas_view = CanvasView::new(
+            egui::Rect::NOTHING,
+            Point::new(w as f64 * 0.5, h as f64 * 0.5),
+            CanvasView::points_per_unit(1.0, self.pixels_per_point.max(1.0)),
+        );
     }
 
     /// Typed configuration per engine (the brush editor knows which engine
@@ -398,9 +442,11 @@ impl CritaApp {
     fn physical_brush_params(&self) -> PixelBrushParams {
         let mut params = self.tools.brush.clone();
         params.size = self.physical_brush_size();
-        // The canvas buffer is physical; the mask's AA and supersampling are
-        // measured in document (logical) pixels, so tell the engine the scale.
-        params.device_scale = self.pixels_per_point.max(1.0);
+        // The canvas buffer IS the physical document (A4 at its dpi), so one
+        // buffer pixel is one document pixel: `device_scale = 1` keeps the
+        // dab's AA at 1 document px (same AA/brush ratio as before, without a
+        // spurious 2x from the old doc×ppp buffer convention).
+        params.device_scale = 1.0;
         params.color = Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 };
         // Background colour feeds Mix/Gradient sources in Color dynamics.
         let bg = self.color_ctx.background();
@@ -725,6 +771,21 @@ impl CritaApp {
         );
         ui.add_space(6.0);
 
+        ui.separator();
+        ui.label(crate::i18n::t("Document"));
+        let mut chosen = self.doc;
+        egui::ComboBox::from_id_salt("doc_preset")
+            .selected_text(self.doc.label())
+            .show_ui(ui, |ui| {
+                for preset in DocPreset::ALL {
+                    ui.selectable_value(&mut chosen, preset, preset.label());
+                }
+            });
+        if chosen != self.doc {
+            self.set_document(chosen);
+        }
+        ui.add_space(6.0);
+
         ui.horizontal(|ui| {
             if ui.button(crate::i18n::t("Undo")).clicked() {
                 if let Some(snap) = self.undo_stack.pop() {
@@ -742,8 +803,7 @@ impl CritaApp {
             }
             if ui.button(crate::i18n::t("Clear")).clicked() {
                 self.snapshot();
-                let w = (CANVAS_W as f32 * self.pixels_per_point).round() as usize;
-                let h = (CANVAS_H as f32 * self.pixels_per_point).round() as usize;
+                let (w, h) = self.doc.size();
                 self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
                 self.stroke = None;
                 self.canvas_damage.mark_all(self.physical_size());
@@ -815,17 +875,12 @@ impl CritaApp {
         self.canvas_view = new_view;
     }
 
-    /// Smoothing options in the engine's units (the backing buffer is
-    /// `pixels_per_point` times the logical document).
     /// Stabilization of the current brush (per brush, CSP-style), in the
-    /// engine's units (the backing buffer is `pixels_per_point` times the
-    /// logical document).
+    /// engine's units. The backing buffer IS the physical document (A4 at its
+    /// dpi), so distances are already in document px — no `pixels_per_point`
+    /// scaling (that was only needed when the buffer was doc×ppp).
     fn physical_smoothing(&self) -> Stabilization {
-        let s = self.pixels_per_point.max(1.0);
         let mut opts = self.tools.brush.stabilization.clone();
-        opts.smoothness_distance_min *= s;
-        opts.smoothness_distance_max *= s;
-        opts.delay_distance *= s;
         opts.zoom = 1.0;
         opts
     }
@@ -1143,58 +1198,6 @@ impl eframe::App for CritaApp {
     }
 }
 
-/// Bilinear resample of `src` into a `new_w × new_h` image. Used when the
-/// display scale changes so the painting follows the new physical resolution
-/// instead of being upscaled blocky on screen.
-fn resample_image(src: &Image, new_w: usize, new_h: usize) -> Image {
-    let mut dst = Image::new(new_w, new_h, Rgba::TRANSPARENT);
-    for y in 0..new_h {
-        // Map the destination pixel centre back to a source texel coordinate.
-        let sy = (y as f32 + 0.5) / new_h as f32 * src.height as f32 - 0.5;
-        for x in 0..new_w {
-            let sx = (x as f32 + 0.5) / new_w as f32 * src.width as f32 - 0.5;
-            dst.set_pixel(x, y, sample_bilinear(src, sx, sy));
-        }
-    }
-    dst
-}
-
-/// Bilinear lookup with edge clamp. Straight-alpha is interpolated per
-/// channel; the canvas is shown over white so premultiplication is not needed.
-fn sample_bilinear(src: &Image, x: f32, y: f32) -> Rgba {
-    let x0 = x.floor();
-    let y0 = y.floor();
-    let fx = x - x0;
-    let fy = y - y0;
-    let x0 = x0 as isize;
-    let y0 = y0 as isize;
-    let clamp = |v: isize, hi: usize| v.clamp(0, hi as isize - 1) as usize;
-    let at = |ix: isize, iy: isize| src.get(clamp(ix, src.width), clamp(iy, src.height));
-    let c00 = at(x0, y0);
-    let c10 = at(x0 + 1, y0);
-    let c01 = at(x0, y0 + 1);
-    let c11 = at(x0 + 1, y0 + 1);
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let top = Rgba {
-        r: lerp(c00.r, c10.r, fx),
-        g: lerp(c00.g, c10.g, fx),
-        b: lerp(c00.b, c10.b, fx),
-        a: lerp(c00.a, c10.a, fx),
-    };
-    let bot = Rgba {
-        r: lerp(c01.r, c11.r, fx),
-        g: lerp(c01.g, c11.g, fx),
-        b: lerp(c01.b, c11.b, fx),
-        a: lerp(c01.a, c11.a, fx),
-    };
-    Rgba {
-        r: lerp(top.r, bot.r, fy),
-        g: lerp(top.g, bot.g, fy),
-        b: lerp(top.b, bot.b, fy),
-        a: lerp(top.a, bot.a, fy),
-    }
-}
-
 /// Directory diagnostics are written to: `<workspace>/target/tmp`. Derived
 /// from the crate's manifest dir (the workspace member), so it does not depend
 /// on the process' working directory.
@@ -1386,5 +1389,29 @@ mod dump_tests {
         truncated.truncate(bytes.len() - 1);
         assert!(verify_ppm_header(&truncated, 3, 2).is_err(), "truncado deve falhar");
         assert!(verify_ppm_header(&bytes, 4, 2).is_err(), "dimensão errada deve falhar");
+    }
+}
+
+#[cfg(test)]
+mod doc_preset_tests {
+    use super::*;
+
+    #[test]
+    fn a4_presets_have_the_right_physical_sizes() {
+        // A4 = 210×297 mm. px = round(mm / 25.4 * dpi).
+        let expect = |dpi: u32| {
+            let w = (210.0 / 25.4 * dpi as f64).round() as usize;
+            let h = (297.0 / 25.4 * dpi as f64).round() as usize;
+            (w, h)
+        };
+        for p in DocPreset::ALL {
+            let (w, h) = p.size();
+            let (ew, eh) = expect(p.dpi());
+            assert!((w as i64 - ew as i64).abs() <= 1, "{} w: {w} vs {ew}", p.label());
+            assert!((h as i64 - eh as i64).abs() <= 1, "{} h: {h} vs {eh}", p.label());
+            assert!(w < h, "A4 é retrato (w<h): {w}x{h}");
+        }
+        assert_eq!(DocPreset::A4_300.size(), (2480, 3508));
+        assert_eq!(DocPreset::A4_600.size(), (4961, 7016));
     }
 }
