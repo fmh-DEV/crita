@@ -440,7 +440,7 @@ impl BrushEditor {
                     ui.small("-180°");
                 });
                 let mut opt = self.opts.color_dynamics.hsv.clone();
-                self.curve_panel(ui, &mut opt, &t("Hue / Saturation / Value"));
+                self.curve_panel(ui, &mut opt, &t("Hue"));
                 self.opts.color_dynamics.hsv = opt;
             }
             ColorItem::Saturation => {
@@ -449,9 +449,9 @@ impl BrushEditor {
                     ui.add_space(6.0);
                     ui.small("-100%");
                 });
-                let mut opt = self.opts.color_dynamics.hsv.clone();
-                self.curve_panel(ui, &mut opt, &t("Hue / Saturation / Value"));
-                self.opts.color_dynamics.hsv = opt;
+                let mut opt = self.opts.color_dynamics.sat.clone();
+                self.curve_panel(ui, &mut opt, &t("Saturation"));
+                self.opts.color_dynamics.sat = opt;
             }
             ColorItem::Value => {
                 ui.horizontal(|ui| {
@@ -460,7 +460,7 @@ impl BrushEditor {
                     ui.small("-100%");
                 });
                 let mut opt = self.opts.color_dynamics.hsv.clone();
-                self.curve_panel(ui, &mut opt, &t("Hue / Saturation / Value"));
+                self.curve_panel(ui, &mut opt, &t("Hue"));
                 self.opts.color_dynamics.hsv = opt;
             }
             ColorItem::Rate => {
