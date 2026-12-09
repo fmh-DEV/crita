@@ -895,7 +895,23 @@ fn smooth_color_factors(
     (d, m, h)
 }
 
-/// Valor do padrão procedural em (x, y) do canvas, 0..1, repetido por tile.
+/// Deterministic sub-level dithering for slow colour gradients (the Mix/Darken
+/// ramps advance < 1 level of 8-bit per pixel, so a floating gradient shows
+/// banding on the zoomed display). Adds a hashed offset in (-0.5, 0.5) of one
+/// 8-bit level to each colour channel, per pixel — no allocation, no RNG
+/// state, and identical every frame (so replay stays deterministic).
+#[inline]
+fn dither_level(px: u32, py: u32, channel: u32) -> f32 {
+    let mut h: u64 = (u64::from(px).wrapping_mul(0x9E37_79B1))
+        ^ (u64::from(py).wrapping_mul(0x85EB_CA77))
+        ^ (u64::from(channel).wrapping_mul(0xC2B2_AE3D));
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 29;
+    ((h >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+}
+
+/// Value of the procedural pattern at (x, y) of the canvas, 0..1, tiled.
 /// Determinístico e sem recursos; define a fração de cobertura preservada.
 fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f32) -> f32 {
     let scale = texture.scale.max(1.0);
@@ -1126,6 +1142,9 @@ impl PixelBrush {
             dyn_.source_mode,
             SourceMode::TotalRandom | SourceMode::Pattern | SourceMode::LockedPattern
         );
+        // Dither the colour only when a colour dynamic is active (slow ramps
+        // that band on the zoomed display); the plain path stays exact.
+        let dither = params.color_dynamics.is_active();
         let left = left_f as i32;
         let top = top_f as i32;
         let (sw, sh) = (surface.width() as i32, surface.height() as i32);
@@ -1241,6 +1260,19 @@ impl PixelBrush {
                 // Alfa: alpha-darken Creamy (união), não máx-cobertura.
                 let a = alpha_darken_alpha(flow, opacity, average_opacity, src_alpha, dst.a, msk)
                     .clamp(0.0, 1.0);
+                // Dithering sub-nível da cor (só com dinâmica ativa) para
+                // matar o banding de 8-bit no zoom; ±0.5 nível hashed/pixel.
+                let (r, g, b) = if dither {
+                    const L: f32 = 1.0 / 255.0;
+                    let (ux, uy) = (px as u32, py as u32);
+                    (
+                        (r + dither_level(ux, uy, 0) * L).clamp(0.0, 1.0),
+                        (g + dither_level(ux, uy, 1) * L).clamp(0.0, 1.0),
+                        (b + dither_level(ux, uy, 2) * L).clamp(0.0, 1.0),
+                    )
+                } else {
+                    (r, g, b)
+                };
                 surface.set_pixel(px as usize, py as usize, Rgba { r, g, b, a });
             }
         }
@@ -1968,11 +2000,21 @@ mod color_tests {
             b.line_to(&mut img, &s);
         }
         let cy = y as usize;
+        // Média em janela de 12 px (o dither por pixel é ruído intencional;
+        // a suavidade do gradiente mede-se na média, não pixel-a-pixel).
+        let mean = |x: usize| {
+            let a = x.saturating_sub(6);
+            let b = (x + 6).min(img.width - 1);
+            let mut s = 0.0f32;
+            let mut n = 0u32;
+            for k in a..=b { s += img.get(k, cy).b; n += 1; }
+            s / n.max(1) as f32
+        };
         let mut max_d2 = 0.0f32;
         let mut p0: Option<f32> = None;
         let mut p1: Option<f32> = None;
-        for x in 30..(w - 30) {
-            let c = img.get(x, cy).b;
+        for x in (30..(w - 30)).step_by(4) {
+            let c = mean(x);
             if let (Some(a), Some(v)) = (p0, p1) {
                 max_d2 = max_d2.max((2.0 * v - a - c).abs());
             }
@@ -1980,6 +2022,62 @@ mod color_tests {
             p1 = Some(c);
         }
         assert!(max_d2 < 0.01, "degraus de dab no Mix em brush grande: 2ª dif {max_d2}");
+    }
+
+    #[test]
+    fn dither_level_is_deterministic_and_bounded() {
+        // Mesmo pixel sempre dá o mesmo offset; valores em (-0.5, 0.5) nível.
+        for &(x, y) in &[(0u32, 0u32), (10, 20), (1234, 5678), (2047, 1279)] {
+            let a = dither_level(x, y, 0);
+            let b = dither_level(x, y, 0);
+            assert_eq!(a, b, "dither determinístico");
+            assert!((-0.5..=0.5).contains(&a) && a.is_finite(), "dither em [-0.5,0.5]: {a}");
+        }
+        // Canais diferentes não são idênticos em todos os pixels (correlação quebrada).
+        let differs = (0..8u32).any(|x| dither_level(x, 3, 0) != dither_level(x, 3, 1));
+        assert!(differs, "canais descorrelacionados");
+    }
+
+    #[test]
+    fn mix_large_brush_is_monotonic_without_banding() {
+        // Brush 81, sp .15, Mix+Pressure: a cor muda sem reversões (sem
+        // banding de degrau) ao longo do eixo, e o dither mantém determinismo.
+        use crate::{Image, Surface};
+        let size = 81.0f32;
+        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.15, ..Default::default() };
+        p.color = Rgba::rgb(0.9, 0.1, 0.1);
+        p.background = Rgba::rgb(0.1, 0.1, 0.9);
+        p.tip.auto_spacing = false; p.tip.antialias = true;
+        p.color_dynamics.mix.is_checked = true;
+        p.color_dynamics.mix = p.color_dynamics.mix.clone().with_pressure_default();
+        let run = |p: &PixelBrushParams| -> Image {
+            let w = 1200usize;
+            let mut img = Image::new(w, (size as usize) * 2 + 40, Rgba::TRANSPARENT);
+            let mut b = PixelBrush::new(p.clone()); b.reset_stroke();
+            let y = img.height as f32 * 0.5;
+            for i in 0..=2000 { let t = i as f32 / 2000.0; let mut s = PenSample::mouse(20.0 + t * (w as f32 - 40.0), y); s.pressure = 0.2 + 0.8 * t; b.line_to(&mut img, &s); }
+            img
+        };
+        let img = run(&p);
+        let img2 = run(&p);
+        assert_eq!(img.data, img2.data, "determinístico (dither hashed)");
+        let cy = (img.height as f32 * 0.5) as i32 as usize;
+        // Rampa contínua: média em janela de 12 px (ignora o dither por pixel)
+        // cresce monotonicamente em blue (fg -> bg), sem reversões de degrau.
+        let mean = |x: usize| {
+            let a = x.saturating_sub(6);
+            let b = (x + 6).min(img.width - 1);
+            let mut s = 0.0f32; let mut n = 0u32;
+            for k in a..=b { s += img.get(k, cy).b; n += 1; }
+            s / n.max(1) as f32
+        };
+        let mut prev = mean(40); let mut prevdir = 0.0f32; let mut rever = 0;
+        for x in (41..(img.width - 40)).step_by(4) {
+            let v = mean(x); let d = v - prev;
+            if d.abs() > 1e-4 { let dir = d.signum(); if prevdir != 0.0 && dir != prevdir { rever += 1; } prevdir = dir; }
+            prev = v;
+        }
+        assert!(rever <= 2, "rampa contínua (janela), poucas reversões: {rever}");
     }
 }
 
