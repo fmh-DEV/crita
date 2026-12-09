@@ -24,7 +24,7 @@ use crate::surface::Surface;
 pub use colorsmudge::{ColorSmudgeBrush, ColorSmudgeParams};
 pub use pixel::{
     Airbrush, AutoMix, ColorDynamics, MaskedBrush, PaintingMode, PixelBrush, PixelBrushParams,
-    SourceMode, Texture, TexturePattern,
+    SourceMode, Texture, TexturePattern, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
 };
 
 /// Interface de uma paint op (Krita: `KisPaintOp`). Object-safe: chamadores
@@ -42,6 +42,15 @@ pub trait PaintOp {
     /// KisPaintInformation). Cada engine usa pressure/tilt/rotation conforme
     /// seus parâmetros.
     fn line_to(&mut self, surface: &mut dyn Surface, sample: &PenSample);
+
+    /// Avança o relógio de um traço ativo em `dt` segundos, para as engines
+    /// que pintam por **tempo** (Airbrush). Um `dt` inválido (`NaN`/`inf`/`≤ 0`)
+    /// deve ser tratado como 0 pela engine. Retorna a bbox (inclusive, px do
+    /// documento) do que foi pintado neste tick, para o chamador marcar o
+    /// dirty rect; `None` = nada pintado (o default: engines sem tempo).
+    fn airbrush_tick(&mut self, _surface: &mut dyn Surface, _dt: f32) -> Option<([usize; 2], [usize; 2])> {
+        None
+    }
 }
 
 /// Factory de uma paint op no registry (Krita: plugin + factory do

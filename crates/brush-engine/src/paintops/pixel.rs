@@ -210,22 +210,85 @@ impl ColorDynamics {
     }
 }
 
+/// Limite inferior do Airbrush Rate (Krita: slider "Rate", 1.00..1000.00 Hz).
+pub const AIRBRUSH_RATE_MIN: f32 = 1.0;
+/// Limite superior do Airbrush Rate (Krita: slider "Rate", 1.00..1000.00 Hz).
+pub const AIRBRUSH_RATE_MAX: f32 = 1000.0;
+/// Teto de dabs emitidos por tick de Airbrush: cobre o máximo físico
+/// (1000 Hz × 1 s de `dt` clampado) com folga, e mantém um limite duro contra
+/// um *burst* mesmo se o clamp de `dt` mudar. O excedente é descartado.
+const AIRBRUSH_MAX_DABS_PER_EMIT: u32 = 1024;
+/// Clamp do `dt` aceito por frame (s). Um stall longo (janela minimizada,
+/// breakpoint, thread travada) não pode virar um *burst* de milhares de dabs:
+/// cada frame contribui no máximo `AIRBRUSH_DT_CLAMP_S` s e o resto é
+/// descartado (shedding), como o Krita corta o `effectiveRateMs` do frame.
+const AIRBRUSH_DT_CLAMP_S: f32 = 1.0;
+
 /// Airbrush "Rate" (Krita: KisAirbrushOptionProperties: rate/rateEnabled).
-/// Quando ligado, dabs são emitidos por tempo mesmo com o cursor parado.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Quando ligado, dabs são emitidos por **tempo** mesmo com o cursor parado,
+/// e também por **distância** ao longo de um traço em movimento — os dois
+/// gatilhos coexistem sem se atropelar (spacing por movimento + cadência por
+/// tempo).
+///
+/// Fluxo (tudo na engine; a UI só repassa o `dt` real do frame):
+/// - `line_to` (movimento) segue o spacing por distância como sempre e apenas
+///   registra o cursor atual (posição + pressão/tilt + relógio); ao mover de
+///   fato, zera o acumulador de tempo.
+/// - `airbrush_tick(dt)` (a UI chama por frame enquanto o traço está vivo)
+///   acumula o tempo parado e emite os dabs por tempo no cursor atual,
+///   devolvendo a bbox pintada para o dirty rect.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Airbrush {
     pub enabled: bool,
-    /// Dabs por segundo (Krita: rate). 0 = desligado.
+    /// Dabs por segundo (Krita: rate), clampado em
+    /// [`AIRBRUSH_RATE_MIN`]..=[`AIRBRUSH_RATE_MAX`] (1.00..1000.00).
     pub rate: f32,
     /// Krita: "Override spacing" — o airbrush usa o próprio rate mesmo com o
     /// cursor parado (quando false, respeita o spacing do traço). UI/config;
     /// o motor já emite por tempo quando ligado.
     pub override_spacing: bool,
+    /// Modulação dinâmica da taxa (Krita: KisAirbrushOption herda
+    /// KisCurveOption). Desmarcada (`is_checked = false`) = `rate` fixo. Quando
+    /// marcada, o valor `size_like_value` (0..1: strength × curva × sensores)
+    /// escala a base: `rate × value`, sempre clampado em
+    /// [`AIRBRUSH_RATE_MIN`]..=[`AIRBRUSH_RATE_MAX`].
+    /// O id "Rate" é o prefixo das chaves no .kpp e do preview do editor.
+    pub option: CurveOption,
 }
 
 impl Default for Airbrush {
     fn default() -> Self {
-        Airbrush { enabled: false, rate: 0.0, override_spacing: true }
+        // Krita: a opção Rate nasce desmarcada no presets básicos; strength
+        // no máximo do range (1.0). Rate fixo default = 60 dab/s.
+        let mut option = CurveOption::new("Rate");
+        option.is_checked = false;
+        Airbrush { enabled: false, rate: 60.0, override_spacing: true, option }
+    }
+}
+
+impl Airbrush {
+    /// Taxa efetiva em dabs/s (Hz) para um dab, já com a modulação dinâmica e
+    /// o clamp 1.00..1000.00. Base = slider `rate` (clampado). Opção
+    /// desmarcada → base fixa. Marcada → `value ∈ [0,1]` (strength × curva ×
+    /// sensores) escala a base: `base × value`. Resultado sempre finito e
+    /// dentro do range (o piso de 1.00 preserva a emissão lenta do Krita).
+    pub fn effective_rate(&self, input: &SensorInput, metrics: &StrokeMetrics) -> f32 {
+        let base = if self.rate.is_finite() {
+            self.rate.clamp(AIRBRUSH_RATE_MIN, AIRBRUSH_RATE_MAX)
+        } else {
+            AIRBRUSH_RATE_MIN
+        };
+        if !self.option.is_checked {
+            return base;
+        }
+        let v = self.option.size_like_value(input, metrics, true) as f32;
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+        let rate = base * v;
+        if rate.is_finite() {
+            rate.clamp(AIRBRUSH_RATE_MIN, AIRBRUSH_RATE_MAX)
+        } else {
+            AIRBRUSH_RATE_MIN
+        }
     }
 }
 
@@ -429,8 +492,15 @@ pub struct PixelBrush {
     /// Acumulador do Airbrush/Rate: tempo (s) desde o último dab emitido por
     /// tempo. Zero quando o airbrush está desligado (fast path).
     airbrush_accum: f32,
-    /// Último ponto/entrada do traço, para o airbrush re-emitir no lugar.
-    airbrush_last: Option<(f32, f32)>,
+    /// Último ponto/entrada do traço, para o airbrush re-emitir no lugar
+    /// (`airbrush_tick` com o ponteiro parado). Guarda pressão/tilt para as
+    /// dinâmicas de tamanho/cor dos dabs por tempo.
+    airbrush_last: Option<PenSample>,
+    /// Relógio (ms) dos dabs emitidos por tempo: avança `period·1000` por dab
+    /// para os sensores dependentes de tempo (`stroke_time_ms`) verem o tempo
+    /// passar mesmo com o ponteiro parado. Atualizado para o tempo real em
+    /// `line_to`, para nunca andar para trás.
+    airbrush_time_ms: f64,
     /// Cor efetiva do último dab (para a interpolação de cor entre dabs em
     /// brush grande). `None` fora de traço.
     last_dab_color: Option<Rgba>,
@@ -509,6 +579,28 @@ fn effective_spacing_px(
 fn spacing_for(params: &PixelBrushParams, dyn_: &DabDynamics, input: &SensorInput, metrics: &StrokeMetrics) -> (f32, f32) {
     let spacing_val = option_scale(&params.spacing_option, input, metrics);
     effective_spacing_px(params, dyn_.size, spacing_val)
+}
+
+    /// Marca (inclusive, px do documento) tocada por um dab na posição `pos`
+    /// com a dinâmica `dyn_`. Mesmo `dab_grid_bounds` da máscara (grade
+    /// rotacionada, spikes > 2 quadrada) e o deslocamento do scatter, com
+    /// margem para AA + subpixel; clampada a `size = [w, h]`. Alocação zero;
+    /// usada só para o dirty rect do `airbrush_tick` (a engine sabe o bbox, a
+    /// UI só re-uploada).
+    fn dab_bbox(params: &PixelBrushParams, dyn_: &DabDynamics, pos: (f32, f32), size: [usize; 2]) -> ([usize; 2], [usize; 2]) {
+    let radius = (params.size * dyn_.size * 0.5).max(0.5);
+    let (hx, hy, _, _) = dab_grid_bounds(radius, &dyn_.geometry, params.tip.spikes);
+    // O dab em si é deslocado pelo scatter (Krita: cursor + scatter).
+    let (cx, cy) = (pos.0 + dyn_.scatter.0, pos.1 + dyn_.scatter.1);
+    // 1 px de AA na máscara (mask.rs) + 1 px de subpixel (splitCoordinate).
+    let pad = 2.0;
+    let clamp = |v: f32, n: usize| -> usize {
+        let hi = n.saturating_sub(1);
+        v.round().clamp(0.0, hi as f32) as usize
+    };
+    let min = [clamp((cx - hx).floor() - pad, size[0]), clamp((cy - hy).floor() - pad, size[1])];
+    let max = [clamp((cx + hx).ceil() + pad, size[0]), clamp((cy + hy).ceil() + pad, size[1])];
+    (min, max)
 }
 
 /// Ângulo do dab em radianos (Krita: KisRotationOption::apply com
@@ -1051,6 +1143,7 @@ impl PixelBrush {
             average_opacity: 0.0,
             airbrush_accum: 0.0,
             airbrush_last: None,
+            airbrush_time_ms: 0.0,
             last_dab_color: None,
             last_dab_pos: None,
             last_dab_h: None,
@@ -1345,37 +1438,84 @@ impl PixelBrush {
 }
 
 impl PixelBrush {
-    /// Airbrush: emite dabs por **tempo** no último ponto quando o cursor
-    /// está parado (Krita: KisAirbrushOptionProperties.rate). `dt_s` é o
-    /// tempo real desde o frame anterior. Retorna o número de dabs emitidos
-    /// (0 quando desligado → fast path, sem trabalho).
-    pub fn airbrush_tick(&mut self, surface: &mut dyn Surface, dt_s: f32) -> u32 {
-        let air = self.params.airbrush;
-        if !air.enabled || air.rate <= 0.0 {
-            return 0;
-        }
-        let Some((x, y)) = self.airbrush_last else {
-            return 0;
+    /// Airbrush: avança o relógio do traço (`dt_s` = tempo real do frame) e
+    /// emite dabs por **tempo** no cursor atual — a cadência do Airbrush do
+    /// Krita (`KisAirbrushOptionProperties::rate`), que continua pintando com
+    /// o ponteiro parado. Os dabs por **movimento** (spacing) saem de
+    /// `line_to`, no mesmo `surface`; os dois gatilhos coexistem.
+    ///
+    /// Um `dt_s` inválido (`NaN`/`inf`/`≤ 0`) contribui com `0`; um `dt`
+    /// muito grande é clampado a [`AIRBRUSH_DT_CLAMP_S`] e o excedente é
+    /// descartado (*shedding*) — um stall longo nunca vira um *burst*. A taxa
+    /// efetiva é clampada em `1.00..1000.00` e modulada pela opção Rate
+    /// (sensores/curvas) quando marcada, uma vez por tick (a taxa muda em
+    /// escala de frame, não de dab).
+    ///
+    /// Retorna `(dabs emitidos, min, max)`: a bbox (inclusive, px do
+    /// documento) de tudo que foi pintado, para a UI marcar o dirty rect (a
+    /// engine conhece o bbox; a UI só re-uploada).
+    pub fn airbrush_tick(&mut self, surface: &mut dyn Surface, dt_s: f32) -> (u32, [usize; 2], [usize; 2]) {
+        let none = (0u32, [0, 0], [0, 0]);
+        let Some(last) = self.airbrush_last else {
+            return none;
         };
-        let dt = if dt_s.is_finite() && dt_s > 0.0 { dt_s } else { 0.0 };
+        // Fast path: desligado não toca no relógio nem no acumulador.
+        if !self.params.airbrush.enabled {
+            return none;
+        }
+        let dt = if dt_s.is_finite() && dt_s > 0.0 { dt_s.min(AIRBRUSH_DT_CLAMP_S) } else { 0.0 };
         self.airbrush_accum += dt;
-        let period = 1.0 / air.rate.max(1e-3);
+        // Taxa efetiva (com clamp 1..1000 e a modulação dinâmica) uma vez por
+        // tick, a partir do último sample real do traço (pressão/tilt).
+        let rate = {
+            let mut peek = self.metrics.clone();
+            let inp = peek.register_dab(&last);
+            self.params.airbrush.effective_rate(&inp, &peek)
+        };
+        let period = 1.0 / rate.max(AIRBRUSH_RATE_MIN);
+        if self.airbrush_accum < period {
+            return none;
+        }
         let mut emitted = 0u32;
-        // Cap per tick to keep a long stall from flooding (Krita caps too).
-        while self.airbrush_accum >= period && emitted < 64 {
-            self.airbrush_accum -= period;
-            emitted += 1;
-            let sample = PenSample { pos: (x, y), ..PenSample::mouse(x, y) };
+        let mut bmin = [usize::MAX, usize::MAX];
+        let mut bmax = [0usize, 0usize];
+        let size = [surface.width(), surface.height()];
+        // Relógio base DESTE tick e tempo decorrido desde ele: cada dab recebe
+        // `base + elapsed` (um único avanço por dab, sem somar duas vezes). O
+        // relógio persistente só é atualizado ao final do tick.
+        let base_ms = self.airbrush_time_ms;
+        let period_ms = f64::from(period) * 1000.0;
+        let mut elapsed_ms = 0.0f64;
+        while self.airbrush_accum >= period && emitted < AIRBRUSH_MAX_DABS_PER_EMIT {
+            elapsed_ms += period_ms;
+            let mut sample = last;
+            sample.time_ms = base_ms + elapsed_ms;
             let input = self.metrics.register_dab(&sample);
             let dyn_ = dynamics(&self.params, &input, &mut self.metrics);
-            let base = Self::resolve_color(&self.params, surface, (x, y), &mut self.stroke_color);
+            let base = Self::resolve_color(&self.params, surface, sample.pos, &mut self.stroke_color);
             let f = eval_color_dynamics(&self.params.color_dynamics, &input, &self.metrics);
             let color = apply_color_dynamics(&self.params.color_dynamics, base, self.params.background, f, 0.0);
             let mut avg = self.average_opacity;
-            Self::dab_with(&self.params, surface, x, y, &dyn_, color, &mut avg);
+            Self::dab_with(&self.params, surface, sample.pos.0, sample.pos.1, &dyn_, color, &mut avg);
             self.average_opacity = avg;
+            let (min, max) = dab_bbox(&self.params, &dyn_, sample.pos, size);
+            bmin[0] = bmin[0].min(min[0]);
+            bmin[1] = bmin[1].min(min[1]);
+            bmax[0] = bmax[0].max(max[0]);
+            bmax[1] = bmax[1].max(max[1]);
+            self.airbrush_accum -= period;
+            emitted += 1;
         }
-        emitted
+        if emitted == 0 {
+            return none;
+        }
+        self.airbrush_time_ms = base_ms + elapsed_ms;
+        // Shedding: se o teto foi atingido, zera o excedente para o próximo
+        // frame não continuar o burst de um stall longo.
+        if self.airbrush_accum >= period {
+            self.airbrush_accum = 0.0;
+        }
+        (emitted, bmin, bmax)
     }
 }
 
@@ -1392,6 +1532,7 @@ impl PaintOp for PixelBrush {
         self.stroke_color = None;
         self.airbrush_accum = 0.0;
         self.airbrush_last = None;
+        self.airbrush_time_ms = 0.0;
         self.last_dab_color = None;
         self.last_dab_pos = None;
         self.color_ema = [-1.0; 5];
@@ -1538,7 +1679,33 @@ impl PaintOp for PixelBrush {
             *last_dab_h = Some(h);
             last_step
         });
-        self.airbrush_last = Some(sample.pos);
+        // Guarda o cursor atual para o airbrush re-emitir no lugar quando o
+        // ponteiro para. O relógio do traço é re-sincronizado com o tempo real
+        // da amostra (nunca anda para trás) e o acumulador de tempo zera
+        // **só quando há movimento real**: o deslocamento já foi coberto pelo
+        // spacing, então o tempo parado recomeça daqui. Amostras repetidas na
+        // mesma posição (feed estacionário) NÃO zeram o acumulador — senão a
+        // emissão por tempo nunca completaria um período.
+        if self.params.airbrush.enabled {
+            let moved = self.airbrush_last.is_none_or(|prev| {
+                let dx = sample.pos.0 - prev.pos.0;
+                let dy = sample.pos.1 - prev.pos.1;
+                dx * dx + dy * dy > 1e-6
+            });
+            self.airbrush_last = Some(*sample);
+            self.airbrush_time_ms = self.airbrush_time_ms.max(sample.time_ms);
+            if moved {
+                self.airbrush_accum = 0.0;
+            }
+        }
+    }
+
+    /// Avança o relógio do Airbrush e pinta os dabs por tempo (a UI chama isto
+    /// por frame enquanto o traço com Airbrush está ativo). Delegado ao método
+    /// inerente, que devolve a bbox do que foi pintado.
+    fn airbrush_tick(&mut self, surface: &mut dyn Surface, dt_s: f32) -> Option<([usize; 2], [usize; 2])> {
+        let (n, min, max) = PixelBrush::airbrush_tick(self, surface, dt_s);
+        if n > 0 { Some((min, max)) } else { None }
     }
 }
 
@@ -1886,24 +2053,165 @@ mod color_tests {
         assert!(last > 0.5, "pressão cheia → fator alto: {last}");
     }
 
+    /// Constrói um Airbrush ligado com a taxa dada (opção dinâmica desligada).
+    fn air(rate: f32) -> Airbrush {
+        Airbrush { enabled: true, rate, ..Airbrush::default() }
+    }
+
     #[test]
-    fn airbrush_emits_by_time_only_when_enabled() {
+    fn airbrush_disabled_emits_nothing_by_time() {
         let mut img = Image::new(120, 120, Rgba::TRANSPARENT);
-        // Desligado: nenhum dab, nada pintado.
+        // Desligado: nenhum dab, nada pintado, mesmo após muito tempo.
         let mut off = PixelBrush::new(base());
         off.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
-        assert_eq!(off.airbrush_tick(&mut img, 1.0), 0);
-        // Ligado a 10/s: 0.35s → 3 dabs no ponto (sem mover).
+        // Zera a pintura inicial do primeiro dab (do spacing) para isolar a
+        // emissão por TEMPO, que é o que o airbrush desligado não faz.
+        img = Image::new(120, 120, Rgba::TRANSPARENT);
+        let (n, _, _) = off.airbrush_tick(&mut img, 5.0);
+        assert_eq!(n, 0, "airbrush desligado não emite dabs por tempo");
+        assert_eq!(img.get(60, 60).a, 0.0);
+    }
+
+    #[test]
+    fn airbrush_stationary_pointer_emits_by_time() {
+        // Ponteiro parado (dx=0, dy=0): só o tempo decorrido dispara dabs.
+        let mut img = Image::new(120, 120, Rgba::TRANSPARENT);
         let mut p = base();
-        p.airbrush = Airbrush { enabled: true, rate: 10.0, override_spacing: true };
-        let mut on = PixelBrush::new(p);
-        on.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
-        let before = img.get(60, 60).a;
-        let n = on.airbrush_tick(&mut img, 0.35);
+        p.airbrush = air(10.0);
+        let mut brush = PixelBrush::new(p);
+        // Um único ponto, sem deslocamento posterior.
+        brush.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
+        let before = img.get(60, 60);
+        // rate 10/s, dt 0.35s → 3 dabs no mesmo ponto.
+        let (n, min, max) = brush.airbrush_tick(&mut img, 0.35);
         assert_eq!(n, 3, "rate 10/s por 0.35s = 3 dabs");
-        assert!(img.get(60, 60).a >= before, "airbrush não apaga");
-        // dt inválido não pinta nem dá NaN.
-        assert_eq!(on.airbrush_tick(&mut img, f32::NAN), 0);
+        assert!(img.get(60, 60).a > 0.0, "airbrush pinta com o ponteiro parado");
+        assert!(img.get(60, 60).a >= before.a, "airbrush não apaga");
+        // A bbox reportada cobre o dab (dirty rect válido, min ≤ max).
+        assert!(min[0] <= max[0] && min[1] <= max[1], "bbox válida: {min:?}..{max:?}");
+        assert!(min[0] <= 60 && max[0] >= 60 && min[1] <= 60 && max[1] >= 60);
+    }
+
+    #[test]
+    fn airbrush_rate_bounds_and_count() {
+        // Rate mínimo (1.00): 1 dab por segundo.
+        let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+        let mut lo = base();
+        lo.airbrush = air(AIRBRUSH_RATE_MIN);
+        let mut b_lo = PixelBrush::new(lo);
+        b_lo.line_to(&mut img, &PenSample::mouse(40.0, 40.0));
+        assert_eq!(b_lo.airbrush_tick(&mut img, 0.99).0, 0, "1 Hz: 0.99s < 1 período");
+        assert_eq!(b_lo.airbrush_tick(&mut img, 0.02).0, 1, "1 Hz: completa 1s → 1 dab");
+
+        // Rate máximo (1000.00 Hz): em 0.1s o acumulador cobre 100 períodos,
+        // mas 0.1·1000 = 99.9999… (f32) é ligeiramente menor que 100 — o
+        // número exato de dabs é irrelevante; o que importa é a cadência
+        // (~1000/s) e nunca exceder o range. Um tick de 0.101s fecha 100.
+        let mut img2 = Image::new(80, 80, Rgba::TRANSPARENT);
+        let mut hi = base();
+        hi.airbrush = air(AIRBRUSH_RATE_MAX);
+        let mut b_hi = PixelBrush::new(hi);
+        b_hi.line_to(&mut img2, &PenSample::mouse(40.0, 40.0));
+        let n_hi = b_hi.airbrush_tick(&mut img2, 0.101).0;
+        assert!((99..=101).contains(&n_hi), "1000 Hz por ~0.1s ≈ 100 dabs (obtido {n_hi})");
+    }
+
+    #[test]
+    fn airbrush_dynamic_rate_scales_frequency() {
+        // Rate dinâmico (opção marcada): a taxa física escala com o valor da
+        // curva (aqui, strength 0.5 → metade da base de 100 Hz = 50 Hz).
+        let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+        let mut p = base();
+        p.airbrush = air(100.0);
+        p.airbrush.option.is_checked = true;
+        p.airbrush.option.strength = 0.5; // base × 0.5 = 50 Hz
+        p.airbrush.option.use_curve = false; // strength puro, sem curva/sensor
+        let mut brush = PixelBrush::new(p);
+        brush.line_to(&mut img, &PenSample::mouse(40.0, 40.0));
+        // 50 Hz × 0.2s = 10 dabs (base 100 Hz dariam 20).
+        let (n, _, _) = brush.airbrush_tick(&mut img, 0.2);
+        assert_eq!(n, 10, "opção Rate (0.5) reduz a taxa base pela metade");
+    }
+
+    #[test]
+    fn airbrush_effective_rate_is_clamped_and_finite() {
+        let m = StrokeMetrics::new(1);
+        let s = PenSample::mouse(0.0, 0.0);
+        let mut probe = m.clone();
+        let inp = probe.register_dab(&s);
+
+        // Inalterado (opção desligada): usa a base clampada.
+        let mut a = air(5000.0);
+        assert_eq!(a.effective_rate(&inp, &probe), AIRBRUSH_RATE_MAX, "base clampada ao teto");
+        a.rate = -10.0;
+        assert!(a.effective_rate(&inp, &probe) >= AIRBRUSH_RATE_MIN, "base negativa → piso");
+        a.rate = f32::NAN;
+        assert_eq!(a.effective_rate(&inp, &probe), AIRBRUSH_RATE_MIN, "NaN → piso");
+
+        // Opção dinâmica: valor ∈ [0,1] escala a base; nunca sai do range.
+        let mut d = air(200.0);
+        d.option.is_checked = true;
+        d.option.use_curve = false;
+        d.option.strength = 1.0;
+        assert!((d.effective_rate(&inp, &probe) - 200.0).abs() < 1e-3, "strength 1 → base");
+        d.option.strength = 0.0;
+        assert_eq!(d.effective_rate(&inp, &probe), AIRBRUSH_RATE_MIN, "strength 0 → piso");
+        d.option.strength = 5.0; // fora de [0,1]: clampa
+        assert!(d.effective_rate(&inp, &probe) <= AIRBRUSH_RATE_MAX);
+    }
+
+    #[test]
+    fn airbrush_is_resilient_to_bad_dt_and_bursts() {
+        let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+        let mut p = base();
+        p.airbrush = air(100.0);
+        let mut brush = PixelBrush::new(p);
+        brush.line_to(&mut img, &PenSample::mouse(40.0, 40.0));
+
+        // dt = 0/negativo/NaN/inf não pinta nem avança.
+        assert_eq!(brush.airbrush_tick(&mut img, 0.0).0, 0);
+        assert_eq!(brush.airbrush_tick(&mut img, -1.0).0, 0);
+        assert_eq!(brush.airbrush_tick(&mut img, f32::NAN).0, 0);
+        assert_eq!(brush.airbrush_tick(&mut img, f32::INFINITY).0, 0);
+
+        // dt enorme (stall): clampado a 1 s → no máx. `rate × 1s` dabs, sem
+        // burst descontrolado. 100 Hz × 1 s = 100.
+        let (n, _, _) = brush.airbrush_tick(&mut img, 1_000.0);
+        assert_eq!(n, 100, "stall de 1000s clampado a 1s = 100 dabs");
+        // O excedente é descartado: um tick seguinte curto não continua o burst.
+        assert_eq!(brush.airbrush_tick(&mut img, 0.001).0, 0);
+    }
+
+    #[test]
+    fn airbrush_stationary_duplicate_samples_do_not_starve_timer() {
+        // Amostras repetidas na MESMA posição (feed estacionário) não podem
+        // zerar o acumulador de tempo: senão a emissão por tempo nunca
+        // completaria um período. Só movimento real zera.
+        let mut img = Image::new(120, 120, Rgba::TRANSPARENT);
+        let mut p = base();
+        p.airbrush = air(10.0);
+        let mut brush = PixelBrush::new(p);
+        brush.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
+        // Duas amostras idênticas intermediárias (movimento zero).
+        brush.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
+        brush.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
+        // rate 10/s × 0.25s = 2 dabs por tempo (o acumulador sobreviveu).
+        assert_eq!(brush.airbrush_tick(&mut img, 0.25).0, 2, "amostras paradas não zeram o timer");
+    }
+
+    #[test]
+    fn airbrush_coexists_with_movement_spacing() {
+        let mut img = Image::new(200, 80, Rgba::TRANSPARENT);
+        let mut p = base();
+        p.airbrush = air(60.0);
+        let mut brush = PixelBrush::new(p);
+        // Um traço com deslocamento real pinta ao longo da linha (spacing).
+        brush.line_to(&mut img, &PenSample::mouse(20.0, 40.0));
+        brush.line_to(&mut img, &PenSample::mouse(180.0, 40.0));
+        // Algum pixel no meio da linha foi pintado pelo spacing.
+        assert!(img.get(100, 40).a > 0.0, "movimento pinta via spacing");
+        // Pouco tempo parado → nenhum dab por tempo (dt < período).
+        assert_eq!(brush.airbrush_tick(&mut img, 0.005).0, 0);
     }
 
     #[test]

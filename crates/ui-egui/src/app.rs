@@ -162,6 +162,9 @@ pub struct CritaApp {
     prefilter: u32,
     /// Active stroke: path filter + paint op (created per stroke, like Krita).
     stroke: Option<StrokeSession>,
+    /// Wall-clock instant of the last Airbrush tick, for the per-frame `dt`
+    /// fed to the engine (Airbrush dabs by time). Reset each stroke start.
+    airbrush_clock: Option<Instant>,
     /// Last raw input, for the normalized drawing speed the filter takes.
     last_input: Option<(f32, f32, f64)>,
     /// Raw samples of the active stroke: the `paint.stroke` command record.
@@ -284,6 +287,7 @@ impl CritaApp {
             canvas_damage: CanvasDamage::new(),
             prefilter: 1,
             stroke: None,
+            airbrush_clock: None,
             last_input: None,
             stroke_points: Vec::new(),
             stroke_brush: None,
@@ -859,6 +863,12 @@ impl CritaApp {
                     let mut tool = BrushTool { app, ctx: ctx.clone() };
                     let _ = ToolHost::new().run(ui, &pass, &mut tool);
                 }
+                // Airbrush timer: while the stroke is active, feed the elapsed
+                // frame time to the engine, which emits the time-based dabs
+                // (even if the pointer is still). The engine computes the dirty
+                // bbox; the UI only re-uploads it. Skipped (fast path) unless
+                // the active stroke's brush has Airbrush enabled.
+                app.airbrush_step(&ctx);
                 // The prefilter is derived from the view craft is showing this
                 // pass (after any fit/zoom command), so it never lags a frame.
                 let zoom = craft::ui::canvas::canvas_space(&body.env)
@@ -913,6 +923,8 @@ impl CritaApp {
         let mut session = StrokeSession::new(brush, smoothing);
         self.stroke_sample = None;
         self.last_input = None;
+        // Arm the Airbrush timer for this stroke (dt is measured from here).
+        self.airbrush_clock = Some(Instant::now());
         let sample = self.sample(pos.0, pos.1);
         let time_ms = time_s * 1000.0;
         let input = self.stroke_input(sample, time_ms);
@@ -1009,6 +1021,40 @@ impl CritaApp {
         self.last_pos = None;
         self.stroke_sample = None;
         self.last_input = None;
+        self.airbrush_clock = None;
+    }
+
+    /// Airbrush timer step: while a stroke is active on a brush with Airbrush
+    /// enabled, feed the frame's elapsed time to the engine, which paints the
+    /// time-based dabs (even with the pointer still) and returns the dirty
+    /// bbox. The UI only re-uploads that rect — no painting logic here.
+    fn airbrush_step(&mut self, ctx: &egui::Context) {
+        let Some(session) = self.stroke.as_mut() else {
+            self.airbrush_clock = None;
+            return;
+        };
+        // Fast path: only the Pixel engine has Airbrush, and only when the
+        // brush captured for THIS stroke enabled it (editing mid-stroke must
+        // not change the active op's behaviour).
+        let airbrush_on = self.tools.engine_id == "defaultbrush"
+            && self
+                .stroke_brush
+                .as_ref()
+                .is_some_and(|b| b.airbrush.enabled);
+        if !airbrush_on {
+            return;
+        }
+        let now = Instant::now();
+        let dt = match self.airbrush_clock {
+            Some(prev) => (now - prev).as_secs_f32(),
+            None => 0.0,
+        };
+        self.airbrush_clock = Some(now);
+        if let Some((min, max)) = session.tick_airbrush(&mut self.canvas, dt) {
+            self.canvas_damage.mark(DirtyRect { min, max });
+        }
+        // Keep animating while the stroke is alive (the pointer may be still).
+        ctx.request_repaint();
     }
 
 }

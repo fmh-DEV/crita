@@ -15,7 +15,7 @@
 use crita_brush_engine::{
     AutoBrushMask, BrushTip, CubicCurve, CurveMode, CurveOption, CurvePoint, DabGeometry, Image,
     MaskType, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba, SensorData,
-    SensorId, Stabilization, TipShape,
+    SensorId, Stabilization, TipShape, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
 };
 use craft::ui::contract::Show as _;
 use craft::ui::display::{Picture, PictureSize};
@@ -258,12 +258,18 @@ impl BrushEditor {
                 // the tree matches the active (light) theme with readable
                 // high-contrast labels; muted is reserved for disabled items.
                 ui.horizontal_top(|ui| {
+                    // A largura da árvore cede espaço ao editor da direita:
+                    // fixar 170 + um editor de 150..210 estourava o painel e
+                    // empurrava a curva PARA BAIXO da barra de rolagem (ela
+                    // ficava coberta). Reservamos ~150 px para o editor.
+                    let total = ui.available_width();
+                    let nav_w = (total - 150.0).clamp(110.0, 170.0);
                     ui.vertical(|ui| {
                         // Fixed width: with_right_to_left rows below would
                         // otherwise expand the column to the whole panel and
                         // squeeze the curve/sensor editor (right column) to
                         // zero width ("editor disappeared").
-                        ui.set_width(170.0);
+                        ui.set_width(nav_w);
                         egui::CollapsingHeader::new(egui::RichText::new(t("General")).color(ui.visuals().text_color()))
                             .id_salt("general_section")
                             .default_open(true)
@@ -336,8 +342,12 @@ impl BrushEditor {
                             .show(ui, |ui| self.masked_ui(ui));
                     });
                     ui.separator();
+                    // O editor da direita ocupa só a largura restante (nunca
+                    // transborda para o lado, sob a barra de rolagem); o
+                    // gráfico da curva encolhe até caber.
                     ui.vertical(|ui| {
-                        ui.set_min_width(150.0);
+                        ui.set_min_width(0.0);
+                        ui.set_max_width(ui.available_width());
                         match self.selected_color {
                             Some(item) => self.color_item_panel(ui, item),
                             None => self.option_panel(ui),
@@ -464,19 +474,25 @@ impl BrushEditor {
                 self.opts.color_dynamics.val = opt;
             }
             ColorItem::Rate => {
-                let mut opt = self.opts.color_dynamics.mix.clone();
+                // Krita: "Rate" é um curve option (sensores/curva) que modula
+                // a taxa do Airbrush. O slider base fica no painel Airbrush.
+                ui.small(t("Rate modulated by speed/pressure/fade (when enabled)."));
+                let mut opt = self.opts.airbrush.option.clone();
                 self.curve_panel(ui, &mut opt, &t("Rate"));
-                self.opts.color_dynamics.mix = opt;
+                self.opts.airbrush.option = opt;
             }
             ColorItem::Airbrush => {
                 let air = &mut self.opts.airbrush;
                 ui.checkbox(&mut air.enabled, t("Airbrush"))
                     .on_hover_text(t("Emit dabs by time while the cursor is still"));
                 ui.add_enabled_ui(air.enabled, |ui| {
+                    // Krita range: 1.00..1000.00 dabs/s (Hz). Log bar so both
+                    // the slow (1-10) and fast (100-1000) ends stay usable.
                     ui.add(
-                        egui::Slider::new(&mut air.rate, 1.0..=60.0)
+                        egui::Slider::new(&mut air.rate, AIRBRUSH_RATE_MIN..=AIRBRUSH_RATE_MAX)
                             .text(t("Rate /s"))
-                            .fixed_decimals(0),
+                            .logarithmic(true)
+                            .fixed_decimals(2),
                     );
                     ui.checkbox(&mut air.override_spacing, t("Override Spacing"));
                 });
@@ -1148,7 +1164,12 @@ fn curve_mode_label(mode: CurveMode) -> &'static str {
 /// Interactive cubic curve editor: drag points, double-click to add,
 /// right-click to remove an interior point.
 fn curve_editor(ui: &mut egui::Ui, curve: &mut CubicCurve, drag: &mut Option<usize>) {
-    let side = ui.available_width().clamp(120.0, 210.0);
+    // Responsivo: cresce até 210 px em painéis largos e encolhe até a largura
+    // disponível em painéis estreitos. O `.min(avail)` garante que o quadrado
+    // NUNCA ultrapasse a coluna (era isso que o empurrava para baixo da barra
+    // de rolagem).
+    let avail = ui.available_width().max(0.0);
+    let side = avail.clamp(60.0, 210.0).min(avail);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
 

@@ -92,6 +92,13 @@ impl StrokeSession {
             on_point(point);
         }
     }
+
+    /// Advances the stroke clock by `dt` seconds (the Airbrush timer): the
+    /// paint op emits time-based dabs into `surface`. Returns the inclusive
+    /// bbox `(min, max)` of what was painted this tick (`None` = nothing).
+    pub fn tick_airbrush(&mut self, surface: &mut dyn Surface, dt: f32) -> Option<([usize; 2], [usize; 2])> {
+        self.op.airbrush_tick(&mut *surface, dt)
+    }
 }
 
 /// `paint.stroke` as data: the raw samples of
@@ -247,5 +254,36 @@ mod tests {
         // E o brush gravado carrega o estado físico (não o lógico):
         assert_eq!(command.brush.device_scale, 2.0);
         assert_eq!(command.brush.size, 40.0);
+    }
+
+    #[test]
+    fn stroke_session_ticks_the_airbrush_timer() {
+        // O caminho exato que a UI usa: `StrokeSession::tick_airbrush` avança o
+        // relógio do traço e a engine pinta os dabs por tempo com o ponteiro
+        // parado, devolvendo a bbox para o dirty rect.
+        use crate::paintops::Airbrush;
+        let brush = crate::paintops::PixelBrushParams {
+            airbrush: Airbrush { enabled: true, rate: 20.0, ..Airbrush::default() },
+            ..Default::default()
+        };
+        let mut session = StrokeSession::new(Box::new(crate::PixelBrush::new(brush)), Stabilization::csp_default());
+        let mut surface = Image::new(128, 128, Rgba::TRANSPARENT);
+        // Um ponto parado no centro.
+        session.point(&mut surface, StrokeSample::new(PenSample::mouse(64.0, 64.0), 0.0, 0.0));
+        // 20 Hz por 0.25s = 5 dabs por tempo.
+        let bbox = session.tick_airbrush(&mut surface, 0.25);
+        let (min, max) = bbox.expect("o airbrush pintou dabs por tempo");
+        assert!(min[0] <= 64 && max[0] >= 64 && min[1] <= 64 && max[1] >= 64, "bbox cobre o ponto");
+        // dt inválido não pinta.
+        assert!(session.tick_airbrush(&mut surface, f32::NAN).is_none());
+        assert!(session.tick_airbrush(&mut surface, -1.0).is_none());
+    }
+
+    #[test]
+    fn stroke_session_without_airbrush_never_ticks() {
+        // Sem Airbrush, o tick é no-op (fast path) e nunca pinta.
+        let mut session = StrokeSession::new(Box::new(crate::PixelBrush::new(Default::default())), Stabilization::csp_default());
+        let mut surface = Image::new(64, 64, Rgba::TRANSPARENT);
+        assert!(session.tick_airbrush(&mut surface, 5.0).is_none());
     }
 }

@@ -429,13 +429,11 @@ mod detail_tests {
     /// Build a view the way the crita does: `points_per_unit(device, ppp)`
     /// encodes DPI into `zoom`, and the visible rect is the on-screen canvas.
     fn view(device_zoom: f64, ppp: f32, rect: Rect) -> craft::behavior::CanvasView {
-        let mut v = craft::behavior::CanvasView::new(
+        craft::behavior::CanvasView::new(
             rect,
             craft::behavior::kurbo::Point::new(1024.0, 640.0),
             craft::behavior::CanvasView::points_per_unit(device_zoom, ppp),
-        );
-        v.zoom = v.zoom; // keep
-        v
+        )
     }
 
     #[test]
