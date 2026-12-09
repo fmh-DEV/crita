@@ -265,7 +265,8 @@ fn spacing_option_encolhe_o_passo_dos_dabs() {
         let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
         let mut brush = PixelBrush::new(PixelBrushParams {
             size: 8.0,
-            tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+            // Teste de spacing MANUAL: desliga o Auto (default do app = ligado).
+            tip: BrushTip { fade_h: 1.0, fade_v: 1.0, auto_spacing: false, ..Default::default() },
             spacing: 1.0,
             spacing_option,
             ..Default::default()

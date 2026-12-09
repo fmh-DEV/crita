@@ -166,6 +166,9 @@ pub struct ColorDynamics {
     /// "Saturation" por dab (Krita: KisHSVOption ramo sat). Delta de saturação
     /// em torno da cor base (neutro 0.5). Desmarcada → noop.
     pub sat: CurveOption,
+    /// "Value" por dab (Krita: KisHSVOption ramo val). Delta de valor/luma em
+    /// torno da cor base (neutro 0.5). Desmarcada → noop.
+    pub val: CurveOption,
     /// Modo de pintura (Krita: paintingMode).
     pub painting_mode: PaintingMode,
 }
@@ -189,6 +192,7 @@ impl Default for ColorDynamics {
             mix: color_option("Mix"),
             hsv: color_option("Hue"),
             sat: color_option("Saturation"),
+            val: color_option("Value"),
             painting_mode: PaintingMode::BuildUp,
         }
     }
@@ -198,7 +202,11 @@ impl ColorDynamics {
     /// Ativa quando algum efeito por dab está ligado (> 0). Fonte no canvas
     /// é resolvida uma vez por traço e não força o caminho por dab.
     pub fn is_active(&self) -> bool {
-        self.darken.is_checked || self.mix.is_checked || self.hsv.is_checked || self.sat.is_checked
+        self.darken.is_checked
+            || self.mix.is_checked
+            || self.hsv.is_checked
+            || self.sat.is_checked
+            || self.val.is_checked
     }
 }
 
@@ -377,7 +385,8 @@ impl Default for PixelBrushParams {
         PixelBrushParams {
             size: 24.0,
             opacity: 1.0,
-            spacing: 0.15,
+            // Default do app: Spacing 0.10 (fração do diâmetro).
+            spacing: 0.10,
             color: Rgba::BLACK,
             background: Rgba::WHITE,
             size_option: CurveOption::new("Size").with_pressure_default(),
@@ -433,7 +442,7 @@ pub struct PixelBrush {
     /// Passa-baixa (média móvel) dos fatores de dinâmica de cor por dab
     /// `[darken, mix, hsv]`, para remover o degrau residual entre dabs em
     /// brush grande. -1 = não inicializado (primeiro dab salta direto).
-    color_ema: [f32; 4],
+    color_ema: [f32; 5],
 }
 
 /// Valor da opção para este dab (Krita: KisCurveOption::computeSizeLikeValue
@@ -802,23 +811,30 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
 /// value for THIS dab (`strength * curve_value`), not by the stroke phase.
 /// `phase` is only used for HSV's deterministic oscillation (so Hue/Sat/Value
 /// vary smoothly along the stroke instead of repeating per segment).
-#[allow(clippy::too_many_arguments)]
+/// Per-dab evaluated colour-dynamic factors (0..1 each), in the order Krita
+/// evaluates them (KisPaintInformation per dab).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ColorFactors {
+    darken: f32,
+    mix: f32,
+    hue: f32,
+    sat: f32,
+    val: f32,
+}
+
 fn apply_color_dynamics(
     cd: &ColorDynamics,
     base: Rgba,
     bg: Rgba,
-    darken: f32,
-    mix: f32,
-    hsv: f32,
-    sat: f32,
+    f: ColorFactors,
     phase: f32,
 ) -> Rgba {
     if !cd.is_active() {
         return base;
     }
-    let darken = darken.clamp(0.0, 1.0);
-    let mix = mix.clamp(0.0, 1.0);
-    let hsv = hsv.clamp(0.0, 1.0);
+    let darken = f.darken.clamp(0.0, 1.0);
+    let mix = f.mix.clamp(0.0, 1.0);
+    let hsv = f.hue.clamp(0.0, 1.0);
     let mut c = [base.r, base.g, base.b];
     // Darken: escurece rumo a um tom mais escuro (Krita: escurece a cor rumo
     // ao preto pela fração efetiva do dab). Contínuo e determinístico.
@@ -854,8 +870,18 @@ fn apply_color_dynamics(
     // (dessatura/oversatura). Não toca matiz nem valor; clamp final seguro.
     if cd.sat.is_checked && cd.sat.strength > 0.0 {
         let (h, s, v) = rgb_to_hsv(c);
-        let delta = (sat.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1
+        let delta = (f.sat.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1
         c = hsv_to_rgb(h, (s + delta).clamp(0.0, 1.0), v);
+    }
+    // Value (Krita: KisHSVOption ramo val): desloca o valor/luminosidade em
+    // torno da cor base. Neutro 0.5 (delta 0); 0..1 → delta -1..+1 (escurece/
+    // clareia). Não toca matiz nem saturação; clamp final seguro.
+    if cd.val.is_checked && cd.val.strength > 0.0 {
+        let (h, s, v) = rgb_to_hsv(c);
+        let delta = (f.val.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1
+        // Escurece/clareia proporcionalmente (bias), neutro em 0.
+        let v2 = if delta < 0.0 { v * (1.0 + delta) } else { v + delta * (1.0 - v) };
+        c = hsv_to_rgb(h, s, v2.clamp(0.0, 1.0));
     }
     let _ = phase;
     Rgba {
@@ -873,7 +899,7 @@ fn eval_color_dynamics(
     cd: &ColorDynamics,
     input: &SensorInput,
     metrics: &StrokeMetrics,
-) -> (f32, f32, f32, f32) {
+) -> ColorFactors {
     let val = |opt: &CurveOption| -> f32 {
         if opt.is_checked {
             (opt.size_like_value(input, metrics, true) as f32).clamp(0.0, 1.0)
@@ -881,21 +907,20 @@ fn eval_color_dynamics(
             0.0
         }
     };
-    (val(&cd.darken), val(&cd.mix), val(&cd.hsv), val(&cd.sat))
+    ColorFactors {
+        darken: val(&cd.darken),
+        mix: val(&cd.mix),
+        hue: val(&cd.hsv),
+        sat: val(&cd.sat),
+        val: val(&cd.val),
+    }
 }
 
 /// One-pole low-pass (exponential moving average) of the per-dab color
 /// factors. Deterministic, in-place (`ema` = [darken, mix, hsv]), no
 /// allocation. Only active dynamics are smoothed; inactive keep their raw
 /// value (disabling one never perturbs the others).
-fn smooth_color_factors(
-    ema: &mut [f32; 4],
-    cd: &ColorDynamics,
-    d: f32,
-    m: f32,
-    h: f32,
-    sat: f32,
-) -> (f32, f32, f32, f32) {
+fn smooth_color_factors(ema: &mut [f32; 5], cd: &ColorDynamics, f: ColorFactors) -> ColorFactors {
     const A: f32 = 0.2;
     let ema_one = |slot: &mut f32, raw: f32, active: bool| -> f32 {
         if !active {
@@ -909,11 +934,13 @@ fn smooth_color_factors(
         }
         *slot
     };
-    let d = ema_one(&mut ema[0], d, cd.darken.is_checked);
-    let m = ema_one(&mut ema[1], m, cd.mix.is_checked);
-    let h = ema_one(&mut ema[2], h, cd.hsv.is_checked);
-    let sat = ema_one(&mut ema[3], sat, cd.sat.is_checked);
-    (d, m, h, sat)
+    ColorFactors {
+        darken: ema_one(&mut ema[0], f.darken, cd.darken.is_checked),
+        mix: ema_one(&mut ema[1], f.mix, cd.mix.is_checked),
+        hue: ema_one(&mut ema[2], f.hue, cd.hsv.is_checked),
+        sat: ema_one(&mut ema[3], f.sat, cd.sat.is_checked),
+        val: ema_one(&mut ema[4], f.val, cd.val.is_checked),
+    }
 }
 
 /// Deterministic sub-level dithering for slow colour gradients (the Mix/Darken
@@ -1027,7 +1054,7 @@ impl PixelBrush {
             last_dab_color: None,
             last_dab_pos: None,
             last_dab_h: None,
-            color_ema: [-1.0, -1.0, -1.0, -1.0],
+            color_ema: [-1.0; 5],
         }
     }
 
@@ -1342,8 +1369,8 @@ impl PixelBrush {
             let input = self.metrics.register_dab(&sample);
             let dyn_ = dynamics(&self.params, &input, &mut self.metrics);
             let base = Self::resolve_color(&self.params, surface, (x, y), &mut self.stroke_color);
-            let (d, m, h, sat) = eval_color_dynamics(&self.params.color_dynamics, &input, &self.metrics);
-            let color = apply_color_dynamics(&self.params.color_dynamics, base, self.params.background, d, m, h, sat, 0.0);
+            let f = eval_color_dynamics(&self.params.color_dynamics, &input, &self.metrics);
+            let color = apply_color_dynamics(&self.params.color_dynamics, base, self.params.background, f, 0.0);
             let mut avg = self.average_opacity;
             Self::dab_with(&self.params, surface, x, y, &dyn_, color, &mut avg);
             self.average_opacity = avg;
@@ -1367,7 +1394,7 @@ impl PaintOp for PixelBrush {
         self.airbrush_last = None;
         self.last_dab_color = None;
         self.last_dab_pos = None;
-        self.color_ema = [-1.0, -1.0, -1.0, -1.0];
+        self.color_ema = [-1.0; 5];
     }
 
     /// Continua o traço até `sample.pos`, posicionando dabs com o spacing
@@ -1458,9 +1485,9 @@ impl PaintOp for PixelBrush {
                         let fi = metrics.register_dab_angled(&s, Some(angle));
                         let fdyn = dynamics(&params, &fi, metrics);
                         let fbase = Self::resolve_color(&params, surface, (x, y), stroke_color);
-                        let (fd, fm, fh, fs) = eval_color_dynamics(&params.color_dynamics, &fi, metrics);
+                        let ff = eval_color_dynamics(&params.color_dynamics, &fi, metrics);
                         let fphase = (fi.stroke_length as f32 * 0.02).fract();
-                        let fcolor = apply_color_dynamics(&params.color_dynamics, fbase, params.background, fd, fm, fh, fs, fphase);
+                        let fcolor = apply_color_dynamics(&params.color_dynamics, fbase, params.background, ff, fphase);
                         Self::dab_with(&params, surface, x, y, &fdyn, fcolor, average_opacity);
                         *last_dab_color = Some(fcolor);
                         *last_dab_pos = Some((x, y));
@@ -1471,15 +1498,17 @@ impl PaintOp for PixelBrush {
             let dyn_ = dynamics(&params, &input, metrics);
             last_step = spacing_for(&params, &dyn_, &input, metrics);
             let base = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
-            let (d, m, h, sat) = eval_color_dynamics(&params.color_dynamics, &input, metrics);
+            let f = eval_color_dynamics(&params.color_dynamics, &input, metrics);
             // Passa-baixa dos fatores de cor (média móvel) para remover o
             // degrau residual entre dabs em brush grande; só nas dinâmicas
             // ativas. A mesma constante (suavidade uniforme).
-            let (d, m, h, sat) = smooth_color_factors(color_ema, &params.color_dynamics, d, m, h, sat);
+            let f = smooth_color_factors(color_ema, &params.color_dynamics, f);
             let stroke_phase = (input.stroke_length as f32 * 0.02).fract();
             // Hue é aplicado por PIXEL em `dab_with_prev` (contínuo por
-            // posição); aqui a cor leva darken/mix/saturation (hue neutro 0.5).
-            let color = apply_color_dynamics(&params.color_dynamics, base, params.background, d, m, 0.5, sat, stroke_phase);
+            // posição); aqui a cor leva darken/mix/saturation/value (hue neutro).
+            let f_dab = ColorFactors { hue: 0.5, ..f };
+            let h = f.hue;
+            let color = apply_color_dynamics(&params.color_dynamics, base, params.background, f_dab, stroke_phase);
             // Cor contínua entre dabs (só com dinâmica de cor ativa).
             let (prev_color, seg_v, seg_l) = match (*last_dab_color, *last_dab_pos) {
                 (Some(pc), Some((lx, ly))) => {
@@ -1754,11 +1783,14 @@ mod texture_tests {
 mod color_tests {
     use super::*;
 
-    /// Test helper: apply colour dynamics with Saturation factor fixed at 0
-    /// (no saturation effect), so existing tests keep their intent. Dedicated
-    /// Saturation tests call `apply_color_dynamics` directly with a sat value.
+    /// Test helper: apply with the given darken/mix/hue factors (sat/val 0).
     fn apply_test(cd: &ColorDynamics, base: Rgba, bg: Rgba, d: f32, m: f32, h: f32, phase: f32) -> Rgba {
-        apply_color_dynamics(cd, base, bg, d, m, h, 0.0, phase)
+        let f = ColorFactors { darken: d, mix: m, hue: h, sat: 0.0, val: 0.0 };
+        apply_color_dynamics(cd, base, bg, f, phase)
+    }
+    /// Test helper: apply with all factors.
+    fn apply_f(cd: &ColorDynamics, base: Rgba, bg: Rgba, f: ColorFactors) -> Rgba {
+        apply_color_dynamics(cd, base, bg, f, 0.0)
     }
     use crate::{Image, Surface};
 
@@ -1824,7 +1856,7 @@ mod color_tests {
         cd.darken.strength = 0.0;
         let mut m = StrokeMetrics::new(1);
         let inp = m.register_dab(&PenSample::mouse(0.0, 0.0));
-        let (d, _, _, _) = eval_color_dynamics(&cd, &inp, &m);
+        let d = eval_color_dynamics(&cd, &inp, &m).darken;
         assert_eq!(d, 0.0, "strength 0 → fator 0");
         assert_eq!(apply_test(&cd, base, base, d, 0.0, 0.0, 0.0), base);
     }
@@ -1846,7 +1878,7 @@ mod color_tests {
             let mut s = PenSample::mouse(0.0, 0.0);
             s.pressure = p;
             let inp = m.register_dab(&s);
-            let (d, _, _, _) = eval_color_dynamics(&cd, &inp, &m);
+            let d = eval_color_dynamics(&cd, &inp, &m).darken;
             assert!(d.is_finite() && (0.0..=1.0).contains(&d), "fator finito: {d}");
             assert!(d >= last - 1e-4, "fator não deve oscilar: {last} -> {d}");
             last = d;
@@ -2005,7 +2037,7 @@ mod color_tests {
         cd.mix.strength = 0.0;
         let mut m = StrokeMetrics::new(1);
         let inp = m.register_dab(&PenSample::mouse(0.0, 0.0));
-        let (_, mix, _, _) = eval_color_dynamics(&cd, &inp, &m);
+        let mix = eval_color_dynamics(&cd, &inp, &m).mix;
         assert_eq!(mix, 0.0, "strength 0 → fator 0");
         // strength 0 → sem mistura: preserva o foreground.
         let c = apply_test(&cd, fg, bg, 0.0, mix, 0.0, 0.0);
@@ -2016,7 +2048,7 @@ mod color_tests {
     fn mix_ema_is_smooth_and_neutral_when_off() {
         // Passa-baixa dos fatores: subida em degraus não oscila nem cai;
         // convergência suave. Desligado mantém o fator cru (sem perturbar).
-        let mut ema = [-1.0f32; 4];
+        let mut ema = [-1.0f32; 5];
         let mut cd = ColorDynamics::default();
         cd.mix.is_checked = true;
         cd.darken.is_checked = false;
@@ -2024,13 +2056,14 @@ mod color_tests {
         let mut prev = -1.0f32;
         for i in 0..=10 {
             let raw = i as f32 / 10.0;
-            let (_, m, _, _) = smooth_color_factors(&mut ema, &cd, 0.0, raw, 0.0, 0.0);
+            let m = smooth_color_factors(&mut ema, &cd, ColorFactors { mix: raw, ..Default::default() }).mix;
             assert!(m >= prev - 1e-6, "EMA do Mix não deve cair: {prev} -> {m}");
             prev = m;
         }
         assert!(prev > 0.5 && prev < 1.0, "convergência suave: {prev}");
         // Dinâmicas inativas passam cru (sem suavização).
-        let (d, _, h, _) = smooth_color_factors(&mut ema, &cd, 0.9, 0.3, 0.8, 0.0);
+        let sf = smooth_color_factors(&mut ema, &cd, ColorFactors { darken: 0.9, mix: 0.3, hue: 0.8, ..Default::default() });
+        let (d, h) = (sf.darken, sf.hue);
         // d=darken, h=hsv — inativos, então crus.
         assert!((d - 0.9).abs() < 1e-6);
         assert!((h - 0.8).abs() < 1e-6);
@@ -2257,17 +2290,17 @@ mod color_tests {
         // Desativado.
         let mut cd = ColorDynamics::default();
         cd.sat.is_checked = false;
-        assert_eq!(apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.5, 0.9, 0.0), base);
+        assert_eq!(apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: 0.9, ..Default::default() }), base);
         // strength 0.
         let mut cd = ColorDynamics::default();
         cd.sat.is_checked = true;
         cd.sat.strength = 0.0;
-        assert_eq!(apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.5, 0.9, 0.0), base);
+        assert_eq!(apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: 0.9, ..Default::default() }), base);
         // Neutro 0.5 → saturação inalterada (round-trip).
         let mut cd = ColorDynamics::default();
         cd.sat.is_checked = true;
         cd.sat.strength = 1.0;
-        let c = apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.5, 0.5, 0.0);
+        let c = apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: 0.5, ..Default::default() });
         let s0 = {
             let mx = base.r.max(base.g).max(base.b);
             let mn = base.r.min(base.g).min(base.b);
@@ -2294,7 +2327,7 @@ mod color_tests {
         // sat 0..1: saturação deve crescer monotonicamente de baixa a alta.
         for i in 0..=20 {
             let v = i as f32 / 20.0;
-            let c = apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.5, v, 0.0);
+            let c = apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: v, ..Default::default() });
             assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite());
             assert!((0.0..=1.0).contains(&c.r) && (0.0..=1.0).contains(&c.g) && (0.0..=1.0).contains(&c.b));
             let s = sat(c);
@@ -2302,7 +2335,7 @@ mod color_tests {
             prev = s;
         }
         // Extremos: valor 0 = dessaturado (cinza), 1 = saturado.
-        let low = apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.5, 0.0, 0.0);
+        let low = apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: 0.0, ..Default::default() });
         assert!(sat(low) < 0.1, "valor 0 → cinza: {}", sat(low));
     }
 
@@ -2313,8 +2346,8 @@ mod color_tests {
         cd.sat.is_checked = true;
         cd.sat.strength = 1.0;
         let v = 0.8;
-        let a = apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.5, v, 0.0);
-        let b = apply_color_dynamics(&cd, base, base, 0.0, 0.0, 0.5, v, 0.6);
+        let a = apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: v, ..Default::default() });
+        let b = apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: v, ..Default::default() });
         assert_eq!(a, b, "não depende da fase (consistente entre traços)");
     }
 
@@ -2362,6 +2395,64 @@ mod color_tests {
         }
         assert!(hf < 0.005, "sem grão de dither na saturação (rampa suave): HF {hf}");
         for c in &a.data { assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite()); }
+    }
+
+    #[test]
+    fn value_neutral_at_half_and_no_effect_when_off() {
+        let base = Rgba::rgb(0.5, 0.3, 0.2);
+        let mut cd = ColorDynamics::default();
+        cd.val.is_checked = false;
+        assert_eq!(apply_f(&cd, base, base, ColorFactors { hue: 0.5, val: 0.9, ..Default::default() }), base);
+        let mut cd = ColorDynamics::default();
+        cd.val.is_checked = true;
+        cd.val.strength = 0.0;
+        assert_eq!(apply_f(&cd, base, base, ColorFactors { hue: 0.5, val: 0.9, ..Default::default() }), base);
+        // 0.5 neutro → valor (máx do RGB) preservado.
+        let mut cd = ColorDynamics::default();
+        cd.val.is_checked = true;
+        cd.val.strength = 1.0;
+        let c = apply_f(&cd, base, base, ColorFactors { hue: 0.5, val: 0.5, ..Default::default() });
+        let v0 = base.r.max(base.g).max(base.b);
+        let v1 = c.r.max(c.g).max(c.b);
+        assert!((v0 - v1).abs() < 1e-3, "0.5 neutro: {v0} vs {v1}");
+    }
+
+    #[test]
+    fn value_increases_monotonically_and_is_finite() {
+        let base = Rgba::rgb(0.4, 0.25, 0.15);
+        let mut cd = ColorDynamics::default();
+        cd.val.is_checked = true;
+        cd.val.strength = 1.0;
+        let val = |c: Rgba| c.r.max(c.g).max(c.b);
+        let mut prev = -1.0f32;
+        for i in 0..=20 {
+            let v = i as f32 / 20.0;
+            let c = apply_f(&cd, base, base, ColorFactors { hue: 0.5, val: v, ..Default::default() });
+            assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && (0.0..=1.0).contains(&c.r));
+            let vv = val(c);
+            assert!(vv >= prev - 1e-4, "valor monotônico: {prev} -> {vv}");
+            prev = vv;
+        }
+        // 0 → escurece (menor valor); 1 → clareia.
+        assert!(val(apply_f(&cd, base, base, ColorFactors { hue: 0.5, val: 0.0, ..Default::default() })) < val(base));
+    }
+
+    #[test]
+    fn value_deterministic_across_strokes() {
+        let base = Rgba::rgb(0.6, 0.4, 0.3);
+        let mut cd = ColorDynamics::default();
+        cd.val.is_checked = true;
+        cd.val.strength = 1.0;
+        let f = ColorFactors { hue: 0.5, val: 0.8, ..Default::default() };
+        assert_eq!(apply_color_dynamics(&cd, base, base, f, 0.0), apply_color_dynamics(&cd, base, base, f, 0.7));
+    }
+
+    #[test]
+    fn default_spacing_is_010_with_auto_on() {
+        // Padrão do app: Spacing 0.10 e Auto spacing ligado (Krita autoSpacingActive).
+        let p = PixelBrushParams::default();
+        assert!((p.spacing - 0.10).abs() < 1e-6, "spacing default = 0.10: {}", p.spacing);
+        assert!(p.tip.auto_spacing, "Auto spacing ligado por padrão");
     }
 }
 

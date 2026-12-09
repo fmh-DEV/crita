@@ -459,9 +459,9 @@ impl BrushEditor {
                     ui.add_space(6.0);
                     ui.small("-100%");
                 });
-                let mut opt = self.opts.color_dynamics.hsv.clone();
-                self.curve_panel(ui, &mut opt, &t("Hue"));
-                self.opts.color_dynamics.hsv = opt;
+                let mut opt = self.opts.color_dynamics.val.clone();
+                self.curve_panel(ui, &mut opt, &t("Value"));
+                self.opts.color_dynamics.val = opt;
             }
             ColorItem::Rate => {
                 let mut opt = self.opts.color_dynamics.mix.clone();

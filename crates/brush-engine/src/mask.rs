@@ -106,7 +106,8 @@ impl Default for BrushTip {
             ratio: 1.0,
             angle: 0.0,
             softness_curve: descending_curve(),
-            auto_spacing: false,
+            // Default do app: Auto spacing LIGADO (Krita autoSpacingActive).
+            auto_spacing: true,
             auto_spacing_coeff: 1.0,
             supersample: 1,
         }
