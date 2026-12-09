@@ -302,14 +302,15 @@ impl StrokeMetrics {
             None => 0.0,
         };
         // Krita: sensor smoothing — passa-baixa da pressão entre dabs. Amortece
-        // o ruído de pressão que, em traço LENTO (dabs ~1 px, poucos por
-        // evento), virava salto de dab. Em traço RÁPIDO o mesmo filtro só
-        // atrasaria a resposta ~1 px sem ganho (medido), então reduzimos o
-        // filtro com a VELOCIDADE SUAVIZADA do traço (speed_smoothed do dab
-        // anterior, janela dist/dt — não a distância entre dabs, que é ~o
-        // spacing sempre). Lento → alpha 0.25 (filtra); rápido → alpha → 1.0.
-        let fast = (self.speed_smoothed / SPEED_FULL_SCALE).clamp(0.0, 1.0) as f32;
-        let alpha = 0.25 + fast * (1.0 - 0.25);
+        // o ruído de pressão que vira salto de matiz/valor de um dab para o
+        // outro (visível com Opacity 100% e pincel grande). Medição (brush 77,
+        // Hue+Pressure): filtrar mais é mais liso em traço RÁPIDO *e* LENTO
+        // (0.25 → ~2.8°/2.3° de salto de matiz por dab; alpha 0.85/1.0 →
+        // 5–9°, "gomado"). O único custo de 0.25 é ~1 px de atraso na
+        // transição de pressão (imperceptível); reduzir o filtro em velocidade
+        // alta (alpha→1) PIOROU. Por isso: alpha fixo leve (sem gate por
+        // velocidade, que só aumentava o degrau no rápido).
+        let alpha = 0.25f32;
         let pressure = match self.pressure_smoothed {
             None => {
                 self.pressure_smoothed = Some(sample.pressure);
