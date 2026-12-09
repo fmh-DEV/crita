@@ -226,6 +226,10 @@ pub struct StrokeMetrics {
     /// Velocidade crua suavizada (px/ms) da última medição; normalizada ao
     /// sair em `Speed`. Suavização exponencial (sem alocação).
     speed_smoothed: f64,
+    /// Passa-baixa da pressão entre dabs (Krita: sensor smoothing). Em traço
+    /// lento cada evento curto traz poucos dabs, e o ruído de pressão por
+    /// evento vira salto de dab; suavizar remove isso. None = sem amostra.
+    pressure_smoothed: Option<f32>,
 }
 
 impl StrokeMetrics {
@@ -248,6 +252,7 @@ impl StrokeMetrics {
             speed_window_dist: 0.0,
             speed_window_time: 0.0,
             speed_smoothed: 0.0,
+            pressure_smoothed: None,
         }
     }
 
@@ -286,10 +291,8 @@ impl StrokeMetrics {
     /// the computed angle.
     pub fn register_dab_angled(&mut self, sample: &PenSample, angle_override: Option<f64>) -> SensorInput {
         let (x, y) = sample.pos;
-        let mut drawing_angle = self.last_angle;
-        let stroke_length = self.total_length;
-        // Distância desde o último dab (0 no primeiro) — usada pelo ângulo e
-        // pela velocidade.
+        // Distância entre dabs (px) desde o dab anterior — decide o alpha do
+        // filtro de pressão (abaixo).
         let step_dist = match self.last_pos {
             Some((lx, ly)) => {
                 let dx = (x - lx) as f64;
@@ -298,6 +301,31 @@ impl StrokeMetrics {
             }
             None => 0.0,
         };
+        // Krita: sensor smoothing — passa-baixa da pressão entre dabs. Amortece
+        // o ruído de pressão que, em traço LENTO (dabs ~1 px, poucos por
+        // evento), virava salto de dab. Em traço RÁPIDO o mesmo filtro só
+        // atrasaria a resposta ~1 px sem ganho (medido), então reduzimos o
+        // filtro com a VELOCIDADE SUAVIZADA do traço (speed_smoothed do dab
+        // anterior, janela dist/dt — não a distância entre dabs, que é ~o
+        // spacing sempre). Lento → alpha 0.25 (filtra); rápido → alpha → 1.0.
+        let fast = (self.speed_smoothed / SPEED_FULL_SCALE).clamp(0.0, 1.0) as f32;
+        let alpha = 0.25 + fast * (1.0 - 0.25);
+        let pressure = match self.pressure_smoothed {
+            None => {
+                self.pressure_smoothed = Some(sample.pressure);
+                sample.pressure
+            }
+            Some(prev) => {
+                let p = prev + (sample.pressure - prev) * alpha;
+                self.pressure_smoothed = Some(p);
+                p
+            }
+        };
+        let mut eff = *sample;
+        eff.pressure = pressure;
+        let sample = &eff;
+        let mut drawing_angle = self.last_angle;
+        let stroke_length = self.total_length;
         if let Some((lx, ly)) = self.last_pos {
             let dx = (x - lx) as f64;
             let dy = (y - ly) as f64;
@@ -884,8 +912,12 @@ mod tests {
 
     /// Stroke de dois dabs em linha reta no eixo +x, pressão dada no 2º.
     fn two_dab_stroke(pressure2: f32) -> (StrokeMetrics, SensorInput) {
+        // Estes testes validam a CURVA/strength, não o filtro de pressão: pular
+        // o smoothing (pressure_smoothed = Some) mantém a pressão exata.
         let mut m = StrokeMetrics::new(42);
+        m.pressure_smoothed = Some(1.0);
         m.register_dab(&sample(0.0, 0.0, 1.0));
+        m.pressure_smoothed = Some(pressure2);
         let input = m.register_dab(&sample(10.0, 0.0, pressure2));
         (m, input)
     }
@@ -963,9 +995,11 @@ mod tests {
         // x: elevation = acos(0.5)/(π/2) = 2/3 (fórmula do Krita, ver
         // tilt_elevation)
         let mut m = StrokeMetrics::new(42);
+        m.pressure_smoothed = Some(1.0);
         m.register_dab(&sample(0.0, 0.0, 1.0));
         let mut s = sample(10.0, 0.0, 0.5);
         s.tilt = (0.5, 0.0);
+        m.pressure_smoothed = Some(0.5);
         let input = m.register_dab(&s);
 
         let base = || {

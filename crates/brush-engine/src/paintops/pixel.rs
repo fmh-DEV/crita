@@ -2454,6 +2454,54 @@ mod color_tests {
         assert!((p.spacing - 0.10).abs() < 1e-6, "spacing default = 0.10: {}", p.spacing);
         assert!(p.tip.auto_spacing, "Auto spacing ligado por padrão");
     }
+
+    #[test]
+    fn slow_dense_input_with_pressure_jitter_stays_smooth() {
+        // Traço LENTO: eventos muito próximos (1.5 px) com micro-variação de
+        // pressão por evento (ruído da caneta). O filtro de pressão do engine
+        // deve manter a saída suave — sem degraus de dab na luminância.
+        use crate::{Image, Surface};
+        let size = 79.0f32;
+        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.09, ..Default::default() };
+        p.color = Rgba::rgb(0.9, 0.3, 0.3);
+        p.tip.auto_spacing = true;
+        p.tip.auto_spacing_coeff = 0.10;
+        p.color_dynamics.val.is_checked = true;
+        p.color_dynamics.val = p.color_dynamics.val.clone().with_pressure_default();
+        let run = |p: &PixelBrushParams| -> Image {
+            let w = 1000usize;
+            let mut img = Image::new(w, (size as usize) * 2 + 20, Rgba::TRANSPARENT);
+            let mut b = PixelBrush::new(p.clone());
+            b.reset_stroke();
+            let y = img.height as f32 * 0.5;
+            let mut x = 20.0f32;
+            let end = w as f32 - 20.0;
+            let mut rng = 7u64;
+            let mut t = 0.0f32;
+            while x < end {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let jit = (((rng >> 33) as f32 / (1u64 << 31) as f32) - 0.5) * 2.0;
+                let mut s = PenSample::mouse(x, y);
+                s.pressure = (0.5 + t * 0.3 + jit * 0.03).clamp(0.05, 1.0);
+                b.line_to(&mut img, &s);
+                x += 1.5;
+                t += 1.5 / (end - 20.0);
+            }
+            img
+        };
+        let a = run(&p);
+        let b = run(&p);
+        assert_eq!(a.data, b.data, "determinístico");
+        let cy = (a.height as f32 * 0.5) as usize;
+        let luma = |c: Rgba| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        let prof: Vec<f32> = (40..(a.width - 40)).filter_map(|x| { let c = a.get(x, cy); (c.a > 0.95).then(|| luma(c)) }).collect();
+        let mut hf = 0.0f32;
+        for i in 1..prof.len().saturating_sub(1) {
+            hf = hf.max((prof[i] - (prof[i - 1] + prof[i + 1]) * 0.5).abs());
+        }
+        assert!(hf < 0.005, "traço lento com jitter deve ficar suave: HF {hf} ({:.1} níveis)", hf * 255.0);
+        for c in &a.data { assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite()); }
+    }
 }
 
 #[cfg(test)]
