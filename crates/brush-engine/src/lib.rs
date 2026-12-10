@@ -22,6 +22,7 @@ pub mod stroke;
 pub mod surface;
 
 pub use blend::{mix, src_over};
+pub use color::pbm::pbm_mix;
 pub use color::spectral::spectral_mix;
 pub use color::{mix_colors, ColorMixMode};
 pub use curve::{CurvePoint, CubicCurve};

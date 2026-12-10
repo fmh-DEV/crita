@@ -31,7 +31,7 @@ use craft::window::system::SystemWindows;
 use crita_engine::{Journal, ToolState};
 use crita_brush_engine::{
     Stabilization, StrokeCommand, StrokeSample, StrokeSession,
-    factory_for, registry, AutoMix, ColorMixMode, Image, PaintOp, PenSample, PixelBrush,
+    factory_for, registry, Image, PaintOp, PenSample, PixelBrush,
     PixelBrushParams, Rgba, Surface, TipType,
 };
 use crita_input::TabletSample;
@@ -204,10 +204,6 @@ pub struct CritaApp {
     lang: craft::i18n::Lang,
     /// The craft framework's host, rebuilt when the language changes.
     host: Arc<craft::host::Host>,
-    /// Auto-mix: brush color dirties with the canvas pigment each stroke.
-    auto_mix_on: bool,
-    auto_mix_amount: f32,
-    auto_mix_radius: f32,
     line_ms_sum: f32,
     line_ms_worst: f32,
     line_n: u32,
@@ -316,9 +312,6 @@ impl CritaApp {
             language,
             lang,
             host,
-            auto_mix_on: false,
-            auto_mix_amount: 50.0,
-            auto_mix_radius: 8.0,
             line_ms_sum: 0.0,
             line_ms_worst: 0.0,
             line_n: 0,
@@ -455,15 +448,6 @@ impl CritaApp {
         // Background colour feeds Mix/Gradient sources in Color dynamics.
         let bg = self.color_ctx.background();
         params.background = Rgba { r: bg.r, g: bg.g, b: bg.b, a: 1.0 };
-        params.auto_mix = if self.auto_mix_on {
-            Some(AutoMix {
-                amount: self.auto_mix_amount / 100.0,
-                sample_radius: self.auto_mix_radius,
-                mode: ColorMixMode::Spectral,
-            })
-        } else {
-            None
-        };
         // Stabilization in physical units (the replay must not re-scale).
         params.stabilization = self.physical_smoothing();
         params
@@ -758,22 +742,6 @@ impl CritaApp {
         ui.label(crate::i18n::t("More options in the Advanced Tool Settings tab"));
         ui.add_space(6.0);
 
-        ui.separator();
-        ui.label(crate::i18n::t("Auto-mix (pigment)"));
-        ui.checkbox(&mut self.auto_mix_on, crate::i18n::t("Pick up canvas color"))
-            .on_hover_text(
-                "At the start of each stroke the brush color mixes with the paint already on \
-                 the canvas (Kubelka-Munk). Blue over yellow paints green; edges stay sharp.",
-            );
-        ui.add_enabled(
-            self.auto_mix_on,
-            egui::Slider::new(&mut self.auto_mix_amount, 0.0..=100.0).text(crate::i18n::t("Canvas mix %")),
-        );
-        ui.add_enabled(
-            self.auto_mix_on,
-            egui::Slider::new(&mut self.auto_mix_radius, 1.0..=64.0).text(crate::i18n::t("Sample radius (px)")),
-        );
-        ui.add_space(6.0);
 
         ui.separator();
         ui.label(crate::i18n::t("Document"));

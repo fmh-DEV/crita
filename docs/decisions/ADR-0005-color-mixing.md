@@ -100,6 +100,37 @@ estado da arte:
 - (−) Escopo desta fase: o colorsmudge começa com Oklab (port fiel do Krita,
   ADR-0002). O modo espectral é evolução posterior, não bloqueia o port.
 
+
+## Adendo (2026-12-10): Pigment-Based Mixing (PBM)
+
+Segunda família de pigmento, **adicional** (não substitui o espectral), exposta
+como **propriedade do brush**: `PixelBrushParams.color_mix_mode`
+(`ColorMixMode::{Spectral, Pbm}`), ao lado de `tip`. O `AutoMix` passou a ler o
+modo do brush; o default continua `Spectral` (compatibilidade).
+
+- **Modelo:** PBM (https://github.com/GameGeek-Saikel/pigment-based-mixing,
+  MIT). K-M analítico + camada corretiva em **sRGB**, O(1), **sem LUT** nem
+  dados espectrais. Port 1:1 do C++ (`cpp/color_mixing.h`) em
+  `crates/brush-engine/src/color/pbm.rs` (cálculo interno f64, API f32).
+- **Por que não é "blend mode" separável (Add/Mul/Burn):** PBM é uma função de
+  mistura de **tinta** com α de concentração (`mix(base, tint, α)`), a mesma
+  interface de `mix_colors`. O template de blend mode separável `f(dst,src)`
+  não carrega o α de tinta e não reproduz azul+amarelo=verde de forma
+  consistente — por isso entra como **Color Mixing Mode**, não blend mode.
+- **Licença:** o **código** do PBM é MIT (JS/Python/Java/C++/docs). O **Mixbox**
+  (CC BY-NC 4.0) **não está no repo** e não é usado pelo crita — apenas as
+  *constantes* do PBM foram calibradas contra a saída do Mixbox pelo autor do
+  PBM; não copiamos código do Mixbox. Integração considerada legalmente segura
+  pela direção do projeto (ver discussão da tarefa). Ver ADR-0022 (roadmap).
+- **Onde aplica:** hoje no **auto-mix** (cor do pincel × canvas), memoizado por
+  dab — fora do hot path do dab. Um uso futuro seria composição por-pixel no
+  colorsmudge (composite op não separável), em item/ADR próprio.
+- **Medição (release, arm64):** PBM ≈ 81 ns/mix (~12.3 M/s) vs espectral
+  ≈ 266 ns/mix (~3.8 M/s) → ~3.3× mais rápido, sem tabelas.
+- **Paridade:** testes em `pbm.rs` comparam com a implementação oficial (C++/
+  Python bit-idênticos) a ΔE ~< 1e-6, além de identidade nos extremos, simetria
+  de troca, amarelo+azul=verde e robustez a cores extremas.
+
 ## Referências
 
 - spectral.js: https://github.com/rvanwijnen/spectral.js (demo: https://spectraljs.com/)
@@ -111,5 +142,7 @@ estado da arte:
 - Kubelka & Munk (1931): absorção/espalhamento em camadas de pigmento.
 - Scott Allen Burns: "Generating Reflectance Curves from sRGB Triplets".
 - Mixbox (referência da estratégia LUT): https://scrtwpns.com/mixbox/
+- Pigment-Based Mixing (PBM, MIT) — port em Rust: `crates/brush-engine/src/color/pbm.rs`:
+  https://github.com/GameGeek-Saikel/pigment-based-mixing
 - MyPaint 2.0 (precedente de spectral blending em CPU):
   https://github.com/mypaint/mypaint/blob/master/lib/blending.hpp

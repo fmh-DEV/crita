@@ -1,7 +1,7 @@
 use crita_brush_engine::{
     factory_for, mix, registry, src_over, AutoBrushMask, AutoMix, BrushPreset, ColorMixMode,
     ColorSmudgeBrush, ColorSmudgeParams, BrushTip, CurveOption, Image, PaintOp, PenSample, PixelBrush,
-    PixelBrushParams, Rgba, SensorData, SensorId, Surface, TipShape, MaskType,
+    PixelBrushParams, Rgba, SensorData, SensorId, Surface, TipShape, MaskType, SampleMode,
 };
 
 const EPS: f32 = 1e-5;
@@ -375,7 +375,8 @@ fn auto_mix_mistura_azul_com_amarelo_do_canvas() {
         tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.0, 1.0),
-        auto_mix: Some(AutoMix { amount: 0.5, sample_radius: 8.0, mode: ColorMixMode::Spectral }),
+        color_mix_mode: ColorMixMode::Spectral,
+        auto_mix: Some(AutoMix { amount: 0.5, sample_radius: 8.0, sample_mode: SampleMode::RegionMean }),
         ..Default::default()
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
@@ -391,7 +392,7 @@ fn auto_mix_nao_suja_em_canvas_vazio() {
         size: 24.0,
         tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         color: Rgba::rgb(0.0, 0.0, 1.0),
-        auto_mix: Some(AutoMix { amount: 1.0, sample_radius: 8.0, mode: ColorMixMode::Spectral }),
+        auto_mix: Some(AutoMix { amount: 1.0, sample_radius: 8.0, sample_mode: SampleMode::RegionMean }),
         ..Default::default()
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
@@ -406,7 +407,7 @@ fn auto_mix_amount_zero_e_noop() {
         size: 24.0,
         tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
         color: Rgba::rgb(0.0, 0.0, 1.0),
-        auto_mix: Some(AutoMix { amount: 0.0, sample_radius: 8.0, mode: ColorMixMode::Spectral }),
+        auto_mix: Some(AutoMix { amount: 0.0, sample_radius: 8.0, sample_mode: SampleMode::RegionMean }),
         ..Default::default()
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
@@ -414,6 +415,273 @@ fn auto_mix_amount_zero_e_noop() {
     assert!(c.b > 0.9 && c.r < 0.1, "amount 0 = cor pura: {c:?}");
 }
 
+#[test]
+fn auto_mix_uses_brush_color_mix_mode_pbm() {
+    // `color_mix_mode` é propriedade do brush: Pbm deve fazer azul+amarelo →
+    // verde pelo caminho do auto-mix, igual ao espectral mas com outro modelo.
+    let mut img = Image::new(64, 64, Rgba::rgb(1.0, 1.0, 0.0));
+    let brush = PixelBrush::new(PixelBrushParams {
+        size: 24.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        opacity: 1.0,
+        color: Rgba::rgb(0.0, 0.0, 1.0),
+        color_mix_mode: ColorMixMode::Pbm,
+        auto_mix: Some(AutoMix { amount: 0.5, sample_radius: 8.0, sample_mode: SampleMode::RegionMean }),
+        ..Default::default()
+    });
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    let c = img.get(32, 32);
+    assert!(c.g > c.r && c.g > c.b, "PBM: azul + amarelo deveria dar verde: {c:?}");
+    // Compara com a mixagem direta da engine para garantir o mesmo modelo.
+    let mixed = crita_brush_engine::pbm_mix([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.5);
+    assert!((c.g - mixed[1]).abs() < 0.2, "brush usa PBM (esperado ~{mixed:?}, veio {c:?})");
+}
+
+#[test]
+fn per_dab_mix_picks_up_canvas_under_each_dab() {
+    // Cenário do usuário: num canvas com metade esquerda vazia e metade
+    // direita amarela, um traço de pincel azul com "mix per dab" pinta AZUL
+    // no vazio e VERDE ao entrar na zona amarela — cada dab mistura com o que
+    // está embaixo dele. `amount` 1.0 → o dab assume a cor misturada.
+    use crita_brush_engine::StrokeSample;
+    use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSession;
+    let mut img = Image::new(120, 40, Rgba::TRANSPARENT);
+    for y in 0..40 {
+        for x in 60..120 {
+            img.set_pixel(x, y, Rgba::rgb(1.0, 1.0, 0.0));
+        }
+    }
+    let brush = PixelBrushParams {
+        size: 16.0,
+        spacing: 0.1,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        opacity: 1.0,
+        color: Rgba::rgb(0.0, 0.0, 1.0),
+        color_mix_mode: ColorMixMode::Pbm,
+        mix_per_dab: true,
+        color_mix_amount: 0.5,
+        ..Default::default()
+    };
+    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
+    // Traço horizontal de x=20 (vazio) a x=100 (amarelo), y=20.
+    session.point(&mut img, StrokeSample::new(PenSample::mouse(20.0, 20.0), 0.0, 0.0));
+    for x in (20..=100).step_by(4) {
+        session.point(&mut img, StrokeSample::new(PenSample::mouse(x as f32, 20.0), 0.0, 0.0));
+    }
+    session.finish(&mut img);
+    // No vazio: azul puro (sem pickup).
+    let blue = img.get(25, 20);
+    assert!(blue.b > blue.r && blue.b > blue.g, "vazio deveria ser azul: {blue:?}");
+    // Na zona amarela: azul + amarelo = verde por dab.
+    let green = img.get(95, 20);
+    // Misturou (não é azul puro nem amarelo puro): G/R sobem e B cai vs. o azul.
+    assert!(green.g > 0.25 && green.b < blue.b - 0.2 && green.r > 0.1,
+        "sobre amarelo deveria misturar (esverdear): {green:?} vs azul {blue:?}");
+}
+
+#[test]
+fn per_dab_mix_single_dab_blends_canvas_toward_tint() {
+    // Dab isolado sobre amarelo puro com amount 0.5: a carga começa no puro
+    // (azul), absorve o canvas por `amount` → pbm(azul, amarelo, 0.5), e a
+    // reposição inicial é pequena. Resultado: esverdeado (G sobe, B cai vs.
+    // azul puro), próximo do blend mas puxado um tico para o azul.
+    use crita_brush_engine::StrokeSample;
+    use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSession;
+    let mut img = Image::new(48, 48, Rgba::rgb(1.0, 1.0, 0.0));
+    let brush = PixelBrushParams {
+        size: 16.0,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        opacity: 1.0,
+        color: Rgba::rgb(0.0, 0.0, 1.0),
+        color_mix_mode: ColorMixMode::Pbm,
+        mix_per_dab: true,
+        color_mix_amount: 0.5,
+        ..Default::default()
+    };
+    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
+    session.point(&mut img, StrokeSample::new(PenSample::mouse(24.0, 24.0), 0.0, 0.0));
+    session.finish(&mut img);
+    let c = img.get(24, 24);
+    let blend = crita_brush_engine::pbm_mix([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.5);
+    assert!(c.g > 0.3 && c.b < 0.95, "deveria misturar p/ verde, veio {c:?}");
+    assert!((c.g - blend[1]).abs() < 0.2 && (c.b - blend[2]).abs() < 0.2,
+        "próximo do blend {blend:?}, veio {c:?}");
+}
+
+#[test]
+fn per_dab_mix_off_paints_brush_color_everywhere() {
+    // Com mix_per_dab desligado, o traço pinta a cor do pincel também sobre a
+    // zona colorida (fast path: nenhuma coleta por dab).
+    use crita_brush_engine::StrokeSample;
+    use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSession;
+    let mut img = Image::new(120, 40, Rgba::rgb(1.0, 1.0, 0.0));
+    let brush = PixelBrushParams {
+        size: 16.0,
+        spacing: 0.1,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        opacity: 1.0,
+        color: Rgba::rgb(0.0, 0.0, 1.0),
+        color_mix_mode: ColorMixMode::Pbm,
+        mix_per_dab: false,
+        ..Default::default()
+    };
+    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
+    session.point(&mut img, StrokeSample::new(PenSample::mouse(20.0, 20.0), 0.0, 0.0));
+    for x in (20..=100).step_by(4) {
+        session.point(&mut img, StrokeSample::new(PenSample::mouse(x as f32, 20.0), 0.0, 0.0));
+    }
+    session.finish(&mut img);
+    // Sobre o amarelo continua AZUL (sem pickup).
+    let c = img.get(95, 20);
+    assert!(c.b > c.g, "mix_per_dab off não deveria esverdear: {c:?}");
+}
+
+#[test]
+fn per_dab_mix_long_stroke_keeps_blend_not_pure_cyan() {
+    // Cenário do bug: traço longo de CIANO sobre AMARELO, brush 120, spacing
+    // 0.09, Opacity 100%, Mix amount 50. Antes, a mistura colapsava para ciano
+    // puro em poucos dabs. Com o estado de carga persistente, o traço deve
+    // permanecer esverdeado (G alto, B < ciano puro 0.8) ao longo de TODO o
+    // percurso, não só no primeiro dab.
+    use crita_brush_engine::StrokeSample;
+    use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSession;
+    let mut img = Image::new(900, 200, Rgba::rgb(1.0, 1.0, 0.0));
+    let brush = PixelBrushParams {
+        size: 120.0,
+        spacing: 0.09,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        opacity: 1.0,
+        color: Rgba::rgb(0.0, 0.7, 0.8), // ciano
+        color_mix_mode: ColorMixMode::Pbm,
+        mix_per_dab: true,
+        color_mix_amount: 0.5,
+        ..Default::default()
+    };
+    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
+    // Traço horizontal de x=100 a x=800, y=100 (bem dentro do amarelo).
+    session.point(&mut img, StrokeSample::new(PenSample::mouse(100.0, 100.0), 0.0, 0.0));
+    for x in (100..=800).step_by(8) {
+        session.point(&mut img, StrokeSample::new(PenSample::mouse(x as f32, 100.0), 0.0, 0.0));
+    }
+    session.finish(&mut img);
+    let cyan = [0.0f32, 0.7, 0.8];
+    // Em três pontos ao longo do traço: nenhum deve ser ciano puro (B colado
+    // em 0.8 com R=0); todos devem mostrar mistura (G alto e/ou B reduzido e R
+    // acima de zero).
+    for x in [150usize, 450, 750] {
+        let c = img.get(x, 100);
+        let is_pure_cyan = c.r < 0.05 && (c.b - cyan[2]).abs() < 0.05;
+        assert!(!is_pure_cyan, "x={x}: colapsou para ciano puro {c:?}");
+        assert!(c.g > 0.3, "x={x}: perdeu o verde da mistura {c:?}");
+    }
+    // Compara com o ciano puro do pincel: B deve ter caído (tinta amarela
+    // entrou) e R deve ter subido em boa parte do traço.
+    let mid = img.get(450, 100);
+    assert!(mid.b < cyan[2] - 0.1 && mid.r > 0.1, "meio do traço pouco misturado: {mid:?}");
+}
+
+#[test]
+fn per_dab_mix_amount_zero_is_pure_brush_color() {
+    // Mix amount = 0 → fast path sem amostragem: pinta a cor pura do pincel,
+    // mesmo sobre uma zona colorida.
+    use crita_brush_engine::StrokeSample;
+    use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSession;
+    let mut img = Image::new(300, 100, Rgba::rgb(1.0, 1.0, 0.0));
+    let brush = PixelBrushParams {
+        size: 60.0,
+        spacing: 0.09,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        opacity: 1.0,
+        color: Rgba::rgb(0.0, 0.7, 0.8),
+        color_mix_mode: ColorMixMode::Pbm,
+        mix_per_dab: true,
+        color_mix_amount: 0.0,
+        ..Default::default()
+    };
+    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
+    session.point(&mut img, StrokeSample::new(PenSample::mouse(60.0, 50.0), 0.0, 0.0));
+    for x in (60..=240).step_by(8) {
+        session.point(&mut img, StrokeSample::new(PenSample::mouse(x as f32, 50.0), 0.0, 0.0));
+    }
+    session.finish(&mut img);
+    let c = img.get(150, 50);
+    assert!(c.r < 0.05 && (c.b - 0.8).abs() < 0.05 && (c.g - 0.7).abs() < 0.05,
+        "amount 0 = ciano puro em todo o traço: {c:?}");
+}
+
+#[test]
+fn per_dab_mix_amount_full_takes_canvas() {
+    // Mix amount = 100 → o dab assume a cor do canvas (amarelo puro) logo no
+    // primeiro dab; na região amarela o traço fica amarelo.
+    use crita_brush_engine::StrokeSample;
+    use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSession;
+    let mut img = Image::new(300, 100, Rgba::rgb(1.0, 1.0, 0.0));
+    let brush = PixelBrushParams {
+        size: 40.0,
+        spacing: 0.09,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        opacity: 1.0,
+        color: Rgba::rgb(0.0, 0.7, 0.8),
+        color_mix_mode: ColorMixMode::Pbm,
+        mix_per_dab: true,
+        color_mix_amount: 1.0,
+        ..Default::default()
+    };
+    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
+    session.point(&mut img, StrokeSample::new(PenSample::mouse(60.0, 50.0), 0.0, 0.0));
+    for x in (60..=240).step_by(8) {
+        session.point(&mut img, StrokeSample::new(PenSample::mouse(x as f32, 50.0), 0.0, 0.0));
+    }
+    session.finish(&mut img);
+    let c = img.get(150, 50);
+    // Assume o amarelo do canvas (B baixo); a reposição é 0 (1-amount=0).
+    assert!(c.b < 0.2 && c.r > 0.8, "amount 100 = pega a cor do canvas (amarelo): {c:?}");
+}
+
+#[test]
+fn per_dab_mix_at_canvas_edges_does_not_panic() {
+    // Limites do canvas: traço encostado nas bordas (amostragem clampada e
+    // sem tinta fora) não pode entrar em pânico nem gerar NaN.
+    use crita_brush_engine::StrokeSample;
+    use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSession;
+    let mut img = Image::new(80, 80, Rgba::rgb(1.0, 1.0, 0.0));
+    let brush = PixelBrushParams {
+        size: 40.0,
+        spacing: 0.2,
+        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        opacity: 1.0,
+        color: Rgba::rgb(0.0, 0.7, 0.8),
+        color_mix_mode: ColorMixMode::Pbm,
+        mix_per_dab: true,
+        color_mix_amount: 0.5,
+        ..Default::default()
+    };
+    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
+    // Diagonal de canto a canto (fora da imagem nas pontas).
+    session.point(&mut img, StrokeSample::new(PenSample::mouse(0.0, 0.0), 0.0, 0.0));
+    for i in (0..=80).step_by(6) {
+        session.point(&mut img, StrokeSample::new(PenSample::mouse(i as f32, i as f32), 0.0, 0.0));
+    }
+    session.finish(&mut img);
+    for y in [10usize, 40, 70] {
+        let c = img.get(40, y);
+        assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite(), "NaN em {y}: {c:?}");
+    }
+}
+
+#[test]
+fn color_mix_mode_default_is_none() {
+    // Sem mistura por padrão (fast path); o usuário escolhe Spectral/Pbm.
+    assert_eq!(PixelBrushParams::default().color_mix_mode, ColorMixMode::None);
+    assert!(!ColorMixMode::None.is_active());
+}
 
 #[test]
 fn brush_tip_ratio_e_angle_base_compõem_com_o_paint_op() {

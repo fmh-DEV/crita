@@ -141,10 +141,11 @@ pub enum ColorItem {
     Airbrush,
     Rate,
     PaintingMode,
+    ColorMixing,
 }
 
 impl ColorItem {
-    pub const ALL: [ColorItem; 9] = [
+    pub const ALL: [ColorItem; 10] = [
         ColorItem::Source,
         ColorItem::Darken,
         ColorItem::Mix,
@@ -154,6 +155,7 @@ impl ColorItem {
         ColorItem::Airbrush,
         ColorItem::Rate,
         ColorItem::PaintingMode,
+        ColorItem::ColorMixing,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -166,6 +168,7 @@ impl ColorItem {
             ColorItem::Airbrush => "Airbrush",
             ColorItem::Rate => "Rate",
             ColorItem::PaintingMode => "Painting Mode",
+            ColorItem::ColorMixing => "Color Mixing",
         }
     }
 }
@@ -504,6 +507,40 @@ impl BrushEditor {
                 ui.small(t("Accumulate dabs (creamy build-up)."));
                 ui.radio_value(&mut cd.painting_mode, PaintingMode::Wash, t("Wash"));
                 ui.small(t("Uniform coverage without build-up."));
+            }
+            ColorItem::ColorMixing => {
+                // Propriedade do brush (como o tip): modelo de mistura de tinta.
+                use crita_brush_engine::ColorMixMode;
+                let mode = &mut self.opts.color_mix_mode;
+                ui.label(t("Pigment mixing model"));
+                ui.radio_value(mode, ColorMixMode::None, t("None"));
+                ui.small(t("Paint the brush colour as-is (no pickup)."));
+                ui.radio_value(mode, ColorMixMode::Spectral, t("Spectral (K-M)"));
+                ui.small(t("Physical 38-band Kubelka-Munk (accurate, heavier)."));
+                ui.radio_value(mode, ColorMixMode::Pbm, t("Pigment-Based Mixing"));
+                ui.small(t("O(1) analytic Kubelka-Munk, no LUT (fast)."));
+                ui.separator();
+                // Mistura por dab: cada dab coleta a cor do canvas sob ele (do
+                // tamanho do dab) e mistura com a cor do pincel — pincel sujo
+                // real. No vazio pinta a cor do pincel.
+                ui.add_enabled_ui(self.opts.color_mix_mode.is_active(), |ui| {
+                    ui.checkbox(&mut self.opts.mix_per_dab, t("Mix per dab"))
+                        .on_hover_text(t("Each dab picks up the canvas colour under it and mixes. Empty areas keep the brush colour."));
+                    ui.add_enabled_ui(self.opts.mix_per_dab, |ui| {
+                        let mut amt = self.opts.color_mix_amount * 100.0;
+                        if ui
+                            .add(egui::Slider::new(&mut amt, 0.0..=100.0).text(t("Mix amount %")))
+                            .changed()
+                        {
+                            self.opts.color_mix_amount = (amt / 100.0).clamp(0.0, 1.0);
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut self.opts.mix_sample_scale, 0.5..=4.0)
+                                .text(t("Sample radius (× dab)")),
+                        )
+                        .on_hover_text(t("How much of the canvas around each dab is sampled for the mix."));
+                    });
+                });
             }
         }
     }
@@ -1092,7 +1129,10 @@ impl BrushEditor {
         if self.preview.is_none() || key != self.preview_key {
             let (w, h) = (300usize, 84usize);
             let mut p = params.clone();
+            // Preview: sem coleta do canvas (o canvas do preview é vazio e o
+            // propósito é mostrar o brush, não a mistura).
             p.auto_mix = None;
+            p.mix_per_dab = false;
             let mut img = Image::new(w, h, Rgba::TRANSPARENT);
             let mut brush = PixelBrush::new(p);
             let steps = 48;

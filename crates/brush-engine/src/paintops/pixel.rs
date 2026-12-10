@@ -40,7 +40,7 @@ use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
 use crate::stabilization::Stabilization;
 use crate::sensors::{wrap_value, CurveOption, MirrorOption, SensorInput, StrokeMetrics};
-use crate::surface::{Rgba, Surface};
+use crate::surface::{Rgba, SampleMode, Surface};
 
 /// Entrada desta engine no registry (ADR-0006).
 pub const FACTORY: PaintOpFactory = PaintOpFactory {
@@ -392,6 +392,24 @@ pub struct PixelBrushParams {
     /// do pincel "suja" com a cor já depositada no canvas, misturada como
     /// pigmento. `None` = comportamento fiel ao Krita.
     pub auto_mix: Option<AutoMix>,
+    /// Modo de mistura de tinta (ADR-0005), propriedade do brush como o `tip`.
+    /// `None` = sem mistura (default). `Spectral`/`Pbm` fazem o dab coletar a
+    /// cor do canvas sob ele (do tamanho do dab) e misturar com a cor do
+    /// pincel — "pincel sujo" por dab, como tinta sobre tela real. Ver
+    /// `crate::color::ColorMixMode`.
+    pub color_mix_mode: ColorMixMode,
+    /// Mistura cor do pincel × cor do canvas **por dab** (coleta amostragem do
+    /// tamanho do dab). Ativa só quando `color_mix_mode.is_active()`. Desligada
+    /// = fast path (os dabs pintam a cor resolvida do traço).
+    pub mix_per_dab: bool,
+    /// Fração da cor do canvas na mistura por dab (0..1; 1 = o dab assume a
+    /// cor misturada, 0.5 = meio a meio). Só usada com `mix_per_dab`.
+    pub color_mix_amount: f32,
+    /// Raio de amostragem do canvas na mistura por dab, como múltiplo do raio
+    /// efetivo do dab (Dulling: `1.0` = do tamanho do dab, `>1` = região maior
+    /// para pegar tinta da vizinhança e não só o dab recente). Só com
+    /// `mix_per_dab`.
+    pub mix_sample_scale: f32,
     /// Pixels físicos por pixel lógico (pixels per point). O buffer do canvas
     /// é físico, mas o AA (`+1 px`) e o limiar de supersampling (`< 10 px`) do
     /// Krita são em px de documento; `dynamics` leva este fator ao
@@ -425,7 +443,8 @@ pub struct AutoMix {
     pub amount: f32,
     /// Raio de amostragem em px ao redor do primeiro dab.
     pub sample_radius: f32,
-    pub mode: ColorMixMode,
+    /// Como a cor é coletada debaixo do dab (média da região ou grade).
+    pub sample_mode: SampleMode,
 }
 
 impl Default for PixelBrushParams {
@@ -472,6 +491,10 @@ impl Default for PixelBrushParams {
             sharpness_softness: 0,
             tip: BrushTip::default(),
             auto_mix: None,
+            color_mix_mode: ColorMixMode::default(),
+            mix_per_dab: false,
+            color_mix_amount: 0.5,
+            mix_sample_scale: 1.0,
             device_scale: 1.0,
             stabilization: Stabilization::csp_default(),
             texture: Texture::default(),
@@ -518,6 +541,18 @@ pub struct PixelBrush {
     /// `[darken, mix, hsv]`, para remover o degrau residual entre dabs em
     /// brush grande. -1 = não inicializado (primeiro dab salta direto).
     color_ema: [f32; 5],
+    /// Cor **carregada** do traço (estado persistente entre dabs) para a
+    /// mistura por dab: começa na cor do pincel e, a cada dab, absorve uma
+    /// fração (`Mix amount`) da cor amostrada do canvas sob o dab. Pinta
+    /// `loaded ⊕ cor pura` (reposição gradual ao longo do percurso), em vez de
+    /// pintar a amostra crua de cada dab (que com dabs sobrepostos e
+    /// `Opacity=100%` voltaria à cor pura já em poucos dabs). `None` fora de
+    /// traço / sem mistura. Zero alocação (4 floats).
+    loaded: Option<Rgba>,
+    /// Distância percorrida no traço desde o último **reset** da carga (px),
+    /// para a reposição gradual da cor pura (quanto mais longe sem tocar
+    /// tinta nova, mais a cor volta ao foreground).
+    loaded_dist: f32,
 }
 
 /// Valor da opção para este dab (Krita: KisCurveOption::computeSizeLikeValue
@@ -1164,7 +1199,70 @@ impl PixelBrush {
             last_dab_pos: None,
             last_dab_h: None,
             color_ema: [-1.0; 5],
+            loaded: None,
+            loaded_dist: 0.0,
         }
+    }
+
+    /// Mistura por dab com **estado de carga** persistente ("pincel sujo" /
+    /// dulling, ADR-0005). Chamado uma vez por dab, ANTES de pintar:
+    ///
+    /// - Amostra a cor do canvas sob o dab numa região de raio
+    ///   `mix_sample_scale · raio_do_dab` (`RegionMean`, zero-alocação) — maior
+    ///   que o dab para pegar a vizinhança e não apenas a tinta recém-depositada;
+    ///   no vazio (`None`) mantém a carga.
+    /// - `amount = color_mix_amount` governa a absorção: a cor carregada move
+    ///   para `mix(loaded, amostra, amount)` (com `loaded` começando na cor do
+    ///   pincel), então a carga "acumula" o canvas ao longo do traço em vez de
+    ///   resetar a cada dab.
+    /// - A cor **pintada** é `mix(loaded, cor_pura, refill)`: uma reposição
+    ///   gradual da cor pura (\(1-amount\) por dab), para o traço não voltar de
+    ///   imediato ao foreground mas também não ficar "sujo" para sempre.
+    ///
+    /// Com `mix_per_dab == false` ou `color_mix_mode == None`/`amount == 0`,
+    /// devolve `pure` sem amostrar (fast path) e não toca no estado.
+    fn mix_dab_color<S: ?Sized + Surface>(
+        params: &PixelBrushParams,
+        loaded: &mut Option<Rgba>,
+        loaded_dist: &mut f32,
+        surface: &S,
+        pos: (f32, f32),
+        radius: f32,
+        pure: Rgba,
+    ) -> Rgba {
+        let (x, y) = pos;
+        let mix = &params.color_mix_mode;
+        let amount = params.color_mix_amount.clamp(0.0, 1.0);
+        if !params.mix_per_dab || !mix.is_active() || amount <= 0.0 {
+            return pure;
+        }
+        // Taxa de reposição da cor pura por dab quando há tinta sob o dab:
+        // pequena, senão o traço colapsa ao foreground em poucos dabs (o bug).
+        // Calibrado (~0.18) para manter a transição verde ao longo de um traço
+        // longo sobre uma zona colorida e repor o foreground só devagar.
+        const REFILL_K: f32 = 0.18;
+        let loaded = loaded.get_or_insert(pure);
+        // Amostra ANTES de depositar: o dab atual ainda não está no canvas.
+        let sample_r = (radius * params.mix_sample_scale.max(0.05)).max(0.5);
+        let mut refill;
+        if let Some(canvas) = surface.sampled_color_mode(x, y, sample_r, SampleMode::RegionMean) {
+            let l = [loaded.r, loaded.g, loaded.b];
+            let c = [canvas.r, canvas.g, canvas.b];
+            let m = mix_colors(*mix, l, c, amount);
+            *loaded = Rgba { r: m[0], g: m[1], b: m[2], a: pure.a };
+            *loaded_dist = 0.0;
+            refill = (1.0 - amount) * REFILL_K;
+        } else {
+            // Vazio: a carga não muda; acumula "distância seca" e repõe a cor
+            // pura mais rápido, voltando ao foreground ao sair da tinta.
+            *loaded_dist += 1.0;
+            refill = (1.0 - amount) * REFILL_K + *loaded_dist * 0.01;
+        }
+        refill = refill.clamp(0.0, 1.0);
+        let l = [loaded.r, loaded.g, loaded.b];
+        let p = [pure.r, pure.g, pure.b];
+        let m = mix_colors(*mix, l, p, refill);
+        Rgba { r: m[0], g: m[1], b: m[2], a: pure.a }
     }
 
     /// Cor efetiva do traço: sem auto-mix, a do pincel; com auto-mix, a cor
@@ -1179,20 +1277,25 @@ impl PixelBrush {
         if let Some(c) = *cached {
             return c;
         }
+        // Cor do traço (constante por traço / memoizada). Com mistura por dab,
+        // o dab amostra e mistura no `dab_with_prev`; aqui fica a cor do pincel
+        // pura (usada no vazio e como base). Sem `auto_mix`, é sempre a cor
+        // pura — o fast path do dab não faz amostragem.
         let color = match params.auto_mix {
-            Some(am) if am.amount > 0.0 => match surface.sampled_color(pos.0, pos.1, am.sample_radius) {
-                Some(canvas) => {
-                    let mixed = mix_colors(
-                        am.mode,
-                        [params.color.r, params.color.g, params.color.b],
-                        [canvas.r, canvas.g, canvas.b],
-                        am.amount.clamp(0.0, 1.0),
-                    );
-                    Rgba { r: mixed[0], g: mixed[1], b: mixed[2], a: params.color.a }
+            Some(am) if am.amount > 0.0 && !params.mix_per_dab => {
+                match surface.sampled_color_mode(pos.0, pos.1, am.sample_radius, am.sample_mode) {
+                    Some(canvas) => {
+                        let mixed = mix_colors(
+                            params.color_mix_mode,
+                            [params.color.r, params.color.g, params.color.b],
+                            [canvas.r, canvas.g, canvas.b],
+                            am.amount.clamp(0.0, 1.0),
+                        );
+                        Rgba { r: mixed[0], g: mixed[1], b: mixed[2], a: params.color.a }
+                    }
+                    None => params.color,
                 }
-                // canvas vazio: a brush não suja (ADR-0005)
-                None => params.color,
-            },
+            }
             _ => params.color,
         };
         *cached = Some(color);
@@ -1509,6 +1612,11 @@ impl PixelBrush {
             let input = self.metrics.register_dab(&sample);
             let dyn_ = dynamics(&self.params, &input, &mut self.metrics);
             let base = Self::resolve_color(&self.params, surface, sample.pos, &mut self.stroke_color);
+            let dab_radius = (self.params.size * dyn_.size * 0.5).max(0.5);
+            let base = Self::mix_dab_color(
+                &self.params, &mut self.loaded, &mut self.loaded_dist, surface,
+                sample.pos, dab_radius, base,
+            );
             let f = eval_color_dynamics(&self.params.color_dynamics, &input, &self.metrics);
             let color = apply_color_dynamics(&self.params.color_dynamics, base, self.params.background, f, 0.0);
             let mut avg = self.average_opacity;
@@ -1552,6 +1660,8 @@ impl PaintOp for PixelBrush {
         self.last_dab_color = None;
         self.last_dab_pos = None;
         self.color_ema = [-1.0; 5];
+        self.loaded = None;
+        self.loaded_dist = 0.0;
     }
 
     /// Continua o traço até `sample.pos`, posicionando dabs com o spacing
@@ -1603,6 +1713,8 @@ impl PaintOp for PixelBrush {
         let last_dab_pos = &mut self.last_dab_pos;
         let last_dab_h = &mut self.last_dab_h;
         let color_ema = &mut self.color_ema;
+        let loaded = &mut self.loaded;
+        let loaded_dist = &mut self.loaded_dist;
         let fan_step = fan_corners_step(&params);
         let mut last_step = (step_x, step_y);
         self.state.line_to_aniso_dyn(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {
@@ -1655,6 +1767,8 @@ impl PaintOp for PixelBrush {
                         let fi = metrics.register_dab_angled(&s, Some(angle));
                         let fdyn = dynamics(&params, &fi, metrics);
                         let fbase = Self::resolve_color(&params, surface, (x, y), stroke_color);
+                        let fr = (params.size * fdyn.size * 0.5).max(0.5);
+                        let fbase = Self::mix_dab_color(&params, loaded, loaded_dist, surface, (x, y), fr, fbase);
                         let ff = eval_color_dynamics(&params.color_dynamics, &fi, metrics);
                         let fphase = (fi.stroke_length as f32 * 0.02).fract();
                         let fcolor = apply_color_dynamics(&params.color_dynamics, fbase, params.background, ff, fphase);
@@ -1676,6 +1790,11 @@ impl PaintOp for PixelBrush {
                 (1.0e9, 1.0e9)
             };
             let base = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
+            // Mistura por dab com carga persistente: amostra ANTES de pintar
+            // (o dab atual ainda não está no canvas), atualiza a carga e pinta
+            // `loaded ⊕ cor pura` (reposição gradual). Fast path quando off.
+            let dab_radius = (params.size * dyn_.size * 0.5).max(0.5);
+            let base = Self::mix_dab_color(&params, loaded, loaded_dist, surface, (dx, dy), dab_radius, base);
             let f = eval_color_dynamics(&params.color_dynamics, &input, metrics);
             // Passa-baixa dos fatores de cor (média móvel) para remover o
             // degrau residual entre dabs em brush grande; só nas dinâmicas
