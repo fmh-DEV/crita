@@ -1461,3 +1461,73 @@ mod doc_preset_tests {
         assert_eq!(DocPreset::A4_600.size(), (4961, 7016));
     }
 }
+
+#[cfg(test)]
+mod airbrush_app_tests {
+    use super::*;
+
+    fn make() -> CritaApp {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        CritaApp::with_decision(&cc, crate::window::decide())
+    }
+
+    /// The exact user scenario: Airbrush on, Override Spacing on, pointer held
+    /// still. Drives the real per-frame step (`airbrush_step`) with a forced
+    /// dt and asserts the centre accumulates paint from time-based dabs.
+    #[test]
+    fn airbrush_override_still_pointer_paints_through_app_step() {
+        let mut app = make();
+        let mut draft = app.tools.brush.clone();
+        draft.airbrush.enabled = true;
+        draft.airbrush.rate = 50.0;
+        draft.airbrush.override_spacing = true;
+        // Low flow so the alpha builds up per dab (default opacity 1 saturates
+        // on the first dab, which would mask the count).
+        draft.opacity = 1.0;
+        draft.flow_option.use_curve = false;
+        draft.flow_option.strength = 0.1;
+        app.tools.set_brush(&mut app.journal, draft.clone(), None);
+        app.brush_editor.opts = app.tools.brush.clone();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+
+        let (cx, cy) = (app.canvas.width as f32 / 2.0, app.canvas.height as f32 / 2.0);
+        app.begin_stroke((cx, cy), 0.0);
+        assert!(app.stroke.is_some(), "stroke started");
+        let (px, py) = (app.canvas.width / 2, app.canvas.height / 2);
+        let a0 = app.canvas.get(px, py).a;
+
+        // ~2 s at 120 Hz, forcing dt = 8 ms per step.
+        let ctx = egui::Context::default();
+        for _ in 0..240 {
+            app.airbrush_clock = Some(Instant::now() - Duration::from_millis(8));
+            app.airbrush_step(&ctx);
+        }
+        let a1 = app.canvas.get(px, py).a;
+        assert!(
+            a1 > a0 + 0.1,
+            "Override + ponteiro parado deve pintar por tempo (a {a0} -> {a1})"
+        );
+        app.end_stroke(&ctx);
+    }
+
+    /// Fast path: with Airbrush off, driving `airbrush_step` never paints.
+    #[test]
+    fn airbrush_step_is_noop_when_disabled() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let (cx, cy) = (app.canvas.width as f32 / 2.0, app.canvas.height as f32 / 2.0);
+        app.begin_stroke((cx, cy), 0.0);
+        let (px, py) = (app.canvas.width / 2, app.canvas.height / 2);
+        let a0 = app.canvas.get(px, py).a;
+        let ctx = egui::Context::default();
+        for _ in 0..120 {
+            app.airbrush_clock = Some(Instant::now() - Duration::from_millis(8));
+            app.airbrush_step(&ctx);
+        }
+        assert_eq!(app.canvas.get(px, py).a, a0, "Airbrush off não pinta por tempo");
+        app.end_stroke(&ctx);
+    }
+}

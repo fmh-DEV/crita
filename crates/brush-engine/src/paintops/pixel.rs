@@ -231,11 +231,14 @@ const AIRBRUSH_DT_CLAMP_S: f32 = 1.0;
 /// tempo).
 ///
 /// Fluxo (tudo na engine; a UI só repassa o `dt` real do frame):
-/// - `line_to` (movimento) segue o spacing por distância como sempre e apenas
-///   registra o cursor atual (posição + pressão/tilt + relógio); ao mover de
-///   fato, zera o acumulador de tempo.
+/// - `line_to` (movimento) registra o cursor atual (posição + pressão/tilt +
+///   relógio). Com o spacing por distância ativo (Override Spacing
+///   **desmarcado**) ele emite dabs por distância e zera o acumulador de tempo
+///   ao mover; com Override **marcado** (`distance_spacing_enabled == false`)
+///   não emite por distância (só o dab inicial do press) e o acumulador de
+///   tempo **não** é zerado — o tempo passa a ser o único gatilho.
 /// - `airbrush_tick(dt)` (a UI chama por frame enquanto o traço está vivo)
-///   acumula o tempo parado e emite os dabs por tempo no cursor atual,
+///   acumula o tempo e emite os dabs por tempo no cursor atual (parado ou não),
 ///   devolvendo a bbox pintada para o dirty rect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Airbrush {
@@ -243,9 +246,11 @@ pub struct Airbrush {
     /// Dabs por segundo (Krita: rate), clampado em
     /// [`AIRBRUSH_RATE_MIN`]..=[`AIRBRUSH_RATE_MAX`] (1.00..1000.00).
     pub rate: f32,
-    /// Krita: "Override spacing" — o airbrush usa o próprio rate mesmo com o
-    /// cursor parado (quando false, respeita o spacing do traço). UI/config;
-    /// o motor já emite por tempo quando ligado.
+    /// Krita: `ignoreSpacing` ("Override spacing"). **Marcado** → o spacing por
+    /// distância é desligado quando o Airbrush está ligado
+    /// (`distanceSpacingEnabled = !ignoreSpacing`), restando só os dabs por
+    /// tempo. **Desmarcado** → spacing por distância normal + tempo coexistem.
+    /// Ver [`distance_spacing_enabled`].
     pub override_spacing: bool,
     /// Modulação dinâmica da taxa (Krita: KisAirbrushOption herda
     /// KisCurveOption). Desmarcada (`is_checked = false`) = `rate` fixo. Quando
@@ -534,6 +539,17 @@ fn flow_scale(option: &CurveOption, input: &SensorInput, metrics: &StrokeMetrics
 /// `KisPaintOpUtils::calcAutoSpacing`: `coeff·(d<1 ? d : √d)`.
 fn auto_spacing_coeff(d: f32, coeff: f32) -> f32 {
     coeff * if d < 1.0 { d } else { d.sqrt() }
+}
+
+/// Krita: `KisPaintOpPluginUtils::effectiveSpacing` —
+/// `distanceSpacingEnabled = !airbrush.ignoreSpacing` **quando o Airbrush está
+/// ligado** (senão o spacing por distância é sempre ativo). No crita o
+/// "Override Spacing" da UI é o `ignoreSpacing` do Krita: marcado → o traço
+/// **não** dispara dabs por distância (só o dab inicial do press e os dabs
+/// por tempo do `airbrush_tick`); desmarcado → spacing normal coexiste com o
+/// tempo.
+fn distance_spacing_enabled(air: &Airbrush) -> bool {
+    !(air.enabled && air.override_spacing)
 }
 
 /// Spacing por eixo em px **físicos** (Krita: `KisBrushBasedPaintOp::
@@ -1543,14 +1559,27 @@ impl PaintOp for PixelBrush {
     /// paintAt com KisPaintInformation por dab).
     fn line_to(&mut self, surface: &mut dyn Surface, sample: &PenSample) {
         let params = self.params.clone();
+        // Krita: com Airbrush ligado + "Override Spacing" (ignoreSpacing), o
+        // spacing por distância é desligado: o traço só carimba o dab inicial
+        // do press e o resto sai do `airbrush_tick` (dabs por tempo). Sem isso
+        // o traço se comportaria como um pincel normal por distância e o
+        // Override não teria efeito. Para reaproveitar o caminho de dab/pintura
+        // existente sem duplicar a lógica de cor/dinâmica, usamos um passo
+        // efetivamente infinito: o 1º ponto (origem) pinta pelo ramo `last ==
+        // None`, e nenhum outro dab por distância é disparado ao mover.
+        let dist_spacing = distance_spacing_enabled(&params.airbrush);
         // Espaçamento inicial (só para o primeiro ponto): depois, cada dab
         // devolve o step recalculado com a pressão interpolada NAQUELE ponto
-        // (Krita: effectiveSpacing é chamado em paintAt, por dab).
-        let (step_x, step_y) = {
+        // (Krita: effectiveSpacing é chamado em paintAt, por dab). Com o
+        // spacing por distância desligado, um passo gigante faz só a origem
+        // pintar e o movimento apenas avançar `state.last`.
+        let (step_x, step_y) = if dist_spacing {
             let mut peek = self.metrics.clone();
             let input = peek.register_dab(sample);
             let dyn_ = dynamics(&params, &input, &mut peek);
             spacing_for(&params, &dyn_, &input, &peek)
+        } else {
+            (1.0e9, 1.0e9)
         };
         // Krita: KisPaintInformation::mix(t, pi1, pi2) — o ângulo do traço é
         // interpolado ao longo do segmento. Sem isso a rotação fica constante
@@ -1637,7 +1666,15 @@ impl PaintOp for PixelBrush {
                 }
             }
             let dyn_ = dynamics(&params, &input, metrics);
-            last_step = spacing_for(&params, &dyn_, &input, metrics);
+            // Com o spacing por distância desligado, o callback mantém o passo
+            // gigante: só a origem pintou (ramo `last == None`) e o movimento
+            // não dispara mais dabs por distância (os dabs por tempo saem do
+            // `airbrush_tick`).
+            last_step = if dist_spacing {
+                spacing_for(&params, &dyn_, &input, metrics)
+            } else {
+                (1.0e9, 1.0e9)
+            };
             let base = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
             let f = eval_color_dynamics(&params.color_dynamics, &input, metrics);
             // Passa-baixa dos fatores de cor (média móvel) para remover o
@@ -1679,13 +1716,12 @@ impl PaintOp for PixelBrush {
             *last_dab_h = Some(h);
             last_step
         });
-        // Guarda o cursor atual para o airbrush re-emitir no lugar quando o
-        // ponteiro para. O relógio do traço é re-sincronizado com o tempo real
-        // da amostra (nunca anda para trás) e o acumulador de tempo zera
-        // **só quando há movimento real**: o deslocamento já foi coberto pelo
-        // spacing, então o tempo parado recomeça daqui. Amostras repetidas na
-        // mesma posição (feed estacionário) NÃO zeram o acumulador — senão a
-        // emissão por tempo nunca completaria um período.
+        // Guarda o cursor atual para o airbrush emitir no lugar. O relógio do
+        // traço é re-sincronizado com o tempo real (nunca anda para trás).
+        // O acumulador de tempo zera **só quando há movimento real E o spacing
+        // por distância está ativo**: nesse caso o deslocamento já foi coberto
+        // pelo spacing. Com "Override Spacing" (ou com o ponteiro parado) o
+        // tempo NÃO zera — é ele que emite os dabs por tempo continuamente.
         if self.params.airbrush.enabled {
             let moved = self.airbrush_last.is_none_or(|prev| {
                 let dx = sample.pos.0 - prev.pos.0;
@@ -1694,7 +1730,7 @@ impl PaintOp for PixelBrush {
             });
             self.airbrush_last = Some(*sample);
             self.airbrush_time_ms = self.airbrush_time_ms.max(sample.time_ms);
-            if moved {
+            if moved && dist_spacing {
                 self.airbrush_accum = 0.0;
             }
         }
@@ -2054,8 +2090,15 @@ mod color_tests {
     }
 
     /// Constrói um Airbrush ligado com a taxa dada (opção dinâmica desligada).
+    /// Airbrush ligado com taxa dada e "Override Spacing" **desmarcado** (o
+    /// spacing por distância continua ativo; é o caso de coexistência).
     fn air(rate: f32) -> Airbrush {
-        Airbrush { enabled: true, rate, ..Airbrush::default() }
+        Airbrush { enabled: true, rate, override_spacing: false, ..Airbrush::default() }
+    }
+
+    /// Airbrush ligado com "Override Spacing" **marcado** (só dabs por tempo).
+    fn air_override(rate: f32) -> Airbrush {
+        Airbrush { enabled: true, rate, override_spacing: true, ..Airbrush::default() }
     }
 
     #[test]
@@ -2197,6 +2240,56 @@ mod color_tests {
         brush.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
         // rate 10/s × 0.25s = 2 dabs por tempo (o acumulador sobreviveu).
         assert_eq!(brush.airbrush_tick(&mut img, 0.25).0, 2, "amostras paradas não zeram o timer");
+    }
+
+    #[test]
+    fn airbrush_override_spacing_on_still_pointer_emits_only_by_time() {
+        // Override Spacing marcado (Krita: ignoreSpacing): o spacing por
+        // distância é desligado. Com o ponteiro parado, só o dab inicial do
+        // press existe; os demais dabs vêm do tempo (Rate × dt).
+        let mut img = Image::new(120, 120, Rgba::TRANSPARENT);
+        let mut p = base();
+        p.airbrush = air_override(20.0);
+        let mut brush = PixelBrush::new(p);
+        brush.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
+        let (n, _, _) = brush.airbrush_tick(&mut img, 0.15);
+        // 20 Hz × 0.15s = 3 dabs por tempo.
+        assert_eq!(n, 3, "Override: ponteiro parado emite por tempo (Rate=20, dt=0.15 → 3)");
+    }
+
+    #[test]
+    fn airbrush_override_spacing_on_movement_does_not_dab_by_distance() {
+        // Override marcado: mover o ponteiro NÃO dispara dabs por distância
+        // (só o dab inicial da origem). Um traço longo não deixa a "linha" do
+        // spacing; os dabs por tempo saem do tick no cursor atual.
+        let mut img = Image::new(240, 80, Rgba::TRANSPARENT);
+        let mut p = base();
+        p.airbrush = air_override(20.0);
+        let mut brush = PixelBrush::new(p);
+        brush.line_to(&mut img, &PenSample::mouse(20.0, 40.0));
+        brush.line_to(&mut img, &PenSample::mouse(220.0, 40.0));
+        // O meio da linha NÃO foi pintado por spacing (09/10 > só a origem).
+        assert_eq!(img.get(120, 40).a, 0.0, "Override desliga o spacing por distância");
+        assert!(img.get(20, 40).a > 0.0, "o dab inicial do press permanece");
+        // O tick pinta no cursor ATUAL (220, 40), não na origem.
+        let (n, min, max) = brush.airbrush_tick(&mut img, 0.15);
+        assert_eq!(n, 3, "Override em movimento: dabs por tempo (Rate=20, dt=0.15)");
+        assert!(max[0] >= 220 && min[0] <= 220, "tick pinta no cursor atual: {min:?}..{max:?}");
+        assert!(img.get(220, 40).a > 0.0, "tick pintou no cursor atual");
+    }
+
+    #[test]
+    fn airbrush_override_spacing_off_keeps_distance_spacing() {
+        // Override desmarcado: spacing por distância continua (linha cheia),
+        // e o tempo coexiste (dabs extras quando o ponteiro para).
+        let mut img = Image::new(240, 80, Rgba::TRANSPARENT);
+        let mut p = base();
+        p.airbrush = air(20.0); // override_spacing = false
+        let mut brush = PixelBrush::new(p);
+        brush.line_to(&mut img, &PenSample::mouse(20.0, 40.0));
+        brush.line_to(&mut img, &PenSample::mouse(220.0, 40.0));
+        assert!(img.get(120, 40).a > 0.0, "Override off: movimento pinta via spacing");
+        assert_eq!(brush.airbrush_tick(&mut img, 0.15).0, 3, "Override off: tempo ainda emite");
     }
 
     #[test]
