@@ -738,6 +738,33 @@ impl CritaApp {
             }
         }
         let _ = opt_changed;
+        // Color section mirror: items marked with the "eye" in Advanced Tool
+        // Settings appear here. Compact enable toggles (the same on/off flag
+        // the tree edits), so the eye is functional; mode-only items show a
+        // label since they have no enable flag.
+        use crate::brush_editor::ColorItem;
+        let mut color_changed = false;
+        for item in ColorItem::ALL {
+            if !self.brush_editor.color_exposed[item.index()] {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::t(item.label()));
+                if item.is_checkable() {
+                    let mut on = item.is_enabled(&self.brush_editor.opts);
+                    if ui.checkbox(&mut on, "").changed() {
+                        item.set_enabled(&mut self.brush_editor.opts, on);
+                        color_changed = true;
+                    }
+                } else {
+                    ui.small(crate::i18n::t("(mode)"));
+                }
+            });
+        }
+        if color_changed {
+            opt_changed = true;
+        }
+        let _ = opt_changed;
         ui.add_space(6.0);
         ui.label(crate::i18n::t("More options in the Advanced Tool Settings tab"));
         ui.add_space(6.0);

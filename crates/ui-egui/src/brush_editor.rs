@@ -171,6 +171,49 @@ impl ColorItem {
             ColorItem::ColorMixing => "Color Mixing",
         }
     }
+
+    /// Index into the `color_exposed` visibility table.
+    pub fn index(self) -> usize {
+        ColorItem::ALL.iter().position(|&x| x == self).unwrap_or(0)
+    }
+
+    /// The item has a real on/off toggle of its own (like General's
+    /// checkable options). `PaintingMode`/`ColorMixing` are mode selectors
+    /// (no enable flag), so show just the visibility eye for them.
+    pub fn is_checkable(self) -> bool {
+        !matches!(self, ColorItem::PaintingMode | ColorItem::ColorMixing)
+    }
+
+    /// Whether the item's on/off flag is currently enabled (for the tree
+    /// checkbox and the muted label). Mode-only items are always "on".
+    pub fn is_enabled(self, b: &PixelBrushParams) -> bool {
+        match self {
+            ColorItem::Source => b.color_dynamics.source.is_checked,
+            ColorItem::Darken => b.color_dynamics.darken.is_checked,
+            ColorItem::Mix => b.color_dynamics.mix.is_checked,
+            ColorItem::Hue => b.color_dynamics.hsv.is_checked,
+            ColorItem::Saturation => b.color_dynamics.sat.is_checked,
+            ColorItem::Value => b.color_dynamics.val.is_checked,
+            ColorItem::Airbrush => b.airbrush.enabled,
+            ColorItem::Rate => b.airbrush.option.is_checked,
+            ColorItem::PaintingMode | ColorItem::ColorMixing => true,
+        }
+    }
+
+    /// Toggle the item's on/off flag (no-op for mode-only items).
+    pub fn set_enabled(self, b: &mut PixelBrushParams, on: bool) {
+        match self {
+            ColorItem::Source => b.color_dynamics.source.is_checked = on,
+            ColorItem::Darken => b.color_dynamics.darken.is_checked = on,
+            ColorItem::Mix => b.color_dynamics.mix.is_checked = on,
+            ColorItem::Hue => b.color_dynamics.hsv.is_checked = on,
+            ColorItem::Saturation => b.color_dynamics.sat.is_checked = on,
+            ColorItem::Value => b.color_dynamics.val.is_checked = on,
+            ColorItem::Airbrush => b.airbrush.enabled = on,
+            ColorItem::Rate => b.airbrush.option.is_checked = on,
+            ColorItem::PaintingMode | ColorItem::ColorMixing => {}
+        }
+    }
 }
 
 /// Editor state that is not part of the preset: selection, drag and the
@@ -187,6 +230,10 @@ pub struct BrushEditor {
     soft_drag: Option<usize>,
     /// CSP "eye": whether the option is mirrored in the Tool Settings window.
     pub exposed: [bool; 10],
+    /// CSP "eye" per `Color` item: whether the item is mirrored in Tool
+    /// Settings. Same role as `exposed` for the General options. Indexed by
+    /// position in `ColorItem::ALL`.
+    pub color_exposed: [bool; ColorItem::ALL.len()],
     /// Which Color item is selected in the tree (`None` = General option panel).
     selected_color: Option<ColorItem>,
 }
@@ -208,6 +255,7 @@ impl Default for BrushEditor {
                 e[OptionId::Opacity.index()] = true;
                 e
             },
+            color_exposed: [false; ColorItem::ALL.len()],
             selected_color: None,
         }
     }
@@ -290,7 +338,17 @@ impl BrushEditor {
                                                 option_of_mut(&mut self.opts, id).is_checked = on;
                                             }
                                         } else {
-                                            ui.add_space(18.0);
+                                            // Krita: Flow is "not checkable" (always
+                                            // applied). Show a checked+disabled toggle
+                                            // so the second checkbox stays visible and
+                                            // aligned with the others (previously an
+                                            // empty 18px gap made it look missing).
+                                            let mut always_on = true;
+                                            ui.add_enabled(
+                                                false,
+                                                egui::Checkbox::without_text(&mut always_on),
+                                            )
+                                            .on_hover_text(t("Flow is always applied (not switchable)"));
                                         }
                                         // Explicit primary-text colour always
                                         // (dark on the light theme): readable
@@ -325,14 +383,43 @@ impl BrushEditor {
                             .show(ui, |ui| {
                                 let ink = ui.visuals().text_color();
                                 for item in ColorItem::ALL {
-                                    let text = egui::RichText::new(t(item.label())).color(ink);
-                                    if ui
-                                        .selectable_label(self.selected_color == Some(item), text)
-                                        .clicked()
-                                    {
-                                        self.selected_color = Some(item);
-                                        self.drag_point = None;
-                                    }
+                                    let enabled = item.is_enabled(&self.opts);
+                                    ui.horizontal(|ui| {
+                                        // Same two checkboxes as the General rows:
+                                        // the "eye" (show in Tool Settings) and the
+                                        // item's on/off toggle.
+                                        ui.checkbox(&mut self.color_exposed[item.index()], "")
+                                            .on_hover_text(t("show this setting in Tool Settings"));
+                                        if item.is_checkable() {
+                                            let mut on = enabled;
+                                            if ui.checkbox(&mut on, "").changed() {
+                                                item.set_enabled(&mut self.opts, on);
+                                            }
+                                        } else {
+                                            // Mode selector (Painting Mode, Color
+                                            // Mixing): no on/off flag — keep the
+                                            // column aligned like the disabled Flow
+                                            // toggle.
+                                            let mut always_on = true;
+                                            ui.add_enabled(
+                                                false,
+                                                egui::Checkbox::without_text(&mut always_on),
+                                            );
+                                        }
+                                        let text = if enabled {
+                                            egui::RichText::new(t(item.label())).color(ink)
+                                        } else {
+                                            egui::RichText::new(t(item.label()))
+                                                .color(ink.gamma_multiply(0.45))
+                                        };
+                                        if ui
+                                            .selectable_label(self.selected_color == Some(item), text)
+                                            .clicked()
+                                        {
+                                            self.selected_color = Some(item);
+                                            self.drag_point = None;
+                                        }
+                                    });
                                 }
                             });
                         egui::CollapsingHeader::new(egui::RichText::new(t("Texture")).color(ui.visuals().text_color()))
@@ -1422,5 +1509,59 @@ mod spacing_curve_tests {
         assert!((spacing_curve_frac(10.0) - 1.0).abs() < 1e-6);
         // Mais resolução na faixa baixa: 0.02..=1.00 ocupa ~metade da barra.
         assert!(spacing_curve_frac(1.0) > 0.45, "faixa baixa ocupa ~metade");
+    }
+}
+
+#[cfg(test)]
+mod color_tree_tests {
+    use super::{BrushEditor, ColorItem, OptionId};
+    use crita_brush_engine::PixelBrushParams;
+
+    #[test]
+    fn color_items_have_distinct_indices_into_visibility_table() {
+        // The `Color` tree rows write `color_exposed[item.index()]`; indices
+        // must be unique and in range so each row's eye is independent.
+        let mut seen = std::collections::HashSet::new();
+        for item in ColorItem::ALL {
+            let i = item.index();
+            assert!(i < ColorItem::ALL.len(), "{:?} index {i} out of range", item);
+            assert!(seen.insert(i), "duplicate index {i} for {:?}", item);
+        }
+        assert_eq!(seen.len(), ColorItem::ALL.len());
+    }
+
+    #[test]
+    fn color_toggle_roundtrips_through_is_enabled() {
+        // is_enabled reflects set_enabled for checkable items (the tree's on/off
+        // checkbox); mode-only items are always "on".
+        let mut b = PixelBrushParams::default();
+        for item in ColorItem::ALL {
+            if item.is_checkable() {
+                let before = item.is_enabled(&b);
+                item.set_enabled(&mut b, !before);
+                assert_eq!(item.is_enabled(&b), !before, "{:?} não alternou", item);
+            } else {
+                assert!(item.is_enabled(&b), "{:?} (mode) deve estar sempre on", item);
+            }
+        }
+        // Specific flags land where expected.
+        let mut b = PixelBrushParams::default();
+        ColorItem::Airbrush.set_enabled(&mut b, true);
+        assert!(b.airbrush.enabled);
+        ColorItem::Darken.set_enabled(&mut b, true);
+        assert!(b.color_dynamics.darken.is_checked);
+    }
+
+    #[test]
+    fn flow_row_has_a_visible_second_toggle_and_is_not_checkable() {
+        // Flow keeps Krita's "not checkable" semantics (engine ignores the
+        // flag), so the tree must render a fixed/always-on second toggle — not
+        // an empty gap that looks like the checkbox vanished.
+        assert!(!OptionId::Flow.is_checkable(), "Flow deve ser não-switchable");
+        // And the default brush editor exposes a 10-slot table (one per General
+        // option) plus a Color table sized to the Color tree.
+        let ed = BrushEditor::default();
+        assert_eq!(ed.exposed.len(), OptionId::ALL.len());
+        assert_eq!(ed.color_exposed.len(), ColorItem::ALL.len());
     }
 }
