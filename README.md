@@ -13,7 +13,9 @@ open source software.
 
 Crita is in early design phase. The architecture is being decided through
 ADRs ([Architecture Decision Records](docs/decisions/)), and the roadmap
-below reflects the planned phases rather than shipped features.
+below reflects the planned phases rather than shipped features. The
+**technical** roadmap (engine specialization, canvas pipeline, engine/UI
+separation) lives in [ADR-0022](docs/decisions/ADR-0022-roadmap.md).
 
 ## Roadmap
 
