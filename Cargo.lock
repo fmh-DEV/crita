@@ -1704,6 +1704,7 @@ name = "crita-ui-egui"
 version = "0.1.0"
 dependencies = [
  "craft",
+ "craft-i18n",
  "craft-i18n-build",
  "crita-brush-engine",
  "crita-engine",

@@ -13,6 +13,9 @@ crita-engine = { path = "../engine" }
 # ADR-0007: dock manager and app runtime come from craft (pinned rev in the
 # workspace). "ui" = DockArea + runtime; "window" = native floating windows.
 craft = { workspace = true, features = ["ui", "window", "menu", "color-ui", "cms"] }
+# Interface translations: lookup/fallback/plurals over the catalogs that
+# build.rs embeds from CRAFT_I18N_DIR and the local `i18n/` dir (ADR-0012).
+craft-i18n = { workspace = true }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu"] }
 # Diagnostic dumps: PNG encoder (already in the lockfile transitively).
 png = "0.17"

@@ -11,7 +11,12 @@ members = ["crates/*", "apps/*"]
 # ADR-0007: one rev pin for every craft-libs dep (same rev as PhotoCraft);
 # upgrade deliberately, all craft deps together.
 craft = { git = "https://github.com/storytold/craft-libs", rev = "af4e8181e69dd26d6f3537b881dd78ec466d374d", default-features = false }
-# ADR-0012: interface catalogs embedded at build time (optional; English without them).
+# ADR-0012: interface catalogs embedded at build time (optional; English
+# without them). The library (lookup/fallback/plurals) and the build helper
+# both come from craft-libs at the ADR-0007 rev; the catalogs themselves are
+# the optional `CRAFT_I18N_DIR` checkout of storytold/craft-i18n pinned in
+# `craft-i18n.rev`.
+craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "af4e8181e69dd26d6f3537b881dd78ec466d374d" }
 craft-i18n-build = { git = "https://github.com/storytold/craft-libs", rev = "af4e8181e69dd26d6f3537b881dd78ec466d374d" }
 
 # craft builds against storytold's egui/winit forks (ADR-0007): the same

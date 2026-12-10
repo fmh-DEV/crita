@@ -66,9 +66,11 @@ questions live in docs/decisions/ (ADRs).
   PaintOp consumes PenSample. See ADR-0006.
 - Colors: RGB pipeline now; CMYK via lcms2 planned for print export.
 - i18n: UI strings are English lookups through craft-i18n (`crates/ui-egui/src/i18n.rs`),
-  catalogs from `i18n/<locale>/crita.tsv` and/or `CRAFT_I18N_DIR`. The language
-  switches at runtime (set_current per frame + craft Host rebuild), never on
-  restart. Core has no i18n. See ADR-0012.
+  catalogs from `i18n/<locale>/crita.tsv` and/or `CRAFT_I18N_DIR` (a
+  storytold/craft-i18n checkout pinned in `craft-i18n.rev`; embedded by
+  `build.rs`, English without it, required with `CRAFT_I18N_REQUIRED=1`). The
+  language switches at runtime (set_current per frame + craft Host rebuild),
+  never on restart. Core has no i18n. See ADR-0012 and `ATTRIBUTION.md`.
 - Canvas zoom/stabilizers: the canvas AA is fine; large brushes look stepped at
   ~1:1 zoom because the wgpu egui backend ignores mipmaps. Next: fit/zoom with
   area downsampling in the compositor (ADR-0016), then the Krita stabilizers,

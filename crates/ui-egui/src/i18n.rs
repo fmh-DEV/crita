@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::sync::{Arc, LazyLock};
 
-use craft::i18n::I18n;
+use craft_i18n::I18n;
 
 include!(concat!(env!("OUT_DIR"), "/craft_i18n.rs"));
 
@@ -52,16 +52,16 @@ pub static LANGUAGES: &[LangInfo] = &[
 
 thread_local! {
     // App/test threads must not change each other's drawing language.
-    static CURRENT: Cell<craft::i18n::Lang> = const { Cell::new(craft::i18n::Lang::EN) };
+    static CURRENT: Cell<craft_i18n::Lang> = const { Cell::new(craft_i18n::Lang::EN) };
 }
 
 /// Set the UI language for drawing (the shell calls this once per frame).
-pub fn set_current(lang: craft::i18n::Lang) {
+pub fn set_current(lang: craft_i18n::Lang) {
     CURRENT.set(lang);
 }
 
 /// The language the UI is drawn in.
-pub fn current() -> craft::i18n::Lang {
+pub fn current() -> craft_i18n::Lang {
     CURRENT.get()
 }
 
@@ -73,7 +73,7 @@ pub fn t(source: &str) -> String {
 
 /// A language by preference: a code, or `auto` (or unknown) to follow the
 /// system locale, then English.
-pub fn lang_from_pref(pref: &str) -> craft::i18n::Lang {
+pub fn lang_from_pref(pref: &str) -> craft_i18n::Lang {
     if pref.eq_ignore_ascii_case("auto") {
         return system_lang();
     }
@@ -83,10 +83,10 @@ pub fn lang_from_pref(pref: &str) -> craft::i18n::Lang {
 /// Apply a language to the context: set the drawing language, and when it
 /// changed rebuild the fonts (Han/Arabic scripts) and repaint. The next frame
 /// draws in the new language; no restart.
-pub fn sync_context(ctx: &eframe::egui::Context, lang: craft::i18n::Lang) {
+pub fn sync_context(ctx: &eframe::egui::Context, lang: craft_i18n::Lang) {
     set_current(lang);
     let id = eframe::egui::Id::unique("crita-ui-language");
-    let changed = ctx.data(|data| data.get_temp::<craft::i18n::Lang>(id) != Some(lang));
+    let changed = ctx.data(|data| data.get_temp::<craft_i18n::Lang>(id) != Some(lang));
     if changed {
         ctx.data_mut(|data| data.insert_temp(id, lang));
         let _ = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts).install(ctx);
@@ -96,7 +96,7 @@ pub fn sync_context(ctx: &eframe::egui::Context, lang: craft::i18n::Lang) {
 
 /// The craft framework's host in `lang`: the components (Color panel, docks)
 /// read their words through it; a new generation follows a language change.
-pub fn build_host(lang: craft::i18n::Lang) -> Arc<craft::host::Host> {
+pub fn build_host(lang: craft_i18n::Lang) -> Arc<craft::host::Host> {
     let builder = craft::host::Host::builder(craft::host::AppInfo {
         id: "dev.crita",
         name: "Crita",
@@ -109,29 +109,29 @@ pub fn build_host(lang: craft::i18n::Lang) -> Arc<craft::host::Host> {
 
 /// The offered languages, each with its code and its name in itself. English
 /// first, then the others by code.
-pub fn languages() -> Vec<(craft::i18n::Lang, String)> {
+pub fn languages() -> Vec<(craft_i18n::Lang, String)> {
     Lang::all().map(|l| (l.lang, l.name().to_owned())).collect()
 }
 
 /// The system language when offered, else English.
 /// The code of `lang` (`en`, `pt-br`).
-pub fn code(lang: craft::i18n::Lang) -> &'static str {
+pub fn code(lang: craft_i18n::Lang) -> &'static str {
     I18N.code(lang)
 }
 
-pub fn system_lang() -> craft::i18n::Lang {
+pub fn system_lang() -> craft_i18n::Lang {
     let system = I18N.system_lang();
     if Lang::all().any(|l| l.lang == system) {
         system
     } else {
-        craft::i18n::Lang::EN
+        craft_i18n::Lang::EN
     }
 }
 
 /// A thin wrapper over `craft_i18n::Lang` giving code, name and membership.
 #[derive(Clone, Copy)]
 struct Lang {
-    lang: craft::i18n::Lang,
+    lang: craft_i18n::Lang,
 }
 
 impl Lang {
