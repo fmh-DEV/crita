@@ -1,0 +1,11 @@
+[package]
+name = "crita-assets"
+version = "0.1.0"
+edition = "2021"
+description = "Crita brush asset catalog: disk scan, metadata index and lazy prepared-tip cache (Krita-style resource folders). Core crate: no GUI deps."
+license = "GPL-3.0-or-later"
+
+[dependencies]
+crita-brush-engine = { path = "../brush-engine" }
+# PNG decode for imported brush tips (pure Rust; no GUI dependency).
+png = "0.17"

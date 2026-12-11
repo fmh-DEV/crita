@@ -1714,6 +1714,7 @@ dependencies = [
  "craft",
  "craft-i18n",
  "craft-i18n-build",
+ "crita-assets",
  "crita-brush-engine",
  "crita-engine",
  "crita-input",

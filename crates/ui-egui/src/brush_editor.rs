@@ -253,6 +253,10 @@ pub struct BrushEditor {
     import_path: String,
     /// Name of the selected predefined tip (Krita: the tip-name label).
     predefined_name: String,
+    /// Disk-backed brush-asset catalog + lazy prepared-tip cache. Scanned once
+    /// (from `CRITA_ASSETS_DIR` or `assets/`), listed without loading pixels;
+    /// a tip is decoded only when selected. Empty fallback = built-in tips.
+    assets: crate::brush_assets::BrushAssets,
 }
 
 /// Text-tab settings (Krita `TextBrushData`: text, font, pipe mode).
@@ -339,6 +343,7 @@ impl Default for BrushEditor {
             text: TextUi::default(),
             import_path: String::new(),
             predefined_name: String::new(),
+            assets: crate::brush_assets::BrushAssets::load_default(),
         }
     }
 }
@@ -1179,28 +1184,56 @@ impl BrushEditor {
         // Disk-backed tips first (from the brush-asset catalog; metadata only —
         // pixels load lazily on click). Falls back to built-in procedural tips
         // when no `assets/tips` folder is present.
-        // Gallery of procedural tips (no `.gbr` parser yet; a task of its own).
-        egui::Grid::new("predefined-gallery").num_columns(5).spacing([4.0, 4.0]).show(ui, |ui| {
-            for (i, (name, make)) in builtin_tips().into_iter().enumerate() {
-                if ui
-                    .add(egui::Button::new(t(name)).min_size(egui::vec2(44.0, 26.0)))
-                    .clicked()
-                {
-                    // Keep the brush-mode adjustments, swap the bitmap + name.
-                    // Built-in tips are generated grayscale images, treated as
-                    // IMAGE tips (they can use Color image/Lightness map, like a
-                    // colour .gbr in Krita).
-                    self.opts.sampled.bitmap = make();
-                    self.opts.sampled.kind = TipKind::Image;
-                    self.opts.sampled.refresh_auto_midpoint();
-                    self.opts.brush_type = BrushType::Predefined;
-                    self.predefined_name = name.to_owned();
+        let disk_tips = self.assets.tips();
+        if !disk_tips.is_empty() {
+            let mut clicked: Option<crate::brush_assets::TipEntry> = None;
+            egui::Grid::new("asset-gallery").num_columns(5).spacing([4.0, 4.0]).show(ui, |ui| {
+                for (i, entry) in disk_tips.iter().enumerate() {
+                    if ui
+                        .add(egui::Button::new(&entry.name).min_size(egui::vec2(44.0, 26.0)))
+                        .on_hover_text(format!("{} × {}", entry.width, entry.height))
+                        .clicked()
+                    {
+                        clicked = Some(entry.clone());
+                    }
+                    if (i + 1) % 5 == 0 {
+                        ui.end_row();
+                    }
                 }
-                if (i + 1) % 5 == 0 {
-                    ui.end_row();
+            });
+            if let Some(entry) = clicked {
+                // Load (and cache) the prepared tip, then hand the engine a
+                // SampledTip whose bitmap is a shared Arc — no per-dab alloc.
+                if let Some(sampled) = self.assets.load_sampled(&entry.id, self.opts.sampled.effective_application()) {
+                    self.opts.sampled = sampled;
+                    self.opts.brush_type = BrushType::Predefined;
+                    self.predefined_name = entry.name;
                 }
             }
-        });
+        } else {
+            // Gallery of procedural tips (no `.gbr` parser yet; a task of its own).
+            egui::Grid::new("predefined-gallery").num_columns(5).spacing([4.0, 4.0]).show(ui, |ui| {
+                for (i, (name, make)) in builtin_tips().into_iter().enumerate() {
+                    if ui
+                        .add(egui::Button::new(t(name)).min_size(egui::vec2(44.0, 26.0)))
+                        .clicked()
+                    {
+                        // Keep the brush-mode adjustments, swap the bitmap + name.
+                        // Built-in tips are generated grayscale images, treated as
+                        // IMAGE tips (they can use Color image/Lightness map, like a
+                        // colour .gbr in Krita).
+                        self.opts.sampled.bitmap = make();
+                        self.opts.sampled.kind = TipKind::Image;
+                        self.opts.sampled.refresh_auto_midpoint();
+                        self.opts.brush_type = BrushType::Predefined;
+                        self.predefined_name = name.to_owned();
+                    }
+                    if (i + 1) % 5 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        }
         ui.horizontal(|ui| {
             ui.label(t("Import"));
             ui.text_edit_singleline(&mut self.import_path);
