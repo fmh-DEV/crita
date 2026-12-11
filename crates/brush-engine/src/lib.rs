@@ -30,7 +30,8 @@ pub use mask::{dab_bounds, dab_grid_bounds, dab_mask_size, AutoBrushMask, BrushT
 pub use paintops::{
     factory_for, registry, ColorSmudgeBrush, ColorSmudgeParams, PaintOp, PaintOpFactory,
     PixelBrush, PixelBrushParams, StrokeState, AutoMix, Airbrush, ColorDynamics, MaskedBrush,
-    PaintingMode, SourceMode, Texture, TexturePattern, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
+    PaintingMode, PrecisionMode, SourceMode, Texture, TexturePattern, AIRBRUSH_RATE_MAX,
+    AIRBRUSH_RATE_MIN,
 };
 pub use pen::{PenSample, TipType};
 pub use preset::BrushPreset;

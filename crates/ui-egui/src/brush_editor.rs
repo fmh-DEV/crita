@@ -14,7 +14,7 @@
 
 use crita_brush_engine::{
     AutoBrushMask, BrushTip, CubicCurve, CurveMode, CurveOption, CurvePoint, DabGeometry, Image,
-    MaskType, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba, SensorData,
+    MaskType, PaintOp, PenSample, PixelBrush, PixelBrushParams, PrecisionMode, Rgba, SensorData,
     SensorId, Stabilization, TipShape, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
 };
 use craft::ui::contract::Show as _;
@@ -236,6 +236,62 @@ pub struct BrushEditor {
     pub color_exposed: [bool; ColorItem::ALL.len()],
     /// Which Color item is selected in the tree (`None` = General option panel).
     selected_color: Option<ColorItem>,
+    /// UI edit-state for Precision, so toggling Auto keeps the fixed value and
+    /// the auto base/step (a bare enum would lose one arm on toggle). Synced
+    /// from the preset whenever it changes elsewhere (e.g. a preset load).
+    precision_ui: PrecisionUi,
+}
+
+/// Mirrors `PrecisionMode` for editing without losing the other arm's values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PrecisionUi {
+    auto: bool,
+    fixed: f32,
+    base_px: f32,
+    step_px: f32,
+    /// Last value written into `opts.precision`, to detect external changes.
+    last_written: Option<PrecisionMode>,
+}
+
+impl Default for PrecisionUi {
+    fn default() -> Self {
+        PrecisionUi {
+            auto: false,
+            fixed: 1.0,
+            base_px: 40.0,
+            step_px: 256.0,
+            last_written: None,
+        }
+    }
+}
+
+impl PrecisionUi {
+    /// Adopt the preset's precision when it changed outside this widget.
+    fn sync_from(&mut self, m: PrecisionMode) {
+        if self.last_written == Some(m) {
+            return;
+        }
+        match m {
+            PrecisionMode::Fixed(p) => {
+                self.auto = false;
+                self.fixed = p;
+            }
+            PrecisionMode::Auto { base_px, step_px } => {
+                self.auto = true;
+                self.base_px = base_px;
+                self.step_px = step_px;
+            }
+        }
+        self.last_written = Some(m);
+    }
+
+    fn to_mode(self) -> PrecisionMode {
+        if self.auto {
+            PrecisionMode::Auto { base_px: self.base_px, step_px: self.step_px }
+        } else {
+            PrecisionMode::Fixed(self.fixed)
+        }
+    }
 }
 
 impl Default for BrushEditor {
@@ -257,6 +313,7 @@ impl Default for BrushEditor {
             },
             color_exposed: [false; ColorItem::ALL.len()],
             selected_color: None,
+            precision_ui: PrecisionUi::default(),
         }
     }
 }
@@ -290,6 +347,15 @@ impl BrushEditor {
         ui.add_space(4.0);
         ui.label(t("Advanced Tool Settings"));
         ui.separator();
+        // Fixed footer first so the scroll area gets the remaining height; the
+        // Precision bar sits at the bottom of the panel, OUTSIDE the scrolling
+        // body (never inside Brush Tip, never in the section tree), just above
+        // the app footer — matching the reference layout.
+        egui::Panel::bottom("brush_editor_footer")
+            .resizable(false)
+            .show(ui, |ui| {
+                self.precision_bar(ui);
+            });
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -447,6 +513,73 @@ impl BrushEditor {
                 ui.add_space(4.0);
                 self.preview(ui, preview);
             });
+    }
+
+    /// Fixed footer bar of the brush editor: Precision (Krita's
+    /// KisPrecisionOption). Lives OUTSIDE the scrolling body so it is always
+    /// reachable, and it only reads/mutates `opts.precision` — no rasterization
+    /// math here (that is `crita_brush_engine::PrecisionMode::effective`).
+    fn precision_bar(&mut self, ui: &mut egui::Ui) {
+        // Adopt the preset's value when it changed elsewhere (preset load, undo).
+        self.precision_ui.sync_from(self.opts.precision);
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(t("Precision"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut auto = self.precision_ui.auto;
+                if ui
+                    .checkbox(&mut auto, t("Auto"))
+                    .on_hover_text(t("Snap large dabs to the pixel grid; keep subpixel on small ones"))
+                    .changed()
+                {
+                    self.precision_ui.auto = auto;
+                    self.write_precision();
+                }
+            });
+        });
+        if self.precision_ui.auto {
+            // Auto: base size below which precision is full, and the ramp width
+            // (step) over which it falls to integer placement.
+            let mut base = self.precision_ui.base_px;
+            if ui
+                .add(egui::Slider::new(&mut base, 1.0..=512.0).text(t("Base size")).suffix(" px"))
+                .on_hover_text(t("Dabs up to this diameter stay subpixel-accurate"))
+                .changed()
+            {
+                self.precision_ui.base_px = base;
+                self.write_precision();
+            }
+            let mut step = self.precision_ui.step_px;
+            if ui
+                .add(egui::Slider::new(&mut step, 1.0..=2048.0).text(t("Step")).suffix(" px"))
+                .on_hover_text(t("Over this diameter range precision ramps down to integer"))
+                .changed()
+            {
+                self.precision_ui.step_px = step;
+                self.write_precision();
+            }
+        } else {
+            // Fixed: 0..100 % of the subpixel offset preserved.
+            let mut pct = self.precision_ui.fixed * 100.0;
+            if ui
+                .add(egui::Slider::new(&mut pct, 0.0..=100.0).text(t("Fixed")).suffix(" %"))
+                .on_hover_text(t("100% = subpixel placement (crisper diagonals); 0% = pixel grid"))
+                .changed()
+            {
+                self.precision_ui.fixed = (pct / 100.0).clamp(0.0, 1.0);
+                self.write_precision();
+            }
+        }
+        ui.add_space(2.0);
+        ui.separator();
+    }
+
+    /// Publishes the edited precision to the preset draft (the app commits the
+    /// draft to the tool state, like every other editor control).
+    fn write_precision(&mut self) {
+        let mode = self.precision_ui.to_mode();
+        self.opts.precision = mode;
+        self.precision_ui.last_written = Some(mode);
     }
 
     fn texture_ui(&mut self, ui: &mut egui::Ui) {
@@ -1563,5 +1696,38 @@ mod color_tree_tests {
         let ed = BrushEditor::default();
         assert_eq!(ed.exposed.len(), OptionId::ALL.len());
         assert_eq!(ed.color_exposed.len(), ColorItem::ALL.len());
+    }
+
+    #[test]
+    fn precision_ui_round_trips_and_survives_auto_toggle() {
+        use super::PrecisionUi;
+        use crita_brush_engine::PrecisionMode;
+
+        // Default edit-state maps to the safe default (full subpixel).
+        let mut ui = PrecisionUi::default();
+        assert_eq!(ui.to_mode(), PrecisionMode::Fixed(1.0));
+
+        // Editing the auto base/step and switching to Fixed keeps both arms.
+        ui.auto = true;
+        ui.base_px = 64.0;
+        ui.step_px = 300.0;
+        assert_eq!(ui.to_mode(), PrecisionMode::Auto { base_px: 64.0, step_px: 300.0 });
+        ui.auto = false;
+        ui.fixed = 0.4;
+        assert_eq!(ui.to_mode(), PrecisionMode::Fixed(0.4));
+        ui.auto = true;
+        assert_eq!(
+            ui.to_mode(),
+            PrecisionMode::Auto { base_px: 64.0, step_px: 300.0 },
+            "base/step preservados ao alternar"
+        );
+
+        // sync_from adopts an external preset value once, then is idempotent.
+        ui.sync_from(PrecisionMode::Fixed(0.75));
+        assert_eq!(ui.fixed, 0.75);
+        assert!(!ui.auto);
+        ui.fixed = 0.9;
+        ui.sync_from(PrecisionMode::Fixed(0.75)); // already adopted → no clobber
+        assert_eq!(ui.fixed, 0.9, "não sobrescreve enquanto não mudou externamente");
     }
 }

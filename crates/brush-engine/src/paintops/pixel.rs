@@ -432,6 +432,10 @@ pub struct PixelBrushParams {
     pub airbrush: Airbrush,
     /// Segunda ponta mascaradora (Krita: Masked Brush). Desligada = fast path.
     pub masked_brush: MaskedBrush,
+    /// Precisão do posicionamento do dab (Krita: KisPrecisionOption — subpixel,
+    /// NÃO supersampling). Default `Fixed(1.0)` = subpixel total, o comportamento
+    /// anterior aos presets carregarem Precision.
+    pub precision: PrecisionMode,
 }
 
 /// Auto-mix da cor do pincel com o canvas (modelo ColorPlus, ADR-0005).
@@ -502,6 +506,7 @@ impl Default for PixelBrushParams {
             color_dynamics: ColorDynamics::default(),
             airbrush: Airbrush::default(),
             masked_brush: MaskedBrush::default(),
+            precision: PrecisionMode::default(),
         }
     }
 }
@@ -716,6 +721,77 @@ fn apply_sharpness(alpha: f32, sharpness: Option<f32>, softness: u8) -> f32 {
     }
 }
 
+/// Precisão do posicionamento do dab (Krita: `KisPrecisionOption`).
+///
+/// Não é supersampling nem AA (esses vivem no `BrushTip`): controla **se** o
+/// centro do dab usa a fração subpixel real ou é arredondado ao pixel inteiro.
+/// Precisão 1 = posicionamento subpixel (default, comportamento atual, fast
+/// path); precisão 0 = dab no centro do pixel (movimento mais "duro" e mais
+/// barato de amostrar). Em `Auto`, dabs grandes toleram arredondamento (a
+/// fração é invisível num carimbo de 500 px) e dabs pequenos mantêm o subpixel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PrecisionMode {
+    /// Precisão fixa: fração 0..=1 do deslocamento subpixel preservado.
+    /// 1.0 = subpixel total (default); 0.0 = pixel inteiro.
+    Fixed(f32),
+    /// Precisão automática pelo diâmetro efetivo do dab (em px de documento).
+    /// Dabs com diâmetro `>= base_px` começam a arredondar e atingem o pixel
+    /// inteiro em `base_px + step_px`; abaixo disso a precisão é total. Guarda
+    /// `f32` puros — resolvida por dab sem alocação.
+    Auto { base_px: f32, step_px: f32 },
+}
+
+impl Default for PrecisionMode {
+    /// Compatível com os presets atuais: subpixel total (como antes do
+    /// Precision existir), o fast path.
+    fn default() -> Self {
+        PrecisionMode::Fixed(1.0)
+    }
+}
+
+impl PrecisionMode {
+    /// Precisão efetiva (0..=1) para um dab de diâmetro `diameter` px de
+    /// documento. Função pura, zero alocação — chamada por dab no hot path.
+    ///
+    /// `Auto`: 1 abaixo de `base_px`, cai linearmente até 0 em
+    /// `base_px + step_px`, e fica 0 acima. Clampa entradas inválidas.
+    pub fn effective(self, diameter: f32) -> f32 {
+        match self {
+            PrecisionMode::Fixed(p) => {
+                if p.is_finite() { p.clamp(0.0, 1.0) } else { 1.0 }
+            }
+            PrecisionMode::Auto { base_px, step_px } => {
+                let base = if base_px.is_finite() { base_px.max(0.0) } else { 0.0 };
+                let step = if step_px.is_finite() { step_px.max(1e-3) } else { 1e-3 };
+                let d = if diameter.is_finite() { diameter.max(0.0) } else { 0.0 };
+                if d <= base {
+                    1.0
+                } else {
+                    (1.0 - (d - base) / step).clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+}
+
+/// Aplica a precisão ao deslocamento subpixel do dab: escala a fração por
+/// `precision` rumo ao inteiro mais próximo (1 = intacta, 0 = inteiro). Pode
+/// devolver valores em `[-0.5, 1.5)`; o chamador recolhe o `floor` na origem
+/// inteira, de modo que o *centro* do dab é que muda — o footprint da máscara
+/// segue consistente (tamanho e origem andam juntos). Zero alocação.
+#[inline]
+fn apply_precision(subpixel: [f32; 2], precision: f32) -> [f32; 2] {
+    let p = precision.clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return subpixel;
+    }
+    let quantise = |f: f32| -> f32 {
+        let rounded = f.round();
+        f + (rounded - f) * (1.0 - p)
+    };
+    [quantise(subpixel[0]), quantise(subpixel[1])]
+}
+
 /// Os valores dinâmicos de um dab (Krita: o conjunto que
 /// KisBrushOp::paintAt avalia por dab — scale/ratio/rotation viram o
 /// KisDabShape, softness vai para o KisAutoBrush, mirror espelha o dab,
@@ -741,6 +817,10 @@ struct DabDynamics {
     background: Rgba,
     /// Seed por dab para Uniform/Total random/Pattern (0 = sem sorteio).
     source_seed: u64,
+    /// Precisão efetiva do posicionamento (0..=1) deste dab, resolvida a partir
+    /// do diâmetro efetivo. 1 = subpixel puro (fast path); <1 arredonda o
+    /// centro proporcionalmente. Nunca aloca.
+    precision: f32,
 }
 
 /// Krita: KisPaintOpUtils::paintFan — step (radians) of the drawing-angle
@@ -794,6 +874,10 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
     // Krita: KisBrush::lieAboutDabShape squares only the dab *grid* for
     // spikes > 2; the mask still uses the real ratio (see `dab_grid_bounds`).
     let radius = (params.size * size * 0.5).max(0.5);
+    // Precisão efetiva deste dab pelo diâmetro em px de DOCUMENTO (o mesmo
+    // espaço do `effective_spacing_px`). Zero alocação — só aritmética f32.
+    let diameter_doc = (params.size * size) / params.device_scale.max(1.0);
+    let precision = params.precision.effective(diameter_doc);
     let scatter = scatter_offset(params, input, metrics, radius, &geometry);
     let sharpness = if params.sharpness_option.is_checked {
         Some(params.sharpness_option.size_like_value(input, metrics, true) as f32)
@@ -844,6 +928,7 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
         source_factor,
         background: params.background,
         source_seed,
+        precision,
     }
 }
 
@@ -1372,11 +1457,15 @@ impl PixelBrush {
         let pt_y = y - hy;
         let left_f = pt_x.floor();
         let top_f = pt_y.floor();
-        let subpixel = [pt_x - left_f, pt_y - top_f];
+        let raw_subpixel = [pt_x - left_f, pt_y - top_f];
+        // Precision (Krita: KisPrecisionOption): com <1 o centro do dab é
+        // puxado para o pixel inteiro. Fast path quando precision >= 1 (default).
+        let subpixel = apply_precision(raw_subpixel, dyn_.precision);
         // The mask grid shifts by `subpixel` (Krita maskWidth/maskHeight take
         // it), so the device origin moves by the floored subpixel to keep the
         // mask center on the dab center (kis_dab_cache_base.cpp: `x` is the
-        // integral part of `cursor − hotSpot`).
+        // integral part of `cursor − hotSpot`). Precision may push the
+        // fractional part out of [0,1), so the origin absorbs its floor.
         let left_f = left_f + subpixel[0].floor();
         let top_f = top_f + subpixel[1].floor();
         let subpixel = [subpixel[0].fract(), subpixel[1].fract()];
@@ -3081,5 +3170,182 @@ mod masked_tests {
         p.masked_brush = MaskedBrush { enabled: true, opacity: 0.0, ..MaskedBrush::default() };
         let img = paint(p);
         assert_eq!(sum(&img), 0.0, "opacidade 0 da máscara = nada pintado");
+    }
+}
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+    use crate::{Image, Surface};
+
+    fn base() -> PixelBrushParams {
+        let mut p = PixelBrushParams { size: 30.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        p.tip.auto_spacing = false;
+        p
+    }
+
+    /// A single dab at a fractional position with the given precision.
+    fn dab_at(p: PixelBrushParams, x: f32, y: f32) -> Image {
+        let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+        PixelBrush::new(p).dab(&mut img, x, y, 1.0);
+        img
+    }
+
+    fn sum(img: &Image) -> f32 {
+        let mut s = 0.0;
+        for y in 0..img.height {
+            for x in 0..img.width {
+                s += img.get(x, y).a;
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn fixed_precision_default_is_full_subpixel() {
+        // Default = Fixed(1.0), so effective() is always 1 regardless of size.
+        let m = PrecisionMode::default();
+        assert_eq!(m, PrecisionMode::Fixed(1.0));
+        for d in [0.5_f32, 10.0, 500.0, 5000.0] {
+            assert_eq!(m.effective(d), 1.0, "Fixed(1.0) é 1 em d={d}");
+        }
+    }
+
+    #[test]
+    fn fixed_precision_clamps_and_handles_invalid() {
+        assert_eq!(PrecisionMode::Fixed(-0.5).effective(30.0), 0.0);
+        assert_eq!(PrecisionMode::Fixed(2.0).effective(30.0), 1.0);
+        assert_eq!(PrecisionMode::Fixed(0.35).effective(999.0), 0.35, "independe do tamanho");
+        assert_eq!(PrecisionMode::Fixed(f32::NAN).effective(30.0), 1.0, "NaN cai no seguro (1)");
+        assert_eq!(PrecisionMode::Fixed(f32::INFINITY).effective(30.0), 1.0);
+    }
+
+    #[test]
+    fn auto_precision_falls_with_dab_size() {
+        let m = PrecisionMode::Auto { base_px: 40.0, step_px: 60.0 };
+        // Below base: full subpixel.
+        assert_eq!(m.effective(10.0), 1.0, "dab pequeno mantém subpixel");
+        assert_eq!(m.effective(40.0), 1.0, "no limite base ainda é 1");
+        // Midway through the ramp: linear.
+        assert!((m.effective(70.0) - 0.5).abs() < 1e-5, "meio do ramp = 0.5");
+        // At/after base+step: integer placement.
+        assert_eq!(m.effective(100.0), 0.0, "base+step cai no pixel inteiro");
+        assert_eq!(m.effective(5000.0), 0.0, "dab enorme fica em 0");
+        // Monotonic non-increasing over size.
+        let mut prev = 1.0;
+        for d in (0..=120).map(|i| i as f32) {
+            let v = m.effective(d);
+            assert!(v <= prev + 1e-6, "monotônico em d={d}: {v} > {prev}");
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn auto_precision_clamps_degenerate_params() {
+        // step 0 / negative base must not divide by zero or invert the ramp.
+        let m = PrecisionMode::Auto { base_px: -5.0, step_px: 0.0 };
+        assert!(m.effective(0.0).is_finite());
+        assert!(m.effective(1e9).is_finite());
+        let m2 = PrecisionMode::Auto { base_px: f32::NAN, step_px: f32::NAN };
+        let v = m2.effective(30.0);
+        assert!(v.is_finite() && (0.0..=1.0).contains(&v), "params inválidos → valor finito em faixa: {v}");
+    }
+
+    #[test]
+    fn apply_precision_endpoints() {
+        // 1 = untouched (fast path); 0 = snapped to the nearest integer.
+        assert_eq!(apply_precision([0.3, 0.7], 1.0), [0.3, 0.7]);
+        assert_eq!(apply_precision([0.3, 0.7], 0.0), [0.0, 1.0]);
+        // Half-way precision lands between the fraction and the rounded integer.
+        let mid = apply_precision([0.25, 0.75], 0.5);
+        assert!((mid[0] - 0.125).abs() < 1e-6, "{mid:?}");
+        assert!((mid[1] - 0.875).abs() < 1e-6, "{mid:?}");
+    }
+
+    #[test]
+    fn precision_one_is_pixel_identical_to_the_dab_without_precision() {
+        // The default (Fixed 1.0) must not move any pixel: full-subpixel is the
+        // pre-existing behaviour and the golden/fast path.
+        let mut p = base();
+        p.precision = PrecisionMode::Fixed(1.0);
+        let a = dab_at(p.clone(), 40.3, 40.6);
+        // An explicit Auto that resolves to 1 for this tiny size must match too.
+        p.precision = PrecisionMode::Auto { base_px: 1000.0, step_px: 10.0 };
+        let b = dab_at(p, 40.3, 40.6);
+        assert_eq!(a.data, b.data, "precisão efetiva 1 → mesmo dab, pixel a pixel");
+    }
+
+    #[test]
+    fn lower_precision_shifts_coverage_but_keeps_the_footprint() {
+        // A dab at a fractional position: subpixel placement spreads the AA
+        // ramp across two columns; integer placement centres it on one. Same
+        // size (~same total coverage), different sub-pixel alignment.
+        let mut sub = base();
+        sub.size = 8.0;
+        sub.precision = PrecisionMode::Fixed(1.0);
+        let full = dab_at(sub.clone(), 40.5, 40.5);
+        sub.precision = PrecisionMode::Fixed(0.0);
+        let snapped = dab_at(sub, 40.5, 40.5);
+
+        assert_eq!((full.width, full.height), (snapped.width, snapped.height));
+        // Total coverage nearly identical (only AA redistribution differs).
+        let (sf, ss) = (sum(&full), sum(&snapped));
+        assert!((sf - ss).abs() < sf * 0.05, "cobertura total próxima: {sf} vs {ss}");
+        // But the per-pixel samples differ somewhere (the centre really moved).
+        let mut differs = false;
+        for y in 0..full.height {
+            for x in 0..full.width {
+                if (full.get(x, y).a - snapped.get(x, y).a).abs() > 1e-4 {
+                    differs = true;
+                }
+            }
+        }
+        assert!(differs, "posicionamento inteiro deve mudar os pixels subpixel");
+    }
+
+    #[test]
+    fn auto_precision_jitter_does_not_change_large_dab_dirty_rect() {
+        // The dirty rect uses the tip support (dab_bbox) independent of
+        // precision: precision never shrinks or grows the painted footprint, so
+        // the bbox of a large dab is the same at precision 1 and 0.
+        let p = PixelBrushParams { size: 400.0, ..base() };
+        let mut metrics = StrokeMetrics::new(1);
+        let input = metrics.register_dab(&PenSample::mouse(100.0, 100.0));
+        let mut dyn_ = dynamics(&p, &input, &mut metrics);
+        dyn_.precision = 1.0;
+        let a = dab_bbox(&p, &dyn_, (100.0, 100.0), [400, 400]);
+        dyn_.precision = 0.0;
+        let b = dab_bbox(&p, &dyn_, (100.0, 100.0), [400, 400]);
+        assert_eq!(a, b, "precision não altera o dirty rect");
+    }
+
+    #[test]
+    fn dirty_rect_covers_the_dab_at_low_precision() {
+        // At precision 0 the dab centre is pushed onto the pixel grid, which can
+        // move the painted column by up to 1 px. The dirty bbox (pad = 2) must
+        // still cover every painted pixel, or the incremental upload would leave
+        // a seam. Paint at a fractional centre and check no ink falls outside.
+        let mut p = PixelBrushParams { size: 12.0, ..base() };
+        p.precision = PrecisionMode::Fixed(0.0);
+        let (cx, cy) = (40.7_f32, 40.3_f32);
+        let mut metrics = StrokeMetrics::new(1);
+        let input = metrics.register_dab(&PenSample::mouse(cx, cy));
+        let mut dyn_ = dynamics(&p, &input, &mut metrics);
+        dyn_.precision = 0.0;
+
+        let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+        PixelBrush::new(p.clone()).dab(&mut img, cx, cy, 1.0);
+
+        let (min, max) = dab_bbox(&p, &dyn_, (cx, cy), [80, 80]);
+        for y in 0..img.height {
+            for x in 0..img.width {
+                if img.get(x, y).a > 0.0 {
+                    assert!(
+                        x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1],
+                        "pixel ({x},{y}) pintado fora do dirty rect {min:?}..{max:?}",
+                    );
+                }
+            }
+        }
     }
 }

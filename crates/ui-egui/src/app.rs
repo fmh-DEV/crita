@@ -1610,7 +1610,7 @@ mod airbrush_app_tests {
         app.brush_editor.opts = app.tools.brush.clone();
 
         let ctx = egui::Context::default();
-        let (h) = app.canvas.height as f32;
+        let h = app.canvas.height as f32;
         let cx = app.canvas.width as f32 / 2.0;
         // Paint a short horizontal stroke through the centre.
         app.begin_stroke((cx - 30.0, h / 2.0), 0.0);

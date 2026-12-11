@@ -24,7 +24,7 @@ use crate::surface::Surface;
 pub use colorsmudge::{ColorSmudgeBrush, ColorSmudgeParams};
 pub use pixel::{
     Airbrush, AutoMix, ColorDynamics, MaskedBrush, PaintingMode, PixelBrush, PixelBrushParams,
-    SourceMode, Texture, TexturePattern, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
+    PrecisionMode, SourceMode, Texture, TexturePattern, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
 };
 
 /// Interface de uma paint op (Krita: `KisPaintOp`). Object-safe: chamadores
