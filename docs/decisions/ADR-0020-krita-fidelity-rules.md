@@ -172,8 +172,17 @@ F1 e F2 feitos no core:
   grid por fração, perfil AA on/off em Soft e Gaussian, e simetria do dab
   inteiro.
 
-Ainda em aberto (registrar em ADR futuro): as variantes `*Rect` do
-Soft/Gaussian (curva/gauss por eixo), cache de dab e paralelismo.
+F3 — variantes `*Rect` do Soft/Gaussian implementadas (`soft_rect_value` e
+`GaussRect` em `mask.rs`): perfil separável por eixo (`Rectangle`) para que o
+retângulo não vire elipse; `Circle` mantém o caminho radial. O port fiel do
+`KisGaussRectangleMaskGenerator` corrigiu o `halfWidth/Height = w/2 − 2.5·fade`
+(antes `2.5·(1/xfade)` inflava o desconto em √2 e antecipava o decaimento). O
+`curveData` do retângulo Soft é a curva **descendente** (o próprio `softness_curve`
+do Crita, já com `transformCurveForSoftness` aplicado) e `alpha = cd(sx)·(1−cd(1−sx))·
+cd(ty)·(1−cd(1−ty))`. Uma versão anterior invertia/mirrorava a curva (`1−cd`),
+o que achatava o perfil em 1 e deixava **cantos duros e recorte abrupto** nas
+pontas; o `rect_fade_2d` também somava para 1 (opaco) em vez de decair a 0 na
+borda — ambos corrigidos. Ainda em aberto: cache de dab e paralelismo.
 
 ### device_scale: AA/supersampling em pixels de documento
 

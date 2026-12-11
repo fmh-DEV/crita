@@ -388,6 +388,110 @@ impl Fade1D {
     }
 }
 
+/// Krita: `KisAntialiasingFadeMaker2D` — o fade de 1 px ao longo de cada eixo
+/// local (retângulo), aplicado por cima da curva/gaussiana. Gated por
+/// `antialiasEdges`. `x,y` em px locais (centro = 0); os limites são meias
+/// larguras. Devolve `Some(alpha)` quando dentro da banda de fade (ou fora,
+/// 0); `None` quando fora de qualquer banda (usar o `base`).
+fn rect_fade_2d(
+    x: f32,
+    y: f32,
+    half_w: f32,
+    half_h: f32,
+    base: impl Fn(f32, f32) -> f32,
+) -> Option<f32> {
+    let x = x.abs();
+    let y = y.abs();
+    if x > half_w || y > half_h {
+        return Some(0.0);
+    }
+    let xs = half_w - 1.0;
+    let ys = half_h - 1.0;
+    let xf = 1.0 / (half_w - xs).max(1e-6);
+    let yf = 1.0 / (half_h - ys).max(1e-6);
+    let fx = x > xs;
+    let fy = y > ys;
+    if !fx && !fy {
+        return None;
+    }
+    // O Krita (`apply2DFader`) trabalha em **transparência** `tr` (255 =
+    // transparente): `tr' = tr + (1 − tr)·t`, que sobe a 1 na borda. Em alpha
+    // (`a = 1 − tr`) isso é `a' = a·(1 − t)` — o alpha **decai** de `base` até
+    // 0 na borda. (A versão anterior somava `b + (1−b)·t`, subindo para 1 =
+    // opaco, e a ponta/lado cortava duro em `half_w`.) Com os dois eixos na
+    // banda os fatores multiplicam (`a·(1−tx)·(1−ty)`).
+    let b = base(x, y);
+    let mut a = b;
+    if fx {
+        a *= 1.0 - ((x - xs) * xf).clamp(0.0, 1.0);
+    }
+    if fy {
+        a *= 1.0 - ((y - ys) * yf).clamp(0.0, 1.0);
+    }
+    Some(a.clamp(0.0, 1.0))
+}
+
+/// Krita: `KisCurveRectangleMaskGenerator::Private::value` — perfil separável
+/// por eixo: `blend = c(sx)·(1−c(sx_inv))·c(ty)·(1−c(ty_inv))`, onde
+/// `sx=|x|/rx`, `ty=|y|/ry` e o índice invertido espelha a curva (`c(res−s)`).
+/// `curve` devolve o `curveData` normalizado (0..1). alpha = `1 − blend`.
+fn soft_rect_value(x: f32, y: f32, xcoef: f32, ycoef: f32, curve_data: impl Fn(f32) -> f32) -> f32 {
+    let sx = (x.abs() * xcoef).clamp(0.0, 1.0);
+    let ty = (y.abs() * ycoef).clamp(0.0, 1.0);
+    // Krita `KisCurveRectangleMaskGenerator`: `curveData` é a curva
+    // **descendente** (1 no centro → 0 na borda) — exatamente o
+    // `softness_curve` do Crita. `blend = cd(sx)·(1−cd(1−sx))·cd(ty)·(1−cd(1−ty))`
+    // e `alpha = blend` (o `value` do Krita é `(1−blend)·255` e o aplicador
+    // faz `alpha = 255 − value = blend·255`). Inverter/mirrorar a curva (como
+    // antes) achatava o perfil em 1 e cortava duro na ponta (o bug dos cantos
+    // duros / recorte abrupto); com a descendente, o perfil cai suavemente ao
+    // longo da curva.
+    let cd = |s: f32| curve_data(s).clamp(0.0, 1.0);
+    let blend = cd(sx) * (1.0 - cd(1.0 - sx)) * cd(ty) * (1.0 - cd(1.0 - ty));
+    blend.clamp(0.0, 1.0)
+}
+
+/// Parâmetros do `KisGaussRectangleMaskGenerator` (por eixo). `half_w/half_h`
+/// já descontam o `2.5·fade`; `xfade/yfade` são `1/(√2·fade_eixo)`.
+struct GaussRect {
+    half_w: f32,
+    half_h: f32,
+    xfade: f32,
+    yfade: f32,
+    alphafactor: f32,
+}
+
+impl GaussRect {
+    /// Krita: `setScale` — usa `effectiveSrcWidth/Height` (diâmetro) e o
+    /// fade horizontal/vertical do tip. `_ratio` não entra direto (o eixo já
+    /// vem em px), mantido por paridade de assinatura.
+    fn new(width: f32, height: f32, fade_h: f32, fade_v: f32) -> GaussRect {
+        // Krita: `xfade = (1 − horizontalFade/2)·width·0.1` (a meia-largura em
+        // que o erf decai); `xfadecoeff = 1/(√2·xfade)`; `halfWidth =
+        // width/2 − 2.5·xfade` (desconta 2.5·desvio). Antes eu usava
+        // `2.5·(1/xfadecoeff)` = `2.5·√2·xfade`, encolhendo a metade em ~1.41×
+        // e deslocando o decaimento para dentro (borda "dura" cedo demais).
+        let xfade_var = (width * 0.1 * (1.0 - fade_h * 0.5)).max(1e-6);
+        let yfade_var = (height * 0.1 * (1.0 - fade_v * 0.5)).max(1e-6);
+        let xfade = 1.0 / (std::f32::consts::SQRT_2 * xfade_var);
+        let yfade = 1.0 / (std::f32::consts::SQRT_2 * yfade_var);
+        let half_w = width * 0.5 - 2.5 * xfade_var;
+        let half_h = height * 0.5 - 2.5 * yfade_var;
+        let denom = 4.0 * erf(half_w * xfade) * erf(half_h * yfade);
+        let alphafactor = if denom.is_finite() && denom.abs() > 1e-12 { 255.0 / denom } else { 0.0 };
+        GaussRect { half_w, half_h, xfade, yfade, alphafactor }
+    }
+
+    /// Krita: `Private::value` — perfil separável `erf(±)` por eixo. 0..1.
+    fn value(&self, x: f32, y: f32) -> f32 {
+        let ret = self.alphafactor
+            * (erf((self.half_w + x) * self.xfade) + erf((self.half_w - x) * self.xfade))
+            * (erf((self.half_h + y) * self.yfade) + erf((self.half_h - y) * self.yfade));
+        // Krita: alpha = 255 − value = ret (ret já em escala 0..255).
+        (ret / 255.0).clamp(0.0, 1.0)
+    }
+}
+
 /// Krita: `KisMaskGenerator::shouldSupersample`/`shouldSupersample6x6`.
 /// `src_w/src_h` are physical px; `aa` is physical px per document px, so the
 /// thresholds (10 document px and 1 document px) scale with it.
@@ -586,6 +690,13 @@ impl AutoBrushMask {
         // Krita: KisAntialiasingFadeMaker1D — only with antialiasEdges.
         let soft_fade = Fade1D::square_norm(xcoef, ycoef, aa);
         let gauss_fade = Fade1D::radius(rx, aa);
+        // Retângulo Soft/Gauss (Krita: KisCurveRectangleMaskGenerator /
+        // KisGaussRectangleMaskGenerator): perfil separável por eixo, mais o
+        // fade 2D nas bordas. Só instanciado quando o shape é Rectangle.
+        let aa_rect = aa; // px físicos da banda de AA no fade 2D
+        let gauss_rect = GaussRect::new(2.0 * rx, 2.0 * ry.max(1e-6), fade_h, fade_v);
+        let rect_hw = rx;
+        let rect_hh = ry.max(1e-6);
 
         let mut data = vec![0.0f32; width * height];
         // Krita: shouldSupersample — dabs menores que 10 px de documento usam
@@ -648,20 +759,54 @@ impl AutoBrushMask {
                                     aa,
                                 ),
                             },
-                            MaskType::Soft => {
+                            MaskType::Soft => match tip.shape {
+                                // Krita: KisCurveRectangleMaskGenerator —
+                                // perfil separável por eixo (cantos e lados
+                                // retos preservados) + fade 2D na borda.
+                                TipShape::Rectangle => {
+                                    // `curveData` = curva descendente (softness
+                                    // aplicado), exatamente o `softness_curve`.
+                                    let curve = |sv: f32| soft_curve.value(f64::from(sv)) as f32;
+                                    let base = |bx: f32, by: f32| soft_rect_value(bx, by, xcoef, ycoef, curve);
+                                    if aa_rect > 0.0 {
+                                        match rect_fade_2d(x, y, rect_hw, rect_hh, base) {
+                                            Some(v) => v,
+                                            None => base(x, y),
+                                        }
+                                    } else {
+                                        base(x, y)
+                                    }
+                                }
                                 // Krita: KisCurveCircleMaskGenerator — o fade
                                 // maker usa a norma ao quadrado (dist = n) e
                                 // a curva é avaliada em sqrt(dist).
-                                let n = (x * xcoef) * (x * xcoef) + (y * ycoef) * (y * ycoef);
-                                soft_fade.alpha(n, |d| soft_curve.value(f64::from(d.max(0.0).sqrt())) as f32)
-                            }
-                            MaskType::Gaussian => {
+                                TipShape::Circle => {
+                                    let n = (x * xcoef) * (x * xcoef) + (y * ycoef) * (y * ycoef);
+                                    soft_fade.alpha(n, |d| soft_curve.value(f64::from(d.max(0.0).sqrt())) as f32)
+                                }
+                            },
+                            MaskType::Gaussian => match tip.shape {
+                                // Krita: KisGaussRectangleMaskGenerator —
+                                // erf separável por eixo + fade 2D na borda.
+                                TipShape::Rectangle => {
+                                    let base = |bx: f32, by: f32| gauss_rect.value(bx, by);
+                                    if aa_rect > 0.0 {
+                                        match rect_fade_2d(x, y, rect_hw, rect_hh, base) {
+                                            Some(v) => v,
+                                            None => base(x, y),
+                                        }
+                                    } else {
+                                        base(x, y)
+                                    }
+                                }
                                 // Krita: dist em px — sqrt(x² + (y/ratio)²),
                                 // depois escalado por distfactor.
-                                let ycoef_px = 1.0 / shape_ratio.max(1e-6);
-                                let dist = (x * x + (y * ycoef_px) * (y * ycoef_px)).sqrt();
-                                gauss_fade.alpha(dist, |d| gauss.value(d))
-                            }
+                                TipShape::Circle => {
+                                    let ycoef_px = 1.0 / shape_ratio.max(1e-6);
+                                    let dist = (x * x + (y * ycoef_px) * (y * ycoef_px)).sqrt();
+                                    gauss_fade.alpha(dist, |d| gauss.value(d))
+                                }
+                            },
                         };
                     }
                 }
@@ -1265,5 +1410,399 @@ mod angle_tests {
         let m0 = make(TipShape::Rectangle, ratio, 0.0, r);
         let m45 = make(TipShape::Rectangle, ratio, std::f32::consts::FRAC_PI_4, r);
         assert!(m45.height > m0.height && m45.width < m0.width, "AABB deve girar: {}x{} -> {}x{}", m0.width, m0.height, m45.width, m45.height);
+    }
+}
+
+#[cfg(test)]
+mod rect_mask_tests {
+    //! Soft/Gaussian `Rectangle`: o formato retangular (cantos/lados retos)
+    //! deve ser preservado — antes de divergir, os ramos Soft/Gauss eram
+    //! sempre radiais (`sqrt`), virando elipse.
+    use super::*;
+
+    const R: f32 = 20.0;
+
+    fn geom(ratio: f32, rot: f32) -> DabGeometry {
+        DabGeometry { ratio, rotation: rot, ..Default::default() }
+    }
+    fn rect_tip(mask: MaskType) -> BrushTip {
+        BrushTip { mask_type: mask, shape: TipShape::Rectangle, ..BrushTip::default() }
+    }
+    fn circle_tip(mask: MaskType) -> BrushTip {
+        BrushTip { mask_type: mask, shape: TipShape::Circle, ..BrushTip::default() }
+    }
+    /// Alpha no centro do grid.
+    fn center(m: &AutoBrushMask) -> f32 {
+        m.at(m.width / 2, m.height / 2)
+    }
+    /// Alpha num ponto local (px), mapeado ao grid (centro = célula central,
+    /// hotspot em `width/2 - 0.5`). Aproximação suficiente em f32.
+    fn at_local(m: &AutoBrushMask, lx: f32, ly: f32) -> f32 {
+        // Krita: centerX = hotSpot − 0.5; a célula central do grid fica em
+        // width/2 − 0.5 (mesma convenção do loop de geração).
+        let cx = m.width as f32 / 2.0 - 0.5;
+        let cy = m.height as f32 / 2.0 - 0.5;
+        let x = (cx + lx).round() as isize;
+        let y = (cy + ly).round() as isize;
+        if x < 0 || y < 0 || x as usize >= m.width || y as usize >= m.height {
+            return 0.0;
+        }
+        m.at(x as usize, y as usize)
+    }
+
+    #[test]
+    fn soft_rect_center_is_opaque_not_inverted() {
+        // A conversão curva (descendente→ascendente) não pode inverter o
+        // blend: o centro é opaco (=1), não um buraco.
+        for mask in [MaskType::Soft, MaskType::Gaussian] {
+            let m = AutoBrushMask::with_tip(R, &geom(1.0, 0.0), &rect_tip(mask), 0, [0.0, 0.0]);
+            // Centro do grid ≈ 0.5 px fora do hot-spot exato → ~0.86 com curva
+            // linear; o valor exato em (0,0) é 1 (cd(0)·(1−cd(1)) = 1·1). Basta
+            // ser claramente opaco (não um buraco/invertido).
+            assert!(center(&m) > 0.8, "{mask:?} rect: centro deveria ser opaco, veio {}", center(&m));
+        }
+    }
+
+    #[test]
+    fn rect_preserves_corner_where_ellipse_would_be_empty() {
+        // Ponto perto do canto do retângulo (0.9rx, 0.9ry): o retângulo o
+        // cobre (alpha > 0), a elipse o exclui (x²+y²>1). É a assinatura do
+        // bug: com métrica radial o canto some e vira elipse.
+        let (rx, ry) = (R, R * 0.5);
+        let (lx, ly) = (0.9 * rx, 0.9 * ry);
+        assert!(lx * lx / (rx * rx) + ly * ly / (ry * ry) > 1.0, "o ponto é externo à elipse");
+        // O retângulo **cobre** o canto geométrico (alpha > 0, ainda que
+        // suave pela curva); a elipse o exclui (alpha 0). É a assinatura da
+        // métrica retangular vs radial.
+        for mask in [MaskType::Soft, MaskType::Gaussian, MaskType::Default] {
+            let m = AutoBrushMask::with_tip(R, &geom(0.5, 0.0), &rect_tip(mask), 0, [0.0, 0.0]);
+            let v = at_local(&m, lx, ly);
+            assert!(v > 0.0, "{mask:?} rect: canto deveria ter cobertura (retângulo), veio {v}");
+        }
+    }
+
+    #[test]
+    fn rect_soft_and_gauss_differ_from_circle_at_corner() {
+        // No mesmo ponto de canto, o retângulo é opaco e o círculo é vazio —
+        // prova que a métrica passou a ser retangular (não radial).
+        let (rx, ry) = (R, R * 0.5);
+        let (lx, ly) = (0.9 * rx, 0.9 * ry);
+        for mask in [MaskType::Soft, MaskType::Gaussian] {
+            let rect = AutoBrushMask::with_tip(R, &geom(0.5, 0.0), &rect_tip(mask), 0, [0.0, 0.0]);
+            let circle = AutoBrushMask::with_tip(R, &geom(0.5, 0.0), &circle_tip(mask), 0, [0.0, 0.0]);
+            let (rv, cv) = (at_local(&rect, lx, ly), at_local(&circle, lx, ly));
+            assert!(rv > 0.0, "{mask:?}: retângulo deve cobrir o canto ({rv})");
+            assert!(cv < 0.02, "{mask:?}: círculo deve excluir o canto ({cv})");
+            assert!(rv > cv, "{mask:?}: retângulo ≠ elipse no canto ({rv} vs {cv})");
+        }
+    }
+
+    #[test]
+    fn rect_soft_border_is_soft_and_edges_straight() {
+        // Perfil separável: no meio do lado (x≈rx, y=0) o alpha cai suave
+        // (0<v<1 em algum ponto da borda) e é aproximadamente constante ao
+        // longo do lado reto (y variando), como no Krita.
+        let m = AutoBrushMask::with_tip(R, &geom(0.5, 0.0), &rect_tip(MaskType::Soft), 0, [0.0, 0.0]);
+        // Centro opaco.
+        assert!(at_local(&m, 0.0, 0.0) > 0.8, "centro opaco");
+        // Perfil separável (Krita: cd(sx)·…·cd(ty)·…): no mesmo |x|, avançar em
+        // y reduz o alpha de forma suave (não é um corte nem constante).
+        let x = 0.7 * R;
+        let a0 = at_local(&m, x, 0.0);
+        let a1 = at_local(&m, x, 0.5 * R * 0.5);
+        assert!(a0 > 0.0 && a1 >= 0.0, "valores válidos ({a0}, {a1})");
+        assert!(a1 <= a0 + 1e-3, "perfil separável decresce com y ({a0} vs {a1})");
+    }
+
+    #[test]
+    fn rect_rotated_soft_matches_rotation() {
+        // Rotacionar 90° transpõe o retângulo (ratio 0.5 → 2:1 vira 1:2).
+        let plana = AutoBrushMask::with_tip(R, &geom(0.5, 0.0), &rect_tip(MaskType::Soft), 0, [0.0, 0.0]);
+        let girada = AutoBrushMask::with_tip(
+            R,
+            &geom(0.5, std::f32::consts::FRAC_PI_2),
+            &rect_tip(MaskType::Soft),
+            0,
+            [0.0, 0.0],
+        );
+        assert_eq!(girada.width, plana.height);
+        assert_eq!(girada.height, plana.width);
+        for y in 0..plana.height {
+            for x in 0..plana.width {
+                assert!((girada.at(y, x) - plana.at(x, y)).abs() < 2e-2, "({x},{y})");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod gauss_rect_tests {
+    use super::GaussRect;
+
+    fn gr(ratio: f32, fade: f32) -> GaussRect {
+        // width/height = 2·rx, 2·ry (rx=40, ry=40·ratio)
+        GaussRect::new(80.0, 80.0 * ratio, fade, fade)
+    }
+
+    #[test]
+    fn center_is_opaque_and_symmetric() {
+        let g = gr(0.45, 1.0);
+        assert!((g.value(0.0, 0.0) - 1.0).abs() < 1e-3, "centro opaco: {}", g.value(0.0, 0.0));
+        // Simetria nos quatro quadrantes.
+        let (x, y) = (10.0, 5.0);
+        let a = g.value(x, y);
+        for (sx, sy) in [(-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+            assert!((g.value(sx * x, sy * y) - a).abs() < 1e-4, "simetria ({sx},{sy})");
+        }
+    }
+
+    #[test]
+    fn boundary_at_half_extent_is_about_half() {
+        // Em `x = half_w` (o limite do erf) o alpha cai a ~0.5 (Krita: o
+        // `alfafactor` normaliza 2·erf(0)=0 no outro lado). Fora, ~0.
+        let g = gr(0.45, 1.0);
+        let mid = g.value(g.half_w, 0.0);
+        assert!((mid - 0.5).abs() < 0.06, "borda em half_w ≈ 0.5, veio {mid}");
+        assert!(g.value(g.half_w + 5.0, 0.0) < 0.15, "logo além cai (~0.1)");
+        assert!(g.value(0.0, g.half_h + 5.0) < 0.15, "idem no eixo y");
+    }
+
+    #[test]
+    fn matches_krita_reference_profile() {
+        // Referência portada da fórmula do Krita (kis_gauss_rect) para
+        // rx=40, ratio=0.45, fade H=V=1.0: alpha em x={0.5,0.75,0.9}·rx.
+        // (Antes do fix do half_w o decaimento era ~1.4× cedo demais.)
+        let g = gr(0.45, 1.0);
+        let rx = 40.0f32;
+        let a50 = g.value(0.50 * rx, 0.0);
+        let a75 = g.value(0.75 * rx, 0.0);
+        let a90 = g.value(0.90 * rx, 0.0);
+        assert!((a50 - 0.994).abs() < 0.06, "x=0.50rx: {a50} ~0.994");
+        assert!((a75 - 0.500).abs() < 0.12, "x=0.75rx: {a75} ~0.500");
+        assert!((a90 - 0.067).abs() < 0.06, "x=0.90rx: {a90} ~0.067");
+    }
+}
+
+#[cfg(test)]
+mod rect_controls_tests {
+    //! Audita o mapeamento dos controles da Brush Tip (`Rectangle`): Ratio,
+    //! Angle, Fade (Default/Gaussian) e Softness (Soft), nos três Mask Types,
+    //! contra o modelo do Krita.
+    use super::*;
+
+    fn geom(ratio: f32, rot_deg: f32, softness: f32) -> DabGeometry {
+        DabGeometry { ratio, rotation: rot_deg.to_radians(), softness, ..Default::default() }
+    }
+    fn tip(mask: MaskType, fade: f32) -> BrushTip {
+        BrushTip { mask_type: mask, shape: TipShape::Rectangle, fade_h: fade, fade_v: fade, antialias: false, ..BrushTip::default() }
+    }
+    /// Extensão do núcleo (alpha > 0.5) ao longo do eixo local u (rotação).
+    fn core_half_extent(m: &AutoBrushMask, ang: f32, axis_u: bool) -> f32 {
+        let (s, c) = ang.sin_cos();
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for y in 0..m.height {
+            for x in 0..m.width {
+                if m.at(x, y) > 0.5 {
+                    let dx = x as f32 + 0.5 - m.width as f32 / 2.0;
+                    let dy = y as f32 + 0.5 - m.height as f32 / 2.0;
+                    let (u, v) = (dx * c - dy * s, dx * s + dy * c);
+                    let w = if axis_u { u } else { v };
+                    lo = lo.min(w);
+                    hi = hi.max(w);
+                }
+            }
+        }
+        (hi - lo) * 0.5
+    }
+
+    #[test]
+    fn ratio_sets_aspect_for_all_mask_types() {
+        // extent_u/extent_v ≈ 1/ratio (40 vs 40·ratio) nos três modos.
+        for mask in [MaskType::Default, MaskType::Soft, MaskType::Gaussian] {
+            let m = AutoBrushMask::with_tip(40.0, &geom(0.5, 0.0, 1.0), &tip(mask, 1.0), 0, [0.0, 0.0]);
+            let eu = core_half_extent(&m, 0.0, true);
+            let ev = core_half_extent(&m, 0.0, false);
+            let ar = eu / ev;
+            assert!((ar - 2.0).abs() < 0.25, "{mask:?}: aspect ~1/ratio=2, veio {ar} (u={eu} v={ev})");
+        }
+    }
+
+    #[test]
+    fn angle_rotates_rectangle() {
+        // 90° troca u/v (aspect 2:1 vira 1:2).
+        for mask in [MaskType::Default, MaskType::Soft, MaskType::Gaussian] {
+            let a = AutoBrushMask::with_tip(40.0, &geom(0.5, 0.0, 1.0), &tip(mask, 1.0), 0, [0.0, 0.0]);
+            let b = AutoBrushMask::with_tip(40.0, &geom(0.5, 90.0, 1.0), &tip(mask, 1.0), 0, [0.0, 0.0]);
+            assert_eq!(a.width, b.height, "{mask:?}");
+            assert_eq!(a.height, b.width, "{mask:?}");
+        }
+    }
+
+    #[test]
+    fn default_and_gaussian_fade_softens_while_core_shrinks_or_softens() {
+        // Fade menor (0.5) suaviza a borda: a média de alpha cai (mais
+        // transparente na rampa) em Default e Gaussian.
+        for mask in [MaskType::Default, MaskType::Gaussian] {
+            let hard = AutoBrushMask::with_tip(40.0, &geom(0.45, 0.0, 1.0), &tip(mask, 1.0), 0, [0.0, 0.0]);
+            let soft = AutoBrushMask::with_tip(40.0, &geom(0.45, 0.0, 1.0), &tip(mask, 0.5), 0, [0.0, 0.0]);
+            let avg = |m: &AutoBrushMask| m.data.iter().sum::<f32>() / m.data.len() as f32;
+            assert!(avg(&soft) < avg(&hard) + 1e-4, "{mask:?}: fade 0.5 não deve endurecer ({:.3} vs {:.3})", avg(&soft), avg(&hard));
+        }
+    }
+
+    #[test]
+    fn soft_ignores_fade_but_respects_softness() {
+        // Krita: a curva do Soft É o falloff; o `fade_h/v` não muda a máscara.
+        let f1 = AutoBrushMask::with_tip(40.0, &geom(0.45, 0.0, 1.0), &tip(MaskType::Soft, 1.0), 0, [0.0, 0.0]);
+        let f0 = AutoBrushMask::with_tip(40.0, &geom(0.45, 0.0, 1.0), &tip(MaskType::Soft, 0.4), 0, [0.0, 0.0]);
+        for (a, b) in f1.data.iter().zip(f0.data.iter()) {
+            assert!((a - b).abs() < 1e-4, "Soft: fade não deveria mudar a máscara");
+        }
+        // Softness != 1 muda a máscara (Krita: `setY(y·softness)` na curva
+        // ascendente). Não afirmamos a direção (depende da curva); só que o
+        // controle tem efeito e que softness=1 é o caso exato do Krita.
+        let s1 = AutoBrushMask::with_tip(40.0, &geom(0.45, 0.0, 1.0), &tip(MaskType::Soft, 1.0), 0, [0.0, 0.0]);
+        let s02 = AutoBrushMask::with_tip(40.0, &geom(0.45, 0.0, 0.2), &tip(MaskType::Soft, 1.0), 0, [0.0, 0.0]);
+        let avg = |m: &AutoBrushMask| m.data.iter().sum::<f32>() / m.data.len() as f32;
+        assert!((avg(&s02) - avg(&s1)).abs() > 1e-3, "softness deveria alterar a máscara ({:.3} vs {:.3})", avg(&s02), avg(&s1));
+    }
+}
+
+#[cfg(test)]
+mod soft_rect_smooth_tests {
+    //! `Rectangle` + `Soft`: a transição ao longo das bordas e pontas deve
+    //! ser **suave e monotônica** (curva de Softness), sem o recorte abrupto
+    //! ("cantos duros / entalhe") que uma curva invertida causava. Com
+    //! `Angle != 0` as amostras seguem os eixos locais rotacionados.
+    use super::*;
+    use crate::curve::{CurvePoint, CubicCurve};
+
+    fn linear() -> CubicCurve {
+        CubicCurve::from_points(&[
+            CurvePoint { x: 0.0, y: 1.0, is_corner: false },
+            CurvePoint { x: 1.0, y: 0.0, is_corner: false },
+        ])
+    }
+    fn step() -> CubicCurve {
+        // Degrau: 1 até ~meio, cai a 0.
+        CubicCurve::from_points(&[
+            CurvePoint { x: 0.0, y: 1.0, is_corner: false },
+            CurvePoint { x: 0.5, y: 1.0, is_corner: false },
+            CurvePoint { x: 0.5001, y: 0.0, is_corner: false },
+            CurvePoint { x: 1.0, y: 0.0, is_corner: false },
+        ])
+    }
+    fn soft_tip(curve: CubicCurve) -> BrushTip {
+        BrushTip { mask_type: MaskType::Soft, shape: TipShape::Rectangle, softness_curve: curve, antialias: true, ..BrushTip::default() }
+    }
+    /// Alpha num ponto local (u,v) rotacionado, direto via `with_tip`.
+    struct Sampler<'a> {
+        m: &'a AutoBrushMask,
+        s: f32,
+        c: f32,
+        cx: f32,
+        cy: f32,
+    }
+    impl Sampler<'_> {
+        fn at(&self, u: f32, v: f32) -> f32 {
+            let dx = self.c * u + self.s * v;
+            let dy = -self.s * u + self.c * v;
+            let gx = (self.cx + dx).round() as isize;
+            let gy = (self.cy + dy).round() as isize;
+            if gx < 0 || gy < 0 || gx as usize >= self.m.width || gy as usize >= self.m.height {
+                return -1.0;
+            }
+            self.m.at(gx as usize, gy as usize)
+        }
+    }
+    fn sampler<'a>(m: &'a AutoBrushMask, ang_deg: f32) -> Sampler<'a> {
+        let (s, c) = ang_deg.to_radians().sin_cos();
+        Sampler { m, s, c, cx: m.width as f32 / 2.0 - 0.5, cy: m.height as f32 / 2.0 - 0.5 }
+    }
+
+    /// Amostra ao longo de um eixo e devolve a sequência de alpha.
+    fn profile(sm: &Sampler, axis_len: f32, along_u: bool) -> Vec<f32> {
+        let mut out = Vec::new();
+        for i in 0..=20 {
+            let f = i as f32 / 20.0 * 1.05;
+            let a = if along_u { sm.at(f * axis_len, 0.0) } else { sm.at(0.0, f * axis_len) };
+            out.push(a.max(0.0));
+        }
+        out
+    }
+
+    fn assert_smooth_monotonic(name: &str, p: &[f32]) {
+        // Monotônica não-crescente (perfil cai do centro à borda).
+        for w in p.windows(2) {
+            assert!(w[1] <= w[0] + 0.06, "{name}: não-monotônica (subiu {:.3}→{:.3}): {p:?}", w[0], w[1]);
+        }
+        // Sem "penhasco": nenhum passo cai mais que ~0.6 entre amostras
+        // vizinhas (1/20 do raio) — o corte antigo caía de 1 para 0 de golpe.
+        for w in p.windows(2) {
+            assert!(w[0] - w[1] <= 0.6, "{name}: salto abrupto {:.3}→{:.3}: {p:?}", w[0], w[1]);
+        }
+        // Centro opaco.
+        assert!(p[0] > 0.75, "{name}: centro não opaco ({:.3})", p[0]);
+    }
+
+    #[test]
+    fn soft_rect_linear_curve_is_smooth_at_angle() {
+        for ang in [0.0f32, 30.0, 70.0] {
+            let (r, ratio) = (60.0f32, 0.36f32);
+            let geom = DabGeometry { ratio, rotation: ang.to_radians(), softness: 1.0, ..Default::default() };
+            let m = AutoBrushMask::with_tip(r, &geom, &soft_tip(linear()), 0, [0.0, 0.0]);
+            let sm = sampler(&m, ang);
+            assert_smooth_monotonic(&format!("linear ang={ang} U(ponta)"), &profile(&sm, r, true));
+            assert_smooth_monotonic(&format!("linear ang={ang} V(lado)"), &profile(&sm, r * ratio, false));
+        }
+    }
+
+    #[test]
+    fn soft_rect_step_curve_is_monotonic_at_angle() {
+        // Uma curva em degrau É um degrau (o usuário pediu borda dura): não
+        // exigimos passo pequeno, só que a métrica retangular não introduza
+        // ARTEFATO — nada de subir-depois-descer (o bug invertia a curva), e
+        // que o degrau caia numa posição coerente com a curva (~0.5·raio).
+        for ang in [0.0f32, 30.0] {
+            let (r, ratio) = (60.0f32, 0.36f32);
+            let geom = DabGeometry { ratio, rotation: ang.to_radians(), softness: 1.0, ..Default::default() };
+            let m = AutoBrushMask::with_tip(r, &geom, &soft_tip(step()), 0, [0.0, 0.0]);
+            let sm = sampler(&m, ang);
+            for (name, p) in [
+                (format!("step ang={ang} U"), profile(&sm, r, true)),
+                (format!("step ang={ang} V"), profile(&sm, r * ratio, false)),
+            ] {
+                // Monotônica não-crescente (sem "sobe de novo").
+                for w in p.windows(2) {
+                    assert!(w[1] <= w[0] + 0.06, "{name}: não-monotônica ({:.3}→{:.3}): {p:?}", w[0], w[1]);
+                }
+                assert!(p[0] > 0.75, "{name}: centro não opaco");
+                // O degrau não pode ficar colado na borda (métrica radial o
+                // empurrava errado): em ~0.6·raio o alpha já deve ter caído.
+                let at60 = if name.contains('U') { sm.at(0.6 * r, 0.0) } else { sm.at(0.0, 0.6 * r * ratio) };
+                assert!(at60 < 0.4, "{name}: degrau tardio (0.6·raio={at60:.3}), métrica suspeita");
+            }
+        }
+    }
+
+    #[test]
+    fn soft_rect_extremities_not_clipped_and_finite() {
+        // Varre a linha central inteira: nada de NaN e a ponta decai a ~0
+        // dentro do bounding box (não é cortada por ele antes do fade).
+        let (r, ratio, ang) = (60.0f32, 0.36f32, 30.0f32);
+        let geom = DabGeometry { ratio, rotation: ang.to_radians(), softness: 1.0, ..Default::default() };
+        let m = AutoBrushMask::with_tip(r, &geom, &soft_tip(linear()), 0, [0.0, 0.0]);
+        for y in 0..m.height {
+            for x in 0..m.width {
+                let a = m.at(x, y);
+                assert!(a.is_finite() && (0.0..=1.0).contains(&a), "alpha inválido ({x},{y}) = {a}");
+            }
+        }
+        let sm = sampler(&m, ang);
+        // Logo além da ponta é 0 (fora), e a ponta (1.0) é ≤ logo dentro (0.95):
+        // decaimento contínuo, sem "entalhe".
+        let inside = sm.at(0.95 * r, 0.0).max(0.0);
+        let at_tip = sm.at(1.0 * r, 0.0).max(0.0);
+        assert!(at_tip <= inside + 0.05, "ponta deveria ser ≤ interior ({at_tip} vs {inside})");
     }
 }
