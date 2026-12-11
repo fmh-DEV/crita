@@ -126,6 +126,19 @@ impl Tool {
     ];
 }
 
+/// The last finished stroke kept editable on the canvas (live preview).
+///
+/// `baseline` is the canvas state *before* this stroke (shared with the
+/// `undo_stack` entry via `Rc`, so it costs no extra full-buffer copy). To
+/// re-render: copy `baseline` back into the canvas, then replay `points` with
+/// the CURRENT brush — deterministic, the same path as undo/`paint.stroke`.
+/// `command.brush` is deliberately not stored: the live preview always uses
+/// the current tool brush so parameter edits (size, colour, curves...) show up.
+struct LiveStroke {
+    baseline: Rc<Vec<Rgba>>,
+    points: Vec<StrokeSample>,
+}
+
 pub struct CritaApp {
     /// The live dock workspace; changes only through `panels::apply`.
     dock: Arc<Workspace<String>>,
@@ -177,7 +190,15 @@ pub struct CritaApp {
     /// (pen lift, proximity hiccup) so a dab never jumps to full pressure.
     stroke_sample: Option<PenSample>,
     shot_done: bool,
-    undo_stack: Vec<Vec<Rgba>>,
+    /// Undo snapshots. Shared via `Rc` so the live-preview baseline (the same
+    /// pre-stroke buffer) is not duplicated in memory.
+    undo_stack: Vec<Rc<Vec<Rgba>>>,
+    /// The last finished stroke, kept "live": editing a brush parameter
+    /// re-renders it in place on the canvas (restore `baseline`, replay with the
+    /// current brush). A new stroke freezes this one (it stays baked into the
+    /// canvas) and takes over as the live stroke. `baseline` is an `Rc` shared
+    /// with the matching `undo_stack` entry — no extra full-buffer copy.
+    live_stroke: Option<LiveStroke>,
     /// Latest tablet feed sample (Some = pen in use, None = mouse).
     tablet: Rc<RefCell<Option<TabletSample>>>,
     /// Keeps the AppKit monitor installed (macOS; None on failure — the
@@ -291,6 +312,7 @@ impl CritaApp {
             stroke_sample: None,
             shot_done: false,
             undo_stack: Vec::new(),
+            live_stroke: None,
             tablet,
             #[cfg(target_os = "macos")]
             _tablet_monitor: monitor,
@@ -409,6 +431,7 @@ impl CritaApp {
         self.canvas = Image::new(w.max(1), h.max(1), Rgba::TRANSPARENT);
         self.undo_stack.clear();
         self.stroke = None;
+        self.live_stroke = None;
         self.last_pos = None;
         self.stroke_sample = None;
         self.canvas_damage.mark_all(self.physical_size());
@@ -506,7 +529,7 @@ impl CritaApp {
     }
 
     fn snapshot(&mut self) {
-        self.undo_stack.push(self.canvas.data.clone());
+        self.undo_stack.push(Rc::new(self.canvas.data.clone()));
         if self.undo_stack.len() > 8 {
             self.undo_stack.remove(0);
         }
@@ -788,7 +811,10 @@ impl CritaApp {
         ui.horizontal(|ui| {
             if ui.button(crate::i18n::t("Undo")).clicked() {
                 if let Some(snap) = self.undo_stack.pop() {
-                    self.canvas.data = snap;
+                    self.canvas.data.clone_from(&snap);
+                    // The live stroke's baseline may be the snapshot we just
+                    // consumed or an older one; either way it is no longer valid.
+                    self.live_stroke = None;
                     self.canvas_damage.mark_all(self.physical_size());
                 }
             }
@@ -805,6 +831,7 @@ impl CritaApp {
                 let (w, h) = self.doc.size();
                 self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
                 self.stroke = None;
+                self.live_stroke = None;
                 self.canvas_damage.mark_all(self.physical_size());
             }
         });
@@ -906,6 +933,11 @@ impl CritaApp {
     /// pass time; samples carry it into the smoother.
     fn begin_stroke(&mut self, pos: (f32, f32), time_s: f64) {
         self.snapshot();
+        // A new stroke takes over the live-preview role. The previous live
+        // stroke is already baked into the canvas (and into this snapshot), so
+        // it is safe to drop its baseline now; `end_stroke` re-establishes the
+        // live state for the stroke starting here.
+        self.live_stroke = None;
         let c = self.brush_color;
         self.color_history.retain(|h| *h != c);
         self.color_history.insert(0, c);
@@ -998,15 +1030,24 @@ impl CritaApp {
             self.canvas_damage.mark(rect);
         }
         if !self.stroke_points.is_empty() {
+            let points = std::mem::take(&mut self.stroke_points);
+            // Baseline for live preview = the canvas BEFORE this stroke, which
+            // is exactly the snapshot `begin_stroke` just pushed (the last
+            // `undo_stack` entry). Share the same `Rc` — no extra buffer copy,
+            // and not vulnerable to the 8-entry undo trim.
+            let baseline = match self.undo_stack.last() {
+                Some(snap) => Rc::clone(snap),
+                None => Rc::new(self.canvas.data.clone()),
+            };
             let brush = self
                 .stroke_brush
                 .take()
                 .unwrap_or_else(|| self.physical_brush_params());
-            let command = StrokeCommand {
-                points: std::mem::take(&mut self.stroke_points),
-                brush,
-            };
-            self.journal.paint_stroke(command);
+            self.journal.paint_stroke(StrokeCommand { points: points.clone(), brush });
+            // This stroke is now the live/editable one (parameter edits
+            // re-render it in place); the previous live stroke is already baked
+            // into `baseline`, so dropping it is correct.
+            self.live_stroke = Some(LiveStroke { baseline, points });
         }
         if std::env::var_os("CRITA_DUMP").is_some() {
             dump_canvas(&self.canvas);
@@ -1017,6 +1058,24 @@ impl CritaApp {
         self.stroke_sample = None;
         self.last_input = None;
         self.airbrush_clock = None;
+    }
+
+    /// Re-renders the live (last) stroke in place with the CURRENT brush:
+    /// restores its pre-stroke baseline, replays the recorded path, and marks
+    /// the document dirty. Stateless engine + deterministic replay (the same
+    /// path as `paint.stroke`/undo), so the result is pixel-identical to having
+    /// painted the stroke with the current parameters. No-op when idle/none.
+    fn rerender_live_stroke(&mut self) {
+        let Some(live) = self.live_stroke.as_ref() else { return };
+        // Restore the pre-stroke canvas (undoes the previous render, so the
+        // stroke never doubles on itself when replaying again).
+        self.canvas.data.clone_from_slice(&live.baseline);
+        let command = StrokeCommand {
+            points: live.points.clone(),
+            brush: self.physical_brush_params(),
+        };
+        command.play_from_brush(&mut self.canvas);
+        self.canvas_damage.mark_all(self.physical_size());
     }
 
     /// Airbrush timer step: while a stroke is active on a brush with Airbrush
@@ -1232,9 +1291,17 @@ impl eframe::App for CritaApp {
         // UI edits the draft; commit it as one `tools.setBrush` command per
         // gesture (a drag = one command, like PhotoCraft's coalesce).
         let coalesce = if ui.input(|i| i.pointer.any_down()) { Some("brush") } else { None };
+        let brush_before = self.tools.brush.clone();
         self.tools
             .set_brush(&mut self.journal, self.brush_editor.opts.clone(), coalesce);
+        let brush_changed = self.tools.brush != brush_before;
         self.brush_editor.opts = self.tools.brush.clone();
+        // Live preview: whenever a brush parameter changed, re-render the last
+        // stroke in place with the new brush. Skip while a new stroke is active
+        // (the in-flight stroke owns the canvas) so we never fight the session.
+        if brush_changed && self.stroke.is_none() {
+            self.rerender_live_stroke();
+        }
         self.tick_stats(ui.ctx());
     }
 }
@@ -1524,5 +1591,86 @@ mod airbrush_app_tests {
         }
         assert_eq!(app.canvas.get(px, py).a, a0, "Airbrush off não pinta por tempo");
         app.end_stroke(&ctx);
+    }
+
+    /// Live preview: after a stroke is finished, changing the brush re-renders
+    /// that same stroke in place with the new parameters — and the result must
+    /// equal painting the identical path with the new brush from a clean canvas.
+    #[test]
+    fn editing_the_brush_rerenders_the_last_stroke_in_place() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        // A wide-ish brush so the size change is obvious, and no stabilization
+        // (so replay is a straight `line_to` sequence, deterministic).
+        let mut draft = app.tools.brush.clone();
+        draft.size = 20.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+
+        let ctx = egui::Context::default();
+        let (h) = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+        // Paint a short horizontal stroke through the centre.
+        app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert!(app.live_stroke.is_some(), "o traço fica live após terminar");
+
+        // The recorded points, for an independent replay.
+        let points = app.live_stroke.as_ref().unwrap().points.clone();
+
+        // Change the brush size and re-render.
+        let mut draft = app.tools.brush.clone();
+        draft.size = 44.0;
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+        app.rerender_live_stroke();
+
+        // Reference: paint the same path with the new brush on a clean canvas.
+        let mut reference = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
+        let command = StrokeCommand { points, brush: app.physical_brush_params() };
+        command.play_from_brush(&mut reference);
+
+        assert_eq!(
+            app.canvas.data, reference.data,
+            "o live preview deve ser idêntico a repintar o traço com o brush novo"
+        );
+    }
+
+    /// A new stroke freezes the previous one: it stays baked into the canvas and
+    /// the new stroke becomes the live one.
+    #[test]
+    fn a_new_stroke_takes_over_the_live_preview() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+
+        let ctx = egui::Context::default();
+        let (w, h) = (app.canvas.width as f32, app.canvas.height as f32);
+
+        app.begin_stroke((w * 0.3, h * 0.3), 0.0);
+        app.continue_stroke((w * 0.4, h * 0.4), 16.0);
+        app.end_stroke(&ctx);
+        let first_points = app.live_stroke.as_ref().unwrap().points.clone();
+
+        app.begin_stroke((w * 0.6, h * 0.6), 32.0);
+        app.continue_stroke((w * 0.7, h * 0.7), 48.0);
+        app.end_stroke(&ctx);
+        let second_points = app.live_stroke.as_ref().unwrap().points.clone();
+
+        assert_ne!(first_points, second_points, "o novo traço assumiu o papel live");
+        // The first stroke is still on the canvas (frozen), so its region is
+        // not transparent.
+        let fx = (w * 0.3) as usize;
+        let fy = (h * 0.3) as usize;
+        assert!(app.canvas.get(fx, fy).a > 0.0, "o traço anterior permanece congelado na canvas");
     }
 }
