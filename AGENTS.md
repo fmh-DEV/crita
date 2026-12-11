@@ -135,6 +135,15 @@ questions live in docs/decisions/ (ADRs).
 - Watercolor engine: deferred; separate stateful simulation subsystem (wetness,
   pigment transport, drying), not part of the brush engine's stateless mixing.
   Reference: msurguy/watercolor-playground (MIT). See ADR-0008.
+- Paint media taxonomy (ADR-0023): a new ENGINE only when the *mark geometry*
+  changes (dab stamp vs. ribbon extrusion) or the engine gains *persistent
+  state*; a change of *pigment/colour* is `ColorMixMode` (ADR-0005) + a preset,
+  never an engine per media name. So: **ribbon** = geometry engine (sibling
+  `paintops/ribbon.rs`, stateless, CSP-family); **gouache** and **flat oil** =
+  presets (colorsmudge + `ColorMixMode::Pbm` + directional `Texture`/
+  `MaskedBrush`, no new engine); **impasto/relief** = per-pixel height channel,
+  a compositor subsystem deferred like watercolor; **watercolor** = ADR-0008.
+  Do not add a paint op per commercial paint name (Krita itself does not).
 - Repo layout: apps/ for binaries, crates/ for libraries; one crate per
   concern, created with its first implementation (no upfront scaffolding).
   See ADR-0004.

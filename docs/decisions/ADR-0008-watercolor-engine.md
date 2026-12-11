@@ -1,5 +1,7 @@
 # ADR-0008: Watercolor engine (estudo/backlog — não implementar na fase 1)
 - Date: 2026-12-02 | Status: Proposed (deferido; registrar, não iniciar)
+- Related: ADR-0023 (posiciona aquarela no eixo de estado; a taxonomia de
+  mídias — ribbon/gouache/óleo/impasto — está lá).
 
 ## Context
 

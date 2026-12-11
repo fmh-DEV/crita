@@ -24,6 +24,11 @@ sensores (pressão, tilt, velocidade...) via curva editável.
    pixel (portado, núcleo) → colorsmudge (stub WIP; falta modos
    dulling/smearing, SmudgeLength/ColorRate, smudge radius) → mypaint →
    sketch → spray...
+   Nota (ADR-0023): engines externas de **geometria** (ex.: ribbon, do CSP)
+   entram pela mesma regra — engine própria porque muda a *geometria da marca*;
+   já **gouache/óleo chato** são presets sobre pixel/colorsmudge + `ColorMixMode`,
+   e **impasto/aquarela** são subsistemas stateful/de canal extra deferidos
+   (ADR-0008), não paint ops.
 3. Roadmap de parâmetros do Pixel Engine, em etapas:
    a. `PenSample` + motor de curvas de sensor (o backbone; até o input real
       chegar — pendente do spike de GUI, ADR-0001 — as curvas avaliam com

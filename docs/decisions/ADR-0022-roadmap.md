@@ -55,6 +55,14 @@ por medição.
    cenários extremos (pincel largo, `Opacity = 100%`, borda dura, variação
    dinâmica forte). O *stroke-buffer* em `f32` é melhoria arquitetural
    **posterior**, não bloqueio imediato do Pixel Brush.
+4. **Live preview do último traço (feito):** o último traço concluído fica
+   *editável* — mudar qualquer parâmetro do brush o re-renderiza no lugar no
+   canvas (restaura o baseline pré-traço e replayed com o brush atual via
+   `StrokeCommand::play_from_brush`), e um novo traço assume o papel e congela o
+   anterior. Motor stateless, replay determinístico (pixel-idêntico a repintar
+   com os novos parâmetros); o baseline compartilha o snapshot do undo por `Rc`
+   (sem cópia extra do buffer). Implementado em `crates/ui-egui/src/app.rs`.
+   Ver ADR-0023 item 6 (não é argumento para GPU nem para engine stateful).
 
 ### Fase 2 — Pipeline de canvas, alta precisão e aceleração GPU
 
