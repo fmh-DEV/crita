@@ -19,6 +19,9 @@ craft-i18n = { workspace = true }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu"] }
 # Diagnostic dumps: PNG encoder (already in the lockfile transitively).
 png = "0.17"
+# Text brush tip (Text tab): rasterise a system font to a grayscale mask.
+# Pure Rust; UI-only (the core stays dependency-free).
+fontdue = "0.9"
 
 [build-dependencies]
 craft-i18n-build = { workspace = true }

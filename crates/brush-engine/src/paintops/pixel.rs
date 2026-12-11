@@ -436,6 +436,13 @@ pub struct PixelBrushParams {
     /// NÃO supersampling). Default `Fixed(1.0)` = subpixel total, o comportamento
     /// anterior aos presets carregarem Precision.
     pub precision: PrecisionMode,
+    /// Which brush-tip tab is active (Krita: `BrushData::type`, Auto/Predefined/
+    /// Text). All three keep their data at once so switching never loses
+    /// settings. `Auto` uses `tip`; `Predefined`/`Text` use `sampled`.
+    pub brush_type: crate::tip::BrushType,
+    /// Sampled bitmap for the `Predefined`/`Text` tabs (Krita: PredefinedBrushData
+    /// / rasterised TextBrushData). Ignored when `brush_type == Auto`.
+    pub sampled: crate::tip::SampledTip,
 }
 
 /// Auto-mix da cor do pincel com o canvas (modelo ColorPlus, ADR-0005).
@@ -507,6 +514,8 @@ impl Default for PixelBrushParams {
             airbrush: Airbrush::default(),
             masked_brush: MaskedBrush::default(),
             precision: PrecisionMode::default(),
+            brush_type: crate::tip::BrushType::Auto,
+            sampled: crate::tip::SampledTip::default(),
         }
     }
 }
@@ -645,7 +654,10 @@ fn spacing_for(params: &PixelBrushParams, dyn_: &DabDynamics, input: &SensorInpu
     /// UI só re-uploada).
     fn dab_bbox(params: &PixelBrushParams, dyn_: &DabDynamics, pos: (f32, f32), size: [usize; 2]) -> ([usize; 2], [usize; 2]) {
     let radius = (params.size * dyn_.size * 0.5).max(0.5);
-    let (hx, hy, _, _) = dab_grid_bounds(radius, &dyn_.geometry, params.tip.spikes);
+    // A sampled tip (Predefined/Text) has no spikes: its footprint is plain
+    // `dab_bounds`, unlike the Auto path's square-grid-for-spikes>2 rule.
+    let spikes = if params.brush_type == crate::tip::BrushType::Auto { params.tip.spikes } else { 2 };
+    let (hx, hy, _, _) = dab_grid_bounds(radius, &dyn_.geometry, spikes);
     // O dab em si é deslocado pelo scatter (Krita: cursor + scatter).
     let (cx, cy) = (pos.0 + dyn_.scatter.0, pos.1 + dyn_.scatter.1);
     // 1 px de AA na máscara (mask.rs) + 1 px de subpixel (splitCoordinate).
@@ -1489,13 +1501,20 @@ impl PixelBrush {
         let left_f = left_f + subpixel[0].floor();
         let top_f = top_f + subpixel[1].floor();
         let subpixel = [subpixel[0].fract(), subpixel[1].fract()];
-        let mask = AutoBrushMask::with_tip(
-            radius,
-            &dyn_.geometry,
-            &params.tip,
-            dyn_.tip_seed,
-            subpixel,
-        );
+        let mask = match params.brush_type {
+            crate::tip::BrushType::Auto => AutoBrushMask::with_tip(
+                radius,
+                &dyn_.geometry,
+                &params.tip,
+                dyn_.tip_seed,
+                subpixel,
+            ),
+            // Predefined and Text: a sampled bitmap (Krita uses the same
+            // KisImageMaskGenerator path for both). No per-dab randomness.
+            crate::tip::BrushType::Predefined | crate::tip::BrushType::Text => {
+                AutoBrushMask::from_sampled(radius, &dyn_.geometry, &params.sampled, subpixel)
+            }
+        };
         // Fonte de cor (Krita colorSource): Plain/Gradient/UUniform resolvem
         // aqui (uma cor por dab); Total/Pattern/Locked variam por pixel abaixo.
         let src = source_color(dyn_.source_mode, color, dyn_.background, dyn_.source_factor, dyn_.source_seed);
@@ -3364,5 +3383,43 @@ mod precision_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sampled_tip_dab_tests {
+    use super::*;
+    use crate::tip::{BrushType, GrayTile, SampledTip};
+    use crate::{Image, Surface, Rgba};
+
+    fn paint_with(bitmap: GrayTile) -> Image {
+        let mut p = PixelBrushParams { size: 24.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        p.tip.auto_spacing = false;
+        p.brush_type = BrushType::Predefined;
+        p.sampled = SampledTip { bitmap, ..SampledTip::default() };
+        let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+        PixelBrush::new(p).dab(&mut img, 40.0, 40.0, 1.0);
+        img
+    }
+
+    #[test]
+    fn different_sampled_bitmaps_paint_different_dabs() {
+        // A full-square tip vs a small centred dot must produce different
+        // coverage, proving `params.sampled` reaches the dab (not a cached tip).
+        let full = GrayTile::from_fn(16, 16, |_, _| 1.0);
+        let dot = GrayTile::from_fn(16, 16, |x, y| {
+            let (dx, dy) = (x as f32 - 8.0, y as f32 - 8.0);
+            if dx * dx + dy * dy <= 9.0 { 1.0 } else { 0.0 }
+        });
+        let a = paint_with(full);
+        let b = paint_with(dot);
+        assert_ne!(a.data, b.data, "bitmaps diferentes devem pintar diferente");
+
+        let sum = |img: &Image| {
+            let mut s = 0.0;
+            for y in 0..img.height { for x in 0..img.width { s += img.get(x, y).a; } }
+            s
+        };
+        assert!(sum(&a) > sum(&b), "tip cheio cobre mais que o pontinho");
     }
 }

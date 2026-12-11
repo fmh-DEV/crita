@@ -1,0 +1,384 @@
+//! Brush tip types beyond the procedural "Auto" generator (Krita: the
+//! `BrushType { Auto, Predefined, Text }` model in `KisBrushModel.h`).
+//!
+//! The Krita brush editor shows three tabs — **Auto**, **Predefined**, **Text**
+//! — that all stay configured at once (`BrushData { common, type, autoBrush,
+//! predefinedBrush, textBrush }`), so switching tabs never loses settings.
+//! Crita mirrors that: [`PixelBrushParams`](crate::PixelBrushParams) keeps the
+//! existing procedural [`BrushTip`](crate::mask::BrushTip) for `Auto` and a
+//! [`SampledTip`] (a grayscale bitmap + how it is applied) for `Predefined` and
+//! `Text`. Text is rasterised to a bitmap by the UI and stored as a
+//! [`SampledTip`], exactly as Krita rasterises its text tips.
+//!
+//! No dependencies: the bitmap is a plain `Vec<u8>` / `Arc<[u8]>`.
+
+use std::sync::Arc;
+
+/// A grayscale brush-tip bitmap (Krita/PhotoCraft: `GrayTile`). Row-major,
+/// 0 = transparent, 255 = full. Shared via `Arc` so cloning a brush setting on
+/// every pointer event copies a pointer, not a large tip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrayTile {
+    pub width: u32,
+    pub height: u32,
+    pub data: Arc<[u8]>,
+}
+
+impl GrayTile {
+    /// Build from a function returning 0..1 coverage.
+    pub fn from_fn(width: u32, height: u32, f: impl Fn(u32, u32) -> f32) -> Self {
+        let mut data = Vec::with_capacity(width as usize * height as usize);
+        for y in 0..height {
+            for x in 0..width {
+                data.push((f(x, y).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+        }
+        Self { width, height, data: data.into() }
+    }
+
+    /// Build from already-quantised 0..255 samples (`width × height`).
+    pub fn from_u8(width: u32, height: u32, data: Vec<u8>) -> Self {
+        assert_eq!(data.len(), width as usize * height as usize, "GrayTile size mismatch");
+        Self { width, height, data: data.into() }
+    }
+
+    #[inline]
+    pub fn get(&self, x: u32, y: u32) -> f32 {
+        f32::from(self.data[(y * self.width + x) as usize]) / 255.0
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && (self.width as usize).checked_mul(self.height as usize) == Some(self.data.len())
+    }
+
+    /// A single opaque pixel (used when a tip is missing so the stroke still
+    /// paints something instead of nothing).
+    pub fn dot() -> Self {
+        Self { width: 1, height: 1, data: Arc::from([255u8]) }
+    }
+}
+
+/// How a sampled tip's grayscale is applied (Krita: `enumBrushApplication`).
+/// The first two are the only ones Crita implements today; `LightnessMap` and
+/// `GradientMap` are kept in the model for parity and future rendering (they are
+/// the ones where the Neutral point/Brightness/Contrast adjustments apply).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrushApplication {
+    /// Luminosity of the tip is used as the stroke's alpha (default).
+    #[default]
+    AlphaMask,
+    /// The tip image is painted as-is (colour). Needs an IMAGE tip.
+    ColorImage,
+    /// Tip luminance drives the paint's lightness; tip alpha is coverage.
+    /// Needs an IMAGE tip and supports the brightness/contrast adjustments.
+    LightnessMap,
+    /// Tip luminance indexes the current gradient; tip alpha is coverage.
+    GradientMap,
+}
+
+impl BrushApplication {
+    /// Krita `adjustmentsEnabled = applicationIndex > 1`: the Neutral point,
+    /// Brightness and Contrast only apply to the lightness-based modes.
+    pub fn uses_lightness_adjustments(self) -> bool {
+        matches!(self, BrushApplication::LightnessMap | BrushApplication::GradientMap)
+    }
+}
+
+/// Whether a sampled tip carries real colour/luminance (Krita: `brushType`
+/// `IMAGE` vs a pure alpha `MASK`). Only an IMAGE tip can switch away from the
+/// Alpha mask application (`calcApplicationSwitchState` → `values.size() > 1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TipKind {
+    /// Alpha-only (grayscale mask / imported grayscale): Alpha mask only.
+    #[default]
+    Mask,
+    /// Colour image: Alpha mask, Color image (+ lightness/gradient) available.
+    Image,
+}
+
+/// A sampled brush tip (Krita: `PredefinedBrushData` + the loaded bitmap of a
+/// `.gbr`/text brush). The bitmap is the pre-sized mask; the paint op scales it
+/// to the dab size. `brightness`/`contrast`/`midpoint` reproduce the Krita
+/// "Brush mode" adjustments applied to the alpha ramp.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampledTip {
+    /// The grayscale bitmap (procedural preset tip, imported image, or a
+    /// rasterised Text tip). Shared, never reallocated per dab.
+    pub bitmap: GrayTile,
+    /// Whether the tip is colour/IMAGE or alpha-only MASK.
+    pub kind: TipKind,
+    pub application: BrushApplication,
+    /// Krita: autoAdjustMidPoint — when true the neutral point follows the
+    /// bitmap's own mean so brightness/contrast act relative to it.
+    pub auto_midpoint: bool,
+    /// Neutral point 0..=255 (Krita: adjustmentMidPoint). Manual value, used
+    /// directly when `auto_midpoint` is off.
+    pub midpoint: u8,
+    /// Cached neutral point (0..=1) computed from the bitmap's mean luminance
+    /// when `auto_midpoint` is on (Krita: `estimateImageAverage`). Recomputed
+    /// only when the tip changes (`refresh_auto_midpoint`), so the per-dab and
+    /// per-texel adjustment stays O(1) with no allocation.
+    pub auto_midpoint_value: f32,
+    /// Brightness adjustment in -1..=1 (Krita: brightnessAdjustment).
+    pub brightness: f32,
+    /// Contrast adjustment in -1..=1 (Krita: contrastAdjustment).
+    pub contrast: f32,
+}
+
+impl Default for SampledTip {
+    fn default() -> Self {
+        SampledTip {
+            bitmap: GrayTile::dot(),
+            kind: TipKind::Mask,
+            application: BrushApplication::AlphaMask,
+            auto_midpoint: true,
+            midpoint: 127,
+            auto_midpoint_value: 0.5,
+            brightness: 0.0,
+            contrast: 0.0,
+        }
+    }
+}
+
+impl SampledTip {
+    /// The Brush-mode applications this tip offers (Krita:
+    /// `calcApplicationSwitchState`). An alpha-only MASK offers just Alpha mask,
+    /// so the combo is disabled; an IMAGE tip offers the full set.
+    pub fn supported_applications(&self) -> &'static [BrushApplication] {
+        match self.kind {
+            TipKind::Mask => &[BrushApplication::AlphaMask],
+            TipKind::Image => &[
+                BrushApplication::AlphaMask,
+                BrushApplication::ColorImage,
+                BrushApplication::LightnessMap,
+                BrushApplication::GradientMap,
+            ],
+        }
+    }
+
+    /// Coerces `application` to something this tip supports (Krita does the
+    /// same clamp: `std::clamp(application, 0, values.size()-1)`).
+    pub fn effective_application(&self) -> BrushApplication {
+        let supported = self.supported_applications();
+        if supported.contains(&self.application) {
+            self.application
+        } else {
+            supported[0]
+        }
+    }
+
+    /// Mean luminance (0..=1) of the bitmap (`KisColorfulBrush::estimateImageAverage`).
+    /// O(W·H) — call only at tip-change time, never per dab.
+    pub fn estimated_midpoint(&self) -> f32 {
+        let b = &self.bitmap;
+        if !b.is_valid() {
+            return 0.5;
+        }
+        let mut sum = 0.0f64;
+        for &s in b.data.iter() {
+            sum += f64::from(s);
+        }
+        let mean = sum / (b.data.len() as f64 * 255.0);
+        mean.clamp(0.0, 1.0) as f32
+    }
+
+    /// Recomputes the cached `auto_midpoint_value` from the bitmap. Call after
+    /// the bitmap changes (import, tip pick, text rasterise, reset).
+    pub fn refresh_auto_midpoint(&mut self) {
+        self.auto_midpoint_value = self.estimated_midpoint();
+    }
+
+    /// The neutral point actually used by `adjust`: the cached mean when `auto`
+    /// (Krita: `adjustmentMidPoint = m_autoAdjustMidPoint ? estimate : m_adjustmentMidPoint`)
+    /// else the manual `midpoint`. 0..=1, O(1), no allocation.
+    #[inline]
+    pub fn effective_midpoint(&self) -> f32 {
+        if self.auto_midpoint {
+            self.auto_midpoint_value.clamp(0.0, 1.0)
+        } else {
+            (self.midpoint as f32 / 255.0).clamp(0.0, 1.0)
+        }
+    }
+}
+
+impl SampledTip {
+    /// Applies the Krita brush-mode adjustments (neutral point / brightness /
+    /// contrast) to one 0..1 coverage sample. Pure, per-texel, no allocation.
+    /// The neutral point is `effective_midpoint()` (the bitmap mean when Auto is
+    /// on, the manual value otherwise). No-op for non-lightness modes / defaults.
+    #[inline]
+    pub fn adjust(&self, coverage: f32) -> f32 {
+        // Adjustments only apply to the lightness-based modes (Krita:
+        // `adjustmentsEnabled = applicationIndex > 1`); Alpha mask / Color image
+        // ignore Neutral point/Brightness/Contrast.
+        if !self.application.uses_lightness_adjustments() {
+            return coverage.clamp(0.0, 1.0);
+        }
+        let mut v = coverage;
+        // Neutral point remap (manual OR auto-estimated mean). Skip at ~0.5
+        // (identity) or at the extremes (0/1 would divide by zero).
+        let mid = self.effective_midpoint();
+        if mid > 1e-4 && mid < 1.0 - 1e-4 && (mid - 0.5).abs() > 1e-4 {
+            v = if v < mid { 0.5 * v / mid } else { 0.5 + 0.5 * (v - mid) / (1.0 - mid) };
+        }
+        v = (v + self.brightness).clamp(0.0, 1.0);
+        if self.contrast != 0.0 {
+            let gain = (1.0 + self.contrast).max(0.0);
+            v = (0.5 + (v - 0.5) * gain).clamp(0.0, 1.0);
+        }
+        v
+    }
+}
+
+/// The three brush-tip tabs (Krita: `enum BrushType { Auto, Predefined, Text }`).
+/// All three keep their data at once so switching never loses settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrushType {
+    /// Procedural generator ([`BrushTip`](crate::mask::BrushTip)).
+    #[default]
+    Auto,
+    /// A sampled bitmap (`SampledTip`).
+    Predefined,
+    /// A rasterised text bitmap (`SampledTip` produced by the UI).
+    Text,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gray_tile_round_trips_coverage() {
+        let t = GrayTile::from_fn(2, 2, |x, y| if x == 0 && y == 0 { 1.0 } else { 0.0 });
+        assert!(t.is_valid());
+        assert_eq!(t.get(0, 0), 1.0);
+        assert_eq!(t.get(1, 0), 0.0);
+        assert_eq!(t.get(0, 1), 0.0);
+        // from_u8 keeps the raw samples.
+        let u = GrayTile::from_u8(1, 1, vec![255]);
+        assert_eq!(u.get(0, 0), 1.0);
+    }
+
+    #[test]
+    fn adjust_is_a_noop_at_defaults() {
+        let s = SampledTip::default(); // auto midpoint, brightness 0, contrast 0
+        for v in [0.0_f32, 0.25, 0.5, 0.9, 1.0] {
+            assert!((s.adjust(v) - v).abs() < 1e-6, "v={v}");
+        }
+    }
+
+    #[test]
+    fn adjust_brightness_lifts_and_contrast_steepens() {
+        let s = SampledTip { application: BrushApplication::LightnessMap, brightness: 0.2, ..SampledTip::default() };
+        assert!((s.adjust(0.5) - 0.7).abs() < 1e-6, "brightness soma e clampa");
+        assert_eq!(s.adjust(0.9), 1.0);
+        let s = SampledTip { application: BrushApplication::LightnessMap, contrast: 1.0, ..SampledTip::default() }; // gain 2 around 0.5
+        assert!((s.adjust(0.75) - 1.0).abs() < 1e-6);
+        assert!((s.adjust(0.25) - 0.0).abs() < 1e-6);
+        assert!((s.adjust(0.5) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adjust_midpoint_remaps_the_range() {
+        let mut s = SampledTip { application: BrushApplication::LightnessMap, auto_midpoint: false, midpoint: 128, ..SampledTip::default() }; // ~0.5 → identity-ish
+        assert!((s.adjust(0.5) - 0.5).abs() < 0.01, "midpoint 0.5 é neutro");
+        s.midpoint = 64; // 0.25 maps to 0.5 (darkens the low end)
+        assert!((s.adjust(0.25) - 0.5).abs() < 0.01, "meio do novo ponto neutro → 0.5");
+    }
+    #[test]
+    fn mask_tip_offers_only_alpha_and_disables_adjustments() {
+        // Krita: a MASK tip has one application → the Brush-mode combo is
+        // disabled; adjustments only apply to lightness modes.
+        let s = SampledTip { kind: TipKind::Mask, application: BrushApplication::ColorImage, ..Default::default() };
+        assert_eq!(s.supported_applications(), &[BrushApplication::AlphaMask]);
+        assert_eq!(s.effective_application(), BrushApplication::AlphaMask, "coage para alfa");
+        // Brightness ignored in Alpha mask.
+        let s = SampledTip { application: BrushApplication::AlphaMask, brightness: 0.5, ..Default::default() };
+        assert_eq!(s.adjust(0.5), 0.5);
+    }
+
+    #[test]
+    fn image_tip_offers_all_and_lightness_enables_adjustments() {
+        let s = SampledTip { kind: TipKind::Image, application: BrushApplication::LightnessMap, ..Default::default() };
+        assert_eq!(s.supported_applications().len(), 4);
+        assert_eq!(s.effective_application(), BrushApplication::LightnessMap);
+        assert!(BrushApplication::LightnessMap.uses_lightness_adjustments());
+        assert!(BrushApplication::GradientMap.uses_lightness_adjustments());
+        assert!(!BrushApplication::AlphaMask.uses_lightness_adjustments());
+        assert!(!BrushApplication::ColorImage.uses_lightness_adjustments());
+        // Brightness applies under Lightness map.
+        let s = SampledTip { kind: TipKind::Image, application: BrushApplication::LightnessMap, brightness: 0.2, ..Default::default() };
+        assert!((s.adjust(0.5) - 0.7).abs() < 1e-6);
+    }
+    #[test]
+    fn auto_midpoint_follows_the_bitmap_mean() {
+        // A tip with mean luminance ~0.25 → auto midpoint ~0.25.
+        let mut s = SampledTip {
+            kind: TipKind::Image,
+            application: BrushApplication::LightnessMap,
+            bitmap: GrayTile::from_fn(8, 8, |_, _| 0.25),
+            ..Default::default()
+        };
+        s.refresh_auto_midpoint();
+        assert!((s.estimated_midpoint() - 0.25).abs() < 0.01);
+        assert!((s.effective_midpoint() - 0.25).abs() < 0.01, "auto usa a média");
+        // Auto off: the manual midpoint wins, regardless of the mean.
+        s.auto_midpoint = false;
+        s.midpoint = 200; // ~0.784
+        assert!((s.effective_midpoint() - 200.0 / 255.0).abs() < 1e-6, "manual vence com auto off");
+        // Toggling auto back on returns to the mean.
+        s.auto_midpoint = true;
+        assert!((s.effective_midpoint() - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn deterministic_midpoint_independent_of_texel_order() {
+        // Same bitmap → same estimated midpoint every time (pure scan).
+        let bmp = GrayTile::from_fn(16, 16, |x, y| ((x * 7 + y * 13) % 256) as f32 / 255.0);
+        let s = SampledTip { bitmap: bmp, ..Default::default() };
+        let a = s.estimated_midpoint();
+        let c = s.estimated_midpoint();
+        assert_eq!(a.to_bits(), c.to_bits(), "média determinística");
+        assert!((0.0..=1.0).contains(&a));
+    }
+
+    #[test]
+    fn adjust_extremes_are_clamped() {
+        // Extreme brightness/contrast/midpoint stay within 0..1 and finite.
+        for &mid in &[0u8, 1, 127, 254, 255] {
+            for &br in &[-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+                for &ct in &[-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+                    let s = SampledTip {
+                        application: BrushApplication::LightnessMap,
+                        auto_midpoint: false,
+                        midpoint: mid,
+                        brightness: br,
+                        contrast: ct,
+                        ..Default::default()
+                    };
+                    for &v in &[0.0f32, 0.03, 0.5, 0.97, 1.0] {
+                        let out = s.adjust(v);
+                        assert!(out.is_finite() && (0.0..=1.0).contains(&out), "mid={mid} br={br} ct={ct} v={v} -> {out}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_midpoint_and_manual_both_keep_neutral_slider_live() {
+        // The model always exposes an effective midpoint (so the UI slider can
+        // stay enabled whether Auto is on or off) and it is never NaN.
+        let mut s = SampledTip { kind: TipKind::Image, application: BrushApplication::LightnessMap, ..Default::default() };
+        s.refresh_auto_midpoint();
+        assert!(s.effective_midpoint().is_finite());
+        s.auto_midpoint = false;
+        assert!(s.effective_midpoint().is_finite());
+        s.midpoint = 255;
+        assert!((s.effective_midpoint() - 1.0).abs() < 1e-6);
+    }
+}
+
+

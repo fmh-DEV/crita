@@ -20,6 +20,7 @@ pub mod sensors;
 pub mod stabilization;
 pub mod stroke;
 pub mod surface;
+pub mod tip;
 
 pub use blend::{mix, src_over};
 pub use color::pbm::pbm_mix;
@@ -41,3 +42,4 @@ pub use sensors::{
 pub use stabilization::{Stabilization, StabilizationFilter, StabilizationMode, StrokeSample};
 pub use stroke::{finish_smoothed, paint_smoothed, StrokeCommand, StrokeSession};
 pub use surface::{Image, Rgba, SampleMode, Surface};
+pub use tip::{BrushApplication, BrushType, GrayTile, SampledTip, TipKind};

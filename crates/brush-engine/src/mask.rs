@@ -832,6 +832,78 @@ impl AutoBrushMask {
     pub fn at(&self, x: usize, y: usize) -> f32 {
         self.data[y * self.width + x]
     }
+
+    /// Generates the mask from a **sampled bitmap** tip (`Predefined`/`Text`,
+    /// Krita: `KisImageMaskGenerator`/`KisGbrBrush`). The bitmap is treated as a
+    /// square-ish source scaled to the dab diameter; each grid texel is mapped
+    /// back through the dab's rotation/ratio (the inverse of the placement used
+    /// by `with_tip`), sampled bilinearly at the bitmap's centre, then run
+    /// through the brush-mode adjustments. `ratio` shrinks along y, `rotation`
+    /// turns the tip. Non-stamping paths never call this.
+    pub fn from_sampled(
+        radius: f32,
+        geom: &DabGeometry,
+        tip: &crate::tip::SampledTip,
+        subpixel: [f32; 2],
+    ) -> AutoBrushMask {
+        assert!(radius > 0.0, "raio deve ser positivo");
+        let ratio = geom.ratio.clamp(0.0, 1.0);
+        if ratio == 0.0 || !tip.bitmap.is_valid() {
+            return AutoBrushMask { extent_x: 0.0, extent_y: 0.0, width: 1, height: 1, data: vec![0.0] };
+        }
+        let (hx, hy, width, height) = dab_bounds(radius, geom);
+        let (sin, cos) = geom.rotation.sin_cos();
+        let rx = radius;
+        let ry = radius * ratio;
+        let bmp = &tip.bitmap;
+        let mut data = vec![0.0f32; width * height];
+        for my in 0..height {
+            for mx in 0..width {
+                // Same texel-centre convention as `with_tip`: the grid cell
+                // (mx,my) sits at (mx+sx/n) and the centre is hotSpot−0.5.
+                let dx = mx as f32 + 0.5 - hx - subpixel[0];
+                let dy = my as f32 + 0.5 - hy - subpixel[1];
+                // Inverse rotate, then normalise by the (ratio-scaled) radii to
+                // [0,1] tip space centred at 0.5.
+                let lx = cos * dx + sin * dy;
+                let ly = -sin * dx + cos * dy;
+                let u = lx / (2.0 * rx) + 0.5;
+                let v = ly / (2.0 * ry) + 0.5;
+                let coverage = if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                    bilinear(bmp, u, v)
+                } else {
+                    0.0
+                };
+                let mut a = tip.adjust(coverage);
+                if a < 0.0 {
+                    a = 0.0;
+                }
+                data[my * width + mx] = a;
+            }
+        }
+        if geom.mirror_h || geom.mirror_v {
+            mirror(&mut data, width, height, geom.mirror_h, geom.mirror_v);
+        }
+        AutoBrushMask { extent_x: hx, extent_y: hy, width, height, data }
+    }
+}
+
+/// Bilinear sample of a `GrayTile` at normalised (u, v) in [0,1] (edges clamp).
+#[inline]
+fn bilinear(bmp: &crate::tip::GrayTile, u: f32, v: f32) -> f32 {
+    let w = bmp.width as f32;
+    let h = bmp.height as f32;
+    let x = (u * w - 0.5).clamp(0.0, w - 1.0);
+    let y = (v * h - 0.5).clamp(0.0, h - 1.0);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(bmp.width.saturating_sub(1));
+    let y1 = (y0 + 1).min(bmp.height.saturating_sub(1));
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let top = bmp.get(x0, y0) * (1.0 - fx) + bmp.get(x1, y0) * fx;
+    let bot = bmp.get(x0, y1) * (1.0 - fx) + bmp.get(x1, y1) * fx;
+    top * (1.0 - fy) + bot * fy
 }
 
 #[cfg(test)]
@@ -1805,4 +1877,94 @@ mod soft_rect_smooth_tests {
         let at_tip = sm.at(1.0 * r, 0.0).max(0.0);
         assert!(at_tip <= inside + 0.05, "ponta deveria ser ≤ interior ({at_tip} vs {inside})");
     }
+    #[test]
+    fn sampled_solid_tip_fills_its_footprint() {
+        use crate::tip::{GrayTile, SampledTip};
+        // A solid bitmap is scaled to the dab as a filled square (Krita scales
+        // the tip bitmap to the dab; there is no circular clip for a sampled tip).
+        let tip = SampledTip { bitmap: GrayTile::from_fn(16, 16, |_, _| 1.0), ..SampledTip::default() };
+        let geom = DabGeometry { ratio: 1.0, ..DabGeometry::default() };
+        let m = AutoBrushMask::from_sampled(10.0, &geom, &tip, [0.0, 0.0]);
+        assert!(m.at(m.width / 2, m.height / 2) > 0.95, "miolo deve ser opaco");
+        assert!(m.at(1, 1) > 0.95, "bitmap sólido preenche o quadrado do dab");
+    }
+
+    #[test]
+    fn sampled_circular_bitmap_is_round() {
+        use crate::tip::{GrayTile, SampledTip};
+        // A round bitmap (1 inside radius, 0 outside) gives a round dab.
+        let tip = SampledTip {
+            bitmap: GrayTile::from_fn(32, 32, |x, y| {
+                let (dx, dy) = (x as f32 + 0.5 - 16.0, y as f32 + 0.5 - 16.0);
+                if (dx * dx + dy * dy).sqrt() <= 15.0 { 1.0 } else { 0.0 }
+            }),
+            ..SampledTip::default()
+        };
+        let geom = DabGeometry::default();
+        let m = AutoBrushMask::from_sampled(10.0, &geom, &tip, [0.0, 0.0]);
+        assert!(m.at(m.width / 2, m.height / 2) > 0.95, "miolo opaco");
+        assert!(m.at(0, 0) < 0.05, "canto vazio (bitmap redondo)");
+    }
+
+    #[test]
+    fn sampled_half_tile_is_covered_only_where_the_bitmap_has_ink() {
+        use crate::tip::{GrayTile, SampledTip};
+        // Left half opaque, right half empty.
+        let tip = SampledTip { bitmap: GrayTile::from_fn(16, 16, |x, _| if x < 8 { 1.0 } else { 0.0 }), ..SampledTip::default() };
+        let geom = DabGeometry::default();
+        let m = AutoBrushMask::from_sampled(8.0, &geom, &tip, [0.0, 0.0]);
+        let midx = m.width / 2;
+        let midy = m.height / 2;
+        assert!(m.at(midx / 2, midy) > 0.9, "lado esquerdo do bitmap pinta");
+        assert!(m.at(midx + midx / 2, midy) < 0.1, "lado direito do bitmap é vazio");
+    }
+
+    #[test]
+    fn sampled_brightness_adjust_lifts_coverage() {
+        use crate::tip::{BrushApplication, GrayTile, SampledTip, TipKind};
+        let geom = DabGeometry::default();
+        // Adjustments apply only to the lightness modes (Krita: brightness/
+        // contrast live under Lightness/Gradient map, not Alpha mask).
+        let base = SampledTip {
+            bitmap: GrayTile::from_fn(16, 16, |_, _| 0.4),
+            kind: TipKind::Image,
+            application: BrushApplication::LightnessMap,
+            ..SampledTip::default()
+        };
+        let mut lifted = base.clone();
+        lifted.brightness = 0.3;
+        let a = AutoBrushMask::from_sampled(8.0, &geom, &base, [0.0, 0.0]);
+        let b = AutoBrushMask::from_sampled(8.0, &geom, &lifted, [0.0, 0.0]);
+        let c = a.width / 2;
+        let d = a.height / 2;
+        assert!(b.at(c, d) > a.at(c, d) + 0.2, "brightness deve clarear a cobertura");
+    }
+    #[test]
+    fn from_sampled_uses_auto_midpoint_when_enabled() {
+        use crate::tip::{BrushApplication, GrayTile, SampledTip, TipKind};
+        let geom = DabGeometry::default();
+        // A dim tip (mean 0.2). Lightness map with auto-midpoint should remap the
+        // 0.2 mean to 0.5 (brighter at the "neutral" point) vs manual 0.5 no-op.
+        let base = SampledTip {
+            bitmap: GrayTile::from_fn(16, 16, |_, _| 0.2),
+            kind: TipKind::Image,
+            application: BrushApplication::LightnessMap,
+            auto_midpoint: false,
+            midpoint: 128, // ~0.5 → no remap
+            ..SampledTip::default()
+        };
+        let mut auto = base.clone();
+        auto.auto_midpoint = true;
+        auto.refresh_auto_midpoint(); // mean ~0.2
+        let manual_mask = AutoBrushMask::from_sampled(8.0, &geom, &base, [0.0, 0.0]);
+        let auto_mask = AutoBrushMask::from_sampled(8.0, &geom, &auto, [0.0, 0.0]);
+        let c = manual_mask.width / 2;
+        let d = manual_mask.height / 2;
+        // Auto remaps mean 0.2 -> 0.5, so the centre is brighter than manual.
+        assert!(auto_mask.at(c, d) > manual_mask.at(c, d) + 0.1,
+            "auto midpoint deve remapear a média para 0.5");
+    }
 }
+
+
+

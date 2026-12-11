@@ -199,6 +199,10 @@ pub struct CritaApp {
     /// canvas) and takes over as the live stroke. `baseline` is an `Rc` shared
     /// with the matching `undo_stack` entry — no extra full-buffer copy.
     live_stroke: Option<LiveStroke>,
+    /// The paint colour the current live stroke was last rendered with. Used to
+    /// detect a colour change (from the colour wheel) and re-render, since the
+    /// colour is not part of `tools.brush`.
+    live_render_for_color: Option<Srgba>,
     /// Latest tablet feed sample (Some = pen in use, None = mouse).
     tablet: Rc<RefCell<Option<TabletSample>>>,
     /// Keeps the AppKit monitor installed (macOS; None on failure — the
@@ -313,6 +317,7 @@ impl CritaApp {
             shot_done: false,
             undo_stack: Vec::new(),
             live_stroke: None,
+            live_render_for_color: None,
             tablet,
             #[cfg(target_os = "macos")]
             _tablet_monitor: monitor,
@@ -1048,6 +1053,9 @@ impl CritaApp {
             // re-render it in place); the previous live stroke is already baked
             // into `baseline`, so dropping it is correct.
             self.live_stroke = Some(LiveStroke { baseline, points });
+            // Remember the colour this stroke was painted with, so a colour
+            // change on the wheel is detected and re-renders it.
+            self.live_render_for_color = Some(self.brush_color);
         }
         if std::env::var_os("CRITA_DUMP").is_some() {
             dump_canvas(&self.canvas);
@@ -1076,6 +1084,8 @@ impl CritaApp {
         };
         command.play_from_brush(&mut self.canvas);
         self.canvas_damage.mark_all(self.physical_size());
+        // Remember the colour this render used so the wheel check is stable.
+        self.live_render_for_color = Some(self.brush_color);
     }
 
     /// Gated live-preview step used by the per-frame hook: re-render the last
@@ -1306,11 +1316,11 @@ impl eframe::App for CritaApp {
             .set_brush(&mut self.journal, self.brush_editor.opts.clone(), coalesce);
         let brush_changed = self.tools.brush != brush_before;
         self.brush_editor.opts = self.tools.brush.clone();
-        // Live preview: whenever a brush parameter changed, re-render the last
-        // stroke in place with the new brush — only if the user enabled it in
-        // the brush editor. Skip while a new stroke is active (the in-flight
-        // stroke owns the canvas) so we never fight the session.
-        if brush_changed {
+        // Live preview: re-render the last stroke when a brush parameter changed
+        // OR the paint colour changed (the colour lives in `brush_color`, outside
+        // `tools.brush`, so it needs its own check). Only if the user enabled it.
+        let color_changed = self.live_render_for_color.is_some_and(|c| c != self.brush_color);
+        if brush_changed || color_changed {
             self.maybe_rerender_live_stroke();
         }
         self.tick_stats(ui.ctx());
@@ -1690,6 +1700,48 @@ mod airbrush_app_tests {
         app.brush_editor.live_preview = true;
         app.maybe_rerender_live_stroke();
         assert_ne!(app.canvas.data, painted, "live preview on volta a alterar o traço");
+    }
+
+    /// Changing the paint colour (colour wheel) re-renders the last stroke with
+    /// the new colour — the colour lives in `brush_color`, not `tools.brush`, so
+    /// it needs its own change check.
+    #[test]
+    fn changing_the_color_recolors_the_last_stroke() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 24.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+        app.brush_color = Srgba::rgb(1.0, 0.0, 0.0); // red stroke
+
+        let ctx = egui::Context::default();
+        let h = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+        app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert_eq!(app.live_render_for_color, Some(app.brush_color));
+
+        // Sample a pixel on the stroke: it should be red-dominated.
+        let (px, py) = ((cx) as usize, (h / 2.0) as usize);
+        let before = app.canvas.get(px, py);
+
+        // Change the colour to blue and run the same per-frame computation the
+        // UI hook does (colour_changed ⇒ maybe_rerender).
+        app.brush_color = Srgba::rgb(0.0, 0.0, 1.0);
+        let color_changed = app.live_render_for_color.is_some_and(|c| c != app.brush_color);
+        assert!(color_changed, "mudança de cor detectada");
+        app.maybe_rerender_live_stroke();
+
+        let after = app.canvas.get(px, py);
+        assert!(before.r > before.b, "traço original era vermelho ({before:?})");
+        assert!(after.b > after.r, "após a cor azul, o traço fica azul ({after:?})");
+        assert_eq!(app.live_render_for_color, Some(app.brush_color));
     }
 
     /// A new stroke freezes the previous one: it stays baked into the canvas and
