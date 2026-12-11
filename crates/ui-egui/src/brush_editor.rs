@@ -240,32 +240,24 @@ pub struct BrushEditor {
     /// (live preview). When off, edits only change the current brush and the
     /// canvas is left untouched. Read by the app every frame.
     pub live_preview: bool,
-    /// UI edit-state for Precision, so toggling Auto keeps the fixed value and
-    /// the auto base/step (a bare enum would lose one arm on toggle). Synced
-    /// from the preset whenever it changes elsewhere (e.g. a preset load).
+    /// UI edit-state for Precision. Mirrors the Krita model (level 1..=5 +
+    /// Auto); kept separate from the preset so edits are stable across frames.
     precision_ui: PrecisionUi,
 }
 
-/// Mirrors `PrecisionMode` for editing without losing the other arm's values.
+/// Mirrors `PrecisionMode` (Krita `PrecisionData`: `precisionLevel` 1..=5 +
+/// `useAutoPrecision`) for editing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PrecisionUi {
+    level: u8,
     auto: bool,
-    fixed: f32,
-    base_px: f32,
-    step_px: f32,
     /// Last value written into `opts.precision`, to detect external changes.
     last_written: Option<PrecisionMode>,
 }
 
 impl Default for PrecisionUi {
     fn default() -> Self {
-        PrecisionUi {
-            auto: false,
-            fixed: 1.0,
-            base_px: 40.0,
-            step_px: 256.0,
-            last_written: None,
-        }
+        PrecisionUi { level: 5, auto: false, last_written: None }
     }
 }
 
@@ -275,26 +267,25 @@ impl PrecisionUi {
         if self.last_written == Some(m) {
             return;
         }
-        match m {
-            PrecisionMode::Fixed(p) => {
-                self.auto = false;
-                self.fixed = p;
-            }
-            PrecisionMode::Auto { base_px, step_px } => {
-                self.auto = true;
-                self.base_px = base_px;
-                self.step_px = step_px;
-            }
-        }
+        self.level = m.level.clamp(1, 5);
+        self.auto = m.auto;
         self.last_written = Some(m);
     }
 
     fn to_mode(self) -> PrecisionMode {
-        if self.auto {
-            PrecisionMode::Auto { base_px: self.base_px, step_px: self.step_px }
-        } else {
-            PrecisionMode::Fixed(self.fixed)
-        }
+        PrecisionMode { level: self.level.clamp(1, 5), auto: self.auto }
+    }
+}
+
+/// Krita `calcPrecisionToolTip` (kis_brush_selection_widget.cpp): the exact
+/// per-level tooltip text describing subpixel/brush-size precision.
+fn precision_tooltip(level: u8) -> String {
+    match level.clamp(1, 5) {
+        1 => t("Precision Level 1 (fastest)\nSubpixel precision: disabled\nBrush size precision: 5%\n\nOptimal for very big brushes"),
+        2 => t("Precision Level 2\nSubpixel precision: disabled\nBrush size precision: 1%\n\nOptimal for big brushes"),
+        3 => t("Precision Level 3\nSubpixel precision: disabled\nBrush size precision: exact"),
+        4 => t("Precision Level 4 (optimal)\nSubpixel precision: 50%\nBrush size precision: exact\n\nGives up to 50% better performance in comparison to Level 5"),
+        _ => t("Precision Level 5 (best quality)\nSubpixel precision: exact\nBrush size precision: exact\n\nThe slowest performance. Best quality."),
     }
 }
 
@@ -535,53 +526,36 @@ impl BrushEditor {
         // Adopt the preset's value when it changed elsewhere (preset load, undo).
         self.precision_ui.sync_from(self.opts.precision);
         ui.add_space(2.0);
+        // Krita layout (wdgbrushchooser.ui): [Auto] ..... [Precision:] [slider 1..5].
+        // The slider is disabled while Auto is on (auto picks the level from the
+        // dab size), exactly like Krita's `setDisabled` on the slider + label.
         ui.horizontal(|ui| {
-            ui.label(t("Precision"));
+            let mut auto = self.precision_ui.auto;
+            if ui
+                .checkbox(&mut auto, t("Auto"))
+                .on_hover_text(t("Pick the precision level automatically from the brush size"))
+                .changed()
+            {
+                self.precision_ui.auto = auto;
+                self.write_precision();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut auto = self.precision_ui.auto;
-                if ui
-                    .checkbox(&mut auto, t("Auto"))
-                    .on_hover_text(t("Snap large dabs to the pixel grid; keep subpixel on small ones"))
-                    .changed()
-                {
-                    self.precision_ui.auto = auto;
-                    self.write_precision();
-                }
+                let mut level = self.precision_ui.level.clamp(1, 5);
+                ui.add_enabled_ui(!self.precision_ui.auto, |ui| {
+                    let resp = ui.add(
+                        egui::Slider::new(&mut level, 1..=5)
+                            .show_value(true)
+                            .clamping(egui::SliderClamping::Always),
+                    );
+                    if resp.changed() {
+                        self.precision_ui.level = level.clamp(1, 5);
+                        self.write_precision();
+                    }
+                    resp.on_hover_text(precision_tooltip(level));
+                });
+                ui.label(t("Precision:"));
             });
         });
-        if self.precision_ui.auto {
-            // Auto: base size below which precision is full, and the ramp width
-            // (step) over which it falls to integer placement.
-            let mut base = self.precision_ui.base_px;
-            if ui
-                .add(egui::Slider::new(&mut base, 1.0..=512.0).text(t("Base size")).suffix(" px"))
-                .on_hover_text(t("Dabs up to this diameter stay subpixel-accurate"))
-                .changed()
-            {
-                self.precision_ui.base_px = base;
-                self.write_precision();
-            }
-            let mut step = self.precision_ui.step_px;
-            if ui
-                .add(egui::Slider::new(&mut step, 1.0..=2048.0).text(t("Step")).suffix(" px"))
-                .on_hover_text(t("Over this diameter range precision ramps down to integer"))
-                .changed()
-            {
-                self.precision_ui.step_px = step;
-                self.write_precision();
-            }
-        } else {
-            // Fixed: 0..100 % of the subpixel offset preserved.
-            let mut pct = self.precision_ui.fixed * 100.0;
-            if ui
-                .add(egui::Slider::new(&mut pct, 0.0..=100.0).text(t("Fixed")).suffix(" %"))
-                .on_hover_text(t("100% = subpixel placement (crisper diagonals); 0% = pixel grid"))
-                .changed()
-            {
-                self.precision_ui.fixed = (pct / 100.0).clamp(0.0, 1.0);
-                self.write_precision();
-            }
-        }
         ui.add_space(2.0);
         ui.separator();
     }
@@ -1711,35 +1685,36 @@ mod color_tree_tests {
     }
 
     #[test]
-    fn precision_ui_round_trips_and_survives_auto_toggle() {
-        use super::PrecisionUi;
+    fn precision_ui_round_trips_and_syncs() {
+        use super::{precision_tooltip, PrecisionUi};
         use crita_brush_engine::PrecisionMode;
 
-        // Default edit-state maps to the safe default (full subpixel).
+        // Default edit-state matches Krita: level 5, Auto off.
         let mut ui = PrecisionUi::default();
-        assert_eq!(ui.to_mode(), PrecisionMode::Fixed(1.0));
+        assert_eq!(ui.to_mode(), PrecisionMode { level: 5, auto: false });
 
-        // Editing the auto base/step and switching to Fixed keeps both arms.
+        // Level is clamped to 1..=5 and round-trips through the model.
+        ui.level = 9;
+        assert_eq!(ui.to_mode(), PrecisionMode { level: 5, auto: false });
+        ui.level = 0;
+        assert_eq!(ui.to_mode(), PrecisionMode { level: 1, auto: false });
+        ui.level = 4;
         ui.auto = true;
-        ui.base_px = 64.0;
-        ui.step_px = 300.0;
-        assert_eq!(ui.to_mode(), PrecisionMode::Auto { base_px: 64.0, step_px: 300.0 });
-        ui.auto = false;
-        ui.fixed = 0.4;
-        assert_eq!(ui.to_mode(), PrecisionMode::Fixed(0.4));
-        ui.auto = true;
-        assert_eq!(
-            ui.to_mode(),
-            PrecisionMode::Auto { base_px: 64.0, step_px: 300.0 },
-            "base/step preservados ao alternar"
-        );
+        assert_eq!(ui.to_mode(), PrecisionMode { level: 4, auto: true });
 
         // sync_from adopts an external preset value once, then is idempotent.
-        ui.sync_from(PrecisionMode::Fixed(0.75));
-        assert_eq!(ui.fixed, 0.75);
+        ui.sync_from(PrecisionMode { level: 2, auto: false });
+        assert_eq!(ui.level, 2);
         assert!(!ui.auto);
-        ui.fixed = 0.9;
-        ui.sync_from(PrecisionMode::Fixed(0.75)); // already adopted → no clobber
-        assert_eq!(ui.fixed, 0.9, "não sobrescreve enquanto não mudou externamente");
+        ui.level = 3;
+        ui.sync_from(PrecisionMode { level: 2, auto: false }); // already adopted
+        assert_eq!(ui.level, 3, "não sobrescreve enquanto não mudou externamente");
+
+        // Every level has a distinct, non-empty tooltip (Krita text).
+        for lvl in 1..=5u8 {
+            assert!(!precision_tooltip(lvl).is_empty(), "nível {lvl} sem tooltip");
+        }
+        assert!(precision_tooltip(1).contains("fastest"));
+        assert!(precision_tooltip(5).contains("best quality"));
     }
 }

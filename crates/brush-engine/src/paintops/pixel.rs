@@ -721,56 +721,70 @@ fn apply_sharpness(alpha: f32, sharpness: Option<f32>, softness: u8) -> f32 {
     }
 }
 
-/// Precisão do posicionamento do dab (Krita: `KisPrecisionOption`).
+/// Precisão do dab (Krita: `KisPrecisionOption`).
 ///
-/// Não é supersampling nem AA (esses vivem no `BrushTip`): controla **se** o
-/// centro do dab usa a fração subpixel real ou é arredondado ao pixel inteiro.
-/// Precisão 1 = posicionamento subpixel (default, comportamento atual, fast
-/// path); precisão 0 = dab no centro do pixel (movimento mais "duro" e mais
-/// barato de amostrar). Em `Auto`, dabs grandes toleram arredondamento (a
-/// fração é invisível num carimbo de 500 px) e dabs pequenos mantêm o subpixel.
+/// Modelo fiel ao Krita: um `level` 1..=5 (default 5) + `auto`. Cada nível define
+/// tolerâncias de reaproveitamento do cache de dab (`kis_dab_cache_base.cpp`,
+/// `precisionLevels[]`); o efeito visível no posicionamento é a **precisão
+/// subpixel**: níveis 1–3 desligam o subpixel (dab no pixel inteiro), o 4 usa
+/// 50% e o 5 é exato. Não é supersampling nem AA (esses vivem no `BrushTip`).
+///
+/// `Auto` reproduz `effectivePrecisionLevel`: dab menor que 30 px (ou sem
+/// opções de posição imprecisa — scatter/rotation/airbrush) usa nível 5; senão,
+/// nível 3. Resolvido por dab em `f32`/`u8`, zero alocação no hot path.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PrecisionMode {
-    /// Precisão fixa: fração 0..=1 do deslocamento subpixel preservado.
-    /// 1.0 = subpixel total (default); 0.0 = pixel inteiro.
-    Fixed(f32),
-    /// Precisão automática pelo diâmetro efetivo do dab (em px de documento).
-    /// Dabs com diâmetro `>= base_px` começam a arredondar e atingem o pixel
-    /// inteiro em `base_px + step_px`; abaixo disso a precisão é total. Guarda
-    /// `f32` puros — resolvida por dab sem alocação.
-    Auto { base_px: f32, step_px: f32 },
+pub struct PrecisionMode {
+    /// Nível de precisão 1..=5 (Krita: `KisPrecisionOption/precisionLevel`).
+    /// 5 = melhor qualidade/exato (default); 1 = mais rápido.
+    pub level: u8,
+    /// Precisão automática por tamanho do dab (Krita: `AutoPrecisionEnabled`).
+    pub auto: bool,
 }
 
 impl Default for PrecisionMode {
-    /// Compatível com os presets atuais: subpixel total (como antes do
-    /// Precision existir), o fast path.
+    /// Krita: `precisionLevel = 5`, `useAutoPrecision = false`.
     fn default() -> Self {
-        PrecisionMode::Fixed(1.0)
+        PrecisionMode { level: 5, auto: false }
+    }
+}
+
+/// Tamanho-limite (px de documento) do `Auto`: abaixo disso o Krita memoiza o
+/// dab em nível 5 (subpixel exato). `kis_precision_option.cpp`.
+pub const PRECISION_AUTO_SIZE_THRESHOLD: f32 = 30.0;
+
+/// Fração do deslocamento subpixel **preservada** por nível (1..=5).
+/// Deriva da coluna `subPixel` de `precisionLevels[]` do Krita (tolerância de
+/// 1 → sem subpixel; 0.5 → metade; ~0 → exato): preservada = 1 − tolerância.
+#[inline]
+fn precision_fraction(level: u8) -> f32 {
+    match level {
+        1..=3 => 0.0,  // tolerância subpixel 1.0 → dab no pixel inteiro
+        4 => 0.5,      // tolerância 0.5
+        _ => 1.0,      // nível 5 (ou inválido→default): exato
     }
 }
 
 impl PrecisionMode {
-    /// Precisão efetiva (0..=1) para um dab de diâmetro `diameter` px de
-    /// documento. Função pura, zero alocação — chamada por dab no hot path.
-    ///
-    /// `Auto`: 1 abaixo de `base_px`, cai linearmente até 0 em
-    /// `base_px + step_px`, e fica 0 acima. Clampa entradas inválidas.
-    pub fn effective(self, diameter: f32) -> f32 {
-        match self {
-            PrecisionMode::Fixed(p) => {
-                if p.is_finite() { p.clamp(0.0, 1.0) } else { 1.0 }
-            }
-            PrecisionMode::Auto { base_px, step_px } => {
-                let base = if base_px.is_finite() { base_px.max(0.0) } else { 0.0 };
-                let step = if step_px.is_finite() { step_px.max(1e-3) } else { 1e-3 };
-                let d = if diameter.is_finite() { diameter.max(0.0) } else { 0.0 };
-                if d <= base {
-                    1.0
-                } else {
-                    (1.0 - (d - base) / step).clamp(0.0, 1.0)
-                }
-            }
+    /// Nível efetivo para um dab (Krita: `effectivePrecisionLevel`).
+    /// `auto`: nível 5 para dabs pequenos (`< 30 px`) ou quando não há opções
+    /// de posição imprecisa; nível 3 caso contrário. Fora do `auto`, o próprio
+    /// `level` (clampado a 1..=5).
+    pub fn effective_level(self, diameter_px: f32, has_imprecise_position: bool) -> u8 {
+        if !self.auto {
+            return self.level.clamp(1, 5);
         }
+        let d = if diameter_px.is_finite() { diameter_px.max(0.0) } else { 0.0 };
+        if d < PRECISION_AUTO_SIZE_THRESHOLD || !has_imprecise_position {
+            5
+        } else {
+            3
+        }
+    }
+
+    /// Fração subpixel efetiva (0..=1) para um dab de diâmetro `diameter_px`
+    /// px de documento. Pura, zero alocação — chamada por dab no hot path.
+    pub fn effective(self, diameter_px: f32, has_imprecise_position: bool) -> f32 {
+        precision_fraction(self.effective_level(diameter_px, has_imprecise_position))
     }
 }
 
@@ -877,7 +891,13 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
     // Precisão efetiva deste dab pelo diâmetro em px de DOCUMENTO (o mesmo
     // espaço do `effective_spacing_px`). Zero alocação — só aritmética f32.
     let diameter_doc = (params.size * size) / params.device_scale.max(1.0);
-    let precision = params.precision.effective(diameter_doc);
+    // Krita (kis_brushop.cpp): há posição imprecisa quando scatter, rotation
+    // (por sensor/curva) ou airbrush estão ativos. Só o modo `Auto` usa isto
+    // (para cair no nível 3 em dabs grandes); no fixo é irrelevante.
+    let has_imprecise_position = params.scatter_option.is_checked
+        || params.rotation_option.is_checked
+        || params.airbrush.enabled;
+    let precision = params.precision.effective(diameter_doc, has_imprecise_position);
     let scatter = scatter_offset(params, input, metrics, radius, &geometry);
     let sharpness = if params.sharpness_option.is_checked {
         Some(params.sharpness_option.size_like_value(input, metrics, true) as f32)
@@ -3184,7 +3204,6 @@ mod precision_tests {
         p
     }
 
-    /// A single dab at a fractional position with the given precision.
     fn dab_at(p: PixelBrushParams, x: f32, y: f32) -> Image {
         let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
         PixelBrush::new(p).dab(&mut img, x, y, 1.0);
@@ -3202,96 +3221,96 @@ mod precision_tests {
     }
 
     #[test]
-    fn fixed_precision_default_is_full_subpixel() {
-        // Default = Fixed(1.0), so effective() is always 1 regardless of size.
+    fn default_is_level_5_no_auto() {
+        // Krita: PrecisionData{ precisionLevel = 5, useAutoPrecision = false }.
         let m = PrecisionMode::default();
-        assert_eq!(m, PrecisionMode::Fixed(1.0));
-        for d in [0.5_f32, 10.0, 500.0, 5000.0] {
-            assert_eq!(m.effective(d), 1.0, "Fixed(1.0) é 1 em d={d}");
-        }
+        assert_eq!(m.level, 5);
+        assert!(!m.auto);
+        assert_eq!(m.effective(10.0, false), 1.0);
+        assert_eq!(m.effective(5000.0, true), 1.0, "fixo no nível 5 = subpixel exato sempre");
     }
 
     #[test]
-    fn fixed_precision_clamps_and_handles_invalid() {
-        assert_eq!(PrecisionMode::Fixed(-0.5).effective(30.0), 0.0);
-        assert_eq!(PrecisionMode::Fixed(2.0).effective(30.0), 1.0);
-        assert_eq!(PrecisionMode::Fixed(0.35).effective(999.0), 0.35, "independe do tamanho");
-        assert_eq!(PrecisionMode::Fixed(f32::NAN).effective(30.0), 1.0, "NaN cai no seguro (1)");
-        assert_eq!(PrecisionMode::Fixed(f32::INFINITY).effective(30.0), 1.0);
+    fn level_maps_to_subpixel_fraction_like_krita() {
+        // precision_s3 subPixel tolerances: levels 1..3 = 1.0 (no subpixel),
+        // level 4 = 0.5, level 5 = ~0 (exact). Preserved fraction = 1 - tol.
+        let frac = |lvl: u8| PrecisionMode { level: lvl, auto: false }.effective(1000.0, false);
+        assert_eq!(frac(1), 0.0);
+        assert_eq!(frac(2), 0.0);
+        assert_eq!(frac(3), 0.0);
+        assert_eq!(frac(4), 0.5);
+        assert_eq!(frac(5), 1.0);
     }
 
     #[test]
-    fn auto_precision_falls_with_dab_size() {
-        let m = PrecisionMode::Auto { base_px: 40.0, step_px: 60.0 };
-        // Below base: full subpixel.
-        assert_eq!(m.effective(10.0), 1.0, "dab pequeno mantém subpixel");
-        assert_eq!(m.effective(40.0), 1.0, "no limite base ainda é 1");
-        // Midway through the ramp: linear.
-        assert!((m.effective(70.0) - 0.5).abs() < 1e-5, "meio do ramp = 0.5");
-        // At/after base+step: integer placement.
-        assert_eq!(m.effective(100.0), 0.0, "base+step cai no pixel inteiro");
-        assert_eq!(m.effective(5000.0), 0.0, "dab enorme fica em 0");
-        // Monotonic non-increasing over size.
-        let mut prev = 1.0;
-        for d in (0..=120).map(|i| i as f32) {
-            let v = m.effective(d);
-            assert!(v <= prev + 1e-6, "monotônico em d={d}: {v} > {prev}");
-            prev = v;
-        }
+    fn level_is_clamped_to_1_5() {
+        assert_eq!(PrecisionMode { level: 0, auto: false }.effective_level(10.0, false), 1);
+        assert_eq!(PrecisionMode { level: 9, auto: false }.effective_level(10.0, false), 5);
     }
 
     #[test]
-    fn auto_precision_clamps_degenerate_params() {
-        // step 0 / negative base must not divide by zero or invert the ramp.
-        let m = PrecisionMode::Auto { base_px: -5.0, step_px: 0.0 };
-        assert!(m.effective(0.0).is_finite());
-        assert!(m.effective(1e9).is_finite());
-        let m2 = PrecisionMode::Auto { base_px: f32::NAN, step_px: f32::NAN };
-        let v = m2.effective(30.0);
-        assert!(v.is_finite() && (0.0..=1.0).contains(&v), "params inválidos → valor finito em faixa: {v}");
+    fn auto_level_rules_match_krita() {
+        // Krita effectivePrecisionLevel: auto -> (size < 30 || !imprecise) ? 5 : 3.
+        let m = PrecisionMode { level: 5, auto: true };
+        assert_eq!(m.effective_level(29.9, true), 5, "dab pequeno → nível 5");
+        assert_eq!(m.effective_level(30.0, true), 3, ">=30 px com posição imprecisa → nível 3");
+        assert_eq!(m.effective_level(1000.0, true), 3);
+        assert_eq!(m.effective_level(1000.0, false), 5, "sem posição imprecisa → nível 5");
+        // auto ignores the stored level.
+        let m2 = PrecisionMode { level: 1, auto: true };
+        assert_eq!(m2.effective_level(10.0, false), 5);
+    }
+
+    #[test]
+    fn auto_precision_falls_only_past_the_threshold() {
+        let m = PrecisionMode { level: 5, auto: true };
+        // Small dab: exact subpixel.
+        assert_eq!(m.effective(10.0, true), 1.0);
+        assert_eq!(m.effective(29.9, true), 1.0);
+        // Large dab with imprecise position: level 3 → integer placement.
+        assert_eq!(m.effective(30.0, true), 0.0);
+        assert_eq!(m.effective(5000.0, true), 0.0);
+        // Large dab WITHOUT imprecise position stays exact.
+        assert_eq!(m.effective(5000.0, false), 1.0);
     }
 
     #[test]
     fn apply_precision_endpoints() {
-        // 1 = untouched (fast path); 0 = snapped to the nearest integer.
         assert_eq!(apply_precision([0.3, 0.7], 1.0), [0.3, 0.7]);
         assert_eq!(apply_precision([0.3, 0.7], 0.0), [0.0, 1.0]);
-        // Half-way precision lands between the fraction and the rounded integer.
         let mid = apply_precision([0.25, 0.75], 0.5);
         assert!((mid[0] - 0.125).abs() < 1e-6, "{mid:?}");
         assert!((mid[1] - 0.875).abs() < 1e-6, "{mid:?}");
     }
 
     #[test]
-    fn precision_one_is_pixel_identical_to_the_dab_without_precision() {
-        // The default (Fixed 1.0) must not move any pixel: full-subpixel is the
+    fn level_5_is_pixel_identical_to_a_dab_without_precision() {
+        // Level 5 (default) must not move any pixel: exact subpixel is the
         // pre-existing behaviour and the golden/fast path.
         let mut p = base();
-        p.precision = PrecisionMode::Fixed(1.0);
+        p.precision = PrecisionMode { level: 5, auto: false };
         let a = dab_at(p.clone(), 40.3, 40.6);
-        // An explicit Auto that resolves to 1 for this tiny size must match too.
-        p.precision = PrecisionMode::Auto { base_px: 1000.0, step_px: 10.0 };
+        // Auto that resolves to level 5 for this tiny size must match too.
+        p.precision = PrecisionMode { level: 5, auto: true };
         let b = dab_at(p, 40.3, 40.6);
-        assert_eq!(a.data, b.data, "precisão efetiva 1 → mesmo dab, pixel a pixel");
+        assert_eq!(a.data, b.data, "nível 5 → mesmo dab, pixel a pixel");
     }
 
     #[test]
-    fn lower_precision_shifts_coverage_but_keeps_the_footprint() {
-        // A dab at a fractional position: subpixel placement spreads the AA
-        // ramp across two columns; integer placement centres it on one. Same
-        // size (~same total coverage), different sub-pixel alignment.
-        let mut sub = base();
-        sub.size = 8.0;
-        sub.precision = PrecisionMode::Fixed(1.0);
-        let full = dab_at(sub.clone(), 40.5, 40.5);
-        sub.precision = PrecisionMode::Fixed(0.0);
-        let snapped = dab_at(sub, 40.5, 40.5);
+    fn low_level_shifts_coverage_but_keeps_the_footprint() {
+        // Level 5: subpixel placement spreads the AA ramp across two columns.
+        // Level 3: integer placement centres it on one. Same size, different
+        // sub-pixel alignment.
+        let mut p = base();
+        p.size = 8.0;
+        p.precision = PrecisionMode { level: 5, auto: false };
+        let full = dab_at(p.clone(), 40.5, 40.5);
+        p.precision = PrecisionMode { level: 3, auto: false };
+        let snapped = dab_at(p, 40.5, 40.5);
 
         assert_eq!((full.width, full.height), (snapped.width, snapped.height));
-        // Total coverage nearly identical (only AA redistribution differs).
         let (sf, ss) = (sum(&full), sum(&snapped));
         assert!((sf - ss).abs() < sf * 0.05, "cobertura total próxima: {sf} vs {ss}");
-        // But the per-pixel samples differ somewhere (the centre really moved).
         let mut differs = false;
         for y in 0..full.height {
             for x in 0..full.width {
@@ -3304,10 +3323,9 @@ mod precision_tests {
     }
 
     #[test]
-    fn auto_precision_jitter_does_not_change_large_dab_dirty_rect() {
+    fn precision_does_not_change_the_dirty_rect() {
         // The dirty rect uses the tip support (dab_bbox) independent of
-        // precision: precision never shrinks or grows the painted footprint, so
-        // the bbox of a large dab is the same at precision 1 and 0.
+        // precision: precision never changes the painted footprint.
         let p = PixelBrushParams { size: 400.0, ..base() };
         let mut metrics = StrokeMetrics::new(1);
         let input = metrics.register_dab(&PenSample::mouse(100.0, 100.0));
@@ -3321,12 +3339,11 @@ mod precision_tests {
 
     #[test]
     fn dirty_rect_covers_the_dab_at_low_precision() {
-        // At precision 0 the dab centre is pushed onto the pixel grid, which can
-        // move the painted column by up to 1 px. The dirty bbox (pad = 2) must
-        // still cover every painted pixel, or the incremental upload would leave
-        // a seam. Paint at a fractional centre and check no ink falls outside.
+        // At level 3 the dab centre snaps onto the pixel grid, which can move
+        // the painted column by up to 1 px. The dirty bbox (pad = 2) must still
+        // cover every painted pixel.
         let mut p = PixelBrushParams { size: 12.0, ..base() };
-        p.precision = PrecisionMode::Fixed(0.0);
+        p.precision = PrecisionMode { level: 3, auto: false };
         let (cx, cy) = (40.7_f32, 40.3_f32);
         let mut metrics = StrokeMetrics::new(1);
         let input = metrics.register_dab(&PenSample::mouse(cx, cy));
