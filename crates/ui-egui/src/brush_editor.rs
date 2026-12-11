@@ -236,6 +236,10 @@ pub struct BrushEditor {
     pub color_exposed: [bool; ColorItem::ALL.len()],
     /// Which Color item is selected in the tree (`None` = General option panel).
     selected_color: Option<ColorItem>,
+    /// When on, brush edits re-render the last finished stroke on the canvas
+    /// (live preview). When off, edits only change the current brush and the
+    /// canvas is left untouched. Read by the app every frame.
+    pub live_preview: bool,
     /// UI edit-state for Precision, so toggling Auto keeps the fixed value and
     /// the auto base/step (a bare enum would lose one arm on toggle). Synced
     /// from the preset whenever it changes elsewhere (e.g. a preset load).
@@ -313,6 +317,7 @@ impl Default for BrushEditor {
             },
             color_exposed: [false; ColorItem::ALL.len()],
             selected_color: None,
+            live_preview: true,
             precision_ui: PrecisionUi::default(),
         }
     }
@@ -496,6 +501,13 @@ impl BrushEditor {
                             .id_salt("masked_section")
                             .default_open(false)
                             .show(ui, |ui| self.masked_ui(ui));
+                        ui.add_space(4.0);
+                        // Live preview toggle: when on, editing a brush parameter
+                        // re-renders the last finished stroke on the canvas in
+                        // place. When off, edits only change the current brush
+                        // and leave the canvas untouched (the app reads this).
+                        ui.checkbox(&mut self.live_preview, t("Live Preview"))
+                            .on_hover_text(t("Apply brush edits to the last stroke on the canvas"));
                     });
                     ui.separator();
                     // O editor da direita ocupa só a largura restante (nunca

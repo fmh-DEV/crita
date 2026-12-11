@@ -1078,6 +1078,16 @@ impl CritaApp {
         self.canvas_damage.mark_all(self.physical_size());
     }
 
+    /// Gated live-preview step used by the per-frame hook: re-render the last
+    /// stroke only when the editor's "Live Preview" checkbox is on and no
+    /// stroke is in flight. Off = edits change the current brush only, the
+    /// canvas is left untouched.
+    fn maybe_rerender_live_stroke(&mut self) {
+        if self.brush_editor.live_preview && self.stroke.is_none() {
+            self.rerender_live_stroke();
+        }
+    }
+
     /// Airbrush timer step: while a stroke is active on a brush with Airbrush
     /// enabled, feed the frame's elapsed time to the engine, which paints the
     /// time-based dabs (even with the pointer still) and returns the dirty
@@ -1297,10 +1307,11 @@ impl eframe::App for CritaApp {
         let brush_changed = self.tools.brush != brush_before;
         self.brush_editor.opts = self.tools.brush.clone();
         // Live preview: whenever a brush parameter changed, re-render the last
-        // stroke in place with the new brush. Skip while a new stroke is active
-        // (the in-flight stroke owns the canvas) so we never fight the session.
-        if brush_changed && self.stroke.is_none() {
-            self.rerender_live_stroke();
+        // stroke in place with the new brush — only if the user enabled it in
+        // the brush editor. Skip while a new stroke is active (the in-flight
+        // stroke owns the canvas) so we never fight the session.
+        if brush_changed {
+            self.maybe_rerender_live_stroke();
         }
         self.tick_stats(ui.ctx());
     }
@@ -1639,6 +1650,46 @@ mod airbrush_app_tests {
             app.canvas.data, reference.data,
             "o live preview deve ser idêntico a repintar o traço com o brush novo"
         );
+    }
+
+    /// With the "Live Preview" checkbox OFF, changing the brush must leave the
+    /// canvas untouched (edits only change the current brush).
+    #[test]
+    fn live_preview_off_leaves_the_canvas_untouched() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 20.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+
+        let ctx = egui::Context::default();
+        let h = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+        app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert!(app.live_stroke.is_some());
+        let painted = app.canvas.data.clone();
+
+        // Disable live preview, change the brush, run the gated step.
+        app.brush_editor.live_preview = false;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 44.0;
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+        app.maybe_rerender_live_stroke();
+
+        assert_eq!(app.canvas.data, painted, "live preview off não altera o canvas");
+
+        // Turning it back on and running the step re-renders the last stroke.
+        app.brush_editor.live_preview = true;
+        app.maybe_rerender_live_stroke();
+        assert_ne!(app.canvas.data, painted, "live preview on volta a alterar o traço");
     }
 
     /// A new stroke freezes the previous one: it stays baked into the canvas and
