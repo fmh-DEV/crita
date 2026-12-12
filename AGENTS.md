@@ -100,6 +100,17 @@ questions live in docs/decisions/ (ADRs).
   Never copy a PhotoCraft render/display shortcut; never improve on a Krita
   formula without a golden test. Optimizations must be pixel-identical to the
   serial oracle.
+- Subsystem sourcing (ADR-0024): extend the ADR-0020 split to every subsystem
+  with a 3-way rule — **PhotoCraft/`craft-libs` = Rust plumbing** (document
+  tree by IDs, `Journal` commands/undo, tile `Arc` CoW, dock, native input,
+  codecs), **Krita = pixel math/compositing** (blend modes, masks, fill/close-
+  gap/colorize; ported to idiomatic Rust over the `crita-render` oracle with
+  golden tests), **Crita-native = CSP-style comic/manga layer semantics &
+  workflow** (Clip-to-below, Panel/Frame folders, parametric Screentone,
+  Reference layer, 1-bit layers, pages/script). Never port Krita's
+  `KisNode`/`KisImage` C++/Qt hierarchy verbatim, and never copy PhotoCraft's
+  photo-editor flows or render shortcuts. Rule of thumb: "the artist sees it
+  on the pixel?" → Krita/Crita-native; "Rust systems plumbing?" → PhotoCraft.
 - Brush Tip fidelity: spacing is decimal 0.02–10.00 (fraction of diameter) in
   every control; `fade_h/v` default 1.0 (a new Krita tip) — the 0.5 in
   `paintbrush.kpp` belongs to the loaded preset, not the engine default; Soft
