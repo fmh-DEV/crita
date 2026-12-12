@@ -48,8 +48,8 @@ Referências analisadas:
    Regime: **tablet-compatible desde já** (restrições de design: nenhuma
    interação que exija hover ou botão direito sem alternativa; alvos de
    toque generosos), **tablet-shipping depois** — bring-up Android-first
-   (Tab S10 Ultra disponível para teste; sideload sem fricção) num spike do
-   playground logo após o compositor desktop existir; iPad depois. O core
+   (Tab S10 Ultra disponível para teste; sideload sem fricção) num spike
+   logo após o compositor desktop existir; iPad depois. O core
    segue sem dependência de toolkit (golden rule 1), então o timing mobile
    não bloqueia as fases atuais (engines, curvas, .kpp — tudo independente
    de plataforma).

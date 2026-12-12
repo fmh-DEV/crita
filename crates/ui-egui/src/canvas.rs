@@ -286,7 +286,7 @@ fn box_blur_premultiplied(image: &mut Image, window: u32) {
 }
 
 /// Canvas pixels composited over white for display — makes flow build-up
-/// (alpha) and the opacity ceiling visible, like the playground.
+/// (alpha) and the opacity ceiling visible.
 fn over_white(px: Rgba) -> egui::Color32 {
     let c = |v: f32| ((v * px.a + (1.0 - px.a)).clamp(0.0, 1.0) * 255.0) as u8;
     egui::Color32::from_rgb(c(px.r), c(px.g), c(px.b))

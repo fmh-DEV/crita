@@ -1,4 +1,4 @@
-# Fase 1 do Crita — brush engine + playground
+# Fase 1 do Crita — brush engine + compositor
 
 Conteúdo deste pacote (a ser descompactado NA RAIZ do repo `crita/`):
 
@@ -9,7 +9,6 @@ crates/
     tests/core.rs                 # testes unitários
     tests/golden.rs + golden/     # golden test (gerar com UPDATE_GOLDEN=1)
   render/                         # compositor CPU (oráculo) com testes
-  playground/                     # app Slint desktop: canvas + sliders + undo
 ```
 
 ## Como instalar
@@ -29,7 +28,7 @@ source ~/.bashrc
 cargo test                 # engine + golden (gera golden na 1a vez? NÃO: rode primeiro)
 UPDATE_GOLDEN=1 cargo test -p crita-brush-engine --test golden   # 1a vez: gera e commite
 cargo test                 # agora compara contra o golden
-cargo run -p crita-playground                                  # janela de pintura
+cargo run -p crita-ui-egui --example shell                     # janela de pintura
 ```
 
 ## Ressalvas honestas

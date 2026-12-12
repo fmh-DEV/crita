@@ -24,9 +24,9 @@ das necessidades reais e virar ruído.
    macOS, ADR-0003) → motor de curvas dentro do `crates/brush-engine`
    (ADR-0002) → `crates/document`, `crates/workspace`, `crates/commands`
    quando o app real começar.
-3. O playground (hoje binário em `crates/playground`) move-se para
-   `apps/playground` já, como diff mecânico próprio, antes da reescrita em
-   egui (ADR-0003). O app real virá depois em `apps/crita`.
+3. O playground da fase 1 foi substituído pela shell real em
+   `crates/ui-egui` (ADR-0003) e removido. O app real virará um binário
+   próprio (`apps/crita`) quando necessário.
 
 ## Consequences
 - Layout estável sem congelar estrutura prematura: convenções fixas, crates
