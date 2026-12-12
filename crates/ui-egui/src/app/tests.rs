@@ -1,0 +1,496 @@
+//! Tests for the app shell.
+
+// Shared imports for the test submodules.
+mod prelude {
+    pub(crate) use super::verify_ppm_header;
+    pub(crate) use crate::app::diagnostics::{dump_dir, write_dumps};
+    pub(crate) use crate::app::state::{CritaApp, DocPreset, Tool};
+    pub(crate) use craft::theme::Srgba;
+    pub(crate) use crita_brush_engine::Surface as _;
+    pub(crate) use crita_brush_engine::{Image, Rgba, Stabilization, StrokeCommand};
+    pub(crate) use eframe::egui;
+    pub(crate) use std::time::{Duration, Instant};
+}
+
+#[cfg(test)]
+pub(crate) fn verify_ppm_header(bytes: &[u8], width: usize, height: usize) -> Result<(), String> {
+    // Parse the four header tokens, honoring `#` comments like netpbm.
+    let mut pos = 0;
+    let mut tokens: Vec<&[u8]> = Vec::new();
+    let len = bytes.len();
+    while tokens.len() < 4 {
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < len && bytes[pos] == b'#' {
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        let start = pos;
+        while pos < len && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start == pos {
+            return Err("header truncado".into());
+        }
+        tokens.push(&bytes[start..pos]);
+    }
+    pos += 1; // single whitespace separating the header from the raster
+    if tokens[0] != b"P6" {
+        return Err(format!("magic não é P6: {:?}", tokens[0]));
+    }
+    let parse = |t: &[u8]| {
+        std::str::from_utf8(t)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+    };
+    if parse(tokens[1]) != Some(width) || parse(tokens[2]) != Some(height) {
+        return Err(format!(
+            "dimensões no header != {width}×{height}: {:?} {:?}",
+            tokens[1], tokens[2]
+        ));
+    }
+    if parse(tokens[3]) != Some(255) {
+        return Err(format!("maxval != 255: {:?}", tokens[3]));
+    }
+    let expected = pos + width * height * 3;
+    if bytes.len() != expected {
+        return Err(format!(
+            "tamanho {} != esperado {} (header {pos} + {}×{}×3)",
+            bytes.len(),
+            expected,
+            width,
+            height
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod dump_tests {
+    use super::prelude::*;
+
+    fn sample_pixels() -> Vec<[u8; 3]> {
+        // 3×2 RGB image with distinct colors.
+        vec![
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [10, 20, 30],
+            [40, 50, 60],
+            [70, 80, 90],
+        ]
+    }
+
+    #[test]
+    fn dumps_round_trip_ppm_and_png() {
+        let pixels = sample_pixels();
+        let (w, h) = (3usize, 2usize);
+        let stem = "crita-test-verify";
+        write_dumps(stem, w, h, pixels.iter().copied());
+
+        let dir = dump_dir();
+        let ppm = dir.join(format!("{stem}.ppm"));
+        let png_path = dir.join(format!("{stem}.png"));
+
+        // PPM: header + exact byte count.
+        let bytes = std::fs::read(&ppm).expect("ppm escrito");
+        verify_ppm_header(&bytes, w, h).expect("PPM válido");
+        // Pixels after the header match the input exactly.
+        let offset = bytes.len() - w * h * 3;
+        assert_eq!(&bytes[offset..], pixels.concat().as_slice());
+
+        // PNG: decodes back to the same size and pixels.
+        let file = std::fs::File::open(&png_path).expect("png escrito");
+        let decoder = png::Decoder::new(file);
+        let mut reader = decoder.read_info().expect("png info");
+        let info = reader.info();
+        assert_eq!((info.width as usize, info.height as usize), (w, h));
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let frame = reader.next_frame(&mut buf).expect("png frame");
+        assert_eq!(&buf[..frame.buffer_size()], pixels.concat().as_slice());
+
+        let _ = std::fs::remove_file(&ppm);
+        let _ = std::fs::remove_file(&png_path);
+    }
+
+    #[test]
+    fn verify_rejects_truncated_and_wrong_dims() {
+        let pixels = sample_pixels();
+        let mut bytes = b"P6\n3 2\n255\n".to_vec();
+        for p in &pixels {
+            bytes.extend_from_slice(p);
+        }
+        verify_ppm_header(&bytes, 3, 2).expect("válido");
+
+        let mut truncated = bytes.clone();
+        truncated.truncate(bytes.len() - 1);
+        assert!(
+            verify_ppm_header(&truncated, 3, 2).is_err(),
+            "truncado deve falhar"
+        );
+        assert!(
+            verify_ppm_header(&bytes, 4, 2).is_err(),
+            "dimensão errada deve falhar"
+        );
+    }
+}
+
+#[cfg(test)]
+mod doc_preset_tests {
+    use super::prelude::*;
+
+    #[test]
+    fn a4_presets_have_the_right_physical_sizes() {
+        // A4 = 210×297 mm. px = round(mm / 25.4 * dpi).
+        let expect = |dpi: u32| {
+            let w = (210.0 / 25.4 * dpi as f64).round() as usize;
+            let h = (297.0 / 25.4 * dpi as f64).round() as usize;
+            (w, h)
+        };
+        for p in DocPreset::ALL {
+            let (w, h) = p.size();
+            let (ew, eh) = expect(p.dpi());
+            assert!(
+                (w as i64 - ew as i64).abs() <= 1,
+                "{} w: {w} vs {ew}",
+                p.label()
+            );
+            assert!(
+                (h as i64 - eh as i64).abs() <= 1,
+                "{} h: {h} vs {eh}",
+                p.label()
+            );
+            assert!(w < h, "A4 é retrato (w<h): {w}x{h}");
+        }
+        assert_eq!(DocPreset::A4_300.size(), (2480, 3508));
+        assert_eq!(DocPreset::A4_600.size(), (4961, 7016));
+    }
+}
+
+#[cfg(test)]
+mod airbrush_app_tests {
+    use super::prelude::*;
+
+    fn make() -> CritaApp {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        CritaApp::with_decision(&cc, crate::window::decide())
+    }
+
+    /// The exact user scenario: Airbrush on, Override Spacing on, pointer held
+    /// still. Drives the real per-frame step (`airbrush_step`) with a forced
+    /// dt and asserts the centre accumulates paint from time-based dabs.
+    #[test]
+    fn airbrush_override_still_pointer_paints_through_app_step() {
+        let mut app = make();
+        let mut draft = app.tools.brush.clone();
+        draft.airbrush.enabled = true;
+        draft.airbrush.rate = 50.0;
+        draft.airbrush.override_spacing = true;
+        // Low flow so the alpha builds up per dab (default opacity 1 saturates
+        // on the first dab, which would mask the count).
+        draft.opacity = 1.0;
+        draft.flow_option.use_curve = false;
+        draft.flow_option.strength = 0.1;
+        app.tools.set_brush(&mut app.journal, draft.clone(), None);
+        app.brush_editor.opts = app.tools.brush.clone();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+
+        let (cx, cy) = (
+            app.canvas.width as f32 / 2.0,
+            app.canvas.height as f32 / 2.0,
+        );
+        app.begin_stroke((cx, cy), 0.0);
+        assert!(app.stroke.is_some(), "stroke started");
+        let (px, py) = (app.canvas.width / 2, app.canvas.height / 2);
+        let a0 = app.canvas.get(px, py).a;
+
+        // ~2 s at 120 Hz, forcing dt = 8 ms per step.
+        let ctx = egui::Context::default();
+        for _ in 0..240 {
+            app.airbrush_clock = Some(Instant::now() - Duration::from_millis(8));
+            app.airbrush_step(&ctx);
+        }
+        let a1 = app.canvas.get(px, py).a;
+        assert!(
+            a1 > a0 + 0.1,
+            "Override + ponteiro parado deve pintar por tempo (a {a0} -> {a1})"
+        );
+        app.end_stroke(&ctx);
+    }
+
+    /// Fast path: with Airbrush off, driving `airbrush_step` never paints.
+    #[test]
+    fn airbrush_step_is_noop_when_disabled() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let (cx, cy) = (
+            app.canvas.width as f32 / 2.0,
+            app.canvas.height as f32 / 2.0,
+        );
+        app.begin_stroke((cx, cy), 0.0);
+        let (px, py) = (app.canvas.width / 2, app.canvas.height / 2);
+        let a0 = app.canvas.get(px, py).a;
+        let ctx = egui::Context::default();
+        for _ in 0..120 {
+            app.airbrush_clock = Some(Instant::now() - Duration::from_millis(8));
+            app.airbrush_step(&ctx);
+        }
+        assert_eq!(
+            app.canvas.get(px, py).a,
+            a0,
+            "Airbrush off não pinta por tempo"
+        );
+        app.end_stroke(&ctx);
+    }
+
+    /// Live preview: after a stroke is finished, changing the brush re-renders
+    /// that same stroke in place with the new parameters — and the result must
+    /// equal painting the identical path with the new brush from a clean canvas.
+    #[test]
+    fn editing_the_brush_rerenders_the_last_stroke_in_place() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        // A wide-ish brush so the size change is obvious, and no stabilization
+        // (so replay is a straight `line_to` sequence, deterministic).
+        let mut draft = app.tools.brush.clone();
+        draft.size = 20.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+
+        let ctx = egui::Context::default();
+        let h = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+        // Paint a short horizontal stroke through the centre.
+        app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert!(app.live_stroke.is_some(), "o traço fica live após terminar");
+
+        // The recorded points, for an independent replay.
+        let points = app.live_stroke.as_ref().unwrap().points.clone();
+
+        // Change the brush size and re-render.
+        let mut draft = app.tools.brush.clone();
+        draft.size = 44.0;
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+        app.rerender_live_stroke();
+
+        // Reference: paint the same path with the new brush on a clean canvas.
+        let mut reference = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
+        let command = StrokeCommand {
+            points,
+            brush: app.physical_brush_params(),
+        };
+        command.play_from_brush(&mut reference);
+
+        assert_eq!(
+            app.canvas.data, reference.data,
+            "o live preview deve ser idêntico a repintar o traço com o brush novo"
+        );
+    }
+
+    /// With the "Live Preview" checkbox OFF, changing the brush must leave the
+    /// canvas untouched (edits only change the current brush).
+    #[test]
+    fn live_preview_off_leaves_the_canvas_untouched() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 20.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+
+        let ctx = egui::Context::default();
+        let h = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+        app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert!(app.live_stroke.is_some());
+        let painted = app.canvas.data.clone();
+
+        // Disable live preview, change the brush, run the gated step.
+        app.brush_editor.live_preview = false;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 44.0;
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+        app.maybe_rerender_live_stroke();
+
+        assert_eq!(
+            app.canvas.data, painted,
+            "live preview off não altera o canvas"
+        );
+
+        // Turning it back on and running the step re-renders the last stroke.
+        app.brush_editor.live_preview = true;
+        app.maybe_rerender_live_stroke();
+        assert_ne!(
+            app.canvas.data, painted,
+            "live preview on volta a alterar o traço"
+        );
+    }
+
+    /// Changing the paint colour (colour wheel) re-renders the last stroke with
+    /// the new colour — the colour lives in `brush_color`, not `tools.brush`, so
+    /// it needs its own change check.
+    #[test]
+    fn changing_the_color_recolors_the_last_stroke() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 24.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+        app.brush_color = Srgba::rgb(1.0, 0.0, 0.0); // red stroke
+
+        let ctx = egui::Context::default();
+        let h = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+        app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert_eq!(app.live_render_for_color, Some(app.brush_color));
+
+        // Sample a pixel on the stroke: it should be red-dominated.
+        let (px, py) = ((cx) as usize, (h / 2.0) as usize);
+        let before = app.canvas.get(px, py);
+
+        // Change the colour to blue and run the same per-frame computation the
+        // UI hook does (colour_changed ⇒ maybe_rerender).
+        app.brush_color = Srgba::rgb(0.0, 0.0, 1.0);
+        let color_changed = app
+            .live_render_for_color
+            .is_some_and(|c| c != app.brush_color);
+        assert!(color_changed, "mudança de cor detectada");
+        app.maybe_rerender_live_stroke();
+
+        let after = app.canvas.get(px, py);
+        assert!(
+            before.r > before.b,
+            "traço original era vermelho ({before:?})"
+        );
+        assert!(
+            after.b > after.r,
+            "após a cor azul, o traço fica azul ({after:?})"
+        );
+        assert_eq!(app.live_render_for_color, Some(app.brush_color));
+    }
+
+    /// A new stroke freezes the previous one: it stays baked into the canvas and
+    /// the new stroke becomes the live one.
+    #[test]
+    fn a_new_stroke_takes_over_the_live_preview() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+
+        let ctx = egui::Context::default();
+        let (w, h) = (app.canvas.width as f32, app.canvas.height as f32);
+
+        app.begin_stroke((w * 0.3, h * 0.3), 0.0);
+        app.continue_stroke((w * 0.4, h * 0.4), 16.0);
+        app.end_stroke(&ctx);
+        let first_points = app.live_stroke.as_ref().unwrap().points.clone();
+
+        app.begin_stroke((w * 0.6, h * 0.6), 32.0);
+        app.continue_stroke((w * 0.7, h * 0.7), 48.0);
+        app.end_stroke(&ctx);
+        let second_points = app.live_stroke.as_ref().unwrap().points.clone();
+
+        assert_ne!(
+            first_points, second_points,
+            "o novo traço assumiu o papel live"
+        );
+        // The first stroke is still on the canvas (frozen), so its region is
+        // not transparent.
+        let fx = (w * 0.3) as usize;
+        let fy = (h * 0.3) as usize;
+        assert!(
+            app.canvas.get(fx, fy).a > 0.0,
+            "o traço anterior permanece congelado na canvas"
+        );
+    }
+
+    /// "Transparent color": with the color panel's no-color toggle on, the brush
+    /// erases (destination-out) instead of painting, even though the active
+    /// colour is opaque. It must drop the canvas alpha where it passes.
+    #[test]
+    fn no_color_mode_erases_instead_of_painting() {
+        use crita_brush_engine::{Image, Rgba, Surface};
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 30.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+
+        // Fill the whole canvas opaque red.
+        let (w, h) = (app.canvas.width, app.canvas.height);
+        app.canvas = Image::new(w, h, Rgba::rgb(0.9, 0.1, 0.1));
+        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+        assert!(app.canvas.get(cx as usize, cy as usize).a > 0.99);
+
+        // Enable transparent color and draw a stroke through the centre.
+        app.color_ctx.set_no_color(true);
+        assert!(app
+            .physical_brush_params()
+            .color_dynamics
+            .painting_mode
+            .is_erase());
+        let ctx = egui::Context::default();
+        app.begin_stroke((cx - 40.0, cy), 0.0);
+        for i in 1..=8 {
+            app.continue_stroke((cx - 40.0 + i as f32 * 10.0, cy), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+
+        let after = app.canvas.get(cx as usize, cy as usize);
+        assert!(
+            after.a < 0.05,
+            "no-color deve apagar a cobertura: {after:?}"
+        );
+
+        // With the toggle back off, the same brush paints again.
+        app.color_ctx.set_no_color(false);
+        assert!(!app
+            .physical_brush_params()
+            .color_dynamics
+            .painting_mode
+            .is_erase());
+        app.begin_stroke((cx - 40.0, cy), 100.0);
+        for i in 1..=8 {
+            app.continue_stroke((cx - 40.0 + i as f32 * 10.0, cy), 100.0 + i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert!(
+            app.canvas.get(cx as usize, cy as usize).a > 0.5,
+            "cor normal volta a pintar"
+        );
+    }
+}

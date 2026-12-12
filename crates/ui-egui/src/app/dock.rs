@@ -1,0 +1,121 @@
+//! Dock wiring: the per-panel bodies and the eframe app entry points.
+
+use std::sync::Arc;
+
+use eframe::egui;
+
+use craft::ui::contract::{Bind, BodyCx};
+use craft::ui::docking::{DockConfig, DockPanels};
+use craft::ui::patterns::dock::DockArea;
+use craft::ui::runtime::env::RootEnv;
+use craft::ui::runtime::frame::FrameInput;
+use craft::ui::shell::embed::{self, CloseDecision};
+
+use crate::app::diagnostics::{dump_canvas, request_window_dump};
+use crate::app::CritaApp;
+use crate::panels::{self, BRUSH_EDITOR, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS};
+
+/// Draws each panel's body inside the dock (the dock itself is a pure
+/// view; it never touches `CritaApp` state directly).
+struct Bodies<'a> {
+    app: &'a mut CritaApp,
+}
+
+impl DockPanels<String> for Bodies<'_> {
+    fn body(&mut self, panel: &String, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
+        match panel.as_str() {
+            TOOLS => self.app.tools_panel(ui),
+            TOOL_GROUP => self.app.tool_group_panel(ui),
+            TOOL_SETTINGS => self.app.tool_settings_panel(ui),
+            BRUSH_EDITOR => self.app.brush_editor_panel(ui),
+            COLOR => self.app.color_panel(ui),
+            CANVAS => self.app.canvas_body(ui),
+            _ => {}
+        }
+    }
+}
+
+impl eframe::App for CritaApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _raw_input: &mut egui::RawInput) {
+        let host = Arc::clone(&self.host);
+        embed::before_input(ctx, move |_| FrameInput::new(RootEnv::new()).host(host));
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        embed::logic(ctx, || CloseDecision::Close);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Keep the canvas buffer at the live display resolution (handles the
+        // real scale factor arriving after CreationContext, and monitor moves).
+        self.sync_canvas_scale(ui.ctx());
+        // CRITA_SHOT takes one window screenshot after the first frames (a
+        // headless check of the layout); F12 does it on demand.
+        if !self.shot_done
+            && std::env::var_os("CRITA_SHOT").is_some()
+            && ui.ctx().input(|i| i.time) > 1.5
+        {
+            self.shot_done = true;
+            request_window_dump(ui.ctx());
+        }
+        // F12 dumps the window pixels (diagnostics: canvas vs display).
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::F12)) {
+            dump_canvas(&self.canvas);
+            request_window_dump(ui.ctx());
+        }
+        // Interface language: resolve the preference, apply it (no restart) and
+        // rebuild the framework host so its widgets follow.
+        let lang = crate::i18n::lang_from_pref(&self.language);
+        if lang != self.lang {
+            self.lang = lang;
+            self.host = crate::i18n::build_host(lang);
+        }
+        crate::i18n::sync_context(ui.ctx(), self.lang);
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = self.native_menu.as_mut() {
+            crate::window::poll_menu(menu, ui.ctx());
+        }
+        embed::before_ui(ui.ctx(), frame);
+        self.top_bar(ui);
+        self.status_bar(ui);
+        let output = {
+            let dock = self.dock.clone();
+            let specs = self.specs.clone();
+            let mut bodies = Bodies { app: self };
+            DockArea::new(
+                "panels",
+                Bind::given(dock),
+                &specs,
+                &mut bodies,
+                DockConfig::default(),
+            )
+            .show(ui)
+        };
+        let actions: Vec<_> = output.actions.into_iter().chain(output.requested).collect();
+        if let Err(e) = panels::apply(&mut self.dock, actions) {
+            eprintln!("dock: {e}");
+        }
+        // UI edits the draft; commit it as one `tools.setBrush` command per
+        // gesture (a drag = one command, like PhotoCraft's coalesce).
+        let coalesce = if ui.input(|i| i.pointer.any_down()) {
+            Some("brush")
+        } else {
+            None
+        };
+        let brush_before = self.tools.brush.clone();
+        self.tools
+            .set_brush(&mut self.journal, self.brush_editor.opts.clone(), coalesce);
+        let brush_changed = self.tools.brush != brush_before;
+        self.brush_editor.opts = self.tools.brush.clone();
+        // Live preview: re-render the last stroke when a brush parameter changed
+        // OR the paint colour changed (the colour lives in `brush_color`, outside
+        // `tools.brush`, so it needs its own check). Only if the user enabled it.
+        let color_changed = self
+            .live_render_for_color
+            .is_some_and(|c| c != self.brush_color);
+        if brush_changed || color_changed {
+            self.maybe_rerender_live_stroke();
+        }
+        self.tick_stats(ui.ctx());
+    }
+}
