@@ -127,8 +127,9 @@ impl SourceMode {
     }
 }
 
-/// Modo de pintura do traço (Krita: PaintingMode). Só `BuildUp` (o AlphaDarken
-/// Creamy) e `Wash` mapeiam no motor atual.
+/// Modo de pintura do traço (Krita: PaintingMode). `BuildUp` é o AlphaDarken
+/// Creamy; `Wash` compartilha a composição; `Erase` é o "transparent color" do
+/// CSP — cada dab **remove** cobertura (destination-out) em vez de depositar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PaintingMode {
     /// Build up: dabs acumulam (AlphaDarken/creamy). Default.
@@ -136,6 +137,16 @@ pub enum PaintingMode {
     BuildUp,
     /// Wash: cobertura uniforme (mesma composição; reservado).
     Wash,
+    /// Erase: cada dab subtrai cobertura de destino (destination-out), como o
+    /// pincel com cor transparente. Cor do destino preservada; só o alfa cai.
+    Erase,
+}
+
+impl PaintingMode {
+    /// Whether this mode removes coverage instead of depositing paint.
+    pub fn is_erase(self) -> bool {
+        matches!(self, PaintingMode::Erase)
+    }
 }
 
 /// Dinâmica de cor por dab (Krita: KisColorSourceOption, KisColorDarkenOption,
@@ -1532,6 +1543,10 @@ impl PixelBrush {
         // transition the per-pixel dither noise shows up as colour grain
         // (measured: half the "dab step" residual in Saturation came from it).
         let dither = params.color_dynamics.darken.is_checked || params.color_dynamics.mix.is_checked;
+        // Transparent color: subtract coverage (destination-out) instead of
+        // depositing paint. Coverage (`msk·opacity·src.a`) is what removes alpha;
+        // colour dynamics/pickup are irrelevant in this mode.
+        let erase = params.color_dynamics.painting_mode.is_erase();
         let left = left_f as i32;
         let top = top_f as i32;
         let (sw, sh) = (surface.width() as i32, surface.height() as i32);
@@ -1653,6 +1668,14 @@ impl PixelBrush {
                 let dst = surface.get(px as usize, py as usize);
                 // Cor: lerp(dst, src, msk·opacity·src.a)
                 let src_alpha = (msk * opacity * src.a).clamp(0.0, 1.0);
+                if erase {
+                    // Transparent color (CSP): destination-out. Subtract coverage
+                    // by `src_alpha`; keep the destination colour (straight alpha
+                    // surface, so only `a` shrinks). Nothing on empty canvas.
+                    let a = (dst.a * (1.0 - src_alpha)).clamp(0.0, 1.0);
+                    surface.set_pixel(px as usize, py as usize, Rgba { r: dst.r, g: dst.g, b: dst.b, a });
+                    continue;
+                }
                 let (r, g, b) = if dst.a > f32::EPSILON {
                     (
                         dst.r + (src.r - dst.r) * src_alpha,

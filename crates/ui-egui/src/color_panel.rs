@@ -37,6 +37,9 @@ pub struct ColorPanelCtx {
     active_well: craft::color_ui::ui::Well,
     /// Background well colour.
     background: Srgba,
+    /// "Transparent color" (CSP): when on, the brush erases (destination-out)
+    /// instead of painting — the active colour is ignored while it is set.
+    no_color: bool,
 }
 
 impl Default for ColorPanelCtx {
@@ -48,6 +51,7 @@ impl Default for ColorPanelCtx {
             wheel_echo: echo,
             active_well: craft::color_ui::ui::Well::Primary,
             background: Srgba::rgb(1.0, 1.0, 1.0),
+            no_color: false,
         }
     }
 }
@@ -73,6 +77,16 @@ impl ColorPanelCtx {
         self.background
     }
 
+    /// Whether the brush is in "transparent color" (erase) mode.
+    pub fn no_color(&self) -> bool {
+        self.no_color
+    }
+
+    /// Sets/clears "transparent color" mode (used by tests and shortcuts).
+    pub fn set_no_color(&mut self, on: bool) {
+        self.no_color = on;
+    }
+
     /// Sets the background colour (kept in sync with the well).
     pub fn set_background(&mut self, c: Srgba) {
         self.background = c;
@@ -95,17 +109,32 @@ impl ColorPanelCtx {
         palette: &[(Label, Srgba)],
         recent: &[Srgba],
     ) {
-        // Foreground/background wells (Photoshop-style pair with swap).
+        // Foreground/background wells (Photoshop-style pair with swap), and the
+        // "Transparent color" toggle on the same row, right-aligned (CSP layout).
         let wells = [
             PairWell::new("foreground", *color),
             PairWell::new("background", self.background),
         ];
-        let out = SwatchPair::new("wells", wells, Bind::bound(&mut self.active_well))
-            .popover(false)
-            .frame_active(true)
-            .swap_button("swap")
-            .default_button("default")
-            .show(ui);
+        let out = ui
+            .horizontal(|ui| {
+                let out = SwatchPair::new("wells", wells, Bind::bound(&mut self.active_well))
+                    .popover(false)
+                    .frame_active(true)
+                    .swap_button("swap")
+                    .default_button("default")
+                    .show(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    if ui
+                        .add(NoColorToggle::new(self.no_color))
+                        .on_hover_text(crate::i18n::t("Transparent color — paint erases"))
+                        .clicked()
+                    {
+                        self.no_color = !self.no_color;
+                    }
+                });
+                out
+            })
+            .inner;
         if out.swap {
             std::mem::swap(color, &mut self.background);
             self.wheel = HsbModel.from_srgb(*color);
@@ -192,6 +221,58 @@ impl ColorPanelCtx {
     }
 }
 
+/// Small checkered toggle that marks the brush as "transparent color" (erase),
+/// mirroring Clip Studio Paint's transparent swatch beside the colour wheel.
+struct NoColorToggle {
+    selected: bool,
+}
+
+impl NoColorToggle {
+    fn new(selected: bool) -> Self {
+        Self { selected }
+    }
+}
+
+impl egui::Widget for NoColorToggle {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let side = ui.spacing().interact_size.y.max(28.0);
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+        let painter = ui.painter();
+        // Checkerboard (grey/white) — the universal "transparent" pattern.
+        let cell = (side / 4.0).max(3.0);
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_gray(230));
+        let mut y = rect.top();
+        let mut row = 0;
+        while y < rect.bottom() {
+            let mut x = rect.left();
+            let mut col = 0;
+            while x < rect.right() {
+                if (row + col) % 2 == 0 {
+                    let r = egui::Rect::from_min_max(
+                        egui::pos2(x, y),
+                        egui::pos2((x + cell).min(rect.right()), (y + cell).min(rect.bottom())),
+                    );
+                    painter.rect_filled(r, egui::CornerRadius::ZERO, egui::Color32::from_gray(150));
+                }
+                x += cell;
+                col += 1;
+            }
+            y += cell;
+            row += 1;
+        }
+        // Selection + hover outline.
+        let stroke = if self.selected {
+            egui::Stroke::new(2.0, ui.visuals().selection.stroke.color)
+        } else if response.hovered() {
+            egui::Stroke::new(1.0, ui.visuals().widgets.hovered.fg_stroke.color)
+        } else {
+            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+        };
+        painter.rect_stroke(rect, egui::CornerRadius::ZERO, stroke, egui::StrokeKind::Inside);
+        response
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +314,14 @@ mod tests {
         ctx.swap_with(&mut fg);
         assert_eq!(fg, Srgba::rgb(0.1, 0.2, 0.3));
         assert_eq!(ctx.background(), bg);
+    }
+    #[test]
+    fn no_color_toggle_defaults_off_and_flips() {
+        let mut ctx = ColorPanelCtx::default();
+        assert!(!ctx.no_color(), "começa com cor (não transparente)");
+        ctx.set_no_color(true);
+        assert!(ctx.no_color());
+        ctx.set_no_color(false);
+        assert!(!ctx.no_color());
     }
 }

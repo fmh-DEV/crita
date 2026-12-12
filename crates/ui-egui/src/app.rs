@@ -473,6 +473,11 @@ impl CritaApp {
         // spurious 2x from the old doc×ppp buffer convention).
         params.device_scale = 1.0;
         params.color = Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 };
+        // "Transparent color": the brush erases (destination-out) instead of
+        // painting; the active colour is ignored while it is set.
+        if self.color_ctx.no_color() {
+            params.color_dynamics.painting_mode = crita_brush_engine::PaintingMode::Erase;
+        }
         // Background colour feeds Mix/Gradient sources in Color dynamics.
         let bg = self.color_ctx.background();
         params.background = Rgba { r: bg.r, g: bg.g, b: bg.b, a: 1.0 };
@@ -1775,5 +1780,50 @@ mod airbrush_app_tests {
         let fx = (w * 0.3) as usize;
         let fy = (h * 0.3) as usize;
         assert!(app.canvas.get(fx, fy).a > 0.0, "o traço anterior permanece congelado na canvas");
+    }
+
+    /// "Transparent color": with the color panel's no-color toggle on, the brush
+    /// erases (destination-out) instead of painting, even though the active
+    /// colour is opaque. It must drop the canvas alpha where it passes.
+    #[test]
+    fn no_color_mode_erases_instead_of_painting() {
+        use crita_brush_engine::{Image, Rgba, Surface};
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 30.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+
+        // Fill the whole canvas opaque red.
+        let (w, h) = (app.canvas.width, app.canvas.height);
+        app.canvas = Image::new(w, h, Rgba::rgb(0.9, 0.1, 0.1));
+        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+        assert!(app.canvas.get(cx as usize, cy as usize).a > 0.99);
+
+        // Enable transparent color and draw a stroke through the centre.
+        app.color_ctx.set_no_color(true);
+        assert!(app.physical_brush_params().color_dynamics.painting_mode.is_erase());
+        let ctx = egui::Context::default();
+        app.begin_stroke((cx - 40.0, cy), 0.0);
+        for i in 1..=8 {
+            app.continue_stroke((cx - 40.0 + i as f32 * 10.0, cy), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+
+        let after = app.canvas.get(cx as usize, cy as usize);
+        assert!(after.a < 0.05, "no-color deve apagar a cobertura: {after:?}");
+
+        // With the toggle back off, the same brush paints again.
+        app.color_ctx.set_no_color(false);
+        assert!(!app.physical_brush_params().color_dynamics.painting_mode.is_erase());
+        app.begin_stroke((cx - 40.0, cy), 100.0);
+        for i in 1..=8 {
+            app.continue_stroke((cx - 40.0 + i as f32 * 10.0, cy), 100.0 + i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert!(app.canvas.get(cx as usize, cy as usize).a > 0.5, "cor normal volta a pintar");
     }
 }

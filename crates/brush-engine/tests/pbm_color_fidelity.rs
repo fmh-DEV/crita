@@ -118,3 +118,52 @@ fn pbm_mixes_yellow_over_blue_into_green_on_existing_paint() {
     assert!(best.g > best.r && best.g > best.b, "amarelo sobre azul deveria dar verde em algum ponto: {best:?}");
     assert!(best.g > 0.2, "verde deve ser visível: {best:?}");
 }
+
+#[test]
+fn erase_mode_removes_coverage_and_keeps_colour() {
+    // "Transparent color": a brush in Erase painting mode subtracts coverage
+    // (destination-out) and leaves the destination colour, unlike BuildUp which
+    // deposits paint.
+    use crita_brush_engine::PaintingMode;
+    let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+    // Fill a solid red block.
+    for y in 0..80 { for x in 0..80 { img.set_pixel(x, y, Rgba::rgb(0.9, 0.1, 0.1)); } }
+    let before = img.get(40, 40);
+    assert!(before.a > 0.99);
+
+    let mut p = PixelBrushParams { size: 30.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+    p.tip.auto_spacing = false;
+    p.color = Rgba::rgb(0.0, 0.0, 1.0); // colour ignored in erase
+    p.color_dynamics.painting_mode = PaintingMode::Erase;
+    let mut b = PixelBrush::new(p);
+    b.reset_stroke();
+    // Draw a stroke through the centre.
+    for i in 0..=20 { b.line_to(&mut img, &PenSample::mouse(40.0 + i as f32, 40.0)); }
+    let after = img.get(40, 40);
+    assert!(after.a < 0.05, "erase deve remover a cobertura: {after:?}");
+    assert!((after.r - before.r).abs() < 0.05 && (after.g - before.g).abs() < 0.05,
+        "erase preserva a cor de destino: {after:?}");
+
+    // Control: same brush in BuildUp deposits its colour (blue) opaque.
+    let mut img2 = Image::new(80, 80, Rgba::TRANSPARENT);
+    let mut p2 = PixelBrushParams { size: 30.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+    p2.tip.auto_spacing = false; p2.color = Rgba::rgb(0.0, 0.0, 1.0);
+    let mut b2 = PixelBrush::new(p2);
+    b2.reset_stroke();
+    for i in 0..=20 { b2.line_to(&mut img2, &PenSample::mouse(40.0 + i as f32, 40.0)); }
+    let built = img2.get(40, 40);
+    assert!(built.a > 0.9 && built.b > 0.9, "BuildUp pinta azul: {built:?}");
+}
+
+#[test]
+fn erase_on_empty_canvas_is_a_noop() {
+    use crita_brush_engine::PaintingMode;
+    let mut img = Image::new(40, 40, Rgba::TRANSPARENT);
+    let mut p = PixelBrushParams { size: 20.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+    p.tip.auto_spacing = false;
+    p.color_dynamics.painting_mode = PaintingMode::Erase;
+    let mut b = PixelBrush::new(p);
+    b.reset_stroke();
+    for i in 0..=10 { b.line_to(&mut img, &PenSample::mouse(10.0 + i as f32 * 2.0, 20.0)); }
+    for y in 0..40 { for x in 0..40 { assert_eq!(img.get(x, y).a, 0.0, "erase no vazio não pinta"); } }
+}
