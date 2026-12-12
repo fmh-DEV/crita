@@ -1,0 +1,758 @@
+//! Per-dab dynamics: `DabDynamics`, `ColorFactors`, and the free helpers that
+//! turn sensors/curves into the dab shape, colour and coverage (Krita:
+//! KisBrushOp::paintAt). All pure f32 math, zero allocation on the hot path.
+
+use crate::mask::{dab_grid_bounds, DabGeometry};
+use crate::sensors::{wrap_value, CurveOption, SensorInput, StrokeMetrics};
+use crate::surface::Rgba;
+
+use super::params::*;
+
+pub(crate) fn option_scale(
+    option: &CurveOption,
+    input: &SensorInput,
+    metrics: &StrokeMetrics,
+) -> f32 {
+    if option.is_checked {
+        option.size_like_value(input, metrics, true) as f32
+    } else {
+        1.0
+    }
+}
+
+/// Valor do flow para este dab (Krita: KisFlowOption.apply — NotCheckable,
+/// sempre com strength, mesmo quando desmarcado).
+pub(crate) fn flow_scale(
+    option: &CurveOption,
+    input: &SensorInput,
+    metrics: &StrokeMetrics,
+) -> f32 {
+    option.size_like_value(input, metrics, true) as f32
+}
+
+/// `KisPaintOpUtils::calcAutoSpacing`: `coeff·(d<1 ? d : √d)`.
+pub(crate) fn auto_spacing_coeff(d: f32, coeff: f32) -> f32 {
+    coeff * if d < 1.0 { d } else { d.sqrt() }
+}
+
+/// Krita: `KisPaintOpPluginUtils::effectiveSpacing` —
+/// `distanceSpacingEnabled = !airbrush.ignoreSpacing` **quando o Airbrush está
+/// ligado** (senão o spacing por distância é sempre ativo). No crita o
+/// "Override Spacing" da UI é o `ignoreSpacing` do Krita: marcado → o traço
+/// **não** dispara dabs por distância (só o dab inicial do press e os dabs
+/// por tempo do `airbrush_tick`); desmarcado → spacing normal coexiste com o
+/// tempo.
+pub(crate) fn distance_spacing_enabled(air: &Airbrush) -> bool {
+    !(air.enabled && air.override_spacing)
+}
+
+/// Spacing por eixo em px **físicos** (Krita: `KisBrushBasedPaintOp::
+/// effectiveSpacing` com `isotropicSpacing = false`, o default). O tamanho
+/// característico do tip é medido em px de **documento** (a largura e a altura
+/// intrínsecas, então `ratio` encurta o eixo menor); spikes > 2 usam a métrica
+/// quadrada (`lieAboutDabShape`). O engine trabalha em px físicos, então o
+/// resultado é multiplicado por `device_scale` (o transform de device do
+/// Krita) e tem piso `0.5·device_scale` (MIN_DISTANCE_SPACING = 0.5 doc px).
+///
+/// A anisotropia é o que corrige as frestas de um pincel `ratio` baixo: num
+/// traço vertical o passo é `√(height)`, não `√(width)`.
+pub(crate) fn effective_spacing_px(
+    params: &PixelBrushParams,
+    scale: f32,
+    spacing_val: f32,
+) -> (f32, f32) {
+    let ds = params.device_scale.max(1.0);
+    let width_doc = (params.size * scale) / ds;
+    let (wx_doc, wy_doc) = if params.tip.spikes > 2 {
+        (width_doc, width_doc)
+    } else {
+        (width_doc, width_doc * params.tip.ratio.clamp(0.0, 1.0))
+    };
+    let (base_x, base_y) = if params.tip.auto_spacing {
+        // Krita: em auto spacing o valor da opção Spacing não se aplica
+        // (`calcAutoSpacing` já devolve a distância em px de documento).
+        (
+            auto_spacing_coeff(wx_doc, params.tip.auto_spacing_coeff),
+            auto_spacing_coeff(wy_doc, params.tip.auto_spacing_coeff),
+        )
+    } else {
+        (
+            wx_doc * params.spacing * spacing_val,
+            wy_doc * params.spacing * spacing_val,
+        )
+    };
+    let min = 0.5 * ds;
+    ((base_x * ds).max(min), (base_y * ds).max(min))
+}
+
+/// Spacing efetivo `(step_x, step_y)` para um dab com a dinâmica corrente.
+/// Usa o diâmetro já calculado por `dynamics` (mesma fonte que o raio) e as
+/// opções de Spacing/ratio sensíveis à pressão — é o `effectiveSpacing(scale,
+/// rotation, ...)` que o Krita chama em `paintAt`, **por dab**.
+pub(crate) fn spacing_for(
+    params: &PixelBrushParams,
+    dyn_: &DabDynamics,
+    input: &SensorInput,
+    metrics: &StrokeMetrics,
+) -> (f32, f32) {
+    let spacing_val = option_scale(&params.spacing_option, input, metrics);
+    effective_spacing_px(params, dyn_.size, spacing_val)
+}
+
+/// Marca (inclusive, px do documento) tocada por um dab na posição `pos`
+/// com a dinâmica `dyn_`. Mesmo `dab_grid_bounds` da máscara (grade
+/// rotacionada, spikes > 2 quadrada) e o deslocamento do scatter, com
+/// margem para AA + subpixel; clampada a `size = [w, h]`. Alocação zero;
+/// usada só para o dirty rect do `airbrush_tick` (a engine sabe o bbox, a
+/// UI só re-uploada).
+pub(crate) fn dab_bbox(
+    params: &PixelBrushParams,
+    dyn_: &DabDynamics,
+    pos: (f32, f32),
+    size: [usize; 2],
+) -> ([usize; 2], [usize; 2]) {
+    let radius = (params.size * dyn_.size * 0.5).max(0.5);
+    // A sampled tip (Predefined/Text) has no spikes: its footprint is plain
+    // `dab_bounds`, unlike the Auto path's square-grid-for-spikes>2 rule.
+    let spikes = if params.brush_type == crate::tip::BrushType::Auto {
+        params.tip.spikes
+    } else {
+        2
+    };
+    let (hx, hy, _, _) = dab_grid_bounds(radius, &dyn_.geometry, spikes);
+    // O dab em si é deslocado pelo scatter (Krita: cursor + scatter).
+    let (cx, cy) = (pos.0 + dyn_.scatter.0, pos.1 + dyn_.scatter.1);
+    // 1 px de AA na máscara (mask.rs) + 1 px de subpixel (splitCoordinate).
+    let pad = 2.0;
+    let clamp = |v: f32, n: usize| -> usize {
+        let hi = n.saturating_sub(1);
+        v.round().clamp(0.0, hi as f32) as usize
+    };
+    let min = [
+        clamp((cx - hx).floor() - pad, size[0]),
+        clamp((cy - hy).floor() - pad, size[1]),
+    ];
+    let max = [
+        clamp((cx + hx).ceil() + pad, size[0]),
+        clamp((cy + hy).ceil() + pad, size[1]),
+    ];
+    (min, max)
+}
+
+/// Ângulo do dab em radianos (Krita: KisRotationOption::apply com
+/// canvasRotation = 0 e sem mirror de canvas — não existem no core:
+/// normalizedBaseAngle = 0, absoluteAxesFlipped = false,
+/// scalingPartCoeff = -1; resultado passa por `value = 1 − value` e
+/// normalizeAngle(value·π)). Opção desmarcada → 0.
+pub(crate) fn rotation_angle(
+    option: &CurveOption,
+    input: &SensorInput,
+    metrics: &StrokeMetrics,
+) -> f32 {
+    if !option.is_checked {
+        return 0.0;
+    }
+    let v = option.rotation_like_value(input, metrics, 0.0, false, -1.0, false);
+    wrap_value((1.0 - v) * std::f64::consts::PI, 0.0, std::f64::consts::TAU) as f32
+}
+
+/// Offset aleatório do dab (Krita: KisScatterOption::apply). O Krita usa o
+/// randomSource do KisPaintInformation; aqui, o RNG determinístico do
+/// StrokeMetrics. Desmarcada ou sem eixos → (0, 0), sem consumir sorteios.
+pub(crate) fn scatter_offset(
+    params: &PixelBrushParams,
+    input: &SensorInput,
+    metrics: &mut StrokeMetrics,
+    radius: f32,
+    geometry: &DabGeometry,
+) -> (f32, f32) {
+    let option = &params.scatter_option;
+    if !option.is_checked || (!params.scatter_x && !params.scatter_y) {
+        return (0.0, 0.0);
+    }
+    let (_, _, width, height) = dab_grid_bounds(radius, geometry, params.tip.spikes);
+    let diameter = width.max(height) as f64;
+    let amount = option.size_like_value(input, metrics, true);
+    let jitter =
+        |metrics: &mut StrokeMetrics| (2.0 * metrics.random_normalized() - 1.0) * diameter * amount;
+    if params.scatter_x && params.scatter_y {
+        let x = jitter(metrics);
+        let y = jitter(metrics);
+        (x as f32, y as f32)
+    } else if params.scatter_x {
+        let j = jitter(metrics);
+        (
+            (j * input.drawing_angle.cos()) as f32,
+            (j * input.drawing_angle.sin()) as f32,
+        )
+    } else {
+        let j = jitter(metrics);
+        (
+            (-j * input.drawing_angle.sin()) as f32,
+            (j * input.drawing_angle.cos()) as f32,
+        )
+    }
+}
+
+/// Krita: KisSharpnessOption::applyThreshold — fora da faixa suave, o alfa
+/// vira 0/1. `sharpness` é o valor já computado da opção (0..1).
+pub(crate) fn apply_sharpness(alpha: f32, sharpness: Option<f32>, softness: u8) -> f32 {
+    let Some(sharpness) = sharpness else {
+        return alpha;
+    };
+    let tolerance = 1.0 - sharpness;
+    if alpha > tolerance {
+        1.0
+    } else if alpha <= (100.0 - softness as f32) / 100.0 * tolerance {
+        0.0
+    } else {
+        alpha
+    }
+}
+
+/// Os valores dinâmicos de um dab (Krita: o conjunto que
+/// KisBrushOp::paintAt avalia por dab — scale/ratio/rotation viram o
+/// KisDabShape, softness vai para o KisAutoBrush, mirror espelha o dab,
+/// scatter desloca o cursor e sharpness limita o alfa da máscara).
+pub(crate) struct DabDynamics {
+    pub(crate) size: f32,
+    pub(crate) opacity: f32,
+    pub(crate) flow: f32,
+    pub(crate) geometry: DabGeometry,
+    pub(crate) scatter: (f32, f32),
+    pub(crate) sharpness: Option<f32>,
+    /// Seed per-dab para randomness/density do Brush Tip (0 = sem sorteio).
+    pub(crate) tip_seed: u64,
+    /// Força da textura deste dab (0 = sem textura, fast path). Já combina
+    /// `texture.strength` com a `texture_option` quando ligada.
+    pub(crate) texture_strength: f32,
+    /// Fonte de cor do dab (Krita colorSource). `PlainColor` = usa o
+    /// `color`/gradiente resolvido; os demais geram por dab/pixel.
+    pub(crate) source_mode: SourceMode,
+    /// Fator do gradiente (0..1) deste dab (source option sensor).
+    pub(crate) source_factor: f32,
+    /// Cor secundária (background) para Gradient.
+    pub(crate) background: Rgba,
+    /// Seed por dab para Uniform/Total random/Pattern (0 = sem sorteio).
+    pub(crate) source_seed: u64,
+    /// Precisão efetiva do posicionamento (0..=1) deste dab, resolvida a partir
+    /// do diâmetro efetivo. 1 = subpixel puro (fast path); <1 arredonda o
+    /// centro proporcionalmente. Nunca aloca.
+    pub(crate) precision: f32,
+}
+
+/// Krita: KisPaintOpUtils::paintFan — step (radians) of the drawing-angle
+/// sensor with fan corners on, if any option has one active.
+pub(crate) fn fan_corners_step(params: &PixelBrushParams) -> Option<f64> {
+    let options = [
+        &params.size_option,
+        &params.opacity_option,
+        &params.flow_option,
+        &params.spacing_option,
+        &params.ratio_option,
+        &params.softness_option,
+        &params.rotation_option,
+        &params.scatter_option,
+        &params.sharpness_option,
+        &params.mirror_option.option,
+    ];
+    options.iter().find_map(|option| {
+        option
+            .sensors
+            .iter()
+            .find(|s| {
+                s.is_active && s.id == crate::sensors::SensorId::DrawingAngle && s.fan_corners
+            })
+            .map(|s| f64::from(s.fan_corners_step.max(1)) * std::f64::consts::PI / 180.0)
+    })
+}
+
+/// Interpolates two angles the short way (radians).
+pub(crate) fn lerp_angle(a: f64, b: f64, t: f64) -> f64 {
+    a + shortest_angle(a, b) * t
+}
+
+/// Shortest signed angular distance, in (-pi, pi].
+pub(crate) fn shortest_angle(from: f64, to: f64) -> f64 {
+    let d = (to - from).rem_euclid(std::f64::consts::TAU);
+    if d > std::f64::consts::PI {
+        d - std::f64::consts::TAU
+    } else {
+        d
+    }
+}
+
+pub(crate) fn dynamics(
+    params: &PixelBrushParams,
+    input: &SensorInput,
+    metrics: &mut StrokeMetrics,
+) -> DabDynamics {
+    let (mirror_h, mirror_v) = params.mirror_option.apply(input, metrics);
+    let size = option_scale(&params.size_option, input, metrics);
+    let geometry = DabGeometry {
+        // Krita: shape.ratio() (paint op) × o ratio do brush tip
+        ratio: option_scale(&params.ratio_option, input, metrics) * params.tip.ratio,
+        // Krita: shape.rotation() (paint op, sensores/curvas) + KisBrush angle
+        rotation: params.tip.angle + rotation_angle(&params.rotation_option, input, metrics),
+        softness: option_scale(&params.softness_option, input, metrics),
+        mirror_h,
+        mirror_v,
+        // O buffer do canvas é físico; o AA/supersampling do Krita é em px
+        // de documento. O preview lógico deixa 1.0.
+        device_scale: params.device_scale.max(1.0),
+    };
+    // Krita: KisBrush::lieAboutDabShape squares only the dab *grid* for
+    // spikes > 2; the mask still uses the real ratio (see `dab_grid_bounds`).
+    let radius = (params.size * size * 0.5).max(0.5);
+    // Precisão efetiva deste dab pelo diâmetro em px de DOCUMENTO (o mesmo
+    // espaço do `effective_spacing_px`). Zero alocação — só aritmética f32.
+    let diameter_doc = (params.size * size) / params.device_scale.max(1.0);
+    // Krita (kis_brushop.cpp): há posição imprecisa quando scatter, rotation
+    // (por sensor/curva) ou airbrush estão ativos. Só o modo `Auto` usa isto
+    // (para cair no nível 3 em dabs grandes); no fixo é irrelevante.
+    let has_imprecise_position = params.scatter_option.is_checked
+        || params.rotation_option.is_checked
+        || params.airbrush.enabled;
+    let precision = params
+        .precision
+        .effective(diameter_doc, has_imprecise_position);
+    let scatter = scatter_offset(params, input, metrics, radius, &geometry);
+    let sharpness = if params.sharpness_option.is_checked {
+        Some(
+            params
+                .sharpness_option
+                .size_like_value(input, metrics, true) as f32,
+        )
+    } else {
+        None
+    };
+    let tip_seed = if params.tip.randomness > 0.0 || params.tip.density < 1.0 {
+        (metrics.random_normalized() * u64::MAX as f64) as u64
+    } else {
+        0
+    };
+    // Textura: base = texture.strength; se a opção está marcada, o strength
+    // dinâmico (sensores/curva) multiplica. 0 = fast path (sem amostragem).
+    let texture_strength = if params.texture.enabled {
+        let dynamic = if params.texture_option.is_checked {
+            params.texture_option.size_like_value(input, metrics, true) as f32
+        } else {
+            1.0
+        };
+        (params.texture.strength * dynamic).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // Source: factor for Gradient (source option sensor), plus a per-dab seed
+    // for the random/pattern sources (consumed only when those modes are on).
+    let source_factor = if params.color_dynamics.source.is_checked {
+        (params
+            .color_dynamics
+            .source
+            .size_like_value(input, metrics, true) as f32)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let source_mode = params.color_dynamics.source_mode;
+    let source_seed = match source_mode {
+        SourceMode::UniformRandom | SourceMode::TotalRandom | SourceMode::Pattern => {
+            (metrics.random_normalized() * u64::MAX as f64) as u64
+        }
+        _ => 0,
+    };
+    DabDynamics {
+        size,
+        opacity: option_scale(&params.opacity_option, input, metrics),
+        flow: flow_scale(&params.flow_option, input, metrics),
+        geometry,
+        scatter,
+        sharpness,
+        tip_seed,
+        texture_strength,
+        source_mode,
+        source_factor,
+        background: params.background,
+        source_seed,
+        precision,
+    }
+}
+
+/// Resolve the per-dab base colour from the source mode. For per-pixel modes
+/// (TotalRandom, Pattern, LockedPattern) the returned colour is a *seed*: the
+/// pixel loop substitutes per-pixel variation. No allocation.
+pub(crate) fn source_color(mode: SourceMode, base: Rgba, bg: Rgba, factor: f32, seed: u64) -> Rgba {
+    match mode {
+        SourceMode::PlainColor => base,
+        SourceMode::Gradient => {
+            // fg -> bg by the source factor (first colour at 0, per Krita).
+            let t = factor.clamp(0.0, 1.0);
+            Rgba {
+                r: base.r + (bg.r - base.r) * t,
+                g: base.g + (bg.g - base.g) * t,
+                b: base.b + (bg.b - base.b) * t,
+                a: base.a,
+            }
+        }
+        SourceMode::UniformRandom => {
+            // One random colour per dab (stable within the dab).
+            let mut h = seed.wrapping_mul(0x9E3779B97F4A7C15);
+            h ^= h >> 29;
+            let c = |k: u64| (h.wrapping_mul(k) >> 40) as f32 / (1u64 << 24) as f32;
+            Rgba {
+                r: c(1),
+                g: c(7),
+                b: c(13),
+                a: base.a,
+            }
+        }
+        // Per-pixel modes: the loop varies the colour by pixel hash from `seed`.
+        SourceMode::TotalRandom | SourceMode::Pattern | SourceMode::LockedPattern => base,
+    }
+}
+
+/// Per-pixel colour for the noisy/pattern sources, hashed from the dab seed and
+/// the pixel position (canvas coords for Pattern, dab-local for LockedPattern
+/// and TotalRandom). Deterministic, no allocation.
+pub(crate) fn source_pixel_color(
+    mode: SourceMode,
+    base: Rgba,
+    seed: u64,
+    wx: u32,
+    wy: u32,
+) -> Rgba {
+    let hash = |x: u32, y: u32| -> u64 {
+        let mut h = seed
+            ^ (u64::from(x).wrapping_mul(0x9E3779B1))
+            ^ (u64::from(y).wrapping_mul(0x85EBCA77));
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xFF51AFD7ED558CCD);
+        h ^= h >> 29;
+        h
+    };
+    match mode {
+        SourceMode::TotalRandom => {
+            let h = hash(wx, wy);
+            let c = |k: u64| (h.wrapping_mul(k) >> 40) as f32 / (1u64 << 24) as f32;
+            Rgba {
+                r: c(1),
+                g: c(7),
+                b: c(13),
+                a: base.a,
+            }
+        }
+        SourceMode::Pattern | SourceMode::LockedPattern => {
+            // Procedural tile (checker/noise) multiplying the base colour.
+            let mut h = hash(wx / 8, wy / 8);
+            h ^= h >> 33;
+            let t = (h >> 40) as f32 / (1u64 << 24) as f32; // 0..1 noise tile
+            let k = 1.0 - t;
+            Rgba {
+                r: base.r * k,
+                g: base.g * k,
+                b: base.b * k,
+                a: base.a,
+            }
+        }
+        _ => base,
+    }
+}
+
+/// RGB→HSV (h em 0..1), sem NaN. Cores acromáticas retornam h=0.
+pub(crate) fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
+    let (r, g, b) = (c[0], c[1], c[2]);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        (((b - r) / d) + 2.0) / 6.0
+    } else {
+        (((r - g) / d) + 4.0) / 6.0
+    };
+    let s = if max <= 1e-6 { 0.0 } else { d / max };
+    (h.rem_euclid(1.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+/// HSV→RGB (h em 0..1). Todos os canais clampados a 0..1, sem NaN.
+pub(crate) fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    // Sanitiza entradas: NaN/Inf viram neutros (h=0, s=0, v clampado).
+    let h = if h.is_finite() { h } else { 0.0 };
+    let s = if s.is_finite() { s } else { 0.0 };
+    let v = if v.is_finite() { v } else { 0.0 };
+    let h = h.rem_euclid(1.0) * 6.0;
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let i = h.floor();
+    let f = h - i;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    let (r, g, b) = match (i as i32).rem_euclid(6) {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
+}
+
+/// Cor de um dab com as dinâmicas de cor aplicadas (Krita: opções por dab).
+/// `phase` em 0..1 (progresso do traço) modula HSV/darken/mix; matemática
+/// enxuta, tudo clampado, sem alocação. Desligado = devolve `base` intacto.
+/// Per-dab colour dynamics from the evaluated option values (0..1), matching
+/// the Krita semantics: each of Darken/Mix/HSV is driven by its sensor/curve
+/// value for THIS dab (`strength * curve_value`), not by the stroke phase.
+/// `phase` is only used for HSV's deterministic oscillation (so Hue/Sat/Value
+/// vary smoothly along the stroke instead of repeating per segment).
+/// Per-dab evaluated colour-dynamic factors (0..1 each), in the order Krita
+/// evaluates them (KisPaintInformation per dab).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ColorFactors {
+    pub(crate) darken: f32,
+    pub(crate) mix: f32,
+    pub(crate) hue: f32,
+    pub(crate) sat: f32,
+    pub(crate) val: f32,
+}
+
+pub(crate) fn apply_color_dynamics(
+    cd: &ColorDynamics,
+    base: Rgba,
+    bg: Rgba,
+    f: ColorFactors,
+    phase: f32,
+) -> Rgba {
+    if !cd.is_active() {
+        return base;
+    }
+    let darken = f.darken.clamp(0.0, 1.0);
+    let mix = f.mix.clamp(0.0, 1.0);
+    let hsv = f.hue.clamp(0.0, 1.0);
+    let mut c = [base.r, base.g, base.b];
+    // Darken: escurece rumo a um tom mais escuro (Krita: escurece a cor rumo
+    // ao preto pela fração efetiva do dab). Contínuo e determinístico.
+    if darken > 0.0 {
+        let k = 1.0 - darken;
+        c = [c[0] * k, c[1] * k, c[2] * k];
+    }
+    // Mix: Krita mapeia o valor da curva como 1.0 = foreground e 0.0 =
+    // background, então a fração rumo ao background é `1 - mix`. Roda sempre
+    // que a opção está ativa (inclusive mix==0 → cor de background).
+    // Exige strength > 0 (strength 0 = sem mistura, preserva o foreground).
+    if cd.mix.is_checked && cd.mix.strength > 0.0 {
+        let t = 1.0 - mix.clamp(0.0, 1.0);
+        c = [
+            c[0] + (bg.r - c[0]) * t,
+            c[1] + (bg.g - c[1]) * t,
+            c[2] + (bg.b - c[2]) * t,
+        ];
+    }
+    // Hue (Krita: KisHSVOption, ramo "h"): ROTAÇÃO de matiz pelo valor do
+    // sensor, SEM oscilação e SEM mexer em saturação/valor. O valor da curva
+    // (0..1) mapeia ±180° com 0.5 neutro: desloc = (valor-0.5)·2 → ±1 → ±0.5
+    // volta (=±180°). O antigo sin(phase) criava anéis repetitivos e a
+    // dependência do comprimento do traço causava diferença entre traços.
+    if cd.hsv.is_checked && cd.hsv.strength > 0.0 {
+        let (h, s, v) = rgb_to_hsv(c);
+        let shift = (hsv.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1 (±180°)
+        let h2 = (h + shift * 0.5).rem_euclid(1.0);
+        c = hsv_to_rgb(h2, s, v);
+    }
+    // Saturation (Krita: KisHSVOption ramo sat): desloca a saturação em torno
+    // da cor base. Neutro 0.5 (delta 0); valor 0..1 → delta -1..+1
+    // (dessatura/oversatura). Não toca matiz nem valor; clamp final seguro.
+    if cd.sat.is_checked && cd.sat.strength > 0.0 {
+        let (h, s, v) = rgb_to_hsv(c);
+        let delta = (f.sat.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1
+        c = hsv_to_rgb(h, (s + delta).clamp(0.0, 1.0), v);
+    }
+    // Value (Krita: KisHSVOption ramo val): desloca o valor/luminosidade em
+    // torno da cor base. Neutro 0.5 (delta 0); 0..1 → delta -1..+1 (escurece/
+    // clareia). Não toca matiz nem saturação; clamp final seguro.
+    if cd.val.is_checked && cd.val.strength > 0.0 {
+        let (h, s, v) = rgb_to_hsv(c);
+        let delta = (f.val.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1
+                                                         // Escurece/clareia proporcionalmente (bias), neutro em 0.
+        let v2 = if delta < 0.0 {
+            v * (1.0 + delta)
+        } else {
+            v + delta * (1.0 - v)
+        };
+        c = hsv_to_rgb(h, s, v2.clamp(0.0, 1.0));
+    }
+    let _ = phase;
+    Rgba {
+        r: c[0].clamp(0.0, 1.0),
+        g: c[1].clamp(0.0, 1.0),
+        b: c[2].clamp(0.0, 1.0),
+        a: base.a,
+    }
+}
+
+/// Evaluate the three color dynamics for a dab into their (0..1) factors,
+/// matching the engine's other options: `strength * curve_value` via
+/// `size_like_value` (0 when the option is unchecked).
+pub(crate) fn eval_color_dynamics(
+    cd: &ColorDynamics,
+    input: &SensorInput,
+    metrics: &StrokeMetrics,
+) -> ColorFactors {
+    let val = |opt: &CurveOption| -> f32 {
+        if opt.is_checked {
+            (opt.size_like_value(input, metrics, true) as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    ColorFactors {
+        darken: val(&cd.darken),
+        mix: val(&cd.mix),
+        hue: val(&cd.hsv),
+        sat: val(&cd.sat),
+        val: val(&cd.val),
+    }
+}
+
+/// One-pole low-pass (exponential moving average) of the per-dab color
+/// factors. Deterministic, in-place (`ema` = [darken, mix, hsv]), no
+/// allocation. Only active dynamics are smoothed; inactive keep their raw
+/// value (disabling one never perturbs the others).
+pub(crate) fn smooth_color_factors(
+    ema: &mut [f32; 5],
+    cd: &ColorDynamics,
+    f: ColorFactors,
+) -> ColorFactors {
+    const A: f32 = 0.2;
+    let ema_one = |slot: &mut f32, raw: f32, active: bool| -> f32 {
+        if !active {
+            *slot = -1.0; // reset when the dynamic is off
+            return raw;
+        }
+        if *slot < 0.0 {
+            *slot = raw;
+        } else {
+            *slot += (raw - *slot) * A;
+        }
+        *slot
+    };
+    ColorFactors {
+        darken: ema_one(&mut ema[0], f.darken, cd.darken.is_checked),
+        mix: ema_one(&mut ema[1], f.mix, cd.mix.is_checked),
+        hue: ema_one(&mut ema[2], f.hue, cd.hsv.is_checked),
+        sat: ema_one(&mut ema[3], f.sat, cd.sat.is_checked),
+        val: ema_one(&mut ema[4], f.val, cd.val.is_checked),
+    }
+}
+
+/// Deterministic sub-level dithering for slow colour gradients (the Mix/Darken
+/// ramps advance < 1 level of 8-bit per pixel, so a floating gradient shows
+/// banding on the zoomed display). Adds a hashed offset in (-0.5, 0.5) of one
+/// 8-bit level to each colour channel, per pixel — no allocation, no RNG
+/// state, and identical every frame (so replay stays deterministic).
+#[inline]
+pub(crate) fn dither_level(px: u32, py: u32, channel: u32) -> f32 {
+    let mut h: u64 = (u64::from(px).wrapping_mul(0x9E37_79B1))
+        ^ (u64::from(py).wrapping_mul(0x85EB_CA77))
+        ^ (u64::from(channel).wrapping_mul(0xC2B2_AE3D));
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 29;
+    ((h >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+}
+
+/// Value of the procedural pattern at (x, y) of the canvas, 0..1, tiled.
+/// Determinístico e sem recursos; define a fração de cobertura preservada.
+pub(crate) fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f32) -> f32 {
+    let scale = texture.scale.max(1.0);
+    let u = (world_x + texture.offset.0) / scale;
+    let v = (world_y + texture.offset.1) / scale;
+    match texture.pattern {
+        TexturePattern::Checker => {
+            // Xadrez 2×2 no tile: metade clara, metade escura.
+            let cx = (u.floor() as i64).rem_euclid(2);
+            let cy = (v.floor() as i64).rem_euclid(2);
+            if cx == cy {
+                1.0
+            } else {
+                0.15
+            }
+        }
+        TexturePattern::Dots => {
+            // Ponto radial no centro de cada célula do tile.
+            let fx = u.fract() - 0.5;
+            let fy = v.fract() - 0.5;
+            let d = (fx * fx + fy * fy).sqrt();
+            (1.0 - (d * 2.0).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        }
+        TexturePattern::Noise => {
+            // Hash determinístico por célula do tile (sem RNG/estado).
+            let ix = u.floor() as i64;
+            let iy = v.floor() as i64;
+            let mut h = (ix.wrapping_mul(73856093) ^ iy.wrapping_mul(19349663)) as u64;
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51afd7ed558ccd);
+            h ^= h >> 33;
+            (h >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+}
+
+/// Média móvel da opacidade do traço (Krita: `KoCompositeOp::ParameterInfo::
+/// updateOpacityAndAverage`, exponent = 0.1). Quando o dab vem com opacidade
+/// maior ou igual à média corrente, a média salta para a opacidade atual;
+/// senão converge geometricamente. É o `averageOpacity` da composite Creamy.
+pub(crate) fn update_average_opacity(average: &mut f32, opacity: f32) -> f32 {
+    const EXPONENT: f32 = 0.1;
+    if *average < opacity {
+        *average = opacity;
+    } else {
+        *average = EXPONENT * opacity + (1.0 - EXPONENT) * *average;
+    }
+    *average
+}
+
+/// `KoCompositeOpAlphaDarken<Creamy>::calculateAlpha` (o modo Normal do
+/// Pixel Brush). `src_alpha = mask·opacity`; a cor já foi interpolada por
+/// `src_alpha`. O alfa é a **união** dos dabs em direção a `averageOpacity`
+/// (wash), com `flow` como taxa de aproximação — e não o máximo de cobertura.
+/// Esse é o comportamento do Krita com espaçamento denso: a borda acumula
+/// para a opacidade em vez de ficar presa no `max` de um único dab.
+pub(crate) fn alpha_darken_alpha(
+    flow: f32,
+    opacity: f32,
+    average_opacity: f32,
+    src_alpha: f32,
+    dst_alpha: f32,
+    mask: f32,
+) -> f32 {
+    let full_flow_alpha = if average_opacity > opacity {
+        // reverseBlend = dstAlpha / averageOpacity
+        let reverse_blend = if average_opacity > 0.0 {
+            dst_alpha / average_opacity
+        } else {
+            0.0
+        };
+        if average_opacity > dst_alpha {
+            src_alpha + (average_opacity - src_alpha) * reverse_blend.clamp(0.0, 1.0)
+        } else {
+            dst_alpha
+        }
+    } else if opacity > dst_alpha {
+        dst_alpha + (opacity - dst_alpha) * mask.clamp(0.0, 1.0)
+    } else {
+        dst_alpha
+    };
+    let flow = flow.clamp(0.0, 1.0);
+    if flow >= 1.0 {
+        full_flow_alpha
+    } else {
+        // Creamy: calculateZeroFlowAlphaLegacy = dstAlpha.
+        dst_alpha + (full_flow_alpha - dst_alpha) * flow
+    }
+}

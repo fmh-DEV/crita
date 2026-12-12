@@ -1,0 +1,595 @@
+//! Brush-parameter and configuration types for the Pixel engine (Krita paint
+//! op settings): the dab `Texture`, source/painting modes, `ColorDynamics`,
+//! `Airbrush`, `MaskedBrush`, `AutoMix`, `PixelBrushParams` itself, and the
+//! `PrecisionMode` (subpixel placement). Pure data + `Default`/impls; no
+//! per-dab work, no allocation.
+
+use crate::color::ColorMixMode;
+use crate::mask::BrushTip;
+use crate::sensors::{CurveOption, MirrorOption, SensorInput, StrokeMetrics};
+use crate::stabilization::Stabilization;
+use crate::surface::{Rgba, SampleMode};
+
+/// Textura do dab (Krita: KisTextureOptionData, subconjunto procedural).
+/// Modula a cobertura do dab por um padrão em *tile*, dentro do bbox do dab.
+/// Desativada (default) = caminho rápido, sem amostragem.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Texture {
+    /// Krita: `isEnabled`.
+    pub enabled: bool,
+    /// Padrão procedural (Krita usa uma imagem `textureData`; aqui um padrão
+    /// determinístico, portável e sem recursos externos).
+    pub pattern: TexturePattern,
+    /// Krita: `strength` — quanto o padrão modula a máscara, 0..1. 0 = noop.
+    pub strength: f32,
+    /// Tamanho do tile em px (Krita: `scale`, simplificado).
+    pub scale: f32,
+    /// Deslocamento do padrão (Krita: offsetX/Y).
+    pub offset: (f32, f32),
+}
+
+impl Default for Texture {
+    fn default() -> Self {
+        Texture {
+            enabled: false,
+            pattern: TexturePattern::Checker,
+            strength: 0.0,
+            scale: 16.0,
+            offset: (0.0, 0.0),
+        }
+    }
+}
+
+impl Texture {
+    /// Ativa só quando ligada E com força > 0 (senão o fast path roda intacto).
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.strength > 0.0
+    }
+}
+
+/// Padrões procedurais (substituem a imagem de textura do Krita; `Pattern`
+/// livre fica para quando houver resources — ADR-0006).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexturePattern {
+    Checker,
+    Dots,
+    Noise,
+}
+
+/// Fonte da cor do traço (Krita: KisColorSourceOption, combo de 6 modos).
+/// Só `Plain` e `Canvas` estão ligados ao pipeline hoje; os demais existe no
+/// preset (UI) e caem em `Plain` quando não há gerador (documentado).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SourceMode {
+    /// Cor do foreground, sem variação (default, fast path).
+    #[default]
+    PlainColor,
+    /// Cor gerada por gradiente (não conectado; cai em Plain).
+    Gradient,
+    /// Aleatória por traço, uniforme (não conectado; cai em Plain).
+    UniformRandom,
+    /// Aleatória por dab (não conectado; cai em Plain).
+    TotalRandom,
+    /// Padrão (não conectado; cai em Plain).
+    Pattern,
+    /// Padrão travado (não conectado; cai em Plain).
+    LockedPattern,
+}
+
+impl SourceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceMode::PlainColor => "Plain color",
+            SourceMode::Gradient => "Gradient",
+            SourceMode::UniformRandom => "Uniform random",
+            SourceMode::TotalRandom => "Total random",
+            SourceMode::Pattern => "Pattern",
+            SourceMode::LockedPattern => "Locked pattern",
+        }
+    }
+}
+
+/// Modo de pintura do traço (Krita: PaintingMode). `BuildUp` é o AlphaDarken
+/// Creamy; `Wash` compartilha a composição; `Erase` é o "transparent color" do
+/// CSP — cada dab **remove** cobertura (destination-out) em vez de depositar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PaintingMode {
+    /// Build up: dabs acumulam (AlphaDarken/creamy). Default.
+    #[default]
+    BuildUp,
+    /// Wash: cobertura uniforme (mesma composição; reservado).
+    Wash,
+    /// Erase: cada dab subtrai cobertura de destino (destination-out), como o
+    /// pincel com cor transparente. Cor do destino preservada; só o alfa cai.
+    Erase,
+}
+
+impl PaintingMode {
+    /// Whether this mode removes coverage instead of depositing paint.
+    pub fn is_erase(self) -> bool {
+        matches!(self, PaintingMode::Erase)
+    }
+}
+
+/// Dinâmica de cor por dab (Krita: KisColorSourceOption, KisColorDarkenOption,
+/// KisHSVOption e variantes de KisColorfulBrush; subconjunto).
+/// Desligada (default): a cor do traço é a constante resolvida uma vez
+/// (fast path).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorDynamics {
+    /// Fonte de cor do traço (Krita: colorSource). Default `PlainColor`.
+    pub source_mode: SourceMode,
+    /// "Source": a cada traço, a cor do pincel é a amostrada no canvas (como
+    /// um "pick and paint"). Default false (usa a cor do foreground).
+    /// Mantido para compatibilidade; `source_mode == PlainColor` com este
+    /// true = mesma coisa.
+    pub source_from_canvas: bool,
+    /// "Source" gradient factor (Krita: colorSource + sensor). 0 = the first
+    /// colour (foreground), 1 = the second (background/picked); drives Gradient.
+    pub source: CurveOption,
+    /// "Darken"/"Fade to color" por dab (Krita: KisColorDarkenOption, uma
+    /// CurveOption com sensores). Desmarcada → noop.
+    pub darken: CurveOption,
+    /// "Mix" por dab rumo a `mix_target` (Krita: KisColorfulBrush option).
+    /// Desmarcada → noop.
+    pub mix: CurveOption,
+    /// "Hue"/"Saturation"/"Value" por dab (Krita: KisHSVOption; as três
+    /// compartilham o mesmo objeto). Desmarcada → noop.
+    pub hsv: CurveOption,
+    /// "Saturation" por dab (Krita: KisHSVOption ramo sat). Delta de saturação
+    /// em torno da cor base (neutro 0.5). Desmarcada → noop.
+    pub sat: CurveOption,
+    /// "Value" por dab (Krita: KisHSVOption ramo val). Delta de valor/luma em
+    /// torno da cor base (neutro 0.5). Desmarcada → noop.
+    pub val: CurveOption,
+    /// Modo de pintura (Krita: paintingMode).
+    pub painting_mode: PaintingMode,
+}
+
+/// A Color dynamic is a CurveOption that starts unchecked (no effect) with
+/// strength 1 and the standard 0..1 range — the slider "Strength" here is the
+/// per-dab amplitude, and sensors/curves modulate it like any option.
+fn color_option(id: &str) -> CurveOption {
+    let mut o = CurveOption::new(id);
+    o.is_checked = false;
+    o
+}
+
+impl Default for ColorDynamics {
+    fn default() -> Self {
+        ColorDynamics {
+            source_mode: SourceMode::PlainColor,
+            source_from_canvas: false,
+            source: color_option("Source"),
+            darken: color_option("Darken"),
+            mix: color_option("Mix"),
+            hsv: color_option("Hue"),
+            sat: color_option("Saturation"),
+            val: color_option("Value"),
+            painting_mode: PaintingMode::BuildUp,
+        }
+    }
+}
+
+impl ColorDynamics {
+    /// Ativa quando algum efeito por dab está ligado (> 0). Fonte no canvas
+    /// é resolvida uma vez por traço e não força o caminho por dab.
+    pub fn is_active(&self) -> bool {
+        self.darken.is_checked
+            || self.mix.is_checked
+            || self.hsv.is_checked
+            || self.sat.is_checked
+            || self.val.is_checked
+    }
+}
+
+/// Limite inferior do Airbrush Rate (Krita: slider "Rate", 1.00..1000.00 Hz).
+pub const AIRBRUSH_RATE_MIN: f32 = 1.0;
+/// Limite superior do Airbrush Rate (Krita: slider "Rate", 1.00..1000.00 Hz).
+pub const AIRBRUSH_RATE_MAX: f32 = 1000.0;
+/// Teto de dabs emitidos por tick de Airbrush: cobre o máximo físico
+/// (1000 Hz × 1 s de `dt` clampado) com folga, e mantém um limite duro contra
+/// um *burst* mesmo se o clamp de `dt` mudar. O excedente é descartado.
+pub(crate) const AIRBRUSH_MAX_DABS_PER_EMIT: u32 = 1024;
+/// Clamp do `dt` aceito por frame (s). Um stall longo (janela minimizada,
+/// breakpoint, thread travada) não pode virar um *burst* de milhares de dabs:
+/// cada frame contribui no máximo `AIRBRUSH_DT_CLAMP_S` s e o resto é
+/// descartado (shedding), como o Krita corta o `effectiveRateMs` do frame.
+pub(crate) const AIRBRUSH_DT_CLAMP_S: f32 = 1.0;
+
+/// Airbrush "Rate" (Krita: KisAirbrushOptionProperties: rate/rateEnabled).
+/// Quando ligado, dabs são emitidos por **tempo** mesmo com o cursor parado,
+/// e também por **distância** ao longo de um traço em movimento — os dois
+/// gatilhos coexistem sem se atropelar (spacing por movimento + cadência por
+/// tempo).
+///
+/// Fluxo (tudo na engine; a UI só repassa o `dt` real do frame):
+/// - `line_to` (movimento) registra o cursor atual (posição + pressão/tilt +
+///   relógio). Com o spacing por distância ativo (Override Spacing
+///   **desmarcado**) ele emite dabs por distância e zera o acumulador de tempo
+///   ao mover; com Override **marcado** (`distance_spacing_enabled == false`)
+///   não emite por distância (só o dab inicial do press) e o acumulador de
+///   tempo **não** é zerado — o tempo passa a ser o único gatilho.
+/// - `airbrush_tick(dt)` (a UI chama por frame enquanto o traço está vivo)
+///   acumula o tempo e emite os dabs por tempo no cursor atual (parado ou não),
+///   devolvendo a bbox pintada para o dirty rect.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Airbrush {
+    pub enabled: bool,
+    /// Dabs por segundo (Krita: rate), clampado em
+    /// [`AIRBRUSH_RATE_MIN`]..=[`AIRBRUSH_RATE_MAX`] (1.00..1000.00).
+    pub rate: f32,
+    /// Krita: `ignoreSpacing` ("Override spacing"). **Marcado** → o spacing por
+    /// distância é desligado quando o Airbrush está ligado
+    /// (`distanceSpacingEnabled = !ignoreSpacing`), restando só os dabs por
+    /// tempo. **Desmarcado** → spacing por distância normal + tempo coexistem.
+    /// Ver [`distance_spacing_enabled`].
+    pub override_spacing: bool,
+    /// Modulação dinâmica da taxa (Krita: KisAirbrushOption herda
+    /// KisCurveOption). Desmarcada (`is_checked = false`) = `rate` fixo. Quando
+    /// marcada, o valor `size_like_value` (0..1: strength × curva × sensores)
+    /// escala a base: `rate × value`, sempre clampado em
+    /// [`AIRBRUSH_RATE_MIN`]..=[`AIRBRUSH_RATE_MAX`].
+    /// O id "Rate" é o prefixo das chaves no .kpp e do preview do editor.
+    pub option: CurveOption,
+}
+
+impl Default for Airbrush {
+    fn default() -> Self {
+        // Krita: a opção Rate nasce desmarcada no presets básicos; strength
+        // no máximo do range (1.0). Rate fixo default = 60 dab/s.
+        let mut option = CurveOption::new("Rate");
+        option.is_checked = false;
+        Airbrush {
+            enabled: false,
+            rate: 60.0,
+            override_spacing: true,
+            option,
+        }
+    }
+}
+
+impl Airbrush {
+    /// Taxa efetiva em dabs/s (Hz) para um dab, já com a modulação dinâmica e
+    /// o clamp 1.00..1000.00. Base = slider `rate` (clampado). Opção
+    /// desmarcada → base fixa. Marcada → `value ∈ [0,1]` (strength × curva ×
+    /// sensores) escala a base: `base × value`. Resultado sempre finito e
+    /// dentro do range (o piso de 1.00 preserva a emissão lenta do Krita).
+    pub fn effective_rate(&self, input: &SensorInput, metrics: &StrokeMetrics) -> f32 {
+        let base = if self.rate.is_finite() {
+            self.rate.clamp(AIRBRUSH_RATE_MIN, AIRBRUSH_RATE_MAX)
+        } else {
+            AIRBRUSH_RATE_MIN
+        };
+        if !self.option.is_checked {
+            return base;
+        }
+        let v = self.option.size_like_value(input, metrics, true) as f32;
+        let v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let rate = base * v;
+        if rate.is_finite() {
+            rate.clamp(AIRBRUSH_RATE_MIN, AIRBRUSH_RATE_MAX)
+        } else {
+            AIRBRUSH_RATE_MIN
+        }
+    }
+}
+
+/// Segunda ponta mascaradora (Krita: KisMaskingBrushOption em Masked Brush).
+/// Desativada (default) = só a ponta primária (fast path). Quando ativa,
+/// gera a máscara secundária com seu próprio tip/tamanho/etc e MULTIPLICA a
+/// cobertura primária pelo valor da secundária no bbox do dab (sem alocação
+/// por dab: lê a máscara primária e amostra a secundária no ponto).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskedBrush {
+    pub enabled: bool,
+    /// Opacidade extra aplicada após o produto (0..1; 1 = sem perda).
+    pub opacity: f32,
+    /// Flow extra (taxa de aproximação) da máscara secundária.
+    pub flow: f32,
+    /// Segunda ponta (Krita: KisBrush da masked brush).
+    pub tip: BrushTip,
+    /// Escala do diâmetro da ponta secundária (relativa ao brush principal).
+    pub size: f32,
+    /// Rotação extra (somada à do dab principal).
+    pub angle: f32,
+}
+
+impl Default for MaskedBrush {
+    fn default() -> Self {
+        // BrushTip default é círculo neutro; desligado por padrão.
+        MaskedBrush {
+            enabled: false,
+            opacity: 1.0,
+            flow: 1.0,
+            tip: BrushTip::default(),
+            size: 1.0,
+            angle: 0.0,
+        }
+    }
+}
+
+impl MaskedBrush {
+    pub fn is_active(&self) -> bool {
+        // Ativa quando ligada; opacity 0 zera a cobertura (não desliga).
+        self.enabled
+    }
+}
+
+/// Parâmetros do Pixel Brush (subset dos que o preset .kpp expõe para
+/// `paintopid="defaultbrush"`). Crescer aqui = seguir o .kpp, não inventar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PixelBrushParams {
+    pub size: f32,    // diâmetro em px (Krita: "Size")
+    pub opacity: f32, // 0..1 (Krita: "Opacity")
+    pub spacing: f32, // fração do diâmetro (Krita: "Spacing"; 0.25 = dab a cada ¼)
+    pub color: Rgba,  // cor de foreground (vem do seletor, não do preset)
+    /// Cor secundária (Krita background) para o source Gradient.
+    pub background: Rgba,
+    /// Dinâmica do diâmetro (Krita: KisPressureSizeOption). Default: sensor
+    /// Pressure com curva identidade — diâmetro ∝ pressão.
+    pub size_option: CurveOption,
+    /// Dinâmica da opacidade (Krita: KisOpacityOption). Default:
+    /// presente mas desmarcada, como nos presets básicos do Krita.
+    pub opacity_option: CurveOption,
+    /// Dinâmica do flow (Krita: KisFlowOption — parte do
+    /// KisFlowOpacityOption2). NotCheckable no Krita: sempre aplicada;
+    /// `is_checked` é ignorado. Default: strength 1.0 sem sensores.
+    pub flow_option: CurveOption,
+    /// Dinâmica do espaçamento entre dabs (Krita: KisSpacingOption):
+    /// multiplica o spacing base; desmarcada → 1.0.
+    pub spacing_option: CurveOption,
+    /// Dinâmica do ratio do dab — escala vertical (Krita: KisRatioOption;
+    /// desmarcada → 1.0, círculo).
+    pub ratio_option: CurveOption,
+    /// Dinâmica do softness do fade da máscara (Krita: KisSoftnessOption,
+    /// range 0.1..1; desmarcada → 1.0, fade normal).
+    pub softness_option: CurveOption,
+    /// Dinâmica da rotação do dab (Krita: KisRotationOption; desmarcada →
+    /// ângulo 0). Com o sensor DrawingAngle ativo, a elipse alinha o eixo
+    /// longo à direção do traço.
+    pub rotation_option: CurveOption,
+    /// Espelho do dab por sensor (Krita: KisMirrorOption).
+    pub mirror_option: MirrorOption,
+    /// Scatter (Krita: KisScatterOption + mixin Scatter/AxisX/AxisY):
+    /// desloca cada dab por um offset aleatório proporcional ao diâmetro
+    /// efetivo. Desmarcada ou sem eixos → sem deslocamento.
+    pub scatter_option: CurveOption,
+    pub scatter_x: bool,
+    pub scatter_y: bool,
+    /// Sharpness (Krita: KisSharpnessOption::applyThreshold): fora da faixa
+    /// suave, o alfa da máscara vira 0/1. Desmarcada → máscara intacta.
+    pub sharpness_option: CurveOption,
+    /// Faixa suave preservada pelo Sharpness em % (Krita:
+    /// "Sharpness/softness", 0..100).
+    pub sharpness_softness: u8,
+    /// Brush Tip: mask type, shape, spikes, randomness, density, antialias
+    /// (Krita: KisAutoBrush/KisMaskGenerator; ADR-0002 item 4).
+    pub tip: BrushTip,
+    /// Extensão Crita (não existe no Krita, ADR-0005): a cada traço a cor
+    /// do pincel "suja" com a cor já depositada no canvas, misturada como
+    /// pigmento. `None` = comportamento fiel ao Krita.
+    pub auto_mix: Option<AutoMix>,
+    /// Modo de mistura de tinta (ADR-0005), propriedade do brush como o `tip`.
+    /// `None` = sem mistura (default). `Spectral`/`Pbm` fazem o dab coletar a
+    /// cor do canvas sob ele (do tamanho do dab) e misturar com a cor do
+    /// pincel — "pincel sujo" por dab, como tinta sobre tela real. Ver
+    /// `crate::color::ColorMixMode`.
+    pub color_mix_mode: ColorMixMode,
+    /// Mistura cor do pincel × cor do canvas **por dab** (coleta amostragem do
+    /// tamanho do dab). Ativa só quando `color_mix_mode.is_active()`. Desligada
+    /// = fast path (os dabs pintam a cor resolvida do traço).
+    pub mix_per_dab: bool,
+    /// Fração da cor do canvas na mistura por dab (0..1; 1 = o dab assume a
+    /// cor misturada, 0.5 = meio a meio). Só usada com `mix_per_dab`.
+    pub color_mix_amount: f32,
+    /// Raio de amostragem do canvas na mistura por dab, como múltiplo do raio
+    /// efetivo do dab (Dulling: `1.0` = do tamanho do dab, `>1` = região maior
+    /// para pegar tinta da vizinhança e não só o dab recente). Só com
+    /// `mix_per_dab`.
+    pub mix_sample_scale: f32,
+    /// Pixels físicos por pixel lógico (pixels per point). O buffer do canvas
+    /// é físico, mas o AA (`+1 px`) e o limiar de supersampling (`< 10 px`) do
+    /// Krita são em px de documento; `dynamics` leva este fator ao
+    /// `DabGeometry`. Preview lógico = 1.0.
+    pub device_scale: f32,
+    /// Estabilização do traço **deste brush** (estilo CSP; no Krita é opção
+    /// global de ferramenta). O preset carrega junto, então cada brush tem o
+    /// seu — como ao carregar um brush no CSP. O paint op não a usa; o
+    /// `StrokeSession` a aplica antes de cada `line_to`.
+    pub stabilization: Stabilization,
+    /// Textura do dab (Krita: KisTextureOption). Desativada = fast path.
+    pub texture: Texture,
+    /// Dinâmica da força da textura (Krita: KisTextureOption herda
+    /// KisCurveOption; strength com sensores/curva). Desmarcada → usa
+    /// `texture.strength` fixo; marcada → strength dinâmico do sensor.
+    pub texture_option: CurveOption,
+    /// Dinâmica de cor por dab (Source/Darken/Mix/HSV). Desligada = fast path.
+    pub color_dynamics: ColorDynamics,
+    /// Airbrush/Rate (emissão por tempo). Desligado = fast path.
+    pub airbrush: Airbrush,
+    /// Segunda ponta mascaradora (Krita: Masked Brush). Desligada = fast path.
+    pub masked_brush: MaskedBrush,
+    /// Precisão do posicionamento do dab (Krita: KisPrecisionOption — subpixel,
+    /// NÃO supersampling). Default `Fixed(1.0)` = subpixel total, o comportamento
+    /// anterior aos presets carregarem Precision.
+    pub precision: PrecisionMode,
+    /// Which brush-tip tab is active (Krita: `BrushData::type`, Auto/Predefined/
+    /// Text). All three keep their data at once so switching never loses
+    /// settings. `Auto` uses `tip`; `Predefined`/`Text` use `sampled`.
+    pub brush_type: crate::tip::BrushType,
+    /// Sampled bitmap for the `Predefined`/`Text` tabs (Krita: PredefinedBrushData
+    /// / rasterised TextBrushData). Ignored when `brush_type == Auto`.
+    pub sampled: crate::tip::SampledTip,
+}
+
+/// Auto-mix da cor do pincel com o canvas (modelo ColorPlus, ADR-0005).
+/// Amostra uma vez por traço, antes do primeiro dab: o traço inteiro usa a
+/// cor misturada (bordas nítidas, sem arrasto de tinta — isso é colorsmudge).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoMix {
+    /// Fração da cor do canvas no resultado (0..1).
+    pub amount: f32,
+    /// Raio de amostragem em px ao redor do primeiro dab.
+    pub sample_radius: f32,
+    /// Como a cor é coletada debaixo do dab (média da região ou grade).
+    pub sample_mode: SampleMode,
+}
+
+impl Default for PixelBrushParams {
+    fn default() -> Self {
+        // Krita (KisCurveOptionData): opções checkable nascem desmarcadas,
+        // strength = max do range
+        let mut opacity_option = CurveOption::new("Opacity").with_pressure_default();
+        opacity_option.is_checked = false;
+        let mut ratio_option = CurveOption::new("Ratio");
+        ratio_option.is_checked = false;
+        let mut softness_option = CurveOption::new("Softness");
+        softness_option.is_checked = false;
+        softness_option.strength_min = 0.1;
+        let mut rotation_option = CurveOption::new("Rotation");
+        rotation_option.is_checked = false;
+        let mut spacing_option = CurveOption::new("Spacing");
+        spacing_option.is_checked = false;
+        let mut scatter_option = CurveOption::new("Scatter");
+        scatter_option.is_checked = false;
+        // Krita: KisScatterOptionData — range 0..5, strength default = max
+        scatter_option.strength = 5.0;
+        scatter_option.strength_max = 5.0;
+        let mut sharpness_option = CurveOption::new("Sharpness");
+        sharpness_option.is_checked = false;
+        PixelBrushParams {
+            size: 24.0,
+            opacity: 1.0,
+            // Default do app: Spacing 0.10 (fração do diâmetro).
+            spacing: 0.10,
+            color: Rgba::BLACK,
+            background: Rgba::WHITE,
+            size_option: CurveOption::new("Size").with_pressure_default(),
+            opacity_option,
+            flow_option: CurveOption::new("Flow"),
+            spacing_option,
+            ratio_option,
+            softness_option,
+            rotation_option,
+            mirror_option: MirrorOption::new(),
+            scatter_option,
+            scatter_x: true,
+            scatter_y: true,
+            sharpness_option,
+            sharpness_softness: 0,
+            tip: BrushTip::default(),
+            auto_mix: None,
+            color_mix_mode: ColorMixMode::default(),
+            mix_per_dab: false,
+            color_mix_amount: 0.5,
+            mix_sample_scale: 1.0,
+            device_scale: 1.0,
+            stabilization: Stabilization::csp_default(),
+            texture: Texture::default(),
+            texture_option: CurveOption::new("Texture"),
+            color_dynamics: ColorDynamics::default(),
+            airbrush: Airbrush::default(),
+            masked_brush: MaskedBrush::default(),
+            precision: PrecisionMode::default(),
+            brush_type: crate::tip::BrushType::Auto,
+            sampled: crate::tip::SampledTip::default(),
+        }
+    }
+}
+
+/// Precisão do dab (Krita: `KisPrecisionOption`).
+///
+/// Modelo fiel ao Krita: um `level` 1..=5 (default 5) + `auto`. Cada nível define
+/// tolerâncias de reaproveitamento do cache de dab (`kis_dab_cache_base.cpp`,
+/// `precisionLevels[]`); o efeito visível no posicionamento é a **precisão
+/// subpixel**: níveis 1–3 desligam o subpixel (dab no pixel inteiro), o 4 usa
+/// 50% e o 5 é exato. Não é supersampling nem AA (esses vivem no `BrushTip`).
+///
+/// `Auto` reproduz `effectivePrecisionLevel`: dab menor que 30 px (ou sem
+/// opções de posição imprecisa — scatter/rotation/airbrush) usa nível 5; senão,
+/// nível 3. Resolvido por dab em `f32`/`u8`, zero alocação no hot path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrecisionMode {
+    /// Nível de precisão 1..=5 (Krita: `KisPrecisionOption/precisionLevel`).
+    /// 5 = melhor qualidade/exato (default); 1 = mais rápido.
+    pub level: u8,
+    /// Precisão automática por tamanho do dab (Krita: `AutoPrecisionEnabled`).
+    pub auto: bool,
+}
+
+impl Default for PrecisionMode {
+    /// Krita: `precisionLevel = 5`, `useAutoPrecision = false`.
+    fn default() -> Self {
+        PrecisionMode {
+            level: 5,
+            auto: false,
+        }
+    }
+}
+
+/// Tamanho-limite (px de documento) do `Auto`: abaixo disso o Krita memoiza o
+/// dab em nível 5 (subpixel exato). `kis_precision_option.cpp`.
+pub const PRECISION_AUTO_SIZE_THRESHOLD: f32 = 30.0;
+
+/// Fração do deslocamento subpixel **preservada** por nível (1..=5).
+/// Deriva da coluna `subPixel` de `precisionLevels[]` do Krita (tolerância de
+/// 1 → sem subpixel; 0.5 → metade; ~0 → exato): preservada = 1 − tolerância.
+#[inline]
+fn precision_fraction(level: u8) -> f32 {
+    match level {
+        1..=3 => 0.0, // tolerância subpixel 1.0 → dab no pixel inteiro
+        4 => 0.5,     // tolerância 0.5
+        _ => 1.0,     // nível 5 (ou inválido→default): exato
+    }
+}
+
+impl PrecisionMode {
+    /// Nível efetivo para um dab (Krita: `effectivePrecisionLevel`).
+    /// `auto`: nível 5 para dabs pequenos (`< 30 px`) ou quando não há opções
+    /// de posição imprecisa; nível 3 caso contrário. Fora do `auto`, o próprio
+    /// `level` (clampado a 1..=5).
+    pub fn effective_level(self, diameter_px: f32, has_imprecise_position: bool) -> u8 {
+        if !self.auto {
+            return self.level.clamp(1, 5);
+        }
+        let d = if diameter_px.is_finite() {
+            diameter_px.max(0.0)
+        } else {
+            0.0
+        };
+        if d < PRECISION_AUTO_SIZE_THRESHOLD || !has_imprecise_position {
+            5
+        } else {
+            3
+        }
+    }
+
+    /// Fração subpixel efetiva (0..=1) para um dab de diâmetro `diameter_px`
+    /// px de documento. Pura, zero alocação — chamada por dab no hot path.
+    pub fn effective(self, diameter_px: f32, has_imprecise_position: bool) -> f32 {
+        precision_fraction(self.effective_level(diameter_px, has_imprecise_position))
+    }
+}
+
+/// Aplica a precisão ao deslocamento subpixel do dab: escala a fração por
+/// `precision` rumo ao inteiro mais próximo (1 = intacta, 0 = inteiro). Pode
+/// devolver valores em `[-0.5, 1.5)`; o chamador recolhe o `floor` na origem
+/// inteira, de modo que o *centro* do dab é que muda — o footprint da máscara
+/// segue consistente (tamanho e origem andam juntos). Zero alocação.
+#[inline]
+pub(crate) fn apply_precision(subpixel: [f32; 2], precision: f32) -> [f32; 2] {
+    let p = precision.clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return subpixel;
+    }
+    let quantise = |f: f32| -> f32 {
+        let rounded = f.round();
+        f + (rounded - f) * (1.0 - p)
+    };
+    [quantise(subpixel[0]), quantise(subpixel[1])]
+}
