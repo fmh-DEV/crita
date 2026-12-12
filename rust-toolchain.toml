@@ -1,0 +1,8 @@
+[toolchain]
+# Pinned toolchain for a reproducible build. ADR-0007 requires Rust >= 1.95
+# for craft-libs; we pin the version this workspace is developed and CI-tested
+# against. Bump deliberately (see CONTRIBUTING.md); `rust-toolchain.toml` +
+# `Cargo.lock` keep local and CI in lockstep.
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

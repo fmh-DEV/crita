@@ -1,0 +1,75 @@
+name: CI
+
+# Reproducible build guard for the external forks (craft-libs, and the
+# storytold egui/winit patches, ADR-0007/ADR-0018). Every PR and push to main
+# runs the same locked toolchain so a fork bump that breaks the build is caught
+# here, not on a contributor's machine.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep the git-fork fetches out of the (large) registry cache churn; the
+  # dedicated git cache below restores them by key.
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    # macOS is required: crita-input has macOS-only (cfg(target_os = "macos"))
+    # AppKit code that must be compiled and its tests exercised. Linux builds
+    # the rest (winit X11/Wayland) to catch cross-platform breakage.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Linux system libraries needed by winit (X11/Wayland) and wgpu.
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev \
+            libvulkan-dev
+
+      # Honors rust-toolchain.toml (pinned channel + rustfmt/clippy).
+      - name: Install toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+
+      # Cache the cargo registry AND the git checkouts of the storytold forks,
+      # so a run does not re-clone craft-libs / egui / winit from scratch.
+      - name: Cache cargo (registry + git forks + target)
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Separate cache per OS; restore-keys keep forks warm across rev bumps.
+          key: ${{ matrix.os }}
+          cache-on-failure: true
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: cargo test --workspace --locked
+        run: cargo test --workspace --locked
+
+      - name: cargo check (ui-egui examples) --locked
+        run: cargo check -p crita-ui-egui --examples --locked
+
+      # NOTE: the workspace currently has ~28 pre-existing clippy warnings, so
+      # `-D warnings` is intentionally NOT used yet; this gates on *new* build
+      # breakage only. Remove the caveat once the backlog is cleared and flip
+      # to `-- -D warnings`.
+      - name: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked
