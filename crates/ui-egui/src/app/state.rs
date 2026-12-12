@@ -19,10 +19,10 @@ use craft::ui::runtime::{InstallError, InstallSpec};
 use craft::ui::shell::embed::{self};
 use craft::window::system::SystemWindows;
 use crita_brush_engine::{
-    factory_for, registry, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba,
-    Stabilization, StrokeCommand, StrokeSample, StrokeSession, Surface, TipType,
+    registry, Image, PaintOp, PenSample, PixelBrushParams, Rgba, Stabilization, StrokeCommand,
+    StrokeSample, StrokeSession, Surface, TipType,
 };
-use crita_engine::{Journal, ToolState};
+use crita_engine::{Journal, LiveStroke, ToolState};
 use crita_input::TabletSample;
 use eframe::egui;
 
@@ -117,17 +117,6 @@ impl Tool {
 
 /// The last finished stroke kept editable on the canvas (live preview).
 ///
-/// `baseline` is the canvas state *before* this stroke (shared with the
-/// `undo_stack` entry via `Rc`, so it costs no extra full-buffer copy). To
-/// re-render: copy `baseline` back into the canvas, then replay `points` with
-/// the CURRENT brush — deterministic, the same path as undo/`paint.stroke`.
-/// `command.brush` is deliberately not stored: the live preview always uses
-/// the current tool brush so parameter edits (size, colour, curves...) show up.
-pub(crate) struct LiveStroke {
-    pub(crate) baseline: Rc<Vec<Rgba>>,
-    pub(crate) points: Vec<StrokeSample>,
-}
-
 pub struct CritaApp {
     /// The live dock workspace; changes only through `panels::apply`.
     pub(crate) dock: Arc<Workspace<String>>,
@@ -339,7 +328,8 @@ impl CritaApp {
     /// on-screen display factor, fed to the engine as `device_scale` for the
     /// dab's AA width).
     pub(crate) fn physical_brush_size(&self) -> f32 {
-        self.tools.brush.size
+        // The backing buffer is the physical document, so dpi_scale = 1.
+        self.tools.physical_brush_params(1.0).size
     }
 
     /// Size of the physical backing buffer; dirty rects are tracked in these
@@ -437,12 +427,7 @@ impl CritaApp {
     /// it edits, like Krita's option widgets — ADR-0006, item 2). Engines
     /// without an editor in the shell yet get factory defaults.
     pub(crate) fn current_brush(&self) -> Box<dyn PaintOp> {
-        if self.tools.engine_id != "defaultbrush" {
-            return factory_for(&self.tools.engine_id)
-                .map(|f| (f.create)())
-                .unwrap_or_else(|| Box::new(PixelBrush::new(PixelBrushParams::default())));
-        }
-        Box::new(PixelBrush::new(self.physical_brush_params()))
+        self.tools.build_paint_op(1.0)
     }
 
     /// The brush exactly as the canvas paints with it: physical size,
@@ -451,35 +436,8 @@ impl CritaApp {
     /// and to record `StrokeCommand.brush`, so a replay reproduces the same
     /// dabs on any DPI (logical vs physical divergence was the replay bug).
     pub(crate) fn physical_brush_params(&self) -> PixelBrushParams {
-        let mut params = self.tools.brush.clone();
-        params.size = self.physical_brush_size();
-        // The canvas buffer IS the physical document (A4 at its dpi), so one
-        // buffer pixel is one document pixel: `device_scale = 1` keeps the
-        // dab's AA at 1 document px (same AA/brush ratio as before, without a
-        // spurious 2x from the old doc×ppp buffer convention).
-        params.device_scale = 1.0;
-        params.color = Rgba {
-            r: self.brush_color.r,
-            g: self.brush_color.g,
-            b: self.brush_color.b,
-            a: 1.0,
-        };
-        // "Transparent color": the brush erases (destination-out) instead of
-        // painting; the active colour is ignored while it is set.
-        if self.color_ctx.no_color() {
-            params.color_dynamics.painting_mode = crita_brush_engine::PaintingMode::Erase;
-        }
-        // Background colour feeds Mix/Gradient sources in Color dynamics.
-        let bg = self.color_ctx.background();
-        params.background = Rgba {
-            r: bg.r,
-            g: bg.g,
-            b: bg.b,
-            a: 1.0,
-        };
-        // Stabilization in physical units (the replay must not re-scale).
-        params.stabilization = self.physical_smoothing();
-        params
+        // The backing buffer is the physical document, so dpi_scale = 1.
+        self.tools.physical_brush_params(1.0)
     }
 
     pub(crate) fn sample(&self, cx: f32, cy: f32) -> PenSample {
@@ -654,6 +612,21 @@ impl CritaApp {
             &self.palette,
             &self.color_history,
         );
+        // The core owns the paint state; the UI panel only reflects/edits it.
+        self.tools.foreground = Rgba {
+            r: self.brush_color.r,
+            g: self.brush_color.g,
+            b: self.brush_color.b,
+            a: 1.0,
+        };
+        let bg = self.color_ctx.background();
+        self.tools.background = Rgba {
+            r: bg.r,
+            g: bg.g,
+            b: bg.b,
+            a: 1.0,
+        };
+        self.tools.transparent_erase = self.color_ctx.no_color();
     }
 
     pub(crate) fn brush_editor_panel(&mut self, ui: &mut egui::Ui) {
@@ -982,9 +955,7 @@ impl CritaApp {
     /// dpi), so distances are already in document px — no `pixels_per_point`
     /// scaling (that was only needed when the buffer was doc×ppp).
     pub(crate) fn physical_smoothing(&self) -> Stabilization {
-        let mut opts = self.tools.brush.stabilization.clone();
-        opts.zoom = 1.0;
-        opts
+        self.tools.physical_smoothing(1.0)
     }
 
     pub(crate) fn stroke_input(&self, pen: PenSample, time_ms: f64) -> StrokeSample {
@@ -1001,7 +972,28 @@ impl CritaApp {
 
     /// Starts a brush stroke at a physical canvas position. `time_s` is the
     /// pass time; samples carry it into the smoother.
+    /// Copies the colour panel's current paint state into the core `ToolState`
+    /// (the single source of truth). Called before any painting/replay so the
+    /// engine always sees the up-to-date foreground/background/erase flag.
+    pub(crate) fn sync_tools_color(&mut self) {
+        self.tools.foreground = Rgba {
+            r: self.brush_color.r,
+            g: self.brush_color.g,
+            b: self.brush_color.b,
+            a: 1.0,
+        };
+        let bg = self.color_ctx.background();
+        self.tools.background = Rgba {
+            r: bg.r,
+            g: bg.g,
+            b: bg.b,
+            a: 1.0,
+        };
+        self.tools.transparent_erase = self.color_ctx.no_color();
+    }
+
     pub(crate) fn begin_stroke(&mut self, pos: (f32, f32), time_s: f64) {
+        self.sync_tools_color();
         self.snapshot();
         // A new stroke takes over the live-preview role. The previous live
         // stroke is already baked into the canvas (and into this snapshot), so
@@ -1142,17 +1134,12 @@ impl CritaApp {
     /// path as `paint.stroke`/undo), so the result is pixel-identical to having
     /// painted the stroke with the current parameters. No-op when idle/none.
     pub(crate) fn rerender_live_stroke(&mut self) {
+        self.sync_tools_color();
         let Some(live) = self.live_stroke.as_ref() else {
             return;
         };
-        // Restore the pre-stroke canvas (undoes the previous render, so the
-        // stroke never doubles on itself when replaying again).
-        self.canvas.data.clone_from_slice(&live.baseline);
-        let command = StrokeCommand {
-            points: live.points.clone(),
-            brush: self.physical_brush_params(),
-        };
-        command.play_from_brush(&mut self.canvas);
+        let brush = self.physical_brush_params();
+        live.rerender(&mut self.canvas, brush);
         self.canvas_damage.mark_all(self.physical_size());
         // Remember the colour this render used so the wheel check is stable.
         self.live_render_for_color = Some(self.brush_color);

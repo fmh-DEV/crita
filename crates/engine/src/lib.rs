@@ -10,7 +10,13 @@
 //! consome). `BrushOptions` da UI some; o editor passa a editar um draft deste
 //! tipo e o comando valida/clampa antes de aplicar.
 
-use crita_brush_engine::{PixelBrushParams, StrokeCommand};
+mod live_stroke;
+pub use live_stroke::LiveStroke;
+
+use crita_brush_engine::{
+    factory_for, PaintOp, PaintingMode, PixelBrush, PixelBrushParams, Rgba, Stabilization,
+    StrokeCommand,
+};
 
 /// O estado da ferramenta ativa: engine e preset do brush. A estabilização de
 /// traço é propriedade do brush (`brush.stabilization`), estilo CSP — não é
@@ -19,6 +25,13 @@ use crita_brush_engine::{PixelBrushParams, StrokeCommand};
 pub struct ToolState {
     pub engine_id: String,
     pub brush: PixelBrushParams,
+    /// Foreground paint colour (the colour well's primary, sRGB 0..1).
+    pub foreground: Rgba,
+    /// Background colour (feeds the Color dynamics Mix/Gradient source).
+    pub background: Rgba,
+    /// "Transparent color" (CSP): when true the brush erases (destination-out,
+    /// `PaintingMode::Erase`) instead of painting. The active colour is ignored.
+    pub transparent_erase: bool,
 }
 
 impl Default for ToolState {
@@ -26,6 +39,9 @@ impl Default for ToolState {
         ToolState {
             engine_id: "defaultbrush".to_string(),
             brush: PixelBrushParams::default(),
+            foreground: Rgba::rgb(0.078, 0.078, 0.102),
+            background: Rgba::rgb(1.0, 1.0, 1.0),
+            transparent_erase: false,
         }
     }
 }
@@ -75,6 +91,67 @@ impl ToolState {
         }
         let before = std::mem::replace(&mut self.brush, after.clone());
         journal.set_brush(before, after, coalesce);
+    }
+
+    /// Stabilization in physical units. `dpi_scale` scales the smoothing
+    /// distances (the backing buffer is the physical document, so at
+    /// `dpi_scale = 1` this is the preset's own stabilization).
+    pub fn physical_smoothing(&self, dpi_scale: f32) -> Stabilization {
+        let mut opts = self.brush.stabilization.clone();
+        opts.zoom = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            dpi_scale
+        } else {
+            1.0
+        };
+        opts
+    }
+
+    /// The brush exactly as the canvas paints with it: physical size, DPI scale
+    /// on `device_scale = 1`, foreground/background colours, `PaintingMode::Erase`
+    /// when `transparent_erase` is set, and the stabilization in physical units.
+    /// Used both to build the live paint op and to record `StrokeCommand.brush`,
+    /// so a replay reproduces the same dabs. Does not mutate `self.brush`.
+    pub fn physical_brush_params(&self, dpi_scale: f32) -> PixelBrushParams {
+        let mut params = self.brush.clone();
+        let scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            dpi_scale
+        } else {
+            1.0
+        };
+        params.size = self.brush.size * scale;
+        // The canvas buffer IS the physical document: `device_scale = 1` keeps
+        // the dab's AA at 1 document px (no spurious 2x).
+        params.device_scale = 1.0;
+        params.color = Rgba {
+            r: self.foreground.r,
+            g: self.foreground.g,
+            b: self.foreground.b,
+            a: 1.0,
+        };
+        // "Transparent color": erase (destination-out) instead of painting.
+        if self.transparent_erase {
+            params.color_dynamics.painting_mode = PaintingMode::Erase;
+        }
+        params.background = Rgba {
+            r: self.background.r,
+            g: self.background.g,
+            b: self.background.b,
+            a: 1.0,
+        };
+        params.stabilization = self.physical_smoothing(scale);
+        params
+    }
+
+    /// Builds the live `PaintOp` for the selected engine (typed per engine,
+    /// ADR-0006). Non-`defaultbrush` engines use their factory; the Pixel
+    /// engine uses [`physical_brush_params`](Self::physical_brush_params).
+    pub fn build_paint_op(&self, dpi_scale: f32) -> Box<dyn PaintOp> {
+        if self.engine_id != "defaultbrush" {
+            return factory_for(&self.engine_id)
+                .map(|f| (f.create)())
+                .unwrap_or_else(|| Box::new(PixelBrush::new(PixelBrushParams::default())));
+        }
+        Box::new(PixelBrush::new(self.physical_brush_params(dpi_scale)))
     }
 }
 
@@ -266,5 +343,95 @@ mod flow_tests {
             panic!("segundo é paint.stroke")
         };
         assert_eq!(stroke.brush.size, 52.0, "o traço carrega o brush commitado");
+    }
+    #[test]
+    fn transparent_erase_sets_painting_mode_erase_without_mutating_preset() {
+        let mut tool = ToolState::default();
+        let original = tool.brush.clone();
+        tool.transparent_erase = false;
+        let normal = tool.physical_brush_params(1.0);
+        assert!(!normal.color_dynamics.painting_mode.is_erase());
+        tool.transparent_erase = true;
+        let erase = tool.physical_brush_params(1.0);
+        assert!(erase.color_dynamics.painting_mode.is_erase());
+        assert_eq!(tool.brush, original, "preset não é mutado");
+    }
+
+    #[test]
+    fn physical_params_scale_size_and_smoothing_by_dpi() {
+        let mut tool = ToolState::default();
+        tool.brush.size = 30.0;
+        tool.brush.stabilization.zoom = 1.0;
+        let p1 = tool.physical_brush_params(1.0);
+        assert_eq!(p1.size, 30.0);
+        assert_eq!(p1.device_scale, 1.0);
+        assert_eq!(p1.stabilization.zoom, 1.0);
+        let p2 = tool.physical_brush_params(2.0);
+        assert_eq!(p2.size, 60.0, "tamanho escala com dpi");
+        assert_eq!(p2.device_scale, 1.0, "device_scale fixo em 1");
+        assert_eq!(p2.stabilization.zoom, 2.0, "estabilização escala com dpi");
+        // foreground/background flow into the params
+        tool.foreground = Rgba::rgb(0.1, 0.2, 0.3);
+        tool.background = Rgba::rgb(0.9, 0.8, 0.7);
+        let p3 = tool.physical_brush_params(1.0);
+        assert!((p3.color.r - 0.1).abs() < 1e-6 && (p3.color.g - 0.2).abs() < 1e-6);
+        assert!((p3.background.r - 0.9).abs() < 1e-6);
+        assert_eq!(p3.color.a, 1.0);
+    }
+
+    #[test]
+    fn live_stroke_restores_baseline_and_rerenders_deterministically() {
+        use crita_brush_engine::{Image, PenSample, Rgba, StrokeSample, Surface};
+        use std::rc::Rc;
+        let mut canvas = Image::new(80, 40, Rgba::TRANSPARENT);
+        // baseline: a red filled canvas (the pre-stroke state).
+        for y in 0..40 {
+            for x in 0..80 {
+                canvas.set_pixel(x, y, Rgba::rgb(0.9, 0.1, 0.1));
+            }
+        }
+        let baseline = Rc::new(canvas.data.clone());
+        let points: Vec<StrokeSample> = (0..=10)
+            .map(|i| {
+                StrokeSample::new(
+                    PenSample::mouse(10.0 + i as f32 * 5.0, 20.0),
+                    0.0,
+                    i as f64 * 16.0,
+                )
+            })
+            .collect();
+        let live = LiveStroke::new(baseline.clone(), points.clone());
+
+        let mut brush = ToolState::default();
+        brush.brush.size = 12.0;
+        brush.brush.stabilization = Stabilization::off();
+        let params = brush.physical_brush_params(1.0);
+
+        // Render once.
+        live.rerender(&mut canvas, params.clone());
+        let first = canvas.data.clone();
+        // Rendering again from the same baseline is deterministic (same pixels).
+        live.rerender(&mut canvas, params.clone());
+        assert_eq!(
+            canvas.data, first,
+            "replay determinístico a partir do baseline"
+        );
+        // The baseline was restored before replay: at least one pixel now differs
+        // from the raw baseline (the stroke painted over it).
+        assert!(
+            canvas.data != *baseline,
+            "o traço foi repintado sobre o baseline"
+        );
+
+        // A different brush (bigger) produces a different render.
+        let mut bigger = params.clone();
+        bigger.size = 40.0;
+        let mut canvas2 = Image::new(80, 40, Rgba::TRANSPARENT);
+        canvas2.data.clone_from_slice(&baseline);
+        live.rerender(&mut canvas2, bigger);
+        assert!(
+            canvas2.data != first,
+            "brush diferente re-renderiza diferente"
+        );
     }
 }

@@ -458,6 +458,7 @@ mod airbrush_app_tests {
 
         // Enable transparent color and draw a stroke through the centre.
         app.color_ctx.set_no_color(true);
+        app.sync_tools_color();
         assert!(app
             .physical_brush_params()
             .color_dynamics
@@ -478,6 +479,7 @@ mod airbrush_app_tests {
 
         // With the toggle back off, the same brush paints again.
         app.color_ctx.set_no_color(false);
+        app.sync_tools_color();
         assert!(!app
             .physical_brush_params()
             .color_dynamics
