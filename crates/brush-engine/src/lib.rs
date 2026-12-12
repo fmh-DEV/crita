@@ -25,7 +25,7 @@ pub mod tip;
 pub use blend::{mix, src_over};
 pub use color::pbm::pbm_mix;
 pub use color::spectral::spectral_mix;
-pub use color::{mix_colors, ColorMixMode};
+pub use color::{mix_colors, mix_colors_stable, ColorMixMode};
 pub use curve::{CurvePoint, CubicCurve};
 pub use mask::{dab_bounds, dab_grid_bounds, dab_mask_size, AutoBrushMask, BrushTip, DabGeometry, MaskType, TipShape};
 pub use paintops::{

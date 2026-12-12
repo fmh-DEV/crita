@@ -52,3 +52,65 @@ pub fn mix_colors(mode: ColorMixMode, a: [f32; 3], b: [f32; 3], t: f32) -> [f32;
         ColorMixMode::Pbm => pbm_mix(a, b, t),
     }
 }
+
+/// Like [`mix_colors`] but **stable under near-equal inputs**, for the stateful
+/// "dirty brush" loop (`mix_dab_color`): PBM/Spectral are physical models that
+/// assume two *distinct* pigments and are **not idempotent** (e.g.
+/// `pbm_mix(c, c)` shifts a bit). Feeding such a model its own output every dab
+/// accumulates that bias into a runaway drift (a black stroke on empty canvas
+/// drifting toward red). When `a` and `b` are equal within `EPS`, the mix is the
+/// identity, so return `a` — breaking the feedback without changing distinct-
+/// pigment mixing. `None` already returns `a`, so it is unaffected.
+pub fn mix_colors_stable(mode: ColorMixMode, a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    // 1/128 ≈ 0.8% per channel: below perception, above float noise.
+    const EPS: f32 = 1.0 / 128.0;
+    if t <= 0.0 {
+        return a;
+    }
+    if (a[0] - b[0]).abs() <= EPS && (a[1] - b[1]).abs() <= EPS && (a[2] - b[2]).abs() <= EPS {
+        return a;
+    }
+    mix_colors(mode, a, b, t)
+}
+
+#[cfg(test)]
+mod stable_tests {
+    use super::*;
+
+    #[test]
+    fn stable_is_identity_for_near_equal_inputs() {
+        // Mixing a colour with (almost) itself must not drift — the core bug.
+        let c = [0.078f32, 0.078, 0.102];
+        for mode in [ColorMixMode::Pbm, ColorMixMode::Spectral] {
+            assert_eq!(mix_colors_stable(mode, c, c, 0.5), c);
+            // Within EPS on every channel → still identity.
+            let near = [c[0] + 1e-3, c[1] - 1e-3, c[2] + 1e-3];
+            assert_eq!(mix_colors_stable(mode, c, near, 0.5), c);
+        }
+    }
+
+    #[test]
+    fn stable_matches_plain_mix_for_distinct_colours() {
+        // Distinct pigments must mix exactly like `mix_colors` (no behaviour change).
+        let a = [0.988f32, 0.827, 0.0];
+        let b = [0.0f32, 0.129, 0.522];
+        for mode in [ColorMixMode::Pbm, ColorMixMode::Spectral] {
+            for &t in &[0.1f32, 0.5, 0.9] {
+                let stable = mix_colors_stable(mode, a, b, t);
+                let plain = mix_colors(mode, a, b, t);
+                let d = (0..3).map(|i| (stable[i] - plain[i]).abs()).fold(0.0f32, f32::max);
+                assert!(d < 1e-9, "{mode:?} t={t}: {stable:?} vs {plain:?}");
+            }
+        }
+        // And the signature result holds: yellow + blue → green.
+        let g = mix_colors_stable(ColorMixMode::Pbm, a, b, 0.5);
+        assert!(g[1] > g[0] && g[1] > g[2], "amarelo+azul deve dar verde: {g:?}");
+    }
+
+    #[test]
+    fn stable_zero_fraction_is_identity() {
+        let a = [0.2f32, 0.4, 0.6];
+        let b = [0.9f32, 0.1, 0.3];
+        assert_eq!(mix_colors_stable(ColorMixMode::Pbm, a, b, 0.0), a);
+    }
+}

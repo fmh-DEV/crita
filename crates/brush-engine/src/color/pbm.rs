@@ -350,6 +350,20 @@ fn repair_layer(base: &Vec3, tint: &Vec3, a: f64, c: &Vec3) -> Vec3 {
 
 /// PBM: mistura `base` e `tint` (sRGB 0..1) com fração `a` de `tint`
 /// (0 → base, 1 → tint). Entrada/`a` são `f32`; o cálculo é `f64`.
+///
+/// **Idempotência:** misturar uma cor com ela mesma devolve a própria cor. Isto
+/// não é só uma otimização: o núcleo tem uma **singularidade** para cores com
+/// `B` alto e `R≈G≈0` (azul puro `(0,0,1)` tem o canal transformado
+/// `vb0 = 0.745·r + 0.304·g − 0.0493·b = −0.049 < 0`; o `kc()` então clampa
+/// `v→0`, cai em `s=EPS`, gera K/S enorme e assimétrico, e a inversa `PBM_MI`
+/// injeta vermelho). Ciano `(0,1,1)` tem `vb0=+0.255` e por isso não dispara.
+/// No "pincel sujo" (`mix_dab_color`) a saída do PBM é realimentada dab a dab;
+/// sem o curtocircuito, esse viés acumula (`pbm(azul,azul) → R≈0.15` após
+/// algumas iterações) e o traço vira magenta/vermelho. Aqui, quando `base ≈
+/// tint` (|Δ| ≤ 1/128 por canal), devolvemos `base` — eliminando a
+/// singularidade no caso patológico **sem** mexer no resultado para pigmentos
+/// distintos (os vetores de referência continuam idênticos). Determinístico,
+/// `f32`, sem alocação.
 pub fn pbm_mix(base: [f32; 3], tint: [f32; 3], a: f32) -> [f32; 3] {
     let a = f64::from(a.clamp(0.0, 1.0));
     let base = [f64::from(base[0]), f64::from(base[1]), f64::from(base[2])];
@@ -359,6 +373,15 @@ pub fn pbm_mix(base: [f32; 3], tint: [f32; 3], a: f32) -> [f32; 3] {
     }
     if a >= 1.0 {
         return [tint[0] as f32, tint[1] as f32, tint[2] as f32];
+    }
+    // Idempotência (base ≈ tint): a mistura de um pigmento consigo mesmo é ele
+    // mesmo. Evita a singularidade de vb0<0 (azul/preto) que injeta vermelho.
+    const SELF_EPS: f64 = 1.0 / 128.0;
+    if (base[0] - tint[0]).abs() <= SELF_EPS
+        && (base[1] - tint[1]).abs() <= SELF_EPS
+        && (base[2] - tint[2]).abs() <= SELF_EPS
+    {
+        return [base[0] as f32, base[1] as f32, base[2] as f32];
     }
     let c = mix_core(&base, &tint, a);
     let d = repair_layer(&base, &tint, a, &c);
@@ -474,4 +497,64 @@ mod tests {
         let t = [0.0, 0.129, 0.522];
         assert_eq!(crate::color::mix_colors(crate::color::ColorMixMode::Pbm, b, t, 0.5), pbm_mix(b, t, 0.5));
     }
+    #[test]
+    fn self_mix_is_idempotent_no_red_leak() {
+        // Regression: PBM re-mixing a colour with itself used to leak red for
+        // blue/black (singularity at vb0<0). Must now be exact identity.
+        for c in [
+            [0.0f32, 0.0, 0.0],  // pure black
+            [0.0f32, 0.0, 1.0],  // pure blue
+            [0.02f32, 0.05, 0.8], // dark blue
+            [0.0f32, 1.0, 1.0],  // cyan (control)
+        ] {
+            for &a in &[0.05f32, 0.25, 0.5, 0.75, 0.95] {
+                assert_eq!(pbm_mix(c, c, a), c, "pbm({c:?},{c:?},{a}) deve ser idempotente");
+            }
+        }
+    }
+
+    #[test]
+    fn blue_stays_blue_and_black_stays_black_under_repeated_feedback() {
+        // Simulate the dirty-brush loop: loaded = pbm(loaded, sample, 0.5) with
+        // sample == the stroke's own colour. No red leak, R stays ~0.
+        for (name, c) in [("black", [0.0f32, 0.0, 0.0]), ("blue", [0.0f32, 0.0, 1.0])] {
+            let mut loaded = c;
+            for _ in 0..64 {
+                let m = pbm_mix(loaded, c, 0.5);
+                loaded = m;
+            }
+            assert!(loaded[0] < 0.02, "{name}: R vazou ({loaded:?})");
+            assert!((loaded[2] - c[2]).abs() < 0.02, "{name}: B mudou ({loaded:?})");
+        }
+    }
+
+    #[test]
+    fn dark_blue_and_pure_blue_keep_blue_dominant() {
+        for c in [[0.0f32, 0.0, 1.0], [0.02f32, 0.05, 0.8]] {
+            for &a in &[0.1f32, 0.5, 0.9] {
+                let m = pbm_mix(c, c, a);
+                assert!(m[0] <= c[0] + 0.01, "R não deve subir: {m:?} de {c:?}");
+                assert!(m[2] >= c[2] - 0.01, "B deve dominar: {m:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn working_colours_stay_faithful() {
+        // Colours that already worked must remain exact under self-mix.
+        for c in [
+            [1.0f32, 1.0, 0.0], // yellow
+            [0.0f32, 1.0, 0.0], // green
+            [0.0f32, 1.0, 1.0], // cyan
+            [1.0f32, 0.5, 0.0], // orange
+        ] {
+            for &a in &[0.1f32, 0.5, 0.9] {
+                assert_eq!(pbm_mix(c, c, a), c, "{c:?} deve ser idempotente");
+            }
+        }
+        // Distinct yellow + blue still mixes to green (signature).
+        let g = pbm_mix([1.0, 1.0, 0.0], [0.0, 0.1, 0.6], 0.5);
+        assert!(g[1] > g[0] && g[1] > g[2], "amarelo+azul deve dar verde: {g:?}");
+    }
 }
+

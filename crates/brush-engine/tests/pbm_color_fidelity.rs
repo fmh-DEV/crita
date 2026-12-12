@@ -1,0 +1,120 @@
+//! PBM colour-fidelity regression tests at the brush/dab integration level.
+//!
+//! Bug: PBM leaked red for blue/pure-black strokes because `pbm_mix(c, c)` is
+//! not idempotent (a singularity at `vb0 < 0` for blue), and the dirty-brush
+//! loop feeds the output back each dab. Fixed in `pbm_mix` (idempotent for
+//! near-equal inputs). These tests drive the public brush, so they cover the
+//! real `mix_per_dab` and pure (mix off) paths, single dab and full stroke.
+
+use crita_brush_engine::*;
+
+fn params(color: [f32; 3], mix_on: bool) -> PixelBrushParams {
+    let mut p = PixelBrushParams { size: 24.0, opacity: 1.0, spacing: 0.05, ..Default::default() };
+    p.tip.auto_spacing = false;
+    p.color = Rgba::rgb(color[0], color[1], color[2]);
+    p.color_mix_mode = ColorMixMode::Pbm;
+    p.mix_per_dab = mix_on;
+    p.color_mix_amount = 0.5;
+    p.mix_sample_scale = 1.0;
+    p
+}
+
+fn single_dab(color: [f32; 3], mix_on: bool) -> Rgba {
+    let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
+    let brush = PixelBrush::new(params(color, mix_on));
+    brush.dab(&mut img, 32.0, 32.0, 1.0);
+    img.get(32, 32)
+}
+
+fn stroke_max_red(color: [f32; 3], mix_on: bool) -> (f32, Rgba) {
+    let mut img = Image::new(400, 60, Rgba::TRANSPARENT);
+    let mut b = PixelBrush::new(params(color, mix_on));
+    b.reset_stroke();
+    for i in 0..=150 {
+        b.line_to(&mut img, &PenSample::mouse(15.0 + i as f32 * 2.0, 30.0));
+    }
+    let mut max_r = 0.0f32;
+    let mut worst = Rgba::TRANSPARENT;
+    for y in 0..60 {
+        for x in 0..400 {
+            let c = img.get(x, y);
+            if c.a > 0.5 && c.r > max_r {
+                max_r = c.r;
+                worst = c;
+            }
+        }
+    }
+    (max_r, worst)
+}
+
+#[test]
+fn pure_black_pbm_mix_off_and_on_stays_black() {
+    for mix_on in [false, true] {
+        let d = single_dab([0.0, 0.0, 0.0], mix_on);
+        assert!(d.r < 0.02 && d.g < 0.02 && d.b < 0.02, "dab preto mix_on={mix_on}: {d:?}");
+        let (max_r, worst) = stroke_max_red([0.0, 0.0, 0.0], mix_on);
+        assert!(max_r < 0.02, "stroke preto vazou vermelho mix_on={mix_on}: {worst:?}");
+    }
+}
+
+#[test]
+fn pure_and_dark_blue_pbm_mix_off_and_on_keep_blue_dominant() {
+    for color in [[0.0f32, 0.0, 1.0], [0.02f32, 0.05, 0.8]] {
+        for mix_on in [false, true] {
+            let d = single_dab(color, mix_on);
+            assert!(d.r <= color[0] + 0.02, "azul {color:?} dab R subiu mix_on={mix_on}: {d:?}");
+            assert!(d.b >= color[2] - 0.02, "azul {color:?} dab B caiu mix_on={mix_on}: {d:?}");
+            let (max_r, worst) = stroke_max_red(color, mix_on);
+            assert!(max_r <= color[0] + 0.03, "azul {color:?} stroke R subiu mix_on={mix_on}: {worst:?}");
+        }
+    }
+}
+
+#[test]
+fn yellow_green_cyan_are_not_regressed() {
+    for color in [[1.0f32, 1.0, 0.0], [0.0f32, 1.0, 0.0], [0.0f32, 1.0, 1.0]] {
+        for mix_on in [false, true] {
+            let d = single_dab(color, mix_on);
+            for k in 0..3 {
+                let v = [d.r, d.g, d.b][k];
+                assert!((v - color[k]).abs() < 0.02, "{color:?} mix_on={mix_on} canal {k}: {d:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pbm_mixes_yellow_over_blue_into_green_on_existing_paint() {
+    // Paint blue, then drag yellow with mix-per-dab across it: the overlap must
+    // produce a green-ish pigment mix (G dominant), not red or neutral grey.
+    let mut img = Image::new(200, 60, Rgba::TRANSPARENT);
+    // Blue background block.
+    for y in 0..60 {
+        for x in 0..200 {
+            img.set_pixel(x, y, Rgba::rgb(0.0, 0.13, 0.52));
+        }
+    }
+    let mut p = params([0.99, 0.83, 0.0], true); // yellow, mix per dab
+    p.color_mix_amount = 0.5;
+    let mut b = PixelBrush::new(p);
+    b.reset_stroke();
+    for i in 0..=60 {
+        b.line_to(&mut img, &PenSample::mouse(20.0 + i as f32 * 2.0, 30.0));
+    }
+    // Sample across the stroke; once the loaded colour has absorbed enough blue,
+    // the mix is green. Assert at least one painted pixel is green-dominant.
+    let mut best = Rgba::TRANSPARENT;
+    let mut best_g = -1.0f32;
+    for x in 0..200 {
+        let s = img.get(x, 30);
+        if s.a > 0.9 {
+            let score = s.g - s.r.max(s.b);
+            if score > best_g {
+                best_g = score;
+                best = s;
+            }
+        }
+    }
+    assert!(best.g > best.r && best.g > best.b, "amarelo sobre azul deveria dar verde em algum ponto: {best:?}");
+    assert!(best.g > 0.2, "verde deve ser visível: {best:?}");
+}

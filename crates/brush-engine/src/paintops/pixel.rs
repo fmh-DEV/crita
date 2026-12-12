@@ -34,7 +34,7 @@
 //! `lightnessStrength` (KisAutoBrush::mask, Q_UNUSED); a opção só atua em
 //! brush tips com Lightness mode — item 4 do ADR-0002.
 
-use crate::color::{mix_colors, ColorMixMode};
+use crate::color::{mix_colors_stable, ColorMixMode};
 use crate::mask::{dab_grid_bounds, AutoBrushMask, BrushTip, DabGeometry};
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
@@ -1365,7 +1365,7 @@ impl PixelBrush {
         if let Some(canvas) = surface.sampled_color_mode(x, y, sample_r, SampleMode::RegionMean) {
             let l = [loaded.r, loaded.g, loaded.b];
             let c = [canvas.r, canvas.g, canvas.b];
-            let m = mix_colors(*mix, l, c, amount);
+            let m = mix_colors_stable(*mix, l, c, amount);
             *loaded = Rgba { r: m[0], g: m[1], b: m[2], a: pure.a };
             *loaded_dist = 0.0;
             refill = (1.0 - amount) * REFILL_K;
@@ -1378,7 +1378,7 @@ impl PixelBrush {
         refill = refill.clamp(0.0, 1.0);
         let l = [loaded.r, loaded.g, loaded.b];
         let p = [pure.r, pure.g, pure.b];
-        let m = mix_colors(*mix, l, p, refill);
+        let m = mix_colors_stable(*mix, l, p, refill);
         Rgba { r: m[0], g: m[1], b: m[2], a: pure.a }
     }
 
@@ -1402,7 +1402,7 @@ impl PixelBrush {
             Some(am) if am.amount > 0.0 && !params.mix_per_dab => {
                 match surface.sampled_color_mode(pos.0, pos.1, am.sample_radius, am.sample_mode) {
                     Some(canvas) => {
-                        let mixed = mix_colors(
+                        let mixed = mix_colors_stable(
                             params.color_mix_mode,
                             [params.color.r, params.color.g, params.color.b],
                             [canvas.r, canvas.g, canvas.b],
@@ -2690,6 +2690,67 @@ mod color_tests {
         // strength 0 → sem mistura: preserva o foreground.
         let c = apply_test(&cd, fg, bg, 0.0, mix, 0.0, 0.0);
         assert!((c.r - fg.r).abs() < 1e-6, "strength 0 preserva fg: {c:?}");
+    }
+
+    /// A black stroke with PBM mix-per-dab on an EMPTY canvas must stay neutral:
+    /// the "dirty brush" feedback was drifting it toward red because PBM is not
+    /// idempotent and was re-mixing its own output every dab. `mix_colors_stable`
+    /// breaks the loop for near-equal colours. Regression for that bug.
+    #[test]
+    fn pbm_mix_per_dab_black_stroke_stays_neutral() {
+        let mut img = Image::new(400, 60, Rgba::TRANSPARENT);
+        let mut p = PixelBrushParams { size: 20.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        p.tip.auto_spacing = false;
+        p.mix_per_dab = true;
+        p.color_mix_mode = ColorMixMode::Pbm;
+        p.color_mix_amount = 0.5;
+        p.color = Rgba::rgb(0.078, 0.078, 0.102);
+        let mut brush = PixelBrush::new(p);
+        brush.reset_stroke();
+        for i in 0..=200 {
+            brush.line_to(&mut img, &PenSample::mouse(20.0 + i as f32 * 1.5, 30.0));
+        }
+        let mut max_skew = 0.0f32;
+        for y in 0..60 {
+            for x in 0..400 {
+                let c = img.get(x, y);
+                if c.a > 0.5 {
+                    max_skew = max_skew.max((c.r - c.b).abs());
+                }
+            }
+        }
+        // Brush colour itself has r=0.078, b=0.102 (skew 0.024). The drift used
+        // to reach ~0.8; allow a small margin above the base skew.
+        assert!(max_skew < 0.05, "traço preto vazou para colorido: skew {max_skew:.3}");
+    }
+
+    /// Distinct-pigment pickup must still work: a black brush dragged over a red
+    /// patch should absorb red (the feature), not be short-circuited.
+    #[test]
+    fn pbm_mix_per_dab_still_picks_up_a_distinct_colour() {
+        let mut img = Image::new(120, 60, Rgba::TRANSPARENT);
+        // Pre-paint a red block on the left half.
+        for y in 0..60 {
+            for x in 0..40 {
+                img.set_pixel(x, y, Rgba::rgb(0.9, 0.05, 0.05));
+            }
+        }
+        let mut p = PixelBrushParams { size: 20.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        p.tip.auto_spacing = false;
+        p.mix_per_dab = true;
+        p.color_mix_mode = ColorMixMode::Pbm;
+        p.color_mix_amount = 0.8;
+        p.color = Rgba::rgb(0.05, 0.05, 0.08); // near-black brush
+        let mut brush = PixelBrush::new(p);
+        brush.reset_stroke();
+        // Drag from inside the red block out to the right.
+        for i in 0..=40 {
+            brush.line_to(&mut img, &PenSample::mouse(10.0 + i as f32 * 2.0, 30.0));
+        }
+        // A pixel just past the red block (x≈55) should have picked up red
+        // (r noticeably above the brush's near-black), proving pickup still works.
+        let s = img.get(55, 30);
+        assert!(s.r > 0.15, "deveria absorver vermelho sob o dab: {s:?}");
     }
 
     #[test]
