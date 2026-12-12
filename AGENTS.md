@@ -111,6 +111,13 @@ questions live in docs/decisions/ (ADRs).
   `KisNode`/`KisImage` C++/Qt hierarchy verbatim, and never copy PhotoCraft's
   photo-editor flows or render shortcuts. Rule of thumb: "the artist sees it
   on the pixel?" → Krita/Crita-native; "Rust systems plumbing?" → PhotoCraft.
+- Graph boundaries (ADR-0025): **in-memory, typed Rust structures** (layer tree,
+  compositor, `Journal` undo, layer-dependency DAG) for the paint engine and
+  layers; an **embedded graph DB (Grafeo)** only outside the paint loop, for the
+  Phase 4 writer ↔ artist story graph (`crates/story-graph`, future, behind a
+  repository trait) and possibly the asset catalog — over portable canonical
+  text files, never a binary DB as the sole source of truth. Krita's SQLite is
+  only its on-disk resource index, not layers/undo/compositor.
 - Brush Tip fidelity: spacing is decimal 0.02–10.00 (fraction of diameter) in
   every control; `fade_h/v` default 1.0 (a new Krita tip) — the 0.5 in
   `paintbrush.kpp` belongs to the loaded preset, not the engine default; Soft

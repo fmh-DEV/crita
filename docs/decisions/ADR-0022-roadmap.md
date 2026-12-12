@@ -100,6 +100,16 @@ por medição.
   exato)* ; Baxter et al., *IMPaSTo* (NPAR 2004, pintura interativa com
   Kubelka–Munk) — https://dl.acm.org/doi/10.5555/1053431.1053445 .
 
+## Fora do escopo deste ADR (Fase 4)
+
+A **Fase 4** (roteiro integrado / colaboração escritor ↔ desenhista) fica fora
+deste roadmap técnico. A fronteira entre **estruturas de grafo/árvore em
+memória** (engine/layers, *hot path*) e um **banco de grafos embutido** (Grafeo)
+para o futuro `crates/story-graph` e catálogo é decidida no
+[ADR-0025](ADR-0025-graph-boundaries-and-story-graph.md): nada de banco no
+núcleo de pintura; grafo apenas fora do *loop* de desenho, sobre arquivos
+canônicos textuais e um índice reconstruível.
+
 ## Consequências
 
 - **Positivas:** direção e prioridades explícitas; evita um modelo único de
