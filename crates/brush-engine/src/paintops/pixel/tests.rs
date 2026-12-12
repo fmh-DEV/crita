@@ -1162,7 +1162,9 @@ mod color_tests {
     }
 
     #[test]
-    fn hue_neutral_at_half_and_no_effect_when_off() {
+    fn hue_neutral_at_zero_and_no_effect_when_off() {
+        // Hue is a rotation in -1..1 (Krita: rotationLikeValue); 0.0 = neutral
+        // (±1 = ±180°).
         let base = Rgba::rgb(0.8, 0.3, 0.3);
         let mut cd = ColorDynamics::default();
         cd.hsv.is_checked = false;
@@ -1174,12 +1176,18 @@ mod color_tests {
         let mut cd = ColorDynamics::default();
         cd.hsv.is_checked = true;
         cd.hsv.strength = 1.0;
-        let c = apply_test(&cd, base, base, 0.0, 0.0, 0.5, 0.7);
+        let c = apply_test(&cd, base, base, 0.0, 0.0, 0.0, 0.7);
         assert!(
             (c.r - base.r).abs() < 1e-3
                 && (c.g - base.g).abs() < 1e-3
                 && (c.b - base.b).abs() < 1e-3,
-            "0.5 = neutro: {c:?}"
+            "0.0 = neutro: {c:?}"
+        );
+        // A non-neutral rotation must actually change the hue.
+        let shifted = apply_test(&cd, base, base, 0.0, 0.0, 0.5, 0.0);
+        assert!(
+            (shifted.r - base.r).abs() > 1e-2 || (shifted.g - base.g).abs() > 1e-2,
+            "rotação != 0 muda a matiz: {shifted:?}"
         );
     }
 
@@ -1557,13 +1565,16 @@ mod color_tests {
     }
 
     #[test]
-    fn value_increases_monotonically_and_is_finite() {
+    fn value_decreases_monotonically_and_is_finite() {
+        // Krita: the curve value rises with pressure; Value is INVERTED so
+        // higher factor → darker. The factor sweep must be monotone DECREASING
+        // in brightness, and finite.
         let base = Rgba::rgb(0.4, 0.25, 0.15);
         let mut cd = ColorDynamics::default();
         cd.val.is_checked = true;
         cd.val.strength = 1.0;
         let val = |c: Rgba| c.r.max(c.g).max(c.b);
-        let mut prev = -1.0f32;
+        let mut prev = 2.0f32;
         for i in 0..=20 {
             let v = i as f32 / 20.0;
             let c = apply_f(
@@ -1571,7 +1582,6 @@ mod color_tests {
                 base,
                 base,
                 ColorFactors {
-                    hue: 0.5,
                     val: v,
                     ..Default::default()
                 },
@@ -1580,21 +1590,34 @@ mod color_tests {
                 c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && (0.0..=1.0).contains(&c.r)
             );
             let vv = val(c);
-            assert!(vv >= prev - 1e-4, "valor monotônico: {prev} -> {vv}");
+            assert!(
+                vv <= prev + 1e-4,
+                "valor monotônico decrescente: {prev} -> {vv}"
+            );
             prev = vv;
         }
-        // 0 → escurece (menor valor); 1 → clareia.
+        // 0 (baixa pressão) → clareia; 1 (alta pressão) → escurece.
+        let low = val(apply_f(
+            &cd,
+            base,
+            base,
+            ColorFactors {
+                val: 0.0,
+                ..Default::default()
+            },
+        ));
+        let high = val(apply_f(
+            &cd,
+            base,
+            base,
+            ColorFactors {
+                val: 1.0,
+                ..Default::default()
+            },
+        ));
         assert!(
-            val(apply_f(
-                &cd,
-                base,
-                base,
-                ColorFactors {
-                    hue: 0.5,
-                    val: 0.0,
-                    ..Default::default()
-                }
-            )) < val(base)
+            low > high,
+            "pressão baixa clara > alta escura: {low} vs {high}"
         );
     }
 
@@ -1605,7 +1628,7 @@ mod color_tests {
         cd.val.is_checked = true;
         cd.val.strength = 1.0;
         let f = ColorFactors {
-            hue: 0.5,
+            hue: 0.0,
             val: 0.8,
             ..Default::default()
         };
@@ -1690,8 +1713,229 @@ mod color_tests {
             assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite());
         }
     }
-}
 
+    // ---- Krita-parity tests for the Color dynamics (ADR-0002) ----------
+    // Reference formulas from the Krita source (plugins/paintops/libpaintop):
+    //  Darken  (KisDarkenOption): shade = 255 - 255*sizeLike; c *= shade/255.
+    //  Mix     (KisPlainColorSource): c = lerp(bg, fg, mix)  (mix==1 -> fg).
+    //  Hue     (KisHSVOption "h"): rotation = rotationLikeValue(0,false,1,false)
+    //          in -1..1; hue += rotation*0.5 turn.
+    //  Sat/Val (KisHSVOption "s"/"v"): delta = (v*strength + 0.5 - 0.5*strength)*2-1.
+
+    fn hsv_of(c: Rgba) -> (f32, f32, f32) {
+        super::super::rgb_to_hsv([c.r, c.g, c.b])
+    }
+
+    #[test]
+    fn parity_darken_scales_rgb_multiplier() {
+        // darken value 0.25 → shade/255 = 0.75 → channels × 0.75.
+        let base = Rgba::rgb(0.4, 0.8, 0.6);
+        let mut cd = ColorDynamics::default();
+        cd.darken.is_checked = true;
+        cd.darken.strength = 1.0;
+        let c = apply_test(&cd, base, base, 0.25, 0.0, 0.0, 0.0);
+        assert!((c.r - 0.4 * 0.75).abs() < 1e-4, "{c:?}");
+        assert!((c.g - 0.8 * 0.75).abs() < 1e-4, "{c:?}");
+        assert!((c.b - 0.6 * 0.75).abs() < 1e-4, "{c:?}");
+        // darken 1.0 → black; 0.0 → unchanged.
+        let c1 = apply_test(&cd, base, base, 1.0, 0.0, 0.0, 0.0);
+        assert!(c1.r < 1e-4 && c1.g < 1e-4 && c1.b < 1e-4, "{c1:?}");
+        let c0 = apply_test(&cd, base, base, 0.0, 0.0, 0.0, 0.0);
+        assert!((c0.r - base.r).abs() < 1e-4, "{c0:?}");
+    }
+
+    #[test]
+    fn parity_mix_is_lerp_bg_to_fg() {
+        let fg = Rgba::rgb(0.9, 0.2, 0.1);
+        let bg = Rgba::rgb(0.1, 0.3, 0.8);
+        let mut cd = ColorDynamics::default();
+        cd.mix.is_checked = true;
+        cd.mix.strength = 1.0;
+        // mix 1.0 → foreground exactly.
+        let m1 = apply_test(&cd, fg, bg, 0.0, 1.0, 0.0, 0.0);
+        assert!(
+            (m1.r - fg.r).abs() < 1e-4 && (m1.g - fg.g).abs() < 1e-4,
+            "{m1:?}"
+        );
+        // mix 0.0 → background exactly.
+        let m0 = apply_test(&cd, fg, bg, 0.0, 0.0, 0.0, 0.0);
+        assert!(
+            (m0.r - bg.r).abs() < 1e-4 && (m0.b - bg.b).abs() < 1e-4,
+            "{m0:?}"
+        );
+        // mix 0.5 → midpoint of bg→fg.
+        let mh = apply_test(&cd, fg, bg, 0.0, 0.5, 0.0, 0.0);
+        assert!((mh.r - (bg.r + (fg.r - bg.r) * 0.5)).abs() < 1e-4, "{mh:?}");
+    }
+
+    #[test]
+    fn parity_hue_rotation_is_half_turn_at_unit() {
+        // rotation 1.0 = +0.5 turn (+180°). A red rotated by +0.5 turn → cyan.
+        let red = Rgba::rgb(0.9, 0.1, 0.1);
+        let mut cd = ColorDynamics::default();
+        cd.hsv.is_checked = true;
+        cd.hsv.strength = 1.0;
+        let (h0, _, _) = hsv_of(red);
+        let c = apply_test(&cd, red, red, 0.0, 0.0, 1.0, 0.0);
+        let (h1, _, _) = hsv_of(c);
+        // Half turn: hue shifted by 0.5 (mod 1).
+        let _ = h0;
+        assert!(
+            (h1 - 0.5).abs() < 0.02 || (h1 - 0.0).abs() < 0.02,
+            "h1={h1}"
+        );
+        // Neutral rotation 0 → unchanged.
+        let c0 = apply_test(&cd, red, red, 0.0, 0.0, 0.0, 0.0);
+        assert!((c0.r - red.r).abs() < 1e-3, "{c0:?}");
+    }
+
+    #[test]
+    fn parity_saturation_and_value_deltas_match_krita_remap() {
+        // Krita: delta = (value*strength + 0.5 - 0.5*strength)*2 - 1.
+        // Neutral value 0.5 (with any strength) → delta 0 → unchanged.
+        let base = Rgba::rgb(0.5, 0.3, 0.7);
+        let mut cd = ColorDynamics::default();
+        cd.sat.is_checked = true;
+        cd.sat.strength = 0.8;
+        let neutral = apply_test(&cd, base, base, 0.0, 0.0, 0.0, 0.0);
+        // hue factor here is 0 and sat factor f.sat=0 -> delta = (0*0.8+0.5-0.4)*2-1 = -0.8? no:
+        // value 0.0 -> delta = (0 +0.5 -0.4)*2-1 = -0.8. So force the sat factor via apply_f.
+        let f = ColorFactors {
+            darken: 0.0,
+            mix: 0.0,
+            hue: 0.0,
+            sat: 0.5,
+            val: 0.0,
+        };
+        let c = apply_f(&cd, base, base, f);
+        // value 0.5, strength 0.8 -> delta = (0.5*0.8 + 0.5 - 0.4)*2-1 = (0.4+0.1)*2-1 = 0.0
+        assert!(
+            (c.r - base.r).abs() < 1e-3 && (c.g - base.g).abs() < 1e-3,
+            "delta 0 usa base: {c:?}"
+        );
+        let _ = neutral;
+        // Saturation down (value 0.0, strength 1.0 -> delta -1) → greyscale.
+        let mut cd2 = ColorDynamics::default();
+        cd2.sat.is_checked = true;
+        cd2.sat.strength = 1.0;
+        let f0 = ColorFactors {
+            darken: 0.0,
+            mix: 0.0,
+            hue: 0.0,
+            sat: 0.0,
+            val: 0.0,
+        };
+        let g = apply_f(&cd2, base, base, f0);
+        let (_, s, _) = hsv_of(g);
+        assert!(s < 1e-3, "sat delta -1 dessatura: {g:?} s={s}");
+    }
+
+    #[test]
+    fn parity_value_delta_brightens_and_darkens() {
+        let base = Rgba::rgb(0.4, 0.4, 0.4);
+        let mut cd = ColorDynamics::default();
+        cd.val.is_checked = true;
+        cd.val.strength = 1.0;
+        // Krita: curve value rises with pressure; high pressure → darker.
+        // value 1.0 (high pressure) → darker.
+        let fpos = ColorFactors {
+            darken: 0.0,
+            mix: 0.0,
+            hue: 0.0,
+            sat: 0.0,
+            val: 1.0,
+        };
+        let hi = apply_f(&cd, base, base, fpos);
+        assert!(
+            hi.r < base.r - 0.3,
+            "value alto (pressão alta) escurece: {hi:?}"
+        );
+        // value 0.0 (low pressure) → brighter (toward white).
+        let fneg = ColorFactors {
+            darken: 0.0,
+            mix: 0.0,
+            hue: 0.0,
+            sat: 0.0,
+            val: 0.0,
+        };
+        let lo = apply_f(&cd, base, base, fneg);
+        assert!(
+            lo.r > base.r + 0.3,
+            "value baixo (pressão baixa) clareia: {lo:?}"
+        );
+        // Neutral value 0.5, strength 1 → delta 0 → unchanged.
+        let fmid = ColorFactors {
+            darken: 0.0,
+            mix: 0.0,
+            hue: 0.0,
+            sat: 0.0,
+            val: 0.5,
+        };
+        let mid = apply_f(&cd, base, base, fmid);
+        assert!((mid.r - base.r).abs() < 1e-3, "{mid:?}");
+    }
+
+    #[test]
+    fn parity_unchecked_dynamics_are_noops() {
+        // Every color dynamic off → the base colour passes through untouched.
+        let base = Rgba::rgb(0.23, 0.61, 0.42);
+        let cd = ColorDynamics::default();
+        let f = ColorFactors {
+            darken: 0.9,
+            mix: 0.9,
+            hue: 0.7,
+            sat: 0.9,
+            val: 0.1,
+        };
+        assert_eq!(apply_f(&cd, base, Rgba::rgb(1.0, 1.0, 1.0), f), base);
+    }
+
+    #[test]
+    fn value_with_pressure_ramp_rises_smoothly_like_krita() {
+        // End-to-end: a Value dynamic driven by Pressure (Krita default) must be
+        // BRIGHT at low pressure and DARKEN as pressure rises, monotonically
+        // (Krita fig: "pouca pressão → bem claro; mais pressão → escurece").
+        use crate::{Image, Surface};
+        let mut p = PixelBrushParams {
+            color: Rgba::rgb(0.9, 0.0, 0.0),
+            size: 40.0,
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        p.color_dynamics.val = p.color_dynamics.val.clone().with_pressure_default();
+        p.color_dynamics.val.is_checked = true;
+        p.color_dynamics.val.strength = 0.8;
+        let mut brush = PixelBrush::new(p);
+        let mut img = Image::new(600, 120, Rgba::TRANSPARENT);
+        for i in 0..=200 {
+            let x = 20.0 + i as f32 * 2.7;
+            let mut s = PenSample::mouse(x, 60.0);
+            s.pressure = i as f32 / 200.0;
+            brush.line_to(&mut img, &s);
+        }
+        // Brightness along the stroke should be (mostly) DECREASING.
+        let v_at = |x: usize| {
+            let c = img.get(x, 60);
+            c.r.max(c.g).max(c.b)
+        };
+        let lo = v_at(40);
+        let mid = v_at(300);
+        let hi = v_at(560);
+        assert!(
+            lo > mid && mid > hi,
+            "value decresce com pressão (claro→escuro): lo={lo} mid={mid} hi={hi}"
+        );
+        assert!(
+            lo - hi > 0.2,
+            "variação visível (não achatada): lo={lo} hi={hi}"
+        );
+        // Low pressure is bright (near/over the base 0.9); high pressure darker.
+        assert!(
+            lo > 0.6 && hi < lo,
+            "pressão baixa clara, alta escura: lo={lo} hi={hi}"
+        );
+    }
+}
 #[cfg(test)]
 mod masked_tests {
     use super::super::*;

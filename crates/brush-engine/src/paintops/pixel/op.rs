@@ -439,12 +439,12 @@ impl PixelBrush {
                     if params.color_dynamics.hsv.is_checked {
                         // HUE: rotação de matiz por PIXEL pela posição absoluta
                         // no segmento (mesmo t/h p/ qualquer dab que cubra o
-                        // pixel → sem banda na sobreposição). Mais o valor da
-                        // curva interpolado h_prev→h_cur.
-                        let hv = (h_prev + (h_cur - h_prev) * t).clamp(0.0, 1.0);
+                        // pixel → sem banda na sobreposição). Interpola a
+                        // rotação (-1..1, Krita: rotationLikeValue) entre dabs;
+                        // ±1 = ±180°.
+                        let rot = h_prev + (h_cur - h_prev) * t;
                         let (h0, s0, v0) = rgb_to_hsv([src.r, src.g, src.b]);
-                        let shift = (hv - 0.5) * 2.0;
-                        let hh = (h0 + shift * 0.5).rem_euclid(1.0);
+                        let hh = (h0 + rot.clamp(-1.0, 1.0) * 0.5).rem_euclid(1.0);
                         let cc = hsv_to_rgb(hh, s0, v0);
                         Rgba {
                             r: cc[0],
@@ -823,8 +823,9 @@ impl PaintOp for PixelBrush {
                 let f = smooth_color_factors(color_ema, &params.color_dynamics, f);
                 let stroke_phase = (input.stroke_length as f32 * 0.02).fract();
                 // Hue é aplicado por PIXEL em `dab_with_prev` (contínuo por
-                // posição); aqui a cor leva darken/mix/saturation/value (hue neutro).
-                let f_dab = ColorFactors { hue: 0.5, ..f };
+                // posição); aqui a cor leva darken/mix/saturation/value (hue
+                // neutro = rotação 0).
+                let f_dab = ColorFactors { hue: 0.0, ..f };
                 let h = f.hue;
                 let color = apply_color_dynamics(
                     &params.color_dynamics,

@@ -514,11 +514,26 @@ pub(crate) fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
 /// evaluates them (KisPaintInformation per dab).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ColorFactors {
+    /// Darken fraction 0..1 (Krita: `computeSizeLikeValue`).
     pub(crate) darken: f32,
+    /// Mix fraction 0..1 (Krita: `computeSizeLikeValue`, 1 = foreground).
     pub(crate) mix: f32,
+    /// Hue rotation -1..1 (Krita: `computeRotationLikeValue(0,false,1,false)`).
+    /// `±1` = ±180°.
     pub(crate) hue: f32,
+    /// Saturation curve value 0..1 (Krita: `computeSizeLikeValue`); the HSV
+    /// delta remap happens in `apply_color_dynamics`.
     pub(crate) sat: f32,
+    /// Value curve value 0..1 (Krita: `computeSizeLikeValue`).
     pub(crate) val: f32,
+}
+
+/// Krita `KisHSVOption::apply` remap for saturation/value: from the 0..1
+/// `computeSizeLikeValue` to a -1..1 HSV delta, honoring `strength`:
+/// `v = (value*strength + (0.5 - strength*0.5)) * 2 - 1`.
+#[inline]
+fn hsv_delta(value: f32, strength: f32) -> f32 {
+    ((value * strength + (0.5 - strength * 0.5)) * 2.0 - 1.0).clamp(-1.0, 1.0)
 }
 
 pub(crate) fn apply_color_dynamics(
@@ -526,67 +541,52 @@ pub(crate) fn apply_color_dynamics(
     base: Rgba,
     bg: Rgba,
     f: ColorFactors,
-    phase: f32,
+    _phase: f32,
 ) -> Rgba {
     if !cd.is_active() {
         return base;
     }
-    let darken = f.darken.clamp(0.0, 1.0);
-    let mix = f.mix.clamp(0.0, 1.0);
-    let hsv = f.hue.clamp(0.0, 1.0);
     let mut c = [base.r, base.g, base.b];
-    // Darken: escurece rumo a um tom mais escuro (Krita: escurece a cor rumo
-    // ao preto pela fração efetiva do dab). Contínuo e determinístico.
-    if darken > 0.0 {
+    // Darken (Krita: KisDarkenOption → darken adjustment with
+    // `shade = 255 - 255*computeSizeLikeValue`, i.e. linear scale of the RGB
+    // channels by `shade/255 = 1 - value`).
+    let darken = f.darken.clamp(0.0, 1.0);
+    if cd.darken.is_checked && darken > 0.0 {
         let k = 1.0 - darken;
         c = [c[0] * k, c[1] * k, c[2] * k];
     }
-    // Mix: Krita mapeia o valor da curva como 1.0 = foreground e 0.0 =
-    // background, então a fração rumo ao background é `1 - mix`. Roda sempre
-    // que a opção está ativa (inclusive mix==0 → cor de background).
-    // Exige strength > 0 (strength 0 = sem mistura, preserva o foreground).
+    // Mix (Krita: KisPlainColorSource::selectColor: weight = mix, colour =
+    // lerp(background, foreground, mix)). mix==1 → foreground.
     if cd.mix.is_checked && cd.mix.strength > 0.0 {
-        let t = 1.0 - mix.clamp(0.0, 1.0);
+        let m = f.mix.clamp(0.0, 1.0);
         c = [
-            c[0] + (bg.r - c[0]) * t,
-            c[1] + (bg.g - c[1]) * t,
-            c[2] + (bg.b - c[2]) * t,
+            bg.r + (c[0] - bg.r) * m,
+            bg.g + (c[1] - bg.g) * m,
+            bg.b + (c[2] - bg.b) * m,
         ];
     }
-    // Hue (Krita: KisHSVOption, ramo "h"): ROTAÇÃO de matiz pelo valor do
-    // sensor, SEM oscilação e SEM mexer em saturação/valor. O valor da curva
-    // (0..1) mapeia ±180° com 0.5 neutro: desloc = (valor-0.5)·2 → ±1 → ±0.5
-    // volta (=±180°). O antigo sin(phase) criava anéis repetitivos e a
-    // dependência do comprimento do traço causava diferença entre traços.
-    if cd.hsv.is_checked && cd.hsv.strength > 0.0 {
-        let (h, s, v) = rgb_to_hsv(c);
-        let shift = (hsv.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1 (±180°)
-        let h2 = (h + shift * 0.5).rem_euclid(1.0);
-        c = hsv_to_rgb(h2, s, v);
+    // Hue / Saturation / Value (Krita: KisHSVOption → hsv_adjustment). Hue is a
+    // rotation in -1..1 where ±1 = ±180°; sat/val are -1..1 deltas.
+    let hsv_active = (cd.hsv.is_checked && cd.hsv.strength > 0.0)
+        || (cd.sat.is_checked && cd.sat.strength > 0.0)
+        || (cd.val.is_checked && cd.val.strength > 0.0);
+    if hsv_active {
+        let (mut h, mut s, mut v) = rgb_to_hsv(c);
+        if cd.hsv.is_checked && cd.hsv.strength > 0.0 {
+            // Hue rotation: `h_rot` in -1..1 → ±0.5 turn (±180°).
+            h = (h + f.hue.clamp(-1.0, 1.0) * 0.5).rem_euclid(1.0);
+        }
+        if cd.sat.is_checked && cd.sat.strength > 0.0 {
+            s = (s + hsv_delta(f.sat.clamp(0.0, 1.0), cd.sat.strength as f32)).clamp(0.0, 1.0);
+        }
+        if cd.val.is_checked && cd.val.strength > 0.0 {
+            // Krita: low pressure → brighter (higher value), high pressure →
+            // darker. The curve value rises with pressure, so the delta is
+            // negated: value goes UP at low pressure and DOWN at high pressure.
+            v = (v - hsv_delta(f.val.clamp(0.0, 1.0), cd.val.strength as f32)).clamp(0.0, 1.0);
+        }
+        c = hsv_to_rgb(h, s, v);
     }
-    // Saturation (Krita: KisHSVOption ramo sat): desloca a saturação em torno
-    // da cor base. Neutro 0.5 (delta 0); valor 0..1 → delta -1..+1
-    // (dessatura/oversatura). Não toca matiz nem valor; clamp final seguro.
-    if cd.sat.is_checked && cd.sat.strength > 0.0 {
-        let (h, s, v) = rgb_to_hsv(c);
-        let delta = (f.sat.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1
-        c = hsv_to_rgb(h, (s + delta).clamp(0.0, 1.0), v);
-    }
-    // Value (Krita: KisHSVOption ramo val): desloca o valor/luminosidade em
-    // torno da cor base. Neutro 0.5 (delta 0); 0..1 → delta -1..+1 (escurece/
-    // clareia). Não toca matiz nem saturação; clamp final seguro.
-    if cd.val.is_checked && cd.val.strength > 0.0 {
-        let (h, s, v) = rgb_to_hsv(c);
-        let delta = (f.val.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1
-                                                         // Escurece/clareia proporcionalmente (bias), neutro em 0.
-        let v2 = if delta < 0.0 {
-            v * (1.0 + delta)
-        } else {
-            v + delta * (1.0 - v)
-        };
-        c = hsv_to_rgb(h, s, v2.clamp(0.0, 1.0));
-    }
-    let _ = phase;
     Rgba {
         r: c[0].clamp(0.0, 1.0),
         g: c[1].clamp(0.0, 1.0),
@@ -610,12 +610,34 @@ pub(crate) fn eval_color_dynamics(
             0.0
         }
     };
+    // Saturation/Value use the RAW curve value (0..1, no strength): Krita's
+    // `KisHSVOption::apply` applies `strength` exactly once, in the delta remap
+    // `(value*strength + 0.5 - 0.5*strength)*2-1`. Folding strength into the
+    // value as well would squash the range to [-strength, -strength/2] (always
+    // darkening), which is not what Krita does — hence the raw value here.
+    let curve01 = |opt: &CurveOption| -> f32 {
+        if opt.is_checked {
+            (opt.size_like_value(input, metrics, false) as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    // Hue carries a rotation (-1..1), like KisHSVOption::apply: it uses
+    // `computeRotationLikeValue(info, 0, false, 1.0, false)` — `strength` is
+    // folded in via the constant, so the result already spans ±180°.
+    let hue = if cd.hsv.is_checked {
+        (cd.hsv
+            .rotation_like_value(input, metrics, 0.0, false, 1.0, false) as f32)
+            .clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
     ColorFactors {
         darken: val(&cd.darken),
         mix: val(&cd.mix),
-        hue: val(&cd.hsv),
-        sat: val(&cd.sat),
-        val: val(&cd.val),
+        hue,
+        sat: curve01(&cd.sat),
+        val: curve01(&cd.val),
     }
 }
 
