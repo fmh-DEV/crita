@@ -67,3 +67,13 @@ para instalar o listener (XInput2/`libinput`/Windows Pointer, como hoje faz com
   `rust-toolchain.toml` pinado e CI `--locked` (`.github/workflows/ci.yml`).
 - **Regra de bump**: `craft-libs` + `egui`/`winit` forks + `craft-i18n.rev`
   sobem **juntos**, em PR isolado (ver `CONTRIBUTING.md`).
+
+## 5. Acompanhamento (resolvido em 2026-12-12)
+
+- **Estado de ferramenta no core:** `foreground`/`background`/`transparent_erase`,
+  `physical_brush_params(dpi_scale)`, `physical_smoothing`, `build_paint_op` e o
+  `LiveStroke`/replay foram movidos para `crita-engine`; o `CritaApp` apenas
+  sincroniza a cor do painel, dispara o re-render (checkbox + mudança de cor) e
+  marca `canvas_damage`. Itens 1–3 da seção 2, portanto, atendidos.
+- **Warnings de clippy zerados** e o CI agora roda
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`.

@@ -67,9 +67,5 @@ jobs:
       - name: cargo check (ui-egui examples) --locked
         run: cargo check -p crita-ui-egui --examples --locked
 
-      # NOTE: the workspace currently has ~28 pre-existing clippy warnings, so
-      # `-D warnings` is intentionally NOT used yet; this gates on *new* build
-      # breakage only. Remove the caveat once the backlog is cleared and flip
-      # to `-- -D warnings`.
-      - name: cargo clippy --workspace --all-targets --locked
-        run: cargo clippy --workspace --all-targets --locked
+      - name: cargo clippy --workspace --all-targets --locked (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

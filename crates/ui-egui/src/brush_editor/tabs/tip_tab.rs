@@ -1,6 +1,5 @@
 //! Brush Tip tab of the brush editor: the Auto/Predefined/Text sub-tabs, the
 //! tip preview, the built-in gallery, image import and text rasterisation.
-
 use craft::ui::contract::Show as _;
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::list::ThumbSize;
@@ -48,7 +47,6 @@ impl BrushEditor {
     }
 
     /// The tip thumbnail for whichever tab is active.
-
     pub(crate) fn tip_preview(&mut self, ui: &mut egui::Ui) {
         // Revision must change whenever the *bitmap content* changes, not just
         // its size (every built-in tip is the same 64×64, so `data.len()` is the
@@ -72,7 +70,7 @@ impl BrushEditor {
         ));
         let image = || self.current_tip_preview();
         ui.vertical_centered(|ui| {
-            Picture::new("", 0xC71A_7B5, &image)
+            Picture::new("", 0xC71A7B5, &image)
                 .revision(revision)
                 .extent(PictureSize::Thumb(ThumbSize::Large))
                 .show(ui);
@@ -236,7 +234,6 @@ impl BrushEditor {
     /// Krita's panel top-to-bottom: the tip gallery/import first, then the
     /// current tip's name/details, then **Size → Rotation → Spacing → Brush
     /// mode (+ adjustments) → Reset Predefined Tip**.
-
     pub(crate) fn predefined_tip_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(t("Predefined brush tips"));
         // Disk-backed tips first (from the brush-asset catalog; metadata only —
@@ -436,7 +433,6 @@ impl BrushEditor {
     /// Text tab (Krita: `kis_text_brush_chooser`): text, font size, spacing,
     /// pipe mode. Rasterised with `fontdue` to a grayscale mask stored in
     /// `opts.sampled` (Krita rasterises its text tips the same way).
-
     pub(crate) fn text_tip_ui(&mut self, ui: &mut egui::Ui) {
         let mut text_changed = false;
         ui.horizontal(|ui| {
@@ -478,7 +474,6 @@ impl BrushEditor {
 
     /// Rotation (Angle) and Spacing shared by the Predefined and Text tabs
     /// (Krita: `CommonData` angle/spacing live here, not per tab).
-
     pub(crate) fn rotation_and_spacing(&mut self, ui: &mut egui::Ui) {
         let mut angle = self.opts.tip.angle.to_degrees();
         if ui
@@ -491,7 +486,6 @@ impl BrushEditor {
     }
 
     /// The Auto + Spacing row (shared by the Predefined and Text tabs).
-
     pub(crate) fn spacing_row(&mut self, ui: &mut egui::Ui) {
         let tip = &mut self.opts.tip;
         ui.horizontal(|ui| {
@@ -515,7 +509,6 @@ impl BrushEditor {
     }
 
     /// Rasterises the current text into `opts.sampled.bitmap`.
-
     pub(crate) fn rebuild_text_tip(&mut self) {
         let text = if self.text.pipe_mode {
             self.text

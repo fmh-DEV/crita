@@ -261,12 +261,14 @@ mod tests {
         use crate::paintops::PixelBrushParams;
         use crate::stabilization::{Stabilization, StabilizationMode};
 
-        let mut brush = PixelBrushParams::default();
-        brush.size = 40.0; // physical (a 20 px logical brush at 2x)
-        brush.device_scale = 2.0;
-        brush.spacing = 0.15;
-        brush.color = Rgba::rgb(0.2, 0.3, 0.4);
-        brush.stabilization = Stabilization::krita_defaults(StabilizationMode::Basic);
+        let brush = PixelBrushParams {
+            size: 40.0, // physical (a 20 px logical brush at 2x)
+            device_scale: 2.0,
+            spacing: 0.15,
+            color: Rgba::rgb(0.2, 0.3, 0.4),
+            stabilization: Stabilization::krita_defaults(StabilizationMode::Basic),
+            ..Default::default()
+        };
 
         let points: Vec<(f32, f32)> = (0..12)
             .map(|i| (20.0 + i as f32 * 3.0, 40.0 + (i as f32 * 0.5).sin() * 8.0))

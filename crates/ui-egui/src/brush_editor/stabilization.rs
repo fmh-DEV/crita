@@ -1,5 +1,4 @@
 //! Stabilization section of the brush editor (Basic/Weighted/Stabilizer modes).
-
 use crita_brush_engine::Stabilization;
 use eframe::egui;
 
@@ -48,14 +47,12 @@ impl BrushEditor {
 
     /// Basic: só o "Snap to Assistants" (Krita). O Bézier usa a distância
     /// interna padrão; não expomos distância neste modo, como no Krita.
-
     pub(crate) fn stabilization_basic_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
         ui.checkbox(&mut st.snap_to_assistants, t("Snap to Assistants"));
     }
 
     /// Weighted: distância em velocidade máx/mín (com link), cauda, suavizar
     /// pressão e distância escalável. Todos ligados no `Weighted` do engine.
-
     pub(crate) fn stabilization_weighted_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
         // Compact link toggle: an icon between the two values, always on its
         // own row so it never gets clipped by a long label in a narrow panel.
@@ -116,7 +113,6 @@ impl BrushEditor {
 
     /// Stabilizer: contagem de amostras (velocidade máx/mín, com link),
     /// delay (px), fechar a curva no fim e estabilizar sensores.
-
     pub(crate) fn stabilization_stabilizer_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
         ui.horizontal(|ui| {
             ui.label(t("Samples by speed"));
@@ -168,14 +164,12 @@ impl BrushEditor {
     }
 
     /// Pixel: só o "Snap to Assistants" (Krita).
-
     pub(crate) fn stabilization_pixel_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
         ui.checkbox(&mut st.snap_to_assistants, t("Snap to Assistants"));
     }
 
     /// A compact chain/link toggle (icon + tooltip) for a min/max pair, on its
     /// own row so it is always visible in a narrow panel.
-
     pub(crate) fn link_toggle(ui: &mut egui::Ui, linked: &mut bool, id: &str) {
         // Text label, never an emoji: a glyph missing from the default font
         // drew nothing, so the button "vanished" when toggled. Both states use
@@ -196,7 +190,6 @@ impl BrushEditor {
 
     /// Mirrors the linked pair in the model so the preset never holds an
     /// inconsistent min/max pair while linked.
-
     pub(crate) fn apply_stabilizer_link(st: &mut Stabilization) {
         if st.keep_stabilizer_aspect {
             st.stabilizer_samples_min = st.stabilizer_samples_max;

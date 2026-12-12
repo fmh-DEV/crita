@@ -76,7 +76,7 @@ impl OptionId {
 /// edita um draft desse tipo e o app commita via `tools.setBrush`
 /// (`crita-engine`). Mantemos o alias para o código do painel.
 /// Acesso à dinâmica por `OptionId` no preset do core.
-pub fn option_of<'a>(brush: &'a PixelBrushParams, id: OptionId) -> &'a CurveOption {
+pub fn option_of(brush: &PixelBrushParams, id: OptionId) -> &CurveOption {
     match id {
         OptionId::Size => &brush.size_option,
         OptionId::Ratio => &brush.ratio_option,
@@ -91,7 +91,7 @@ pub fn option_of<'a>(brush: &'a PixelBrushParams, id: OptionId) -> &'a CurveOpti
     }
 }
 
-pub fn option_of_mut<'a>(brush: &'a mut PixelBrushParams, id: OptionId) -> &'a mut CurveOption {
+pub fn option_of_mut(brush: &mut PixelBrushParams, id: OptionId) -> &mut CurveOption {
     match id {
         OptionId::Size => &mut brush.size_option,
         OptionId::Ratio => &mut brush.ratio_option,

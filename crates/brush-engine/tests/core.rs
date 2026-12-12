@@ -1405,10 +1405,12 @@ fn ratio_baixo_traco_vertical_sem_fresta() {
     // Dab pequeno (baixa pressão reduz o diâmetro): é o regime em que o
     // spacing isotrópico √D ultrapassa a altura D·ratio e abre a fresta.
     let mut img = Image::new(80, 200, Rgba::TRANSPARENT);
-    let mut p = PixelBrushParams::default();
-    p.size = 24.0; // px físicos; altura = 24·0.19 ≈ 4.56
-    p.device_scale = 1.0;
-    p.opacity = 1.0;
+    let mut p = PixelBrushParams {
+        size: 24.0, // px físicos; altura = 24·0.19 ≈ 4.56
+        device_scale: 1.0,
+        opacity: 1.0,
+        ..Default::default()
+    };
     p.tip.auto_spacing = true;
     p.tip.auto_spacing_coeff = 1.0;
     p.tip.ratio = 0.19;

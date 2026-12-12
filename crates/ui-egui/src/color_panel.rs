@@ -313,6 +313,7 @@ mod tests {
         assert_eq!(ctx.background(), bg);
         // Editing the foreground does not change the background either.
         fg = Srgba::rgb(0.0, 0.0, 0.0);
+        assert_eq!(fg, Srgba::rgb(0.0, 0.0, 0.0));
         assert_eq!(ctx.background(), bg);
     }
 

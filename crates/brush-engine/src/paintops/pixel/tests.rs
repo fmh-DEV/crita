@@ -47,13 +47,15 @@ mod core_tests {
 
     #[test]
     fn manual_spacing_uses_the_ratio_on_the_short_axis() {
-        let mut p = PixelBrushParams::default();
-        p.size = 100.0;
-        p.device_scale = 1.0;
+        let mut p = PixelBrushParams {
+            size: 100.0,
+            device_scale: 1.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
         p.tip.auto_spacing = false;
         p.tip.spikes = 2;
         p.tip.ratio = 0.25;
-        p.spacing = 0.1;
         let (sx, sy) = effective_spacing_px(&p, 1.0, 1.0);
         assert!((sx - 10.0).abs() < 1e-4, "sx={sx}");
         assert!((sy - 2.5).abs() < 1e-4, "sy={sy}");
@@ -78,16 +80,18 @@ mod core_tests {
         // Red brush, opacity 1: a single dab vs a dense short stroke through the
         // same center. Alpha must stay a soft ramp (no >1), and every painted
         // pixel must keep the brush colour (no artificial darkening).
-        let mut p = PixelBrushParams::default();
-        p.size = 60.0;
-        p.opacity = 1.0;
-        p.spacing = 0.05;
-        p.device_scale = 1.0;
-        p.color = Rgba {
-            r: 1.0,
-            g: 0.0,
-            b: 0.0,
-            a: 1.0,
+        let mut p = PixelBrushParams {
+            size: 60.0,
+            opacity: 1.0,
+            spacing: 0.05,
+            device_scale: 1.0,
+            color: Rgba {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            ..Default::default()
         };
         p.tip.shape = TipShape::Circle;
         p.tip.auto_spacing = false;

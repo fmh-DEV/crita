@@ -1,5 +1,4 @@
 //! Texture and Masked Brush sections of the brush editor.
-
 use eframe::egui;
 
 use crate::brush_editor::BrushEditor;
@@ -50,7 +49,6 @@ impl BrushEditor {
     /// (Darken/Mix/Hue/Saturation/Value/Rate) open the same curve/sensor
     /// editor as the General options (`curve_panel`); Source and Painting
     /// Mode are radio groups; Airbrush shows rate + override.
-
     pub(crate) fn masked_ui(&mut self, ui: &mut egui::Ui) {
         let mb = &mut self.opts.masked_brush;
         ui.checkbox(&mut mb.enabled, t("Enabled"))

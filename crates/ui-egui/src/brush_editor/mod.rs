@@ -14,7 +14,6 @@
 //! - `stabilization`— the Stabilization section.
 //! - `tabs/`        — `tip_tab`, `texture_masked`, `dynamics_tab`.
 //! - `tests`        — unit tests.
-
 mod curve_widget;
 mod options;
 pub mod stabilization;
@@ -180,7 +179,6 @@ impl Default for BrushEditor {
 
 /// SENSORS: todos têm fonte de input no engine hoje (Speed/Time vêm do
 /// StrokeMetrics; Tangential/Perspective do PenSample, com fallback neutro),
-
 pub(crate) const SENSORS: [(SensorId, &str); 16] = [
     (SensorId::Pressure, "Pressure"),
     (SensorId::PressureIn, "Pressure in"),
@@ -401,7 +399,6 @@ impl BrushEditor {
     /// KisPrecisionOption). Lives OUTSIDE the scrolling body so it is always
     /// reachable, and it only reads/mutates `opts.precision` — no rasterization
     /// math here (that is `crita_brush_engine::PrecisionMode::effective`).
-
     fn precision_bar(&mut self, ui: &mut egui::Ui) {
         // Adopt the preset's value when it changed elsewhere (preset load, undo).
         self.precision_ui.sync_from(self.opts.precision);
@@ -444,7 +441,6 @@ impl BrushEditor {
 
     /// Publishes the edited precision to the preset draft (the app commits the
     /// draft to the tool state, like every other editor control).
-
     fn write_precision(&mut self) {
         let mode = self.precision_ui.to_mode();
         self.opts.precision = mode;
