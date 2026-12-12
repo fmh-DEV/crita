@@ -43,8 +43,16 @@ impl Default for CubicCurve {
     /// Identidade 0,0 → 1,1 (Krita: KisCubicCurve()).
     fn default() -> Self {
         CubicCurve::from_points(&[
-            CurvePoint { x: 0.0, y: 0.0, is_corner: false },
-            CurvePoint { x: 1.0, y: 1.0, is_corner: false },
+            CurvePoint {
+                x: 0.0,
+                y: 0.0,
+                is_corner: false,
+            },
+            CurvePoint {
+                x: 1.0,
+                y: 1.0,
+                is_corner: false,
+            },
         ])
     }
 }
@@ -91,7 +99,6 @@ impl CubicCurve {
             None => CubicCurve::default(),
         }
     }
-
 }
 
 /// Serializa no formato de preset .kpp (Krita: KisCubicCurve::toString).
@@ -295,7 +302,11 @@ fn gauss_solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
         for (k, xk) in x.iter().enumerate().skip(row + 1) {
             s -= a[row][k] * xk;
         }
-        x[row] = if a[row][row].abs() < 1e-12 { 0.0 } else { s / a[row][row] };
+        x[row] = if a[row][row].abs() < 1e-12 {
+            0.0
+        } else {
+            s / a[row][row]
+        };
     }
     x
 }

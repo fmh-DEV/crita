@@ -85,7 +85,10 @@ impl SensorId {
     pub fn is_additive(&self) -> bool {
         matches!(
             self,
-            SensorId::Rotation | SensorId::TiltDirection | SensorId::FuzzyPerDab | SensorId::FuzzyPerStroke
+            SensorId::Rotation
+                | SensorId::TiltDirection
+                | SensorId::FuzzyPerDab
+                | SensorId::FuzzyPerStroke
         )
     }
 
@@ -289,7 +292,11 @@ impl StrokeMetrics {
     /// Like `register_dab`, but forces the drawing angle (Krita: a fan-corner
     /// dab overrides the angle instead of using the segment's). `None` keeps
     /// the computed angle.
-    pub fn register_dab_angled(&mut self, sample: &PenSample, angle_override: Option<f64>) -> SensorInput {
+    pub fn register_dab_angled(
+        &mut self,
+        sample: &PenSample,
+        angle_override: Option<f64>,
+    ) -> SensorInput {
         let (x, y) = sample.pos;
         // Distância entre dabs (px) desde o dab anterior — decide o alpha do
         // filtro de pressão (abaixo).
@@ -477,7 +484,10 @@ fn sign_pz(v: f64) -> f64 {
 /// PenSample carrega tilt normalizado -1..1; a conversão para o domínio
 /// .kpp/Krita é ×60 na fronteira (ADR-0003).
 fn tilt_degrees(sample: &PenSample) -> (f64, f64) {
-    (f64::from(sample.tilt.0) * 60.0, f64::from(sample.tilt.1) * 60.0)
+    (
+        f64::from(sample.tilt.0) * 60.0,
+        f64::from(sample.tilt.1) * 60.0,
+    )
 }
 
 /// Port de KisPaintInformation::tiltDirection(info, normalize = true),
@@ -510,7 +520,12 @@ fn tilt_elevation(sample: &PenSample) -> f64 {
 impl SensorData {
     /// Valor bruto do sensor (Krita: KisDynamicSensor::value). None =
     /// entrada ainda sem fonte no core (ver cabeçalho do módulo).
-    fn raw_value(&self, input: &SensorInput, metrics: &StrokeMetrics, option_id: &str) -> Option<f64> {
+    fn raw_value(
+        &self,
+        input: &SensorInput,
+        metrics: &StrokeMetrics,
+        option_id: &str,
+    ) -> Option<f64> {
         let sample = &input.sample;
         match self.id {
             SensorId::Pressure => Some(f64::from(sample.pressure)),
@@ -536,8 +551,7 @@ impl SensorData {
                 } else {
                     input.drawing_angle
                 };
-                let mut v = 0.5 + angle / (2.0 * std::f64::consts::PI)
-                    + self.angle_offset / 360.0;
+                let mut v = 0.5 + angle / (2.0 * std::f64::consts::PI) + self.angle_offset / 360.0;
                 if v > 1.0 {
                     v -= 1.0;
                 }
@@ -600,21 +614,35 @@ impl SensorData {
             // nativo ainda não expõe a roda; PenSample traz 0 neutro nesse caso.
             SensorId::TangentialPressure => {
                 let v = f64::from(sample.tangential_pressure);
-                Some(if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 })
+                Some(if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                })
             }
             // Perspectiva 0..1 (Krita: perspective). Sem grade de perspectiva
             // no Crita ainda: PenSample.perspective é 1.0 (neutro). Ponto de
             // integração: quando houver a grade, preencher aqui.
             SensorId::Perspective => {
                 let v = f64::from(sample.perspective);
-                Some(if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 })
+                Some(if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                })
             }
         }
     }
 
     /// Valor com a curva aplicada (Krita: KisDynamicSensor::parameter).
     /// `common` é a curva comum da opção quando useSameCurve está ligado.
-    fn parameter(&self, common: Option<&CubicCurve>, input: &SensorInput, metrics: &StrokeMetrics, option_id: &str) -> Option<f64> {
+    fn parameter(
+        &self,
+        common: Option<&CubicCurve>,
+        input: &SensorInput,
+        metrics: &StrokeMetrics,
+        option_id: &str,
+    ) -> Option<f64> {
         let raw = self.raw_value(input, metrics, option_id)?;
         let curve = common.unwrap_or(&self.curve);
         // Krita: curva identidade é pulada (valor cru)
@@ -679,9 +707,17 @@ impl ValueComponents {
     /// strength × offset × scaling × parte aditiva, limitado a [min, max]
     /// (Krita: ValueComponents::sizeLikeValue).
     pub fn size_like_value(&self) -> f64 {
-        let offset = if self.has_absolute_offset { self.absolute_offset } else { 1.0 };
+        let offset = if self.has_absolute_offset {
+            self.absolute_offset
+        } else {
+            1.0
+        };
         let scaling = if self.has_scaling { self.scaling } else { 1.0 };
-        let additive = if self.has_additive { additive_to_scaling(self.additive) } else { 1.0 };
+        let additive = if self.has_additive {
+            additive_to_scaling(self.additive)
+        } else {
+            1.0
+        };
         (self.constant * offset * scaling * additive).clamp(self.min, self.max)
     }
 
@@ -707,8 +743,16 @@ impl ValueComponents {
         } else {
             0.0
         };
-        let additive = if self.has_additive { self.additive } else { 0.0 };
-        let value = wrap_value(2.0 * offset + self.constant * (scaling_part_coeff * scaling + additive), -1.0, 1.0);
+        let additive = if self.has_additive {
+            self.additive
+        } else {
+            0.0
+        };
+        let value = wrap_value(
+            2.0 * offset + self.constant * (scaling_part_coeff * scaling + additive),
+            -1.0,
+            1.0,
+        );
         if value.is_nan() {
             0.0
         } else {
@@ -779,7 +823,11 @@ impl CurveOption {
         let mut c = ValueComponents::default();
 
         if self.use_curve {
-            let common = if self.use_same_curve { Some(&self.common_curve) } else { None };
+            let common = if self.use_same_curve {
+                Some(&self.common_curve)
+            } else {
+                None
+            };
             let mut scaling_values: Vec<f64> = Vec::new();
             for sensor in self.sensors.iter().filter(|s| s.is_active) {
                 let Some(value) = sensor.parameter(common, input, metrics, &self.id) else {
@@ -802,10 +850,16 @@ impl CurveOption {
             } else if scaling_values.len() > 1 {
                 c.scaling = match self.curve_mode {
                     CurveMode::Add => scaling_values.iter().sum(),
-                    CurveMode::Max => scaling_values.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+                    CurveMode::Max => scaling_values
+                        .iter()
+                        .cloned()
+                        .fold(f64::NEG_INFINITY, f64::max),
                     CurveMode::Min => scaling_values.iter().cloned().fold(f64::INFINITY, f64::min),
                     CurveMode::Difference => {
-                        let max = scaling_values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let max = scaling_values
+                            .iter()
+                            .cloned()
+                            .fold(f64::NEG_INFINITY, f64::max);
                         let min = scaling_values.iter().cloned().fold(f64::INFINITY, f64::min);
                         max - min
                     }
@@ -823,8 +877,14 @@ impl CurveOption {
     }
 
     /// Krita: KisCurveOption::computeSizeLikeValue.
-    pub fn size_like_value(&self, input: &SensorInput, metrics: &StrokeMetrics, use_strength: bool) -> f64 {
-        self.compute_value_components(input, metrics, use_strength).size_like_value()
+    pub fn size_like_value(
+        &self,
+        input: &SensorInput,
+        metrics: &StrokeMetrics,
+        use_strength: bool,
+    ) -> f64 {
+        self.compute_value_components(input, metrics, use_strength)
+            .size_like_value()
     }
 
     /// Krita: KisCurveOption::computeRotationLikeValue (sempre com
@@ -838,12 +898,13 @@ impl CurveOption {
         scaling_part_coeff: f64,
         disable_scaling_part: bool,
     ) -> f64 {
-        self.compute_value_components(input, metrics, true).rotation_like_value(
-            normalized_base_angle,
-            absolute_axes_flipped,
-            scaling_part_coeff,
-            disable_scaling_part,
-        )
+        self.compute_value_components(input, metrics, true)
+            .rotation_like_value(
+                normalized_base_angle,
+                absolute_axes_flipped,
+                scaling_part_coeff,
+                disable_scaling_part,
+            )
     }
 }
 
@@ -865,7 +926,11 @@ impl MirrorOption {
     pub fn new() -> MirrorOption {
         let mut option = CurveOption::new("Mirror");
         option.is_checked = false;
-        MirrorOption { option, enable_horizontal: false, enable_vertical: false }
+        MirrorOption {
+            option,
+            enable_horizontal: false,
+            enable_vertical: false,
+        }
     }
 
     /// (horizontal, vertical) para este dab (Krita: KisMirrorOption::apply,
@@ -904,7 +969,11 @@ mod tests {
     }
 
     fn timed(x: f32, y: f32, t: f64) -> PenSample {
-        PenSample { pos: (x, y), time_ms: t, ..sample(x, y, 1.0) }
+        PenSample {
+            pos: (x, y),
+            time_ms: t,
+            ..sample(x, y, 1.0)
+        }
     }
 
     fn approx(a: f64, b: f64) -> bool {
@@ -922,7 +991,6 @@ mod tests {
         let input = m.register_dab(&sample(10.0, 0.0, pressure2));
         (m, input)
     }
-
 
     #[test]
     fn drawing_angle_lock_uses_the_stroke_start_angle() {
@@ -1160,7 +1228,10 @@ mod tests {
         assert!(combined.is_finite(), "combinado finito: {combined}");
         // O sensor Time existe e devolve valor (não None).
         let t = SensorData::new(SensorId::Time);
-        assert!(t.raw_value(&input, &m, "x").is_some(), "Time tem fonte agora");
+        assert!(
+            t.raw_value(&input, &m, "x").is_some(),
+            "Time tem fonte agora"
+        );
     }
 
     #[test]
@@ -1192,9 +1263,17 @@ mod tests {
         assert_eq!(mo.apply(&input, &m), (false, false), "desmarcada é noop");
         mo.option.is_checked = true;
         mo.enable_horizontal = true;
-        assert_eq!(mo.apply(&input, &m), (true, false), "strength default 1.0 liga");
+        assert_eq!(
+            mo.apply(&input, &m),
+            (true, false),
+            "strength default 1.0 liga"
+        );
         mo.option.strength = 0.4;
-        assert_eq!(mo.apply(&input, &m), (false, false), "abaixo de 0.5 não liga");
+        assert_eq!(
+            mo.apply(&input, &m),
+            (false, false),
+            "abaixo de 0.5 não liga"
+        );
         mo.option.strength = 1.0;
         mo.enable_vertical = true;
         assert_eq!(mo.apply(&input, &m), (true, true));
@@ -1216,7 +1295,10 @@ mod tests {
         assert!(approx(s.raw_value(&i0, &m, "x").unwrap(), 0.0));
         // Dab 2: 10 px em 5 ms → 2 px/ms, acima da escala cheia (0.5) → 1.0.
         let i1 = m.register_dab(&timed(10.0, 0.0, 5.0));
-        assert!(approx(s.raw_value(&i1, &m, "x").unwrap(), 1.0), "rápido satura em 1");
+        assert!(
+            approx(s.raw_value(&i1, &m, "x").unwrap(), 1.0),
+            "rápido satura em 1"
+        );
         // Dois dabs lentos seguidos: a média exponencial (alpha 0.5) cai de
         // 1.0 → 0.5 → 0.25 px/ms; com escala cheia 0.5, o segundo já lê 0.5.
         m.register_dab(&timed(10.05, 0.0, 2005.0));
@@ -1233,7 +1315,10 @@ mod tests {
         m.register_dab(&timed(0.0, 0.0, 0.0));
         let i1 = m.register_dab(&timed(5.0, 0.0, 0.0)); // dt = 0, dist = 5
         let v = s.raw_value(&i1, &m, "x").unwrap();
-        assert!(v.is_finite() && (0.0..=1.0).contains(&v), "dt=0 seguro: {v}");
+        assert!(
+            v.is_finite() && (0.0..=1.0).contains(&v),
+            "dt=0 seguro: {v}"
+        );
         // Vários dabs no mesmo instante continuam finitos.
         let i2 = m.register_dab(&timed(9.0, 0.0, 0.0));
         assert!(s.raw_value(&i2, &m, "x").unwrap().is_finite());
@@ -1245,11 +1330,20 @@ mod tests {
         let mut s = SensorData::new(SensorId::Time);
         s.length = 100; // janela de 100 ms
         let i0 = m.register_dab(&timed(0.0, 0.0, 1000.0));
-        assert!(approx(s.raw_value(&i0, &m, "x").unwrap(), 0.0), "início = 0");
+        assert!(
+            approx(s.raw_value(&i0, &m, "x").unwrap(), 0.0),
+            "início = 0"
+        );
         let i1 = m.register_dab(&timed(1.0, 0.0, 1050.0));
-        assert!(approx(s.raw_value(&i1, &m, "x").unwrap(), 0.5), "50ms/100ms = 0.5");
+        assert!(
+            approx(s.raw_value(&i1, &m, "x").unwrap(), 0.5),
+            "50ms/100ms = 0.5"
+        );
         let i2 = m.register_dab(&timed(2.0, 0.0, 1200.0));
-        assert!(approx(s.raw_value(&i2, &m, "x").unwrap(), 1.0), "satura em 1");
+        assert!(
+            approx(s.raw_value(&i2, &m, "x").unwrap(), 1.0),
+            "satura em 1"
+        );
     }
 
     #[test]
@@ -1288,5 +1382,4 @@ mod tests {
         assert!(tp.raw_value(&input, &m, "x").unwrap().is_finite());
         assert!(pe.raw_value(&input, &m, "x").unwrap().is_finite());
     }
-
 }

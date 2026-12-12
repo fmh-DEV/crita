@@ -75,7 +75,8 @@ pub fn csp_default() -> Arc<Workspace<String>> {
     ])
     .with_width(340.0);
     let color = Column::new(vec![Group::new(vec![COLOR.to_string()], 0)]).with_width(280.0);
-    let advanced = Column::new(vec![Group::new(vec![BRUSH_EDITOR.to_string()], 0)]).with_width(400.0);
+    let advanced =
+        Column::new(vec![Group::new(vec![BRUSH_EDITOR.to_string()], 0)]).with_width(400.0);
     let centre = Node::split(
         Axis::X,
         SplitSize::Ratio(0.78),

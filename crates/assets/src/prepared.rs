@@ -78,17 +78,29 @@ impl PreparedBrushTip {
 /// Luminance × alpha becomes the coverage (`AlphaMask` semantics); a coloured
 /// source is flagged `TipKind::Image` so it can use Color image / Lightness /
 /// Gradient map, while a pure grayscale/aligned-alpha source is `TipKind::Mask`.
-pub fn prepare_from_png(id: AssetId, name: String, path: &Path) -> Result<PreparedBrushTip, PrepareError> {
+pub fn prepare_from_png(
+    id: AssetId,
+    name: String,
+    path: &Path,
+) -> Result<PreparedBrushTip, PrepareError> {
     let bytes = std::fs::read(path).map_err(|e| PrepareError::Read(e.to_string()))?;
     prepare_from_png_bytes(id, name, &bytes)
 }
 
 /// Same as [`prepare_from_png`] but from in-memory bytes (tests, bundles later).
-pub fn prepare_from_png_bytes(id: AssetId, name: String, bytes: &[u8]) -> Result<PreparedBrushTip, PrepareError> {
+pub fn prepare_from_png_bytes(
+    id: AssetId,
+    name: String,
+    bytes: &[u8],
+) -> Result<PreparedBrushTip, PrepareError> {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder.read_info().map_err(|e| PrepareError::Decode(e.to_string()))?;
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| PrepareError::Decode(e.to_string()))?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).map_err(|e| PrepareError::Decode(e.to_string()))?;
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| PrepareError::Decode(e.to_string()))?;
     let (w, h) = (info.width, info.height);
     if w == 0 || h == 0 {
         return Err(PrepareError::Empty);
@@ -108,8 +120,14 @@ pub fn prepare_from_png_bytes(id: AssetId, name: String, bytes: &[u8]) -> Result
         let (lum, alpha) = match channels {
             1 => (px[0], 255),
             2 => (px[0], px[1]),
-            3 => (((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8, 255),
-            _ => (((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8, px[3]),
+            3 => (
+                ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8,
+                255,
+            ),
+            _ => (
+                ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8,
+                px[3],
+            ),
         };
         let cov = ((u16::from(lum) * u16::from(alpha)) / 255) as u8;
         lum_sum += u64::from(cov);
@@ -121,7 +139,11 @@ pub fn prepare_from_png_bytes(id: AssetId, name: String, bytes: &[u8]) -> Result
         id,
         name,
         bitmap,
-        kind: if is_color { TipKind::Image } else { TipKind::Mask },
+        kind: if is_color {
+            TipKind::Image
+        } else {
+            TipKind::Mask
+        },
         auto_midpoint: mean.clamp(0.0, 1.0),
     })
 }

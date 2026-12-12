@@ -21,13 +21,19 @@ pub struct BrushPreset {
 impl BrushPreset {
     /// Pincel de tinta padrão (o "Pixel Brush" do Krita, `defaultbrush`).
     pub fn pixel_default() -> BrushPreset {
-        BrushPreset { name: "Pixel".into(), paintop_id: "defaultbrush".into() }
+        BrushPreset {
+            name: "Pixel".into(),
+            paintop_id: "defaultbrush".into(),
+        }
     }
 
     /// Color smudge padrão (`colorsmudge`). Parâmetros provisórios até o
     /// port fiel do KisColorSmudgeOp (ver paintops::colorsmudge).
     pub fn smudge_default() -> BrushPreset {
-        BrushPreset { name: "Smudge".into(), paintop_id: "colorsmudge".into() }
+        BrushPreset {
+            name: "Smudge".into(),
+            paintop_id: "colorsmudge".into(),
+        }
     }
 
     /// Cria a engine do preset via registry (Krita:

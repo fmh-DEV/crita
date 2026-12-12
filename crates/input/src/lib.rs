@@ -45,7 +45,12 @@ pub struct TabletSample {
 impl Default for TabletSample {
     /// Mouse/trackpad: pressão total, sem tilt nem rotação (ADR-0003).
     fn default() -> Self {
-        TabletSample { pressure: 1.0, tilt: (0.0, 0.0), rotation: 0.0, eraser: false }
+        TabletSample {
+            pressure: 1.0,
+            tilt: (0.0, 0.0),
+            rotation: 0.0,
+            eraser: false,
+        }
     }
 }
 
@@ -55,13 +60,24 @@ impl TabletSample {
     /// como 0).
     pub fn sanitized(self) -> Self {
         let f = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
-        let rotation = if self.rotation.is_finite() { self.rotation.rem_euclid(std::f32::consts::TAU) } else { 0.0 };
+        let rotation = if self.rotation.is_finite() {
+            self.rotation.rem_euclid(std::f32::consts::TAU)
+        } else {
+            0.0
+        };
         TabletSample {
             pressure: f(self.pressure, 0.0, 1.0, 1.0),
-            tilt: (f(self.tilt.0, -1.0, 1.0, 0.0), f(self.tilt.1, -1.0, 1.0, 0.0)),
+            tilt: (
+                f(self.tilt.0, -1.0, 1.0, 0.0),
+                f(self.tilt.1, -1.0, 1.0, 0.0),
+            ),
             // rem_euclid pode arredondar para exatamente 2π com entradas
             // negativas minúsculas
-            rotation: if rotation >= std::f32::consts::TAU { 0.0 } else { rotation },
+            rotation: if rotation >= std::f32::consts::TAU {
+                0.0
+            } else {
+                rotation
+            },
             eraser: self.eraser,
         }
     }
@@ -115,21 +131,66 @@ mod tests {
 
     #[test]
     fn sanitized_clamps_and_replaces_non_finite() {
-        let s = TabletSample { pressure: 1.7, tilt: (-2.0, f32::NAN), rotation: -1.0, eraser: true }.sanitized();
+        let s = TabletSample {
+            pressure: 1.7,
+            tilt: (-2.0, f32::NAN),
+            rotation: -1.0,
+            eraser: true,
+        }
+        .sanitized();
         let tau = std::f32::consts::TAU;
-        assert_eq!(s, TabletSample { pressure: 1.0, tilt: (-1.0, 0.0), rotation: tau - 1.0, eraser: true });
-        let s = TabletSample { pressure: f32::NAN, tilt: (f32::INFINITY, f32::NEG_INFINITY), rotation: f32::INFINITY, eraser: false }.sanitized();
+        assert_eq!(
+            s,
+            TabletSample {
+                pressure: 1.0,
+                tilt: (-1.0, 0.0),
+                rotation: tau - 1.0,
+                eraser: true
+            }
+        );
+        let s = TabletSample {
+            pressure: f32::NAN,
+            tilt: (f32::INFINITY, f32::NEG_INFINITY),
+            rotation: f32::INFINITY,
+            eraser: false,
+        }
+        .sanitized();
         assert_eq!(s, TabletSample::default());
-        let s = TabletSample { pressure: -0.5, rotation: -1e-9, ..Default::default() }.sanitized();
+        let s = TabletSample {
+            pressure: -0.5,
+            rotation: -1e-9,
+            ..Default::default()
+        }
+        .sanitized();
         assert_eq!((s.pressure, s.rotation), (0.0, 0.0));
-        assert!((TabletSample { rotation: 2.5 * tau, ..Default::default() }.sanitized().rotation - 0.5 * tau).abs() < 1e-5);
+        assert!(
+            (TabletSample {
+                rotation: 2.5 * tau,
+                ..Default::default()
+            }
+            .sanitized()
+            .rotation
+                - 0.5 * tau)
+                .abs()
+                < 1e-5
+        );
     }
 
     #[test]
     fn deliver_contains_a_panicking_callback() {
         let seen = std::cell::Cell::new(None);
-        deliver(&|s| seen.set(s), Some(TabletSample { pressure: 3.0, ..Default::default() }));
-        assert_eq!(seen.get().map(|s| s.pressure), Some(1.0), "sanitizado na saída");
+        deliver(
+            &|s| seen.set(s),
+            Some(TabletSample {
+                pressure: 3.0,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            seen.get().map(|s| s.pressure),
+            Some(1.0),
+            "sanitizado na saída"
+        );
         deliver(&|_| panic!("boom"), None);
     }
 }

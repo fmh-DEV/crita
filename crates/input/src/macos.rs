@@ -18,13 +18,13 @@ use std::cell::RefCell;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2::MainThreadMarker;
 use objc2_app_kit::{NSEvent, NSEventMask};
 
 use crate::appkit::{RawEvent, State};
-use crate::{Error, TabletSample, Update, deliver};
+use crate::{deliver, Error, TabletSample, Update};
 
 /// Mantém o monitor instalado; ao dropar, remove o monitor. Main-thread
 /// only (não é `Send`).
@@ -65,10 +65,15 @@ impl Monitor {
         // como a API exige ("o retorno do block deve ser um ponteiro válido
         // ou null"). Mantemos o block vivo em `Monitor`, embora o AppKit o
         // copie.
-        let token = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) };
-        let token = token
-            .ok_or_else(|| Error::Platform("addLocalMonitorForEventsMatchingMask retornou nil".into()))?;
-        Ok(Self { token, _handler: handler })
+        let token =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) };
+        let token = token.ok_or_else(|| {
+            Error::Platform("addLocalMonitorForEventsMatchingMask retornou nil".into())
+        })?;
+        Ok(Self {
+            token,
+            _handler: handler,
+        })
     }
 }
 
@@ -88,8 +93,10 @@ impl Drop for Monitor {
 /// para os tipos que os definem — ver [`crate::appkit`]).
 fn read(e: &NSEvent) -> RawEvent {
     let kind = e.r#type().0;
-    let tabletish =
-        matches!(kind, crate::appkit::event_type::TABLET_POINT | crate::appkit::event_type::TABLET_PROXIMITY);
+    let tabletish = matches!(
+        kind,
+        crate::appkit::event_type::TABLET_POINT | crate::appkit::event_type::TABLET_PROXIMITY
+    );
     let mouse = !tabletish && is_mouse(kind);
     // `subtype` lança exceção para tipos sem subtype; perguntar só a eventos
     // de mouse.
@@ -104,9 +111,20 @@ fn read(e: &NSEvent) -> RawEvent {
     } else {
         (0.0, (0.0, 0.0), 0.0)
     };
-    let (device, entering) =
-        if proximity { (e.pointingDeviceType().0, e.isEnteringProximity()) } else { (0, false) };
-    RawEvent { kind, subtype, pressure, tilt, rotation, device, entering }
+    let (device, entering) = if proximity {
+        (e.pointingDeviceType().0, e.isEnteringProximity())
+    } else {
+        (0, false)
+    };
+    RawEvent {
+        kind,
+        subtype,
+        pressure,
+        tilt,
+        rotation,
+        device,
+        entering,
+    }
 }
 
 fn is_mouse(kind: usize) -> bool {
@@ -140,7 +158,9 @@ mod tests {
     #[test]
     fn install_off_the_main_thread_is_an_error() {
         // `cargo test` roda testes em worker threads, nunca na main thread.
-        let r = std::thread::spawn(|| Monitor::install(|_| {}).err()).join().unwrap();
+        let r = std::thread::spawn(|| Monitor::install(|_| {}).err())
+            .join()
+            .unwrap();
         assert_eq!(r, Some(Error::NotMainThread));
     }
 
@@ -149,13 +169,14 @@ mod tests {
     fn event(kind: CGEventType, set: impl Fn(&CGEvent)) -> Retained<NSEvent> {
         // Quartz só constrói eventos de mouse; outros tipos começam em
         // branco e recebem o tipo.
-        let cg = CGEvent::new_mouse_event(None, kind, NSPoint::new(10.0, 10.0), CGMouseButton::Left)
-            .or_else(|| {
-                let e = CGEvent::new(None)?;
-                CGEvent::set_type(Some(&e), kind);
-                Some(e)
-            })
-            .expect("CGEvent");
+        let cg =
+            CGEvent::new_mouse_event(None, kind, NSPoint::new(10.0, 10.0), CGMouseButton::Left)
+                .or_else(|| {
+                    let e = CGEvent::new(None)?;
+                    CGEvent::set_type(Some(&e), kind);
+                    Some(e)
+                })
+                .expect("CGEvent");
         set(&cg);
         NSEvent::eventWithCGEvent(&cg).expect("NSEvent")
     }
@@ -173,7 +194,11 @@ mod tests {
     fn tablet_events_read_through_the_monitor_path() {
         let mut st = State::default();
         let drag = event(CGEventType::LeftMouseDragged, |e| {
-            int(e, CGEventField::MouseEventSubtype, i64::from(CGEventMouseSubtype::TabletPoint.0));
+            int(
+                e,
+                CGEventField::MouseEventSubtype,
+                i64::from(CGEventMouseSubtype::TabletPoint.0),
+            );
             dbl(e, CGEventField::MouseEventPressure, 0.25);
             dbl(e, CGEventField::TabletEventPointPressure, 0.25);
             dbl(e, CGEventField::TabletEventTiltX, 0.5);
@@ -182,24 +207,38 @@ mod tests {
         });
         let raw = read(&drag);
         assert_eq!((raw.kind, raw.subtype), (6, 1));
-        let Update::Set(Some(s)) = st.handle(&raw) else { panic!("{raw:?}") };
+        let Update::Set(Some(s)) = st.handle(&raw) else {
+            panic!("{raw:?}")
+        };
         assert!((s.pressure - 0.25).abs() < 0.01, "{s:?}"); // Quartz guarda 8 bits de pressão de mouse
-        assert!((s.tilt.0 - 0.5).abs() < 0.01 && (s.tilt.1 - 0.5).abs() < 0.01, "{s:?}");
+        assert!(
+            (s.tilt.0 - 0.5).abs() < 0.01 && (s.tilt.1 - 0.5).abs() < 0.01,
+            "{s:?}"
+        );
         assert!((s.rotation - 45.0f32.to_radians()).abs() < 0.01, "{s:?}");
         assert!(!s.eraser);
 
         // Ponta de borracha entrando em proximidade, depois uma pressão com ela.
         let prox = event(CGEventType::TabletProximity, |e| {
-            int(e, CGEventField::TabletProximityEventPointerType, crate::appkit::device::ERASER as i64);
+            int(
+                e,
+                CGEventField::TabletProximityEventPointerType,
+                crate::appkit::device::ERASER as i64,
+            );
             int(e, CGEventField::TabletProximityEventEnterProximity, 1);
         });
         let raw = read(&prox);
         assert_eq!((raw.kind, raw.device, raw.entering), (24, 3, true));
-        assert!(matches!(st.handle(&raw), Update::Set(Some(TabletSample { eraser: true, .. }))));
+        assert!(matches!(
+            st.handle(&raw),
+            Update::Set(Some(TabletSample { eraser: true, .. }))
+        ));
 
         // Um evento de mouse comum (subtype 0) é mouse, qualquer que seja a
         // pressão.
-        let mouse = event(CGEventType::LeftMouseDown, |e| dbl(e, CGEventField::MouseEventPressure, 0.7));
+        let mouse = event(CGEventType::LeftMouseDown, |e| {
+            dbl(e, CGEventField::MouseEventPressure, 0.7)
+        });
         let raw = read(&mouse);
         assert_eq!((raw.kind, raw.subtype), (1, 0));
         assert_eq!(st.handle(&raw), Update::Set(None));

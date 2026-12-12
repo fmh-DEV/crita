@@ -10,9 +10,24 @@ pub struct Rgba {
 }
 
 impl Rgba {
-    pub const TRANSPARENT: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
-    pub const BLACK: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
-    pub const WHITE: Rgba = Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    pub const TRANSPARENT: Rgba = Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    pub const BLACK: Rgba = Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    pub const WHITE: Rgba = Rgba {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
 
     pub fn rgb(r: f32, g: f32, b: f32) -> Rgba {
         Rgba { r, g, b, a: 1.0 }
@@ -77,7 +92,12 @@ pub trait Surface {
         if ws <= 1e-6 {
             return Rgba::TRANSPARENT;
         }
-        Rgba { r: r / ws, g: g / ws, b: b / ws, a: 1.0 }
+        Rgba {
+            r: r / ws,
+            g: g / ws,
+            b: b / ws,
+            a: 1.0,
+        }
     }
 
     /// Média da cor **depositada** sob o disco (peso = alfa), ignorando
@@ -116,7 +136,12 @@ pub trait Surface {
         if area == 0 || w < 0.05 * area as f32 {
             return None;
         }
-        Some(Rgba { r: r / w, g: g / w, b: b / w, a: 1.0 })
+        Some(Rgba {
+            r: r / w,
+            g: g / w,
+            b: b / w,
+            a: 1.0,
+        })
     }
 
     /// Color sampled under the dab disc with a chosen [`SampleMode`].
@@ -165,7 +190,12 @@ pub trait Surface {
                 if w_sum <= 0.0 || painted_px < 0.05 * area.max(1.0) {
                     return None;
                 }
-                Some(Rgba { r: acc[0] / w_sum, g: acc[1] / w_sum, b: acc[2] / w_sum, a: 1.0 })
+                Some(Rgba {
+                    r: acc[0] / w_sum,
+                    g: acc[1] / w_sum,
+                    b: acc[2] / w_sum,
+                    a: 1.0,
+                })
             }
         }
     }
@@ -190,7 +220,11 @@ pub struct Image {
 
 impl Image {
     pub fn new(width: usize, height: usize, fill: Rgba) -> Image {
-        Image { width, height, data: vec![fill; width * height] }
+        Image {
+            width,
+            height,
+            data: vec![fill; width * height],
+        }
     }
 
     fn idx(&self, x: usize, y: usize) -> usize {

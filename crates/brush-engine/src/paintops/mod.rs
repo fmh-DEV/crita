@@ -48,7 +48,11 @@ pub trait PaintOp {
     /// deve ser tratado como 0 pela engine. Retorna a bbox (inclusive, px do
     /// documento) do que foi pintado neste tick, para o chamador marcar o
     /// dirty rect; `None` = nada pintado (o default: engines sem tempo).
-    fn airbrush_tick(&mut self, _surface: &mut dyn Surface, _dt: f32) -> Option<([usize; 2], [usize; 2])> {
+    fn airbrush_tick(
+        &mut self,
+        _surface: &mut dyn Surface,
+        _dt: f32,
+    ) -> Option<([usize; 2], [usize; 2])> {
         None
     }
 }
@@ -91,7 +95,11 @@ pub struct StrokeState {
 
 impl Default for StrokeState {
     fn default() -> Self {
-        StrokeState { last: None, acc: 0.0, acc_xy: (0.0, 0.0) }
+        StrokeState {
+            last: None,
+            acc: 0.0,
+            acc_xy: (0.0, 0.0),
+        }
     }
 }
 
@@ -285,7 +293,6 @@ impl StrokeState {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,8 +376,15 @@ mod tests {
         let gaps: Vec<f32> = xs.windows(2).map(|w| w[1] - w[0]).collect();
         // Os primeiros dabs andam ~8 px; os últimos, ~1 px.
         assert!(gaps[0] > 5.0, "início com passo grande: {}", gaps[0]);
-        assert!(*gaps.last().unwrap() < 1.5, "fim com passo pequeno: {:?}", gaps.last());
-        assert!((xs.last().unwrap() - 300.0).abs() < 2.0, "alcança o fim: {:?}", xs.last());
+        assert!(
+            *gaps.last().unwrap() < 1.5,
+            "fim com passo pequeno: {:?}",
+            gaps.last()
+        );
+        assert!(
+            (xs.last().unwrap() - 300.0).abs() < 2.0,
+            "alcança o fim: {:?}",
+            xs.last()
+        );
     }
-
 }

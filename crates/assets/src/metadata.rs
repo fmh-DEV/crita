@@ -30,7 +30,10 @@ impl AssetMetadata {
             return true;
         }
         self.name.to_ascii_lowercase().contains(&q)
-            || self.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+            || self
+                .tags
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains(&q))
     }
 
     /// Whether this asset carries `tag` (case-insensitive).

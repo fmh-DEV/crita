@@ -98,13 +98,18 @@ mod stable_tests {
             for &t in &[0.1f32, 0.5, 0.9] {
                 let stable = mix_colors_stable(mode, a, b, t);
                 let plain = mix_colors(mode, a, b, t);
-                let d = (0..3).map(|i| (stable[i] - plain[i]).abs()).fold(0.0f32, f32::max);
+                let d = (0..3)
+                    .map(|i| (stable[i] - plain[i]).abs())
+                    .fold(0.0f32, f32::max);
                 assert!(d < 1e-9, "{mode:?} t={t}: {stable:?} vs {plain:?}");
             }
         }
         // And the signature result holds: yellow + blue → green.
         let g = mix_colors_stable(ColorMixMode::Pbm, a, b, 0.5);
-        assert!(g[1] > g[0] && g[1] > g[2], "amarelo+azul deve dar verde: {g:?}");
+        assert!(
+            g[1] > g[0] && g[1] > g[2],
+            "amarelo+azul deve dar verde: {g:?}"
+        );
     }
 
     #[test]

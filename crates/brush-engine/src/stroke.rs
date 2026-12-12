@@ -52,7 +52,11 @@ pub struct StrokeSession {
 
 impl StrokeSession {
     pub fn new(op: Box<dyn PaintOp>, smoothing: Stabilization) -> Self {
-        StrokeSession { op, filter: StabilizationFilter::new(smoothing), scratch: Vec::new() }
+        StrokeSession {
+            op,
+            filter: StabilizationFilter::new(smoothing),
+            scratch: Vec::new(),
+        }
     }
 
     pub fn op(&self) -> &dyn PaintOp {
@@ -60,7 +64,13 @@ impl StrokeSession {
     }
 
     pub fn point(&mut self, surface: &mut dyn Surface, sample: StrokeSample) {
-        paint_smoothed(&mut *self.op, surface, &mut self.filter, sample, &mut self.scratch);
+        paint_smoothed(
+            &mut *self.op,
+            surface,
+            &mut self.filter,
+            sample,
+            &mut self.scratch,
+        );
     }
 
     pub fn finish(&mut self, surface: &mut dyn Surface) {
@@ -96,7 +106,11 @@ impl StrokeSession {
     /// Advances the stroke clock by `dt` seconds (the Airbrush timer): the
     /// paint op emits time-based dabs into `surface`. Returns the inclusive
     /// bbox `(min, max)` of what was painted this tick (`None` = nothing).
-    pub fn tick_airbrush(&mut self, surface: &mut dyn Surface, dt: f32) -> Option<([usize; 2], [usize; 2])> {
+    pub fn tick_airbrush(
+        &mut self,
+        surface: &mut dyn Surface,
+        dt: f32,
+    ) -> Option<([usize; 2], [usize; 2])> {
         self.op.airbrush_tick(&mut *surface, dt)
     }
 }
@@ -118,7 +132,10 @@ pub struct StrokeCommand {
 
 impl StrokeCommand {
     pub fn new(brush: crate::paintops::PixelBrushParams) -> Self {
-        StrokeCommand { points: Vec::new(), brush }
+        StrokeCommand {
+            points: Vec::new(),
+            brush,
+        }
     }
 
     /// Replays the command into a fresh `PixelBrush` built from its own
@@ -183,24 +200,43 @@ mod tests {
         let smoothing = Stabilization::krita_defaults(StabilizationMode::Basic);
 
         let mut live = Image::new(64, 64, Rgba::TRANSPARENT);
-        let mut session = StrokeSession::new(Box::new(crate::PixelBrush::new(Default::default())), smoothing.clone());
+        let mut session = StrokeSession::new(
+            Box::new(crate::PixelBrush::new(Default::default())),
+            smoothing.clone(),
+        );
         run(&mut session, &mut live, &points);
 
         let command = StrokeCommand {
-            points: points.iter().enumerate().map(|(i, (x, y))| StrokeSample::new(PenSample::mouse(*x, *y), 0.0, i as f64 * 10.0)).collect(),
-            brush: crate::paintops::PixelBrushParams { stabilization: smoothing.clone(), ..Default::default() },
+            points: points
+                .iter()
+                .enumerate()
+                .map(|(i, (x, y))| {
+                    StrokeSample::new(PenSample::mouse(*x, *y), 0.0, i as f64 * 10.0)
+                })
+                .collect(),
+            brush: crate::paintops::PixelBrushParams {
+                stabilization: smoothing.clone(),
+                ..Default::default()
+            },
         };
         let mut replay = Image::new(64, 64, Rgba::TRANSPARENT);
-        command.play(Box::new(crate::PixelBrush::new(Default::default())), &mut replay);
+        command.play(
+            Box::new(crate::PixelBrush::new(Default::default())),
+            &mut replay,
+        );
 
-        assert_eq!(live.data, replay.data, "o replay do paint.stroke deve dar os mesmos pixels");
+        assert_eq!(
+            live.data, replay.data,
+            "o replay do paint.stroke deve dar os mesmos pixels"
+        );
     }
 
     #[test]
     fn paint_smoothed_filters_before_the_op() {
         let mut op = Recorder(Vec::new());
         let mut surface = Image::new(64, 64, Rgba::TRANSPARENT);
-        let mut filter = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Basic));
+        let mut filter =
+            StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Basic));
         let mut scratch = Vec::new();
         let points = [(0.0, 0.0), (10.0, 0.0), (20.0, 10.0)];
         for (i, (x, y)) in points.iter().enumerate() {
@@ -232,7 +268,9 @@ mod tests {
         brush.color = Rgba::rgb(0.2, 0.3, 0.4);
         brush.stabilization = Stabilization::krita_defaults(StabilizationMode::Basic);
 
-        let points: Vec<(f32, f32)> = (0..12).map(|i| (20.0 + i as f32 * 3.0, 40.0 + (i as f32 * 0.5).sin() * 8.0)).collect();
+        let points: Vec<(f32, f32)> = (0..12)
+            .map(|i| (20.0 + i as f32 * 3.0, 40.0 + (i as f32 * 0.5).sin() * 8.0))
+            .collect();
         let samples: Vec<StrokeSample> = points
             .iter()
             .enumerate()
@@ -240,17 +278,26 @@ mod tests {
             .collect();
 
         let mut live = Image::new(120, 120, Rgba::TRANSPARENT);
-        let mut session = StrokeSession::new(Box::new(crate::PixelBrush::new(brush.clone())), brush.stabilization.clone());
+        let mut session = StrokeSession::new(
+            Box::new(crate::PixelBrush::new(brush.clone())),
+            brush.stabilization.clone(),
+        );
         for s in &samples {
             session.point(&mut live, *s);
         }
         session.finish(&mut live);
 
-        let command = StrokeCommand { points: samples, brush: brush.clone() };
+        let command = StrokeCommand {
+            points: samples,
+            brush: brush.clone(),
+        };
         let mut replay = Image::new(120, 120, Rgba::TRANSPARENT);
         command.play_from_brush(&mut replay);
 
-        assert_eq!(live.data, replay.data, "replay físico (device_scale=2) deve casar com a sessão viva");
+        assert_eq!(
+            live.data, replay.data,
+            "replay físico (device_scale=2) deve casar com a sessão viva"
+        );
         // E o brush gravado carrega o estado físico (não o lógico):
         assert_eq!(command.brush.device_scale, 2.0);
         assert_eq!(command.brush.size, 40.0);
@@ -263,17 +310,30 @@ mod tests {
         // parado, devolvendo a bbox para o dirty rect.
         use crate::paintops::Airbrush;
         let brush = crate::paintops::PixelBrushParams {
-            airbrush: Airbrush { enabled: true, rate: 20.0, ..Airbrush::default() },
+            airbrush: Airbrush {
+                enabled: true,
+                rate: 20.0,
+                ..Airbrush::default()
+            },
             ..Default::default()
         };
-        let mut session = StrokeSession::new(Box::new(crate::PixelBrush::new(brush)), Stabilization::csp_default());
+        let mut session = StrokeSession::new(
+            Box::new(crate::PixelBrush::new(brush)),
+            Stabilization::csp_default(),
+        );
         let mut surface = Image::new(128, 128, Rgba::TRANSPARENT);
         // Um ponto parado no centro.
-        session.point(&mut surface, StrokeSample::new(PenSample::mouse(64.0, 64.0), 0.0, 0.0));
+        session.point(
+            &mut surface,
+            StrokeSample::new(PenSample::mouse(64.0, 64.0), 0.0, 0.0),
+        );
         // 20 Hz por 0.25s = 5 dabs por tempo.
         let bbox = session.tick_airbrush(&mut surface, 0.25);
         let (min, max) = bbox.expect("o airbrush pintou dabs por tempo");
-        assert!(min[0] <= 64 && max[0] >= 64 && min[1] <= 64 && max[1] >= 64, "bbox cobre o ponto");
+        assert!(
+            min[0] <= 64 && max[0] >= 64 && min[1] <= 64 && max[1] >= 64,
+            "bbox cobre o ponto"
+        );
         // dt inválido não pinta.
         assert!(session.tick_airbrush(&mut surface, f32::NAN).is_none());
         assert!(session.tick_airbrush(&mut surface, -1.0).is_none());
@@ -282,7 +342,10 @@ mod tests {
     #[test]
     fn stroke_session_without_airbrush_never_ticks() {
         // Sem Airbrush, o tick é no-op (fast path) e nunca pinta.
-        let mut session = StrokeSession::new(Box::new(crate::PixelBrush::new(Default::default())), Stabilization::csp_default());
+        let mut session = StrokeSession::new(
+            Box::new(crate::PixelBrush::new(Default::default())),
+            Stabilization::csp_default(),
+        );
         let mut surface = Image::new(64, 64, Rgba::TRANSPARENT);
         assert!(session.tick_airbrush(&mut surface, 5.0).is_none());
     }

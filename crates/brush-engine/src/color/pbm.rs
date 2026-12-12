@@ -16,18 +16,35 @@
 type Vec3 = [f64; 3];
 
 // ---- Parâmetros (constantes calibradas; ver cpp/color_mixing.h) ----
-const PBM_A: [f64; 3] = [std::f64::consts::SQRT_2, 1.0, 1.0 / (2.0 * std::f64::consts::SQRT_2)];
+const PBM_A: [f64; 3] = [
+    std::f64::consts::SQRT_2,
+    1.0,
+    1.0 / (2.0 * std::f64::consts::SQRT_2),
+];
 const PBM_M: [f64; 9] = [
-    0.74523981, 0.30403013, -0.04926994, //
-    0.0, 0.74093256, 0.25906744, //
-    0.0, 0.0, 1.0,
+    0.74523981,
+    0.30403013,
+    -0.04926994, //
+    0.0,
+    0.74093256,
+    0.25906744, //
+    0.0,
+    0.0,
+    1.0,
 ];
 const PBM_BETA: [f64; 3] = [-0.69372345, -0.48397409, -0.24977842];
 const PBM_EPS: f64 = 0.00157634;
 const PBM_PW_RES: [f64; 3] = [0.0, -0.24164942, -0.24164942];
 const PBM_PW_CPL: f64 = 0.42818849;
 const PBM_PW_KC: f64 = 4.13539205;
-const PBM_PW_RD: [f64; 6] = [-0.28030789, -0.31011215, 0.33194666, -1.19791733, -0.45218018, 1.71390058];
+const PBM_PW_RD: [f64; 6] = [
+    -0.28030789,
+    -0.31011215,
+    0.33194666,
+    -1.19791733,
+    -0.45218018,
+    1.71390058,
+];
 const PBM_PW_RTH: f64 = 0.21929798;
 const PBM_PW_BD_R: f64 = 0.40713961;
 const PBM_PW_BD_G: [f64; 2] = [-0.08390816, 0.76274462];
@@ -153,7 +170,11 @@ fn mix_core(base: &Vec3, tint: &Vec3, a_in: f64) -> Vec3 {
     let vt1 = 0.74093256 * t1 + 0.25906744 * t2;
     let vt2 = t2;
     let ia = 1.0 - a;
-    let (k0, k1, k2) = (kc(vb0, vt0, ia, a), kc(vb1, vt1, ia, a), kc(vb2, vt2, ia, a));
+    let (k0, k1, k2) = (
+        kc(vb0, vt0, ia, a),
+        kc(vb1, vt1, ia, a),
+        kc(vb2, vt2, ia, a),
+    );
     let (r0, r1, r2) = (k0.sqrt(), k1.sqrt(), k2.sqrt());
     let (s0, s1, s2) = (r0 / (1.0 + r0), r1 / (1.0 + r1), r2 / (1.0 + r2));
     let w0 = clamp(k0 * (1.0 + PBM_BETA[0] * s1 * s2), 1e-6, 1e4).sqrt();
@@ -200,7 +221,9 @@ fn pw_target(pig: &Vec3, u: &Vec3, a_in: f64) -> Vec3 {
         (g_b * pbv_r + g_g * pgv_r + g_r) * g_inv
     };
     q0 += PBM_PW_CPL * c01(g.max(b) * PBM_PW_KC);
-    q0 += g_red * (PBM_PW_RD[0] + PBM_PW_RD[1] * r) + g_b * PBM_PW_BD_R + g_g * (PBM_PW_GD_R[0] + PBM_PW_GD_R[1] * r);
+    q0 += g_red * (PBM_PW_RD[0] + PBM_PW_RD[1] * r)
+        + g_b * PBM_PW_BD_R
+        + g_g * (PBM_PW_GD_R[0] + PBM_PW_GD_R[1] * r);
 
     let s1g = ck(g - 0.04350222);
     let s2g = ck(g - 0.26436295);
@@ -228,7 +251,11 @@ fn pw_target(pig: &Vec3, u: &Vec3, a_in: f64) -> Vec3 {
     q2 += PBM_PW_CPL * c01(r.max(g) * PBM_PW_KC);
     q2 += g_red * (PBM_PW_RD[4] + PBM_PW_RD[5] * g) + g_g * (PBM_PW_GD_B[0] + PBM_PW_GD_B[1] * g);
 
-    [r + (u0 - r) * a.powf(q0), g + (u1 - g) * a.powf(q1), b + (u2 - b) * a.powf(q2)]
+    [
+        r + (u0 - r) * a.powf(q0),
+        g + (u1 - g) * a.powf(q1),
+        b + (u2 - b) * a.powf(q2),
+    ]
 }
 
 /// Correção harmônica aditiva (C++: `pbm_repair_delta`).
@@ -269,8 +296,7 @@ fn repair_delta(pig: &Vec3, u: &Vec3, a_eff: f64, c: &Vec3) -> Vec3 {
         let lum_u = 0.2126 * u0 + 0.7152 * u1 + 0.0722 * u2;
         let span = (big_m - mn) * (um - wu);
         let op = 1.0 - ((big_m - mn) + (um - wu)) / 2.0;
-        d[0] += (-0.2494596500291495
-            - 0.004588990686863171 * lum
+        d[0] += (-0.2494596500291495 - 0.004588990686863171 * lum
             + 0.004151355199426614 * (dg * ug)
             - 0.037580595706759645 * (dcm * ucm)
             + 0.05450569803891276 * w_uc_p
@@ -287,8 +313,7 @@ fn repair_delta(pig: &Vec3, u: &Vec3, a_eff: f64, c: &Vec3) -> Vec3 {
             - 0.05313628649009402 * dc_abs
             - 0.029410711164283156 * g_ru)
             * gm;
-        d[1] += (-0.15650536547935953
-            + 0.1406115017976609 * lum
+        d[1] += (-0.15650536547935953 + 0.1406115017976609 * lum
             - 0.036203528266390395 * (dg * ug)
             + 0.03735063614476573 * (dcm * ucm)
             + 0.021745829109720165 * w_uc_p
@@ -305,8 +330,7 @@ fn repair_delta(pig: &Vec3, u: &Vec3, a_eff: f64, c: &Vec3) -> Vec3 {
             + 0.02180116324095783 * dc_abs
             - 0.017675820505782546 * g_ru)
             * gm;
-        d[2] += (0.16757082268978754
-            - 0.043737477412635554 * lum
+        d[2] += (0.16757082268978754 - 0.043737477412635554 * lum
             + 0.02221282183541292 * (dg * ug)
             - 0.02131140334204034 * (dcm * ucm)
             - 0.08893948281169052 * w_uc_p
@@ -402,22 +426,96 @@ mod tests {
     /// IEEE-754 double). Formato: `(nome, base, tint, α, saída esperada)`.
     type Case = (&'static str, [f64; 3], [f64; 3], f64, [f64; 3]);
     const CASES: &[Case] = &[
-        ("yellow+blue_50", [0.988, 0.827, 0.0], [0.0, 0.129, 0.522], 0.5, [0.235468726, 0.498036488, 0.210884181]),
-        ("blue+yellow_50", [0.0, 0.129, 0.522], [0.988, 0.827, 0.0], 0.5, [0.235468726, 0.498036488, 0.210884181]),
-        ("yellow+blue_25", [0.988, 0.827, 0.0], [0.0, 0.129, 0.522], 0.25, [0.435099683, 0.662543961, 0.093834758]),
-        ("yellow+blue_75", [0.988, 0.827, 0.0], [0.0, 0.129, 0.522], 0.75, [0.105790141, 0.330116365, 0.352477192]),
-        ("deepblue+white_50", [0.051, 0.106, 0.267], [1.0, 1.0, 1.0], 0.5, [0.362941573, 0.573372045, 0.780140938]),
-        ("deepblue+white_80", [0.051, 0.106, 0.267], [1.0, 1.0, 1.0], 0.8, [0.714304319, 0.831535206, 0.920503377]),
-        ("red+green_50", [1.0, 0.0, 0.0], [0.0, 0.5, 0.0], 0.5, [0.479856619, 0.204255897, 0.025011689]),
-        ("cyan+magenta_50", [0.0, 1.0, 1.0], [1.0, 0.0, 1.0], 0.5, [0.601372372, 0.369912644, 0.995711515]),
-        ("black+white_50", [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 0.5, [0.403896016, 0.398754879, 0.388770886]),
-        ("orange+teal_33", [0.9, 0.5, 0.1], [0.1, 0.6, 0.6], 0.33, [0.520871230, 0.540159404, 0.228598243]),
-        ("low_alpha_0.05", [0.2, 0.3, 0.4], [0.8, 0.9, 0.1], 0.05, [0.215760157, 0.343738113, 0.395122974]),
-        ("high_alpha_0.95", [0.2, 0.3, 0.4], [0.8, 0.9, 0.1], 0.95, [0.742069774, 0.881086903, 0.103945541]),
+        (
+            "yellow+blue_50",
+            [0.988, 0.827, 0.0],
+            [0.0, 0.129, 0.522],
+            0.5,
+            [0.235468726, 0.498036488, 0.210884181],
+        ),
+        (
+            "blue+yellow_50",
+            [0.0, 0.129, 0.522],
+            [0.988, 0.827, 0.0],
+            0.5,
+            [0.235468726, 0.498036488, 0.210884181],
+        ),
+        (
+            "yellow+blue_25",
+            [0.988, 0.827, 0.0],
+            [0.0, 0.129, 0.522],
+            0.25,
+            [0.435099683, 0.662543961, 0.093834758],
+        ),
+        (
+            "yellow+blue_75",
+            [0.988, 0.827, 0.0],
+            [0.0, 0.129, 0.522],
+            0.75,
+            [0.105790141, 0.330116365, 0.352477192],
+        ),
+        (
+            "deepblue+white_50",
+            [0.051, 0.106, 0.267],
+            [1.0, 1.0, 1.0],
+            0.5,
+            [0.362941573, 0.573372045, 0.780140938],
+        ),
+        (
+            "deepblue+white_80",
+            [0.051, 0.106, 0.267],
+            [1.0, 1.0, 1.0],
+            0.8,
+            [0.714304319, 0.831535206, 0.920503377],
+        ),
+        (
+            "red+green_50",
+            [1.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            0.5,
+            [0.479856619, 0.204255897, 0.025011689],
+        ),
+        (
+            "cyan+magenta_50",
+            [0.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0],
+            0.5,
+            [0.601372372, 0.369912644, 0.995711515],
+        ),
+        (
+            "black+white_50",
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            0.5,
+            [0.403896016, 0.398754879, 0.388770886],
+        ),
+        (
+            "orange+teal_33",
+            [0.9, 0.5, 0.1],
+            [0.1, 0.6, 0.6],
+            0.33,
+            [0.520871230, 0.540159404, 0.228598243],
+        ),
+        (
+            "low_alpha_0.05",
+            [0.2, 0.3, 0.4],
+            [0.8, 0.9, 0.1],
+            0.05,
+            [0.215760157, 0.343738113, 0.395122974],
+        ),
+        (
+            "high_alpha_0.95",
+            [0.2, 0.3, 0.4],
+            [0.8, 0.9, 0.1],
+            0.95,
+            [0.742069774, 0.881086903, 0.103945541],
+        ),
     ];
 
     fn max_err(got: [f32; 3], want: [f64; 3]) -> f64 {
-        (0..3).map(|i| (f64::from(got[i]) - want[i]).abs()).fold(0.0, f64::max)
+        (0..3)
+            .map(|i| (f64::from(got[i]) - want[i]).abs())
+            .fold(0.0, f64::max)
     }
 
     /// Maior |a-b| por canal entre duas saídas f32 (para simetria).
@@ -435,7 +533,10 @@ mod tests {
             let tint = [tint[0] as f32, tint[1] as f32, tint[2] as f32];
             let got = pbm_mix(base, tint, a as f32);
             let err = max_err(got, want);
-            assert!(err < 1e-6, "{name}: {got:?} vs {want:?} (max err {err:.2e})");
+            assert!(
+                err < 1e-6,
+                "{name}: {got:?} vs {want:?} (max err {err:.2e})"
+            );
         }
     }
 
@@ -495,20 +596,27 @@ mod tests {
         // `mix_colors(Pbm, ..)` deve ser exatamente o `pbm_mix`.
         let b = [0.988, 0.827, 0.0];
         let t = [0.0, 0.129, 0.522];
-        assert_eq!(crate::color::mix_colors(crate::color::ColorMixMode::Pbm, b, t, 0.5), pbm_mix(b, t, 0.5));
+        assert_eq!(
+            crate::color::mix_colors(crate::color::ColorMixMode::Pbm, b, t, 0.5),
+            pbm_mix(b, t, 0.5)
+        );
     }
     #[test]
     fn self_mix_is_idempotent_no_red_leak() {
         // Regression: PBM re-mixing a colour with itself used to leak red for
         // blue/black (singularity at vb0<0). Must now be exact identity.
         for c in [
-            [0.0f32, 0.0, 0.0],  // pure black
-            [0.0f32, 0.0, 1.0],  // pure blue
+            [0.0f32, 0.0, 0.0],   // pure black
+            [0.0f32, 0.0, 1.0],   // pure blue
             [0.02f32, 0.05, 0.8], // dark blue
-            [0.0f32, 1.0, 1.0],  // cyan (control)
+            [0.0f32, 1.0, 1.0],   // cyan (control)
         ] {
             for &a in &[0.05f32, 0.25, 0.5, 0.75, 0.95] {
-                assert_eq!(pbm_mix(c, c, a), c, "pbm({c:?},{c:?},{a}) deve ser idempotente");
+                assert_eq!(
+                    pbm_mix(c, c, a),
+                    c,
+                    "pbm({c:?},{c:?},{a}) deve ser idempotente"
+                );
             }
         }
     }
@@ -524,7 +632,10 @@ mod tests {
                 loaded = m;
             }
             assert!(loaded[0] < 0.02, "{name}: R vazou ({loaded:?})");
-            assert!((loaded[2] - c[2]).abs() < 0.02, "{name}: B mudou ({loaded:?})");
+            assert!(
+                (loaded[2] - c[2]).abs() < 0.02,
+                "{name}: B mudou ({loaded:?})"
+            );
         }
     }
 
@@ -554,7 +665,9 @@ mod tests {
         }
         // Distinct yellow + blue still mixes to green (signature).
         let g = pbm_mix([1.0, 1.0, 0.0], [0.0, 0.1, 0.6], 0.5);
-        assert!(g[1] > g[0] && g[1] > g[2], "amarelo+azul deve dar verde: {g:?}");
+        assert!(
+            g[1] > g[0] && g[1] > g[2],
+            "amarelo+azul deve dar verde: {g:?}"
+        );
     }
 }
-

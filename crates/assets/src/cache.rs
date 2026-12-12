@@ -83,7 +83,12 @@ impl TipCache {
     }
 
     /// Convenience: prepare a PNG path directly (bypasses the catalog).
-    pub fn prepare_path(&mut self, id: AssetId, name: String, path: &Path) -> Option<Arc<PreparedBrushTip>> {
+    pub fn prepare_path(
+        &mut self,
+        id: AssetId,
+        name: String,
+        path: &Path,
+    ) -> Option<Arc<PreparedBrushTip>> {
         if let Some(hit) = self.entries.get(&id) {
             self.hits += 1;
             return Some(Arc::clone(hit));

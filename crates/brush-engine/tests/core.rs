@@ -1,7 +1,8 @@
 use crita_brush_engine::{
-    factory_for, mix, registry, src_over, AutoBrushMask, AutoMix, BrushPreset, ColorMixMode,
-    ColorSmudgeBrush, ColorSmudgeParams, BrushTip, CurveOption, Image, PaintOp, PenSample, PixelBrush,
-    PixelBrushParams, Rgba, SensorData, SensorId, Surface, TipShape, MaskType, SampleMode,
+    factory_for, mix, registry, src_over, AutoBrushMask, AutoMix, BrushPreset, BrushTip,
+    ColorMixMode, ColorSmudgeBrush, ColorSmudgeParams, CurveOption, Image, MaskType, PaintOp,
+    PenSample, PixelBrush, PixelBrushParams, Rgba, SampleMode, SensorData, SensorId, Surface,
+    TipShape,
 };
 
 const EPS: f32 = 1e-5;
@@ -34,7 +35,10 @@ fn dab_pinta_centro() {
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
     let c = img.get(32, 32);
-    assert!(c.r > 0.9 && c.g < 0.2, "centro do dab deveria ser vermelho: {c:?}");
+    assert!(
+        c.r > 0.9 && c.g < 0.2,
+        "centro do dab deveria ser vermelho: {c:?}"
+    );
 }
 
 #[test]
@@ -44,12 +48,19 @@ fn pixel_brush_nao_arrasta_tinta() {
     let mut img = Image::new(64, 64, Rgba::rgb(0.9, 0.1, 0.1));
     let brush = PixelBrush::new(PixelBrushParams {
         color: Rgba::rgb(0.1, 0.2, 0.9),
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         ..Default::default()
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
     let c = img.get(32, 32);
-    assert!(c.b > 0.8 && c.r < 0.2, "pixel brush deve cobrir, não misturar: {c:?}");
+    assert!(
+        c.b > 0.8 && c.r < 0.2,
+        "pixel brush deve cobrir, não misturar: {c:?}"
+    );
 }
 
 #[test]
@@ -82,15 +93,34 @@ fn size_option_escala_raio_com_pressao() {
     // size default 24 (raio 12 a p=1): pixel a 8px do centro só é pintado
     // com pressão cheia. Usa um tip duro (fade 1.0) para que o teste meça só
     // a geometria do raio, independente do fade default do brush.
-    let hard = BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() };
+    let hard = BrushTip {
+        fade_h: 1.0,
+        fade_v: 1.0,
+        ..Default::default()
+    };
     let mut cheio = Image::new(64, 64, Rgba::TRANSPARENT);
-    let mut b1 = PixelBrush::new(PixelBrushParams { tip: hard.clone(), ..Default::default() });
+    let mut b1 = PixelBrush::new(PixelBrushParams {
+        tip: hard.clone(),
+        ..Default::default()
+    });
     b1.line_to(&mut cheio, &PenSample::mouse(32.0, 32.0));
-    assert!(cheio.get(40, 32).a > 0.9, "p=1: raio 12 cobre 8px do centro");
+    assert!(
+        cheio.get(40, 32).a > 0.9,
+        "p=1: raio 12 cobre 8px do centro"
+    );
 
     let mut fraco = Image::new(64, 64, Rgba::TRANSPARENT);
-    let mut b2 = PixelBrush::new(PixelBrushParams { tip: hard, ..Default::default() });
-    b2.line_to(&mut fraco, &PenSample { pressure: 0.25, ..PenSample::mouse(32.0, 32.0) });
+    let mut b2 = PixelBrush::new(PixelBrushParams {
+        tip: hard,
+        ..Default::default()
+    });
+    b2.line_to(
+        &mut fraco,
+        &PenSample {
+            pressure: 0.25,
+            ..PenSample::mouse(32.0, 32.0)
+        },
+    );
     assert!(fraco.get(32, 32).a > 0.9, "p=0.25: centro ainda pinta");
     assert_eq!(fraco.get(40, 32).a, 0.0, "p=0.25: raio 3 não alcança 8px");
 }
@@ -99,13 +129,26 @@ fn size_option_escala_raio_com_pressao() {
 fn opacity_option_escala_alfa_com_pressao() {
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let mut brush = PixelBrush::new(PixelBrushParams {
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity_option: CurveOption::new("Opacity").with_pressure_default(),
         ..Default::default()
     });
-    brush.line_to(&mut img, &PenSample { pressure: 0.5, ..PenSample::mouse(32.0, 32.0) });
+    brush.line_to(
+        &mut img,
+        &PenSample {
+            pressure: 0.5,
+            ..PenSample::mouse(32.0, 32.0)
+        },
+    );
     let a = img.get(32, 32).a;
-    assert!((a - 0.5).abs() < 1e-3, "alfa = opacidade × pressão, obteve {a}");
+    assert!(
+        (a - 0.5).abs() < 1e-3,
+        "alfa = opacidade × pressão, obteve {a}"
+    );
 }
 
 #[test]
@@ -116,11 +159,21 @@ fn flow_option_escala_alfa_com_pressao() {
     flow_option.is_checked = false;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let mut brush = PixelBrush::new(PixelBrushParams {
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         flow_option,
         ..Default::default()
     });
-    brush.line_to(&mut img, &PenSample { pressure: 0.5, ..PenSample::mouse(32.0, 32.0) });
+    brush.line_to(
+        &mut img,
+        &PenSample {
+            pressure: 0.5,
+            ..PenSample::mouse(32.0, 32.0)
+        },
+    );
     let a = img.get(32, 32).a;
     assert!((a - 0.5).abs() < 1e-3, "alfa = flow × pressão, obteve {a}");
 }
@@ -133,14 +186,21 @@ fn flow_sem_sensores_usa_strength_e_multiplica_opacidade() {
     flow_option.strength = 0.5;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let mut brush = PixelBrush::new(PixelBrushParams {
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 0.8,
         flow_option,
         ..Default::default()
     });
     brush.line_to(&mut img, &PenSample::mouse(32.0, 32.0));
     let a = img.get(32, 32).a;
-    assert!((a - 0.4).abs() < 1e-3, "alfa = opacidade × flow, obteve {a}");
+    assert!(
+        (a - 0.4).abs() < 1e-3,
+        "alfa = opacidade × flow, obteve {a}"
+    );
 }
 
 #[test]
@@ -149,7 +209,11 @@ fn alpha_darken_converge_na_opacidade_sem_acumular() {
     // acumula alfa (src-over daria 0.5 → 0.75 → 0.875)
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 0.5,
         ..Default::default()
     });
@@ -157,7 +221,10 @@ fn alpha_darken_converge_na_opacidade_sem_acumular() {
     brush.dab(&mut img, 32.0, 32.0, 1.0);
     brush.dab(&mut img, 32.0, 32.0, 1.0);
     let a = img.get(32, 32).a;
-    assert!((a - 0.5).abs() < 1e-3, "alfa converge para a opacidade, obteve {a}");
+    assert!(
+        (a - 0.5).abs() < 1e-3,
+        "alfa converge para a opacidade, obteve {a}"
+    );
 }
 
 #[test]
@@ -169,16 +236,32 @@ fn flow_baixo_acumula_alfa_geometricamente() {
     flow_option.strength = 0.5;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         flow_option,
         ..Default::default()
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
-    assert!((img.get(32, 32).a - 0.5).abs() < 1e-3, "dab 1: {}", img.get(32, 32).a);
+    assert!(
+        (img.get(32, 32).a - 0.5).abs() < 1e-3,
+        "dab 1: {}",
+        img.get(32, 32).a
+    );
     brush.dab(&mut img, 32.0, 32.0, 1.0);
-    assert!((img.get(32, 32).a - 0.75).abs() < 1e-3, "dab 2: {}", img.get(32, 32).a);
+    assert!(
+        (img.get(32, 32).a - 0.75).abs() < 1e-3,
+        "dab 2: {}",
+        img.get(32, 32).a
+    );
     brush.dab(&mut img, 32.0, 32.0, 1.0);
-    assert!((img.get(32, 32).a - 0.875).abs() < 1e-3, "dab 3: {}", img.get(32, 32).a);
+    assert!(
+        (img.get(32, 32).a - 0.875).abs() < 1e-3,
+        "dab 3: {}",
+        img.get(32, 32).a
+    );
 }
 
 #[test]
@@ -188,10 +271,27 @@ fn opcao_desmarcada_e_noop() {
     let mut size_option = CurveOption::new("Size").with_pressure_default();
     size_option.is_checked = false;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
-    let hard = BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() };
-    let mut brush = PixelBrush::new(PixelBrushParams { size_option, tip: hard, ..Default::default() });
-    brush.line_to(&mut img, &PenSample { pressure: 0.25, ..PenSample::mouse(32.0, 32.0) });
-    assert!(img.get(40, 32).a > 0.9, "opção off: raio cheio mesmo a p=0.25");
+    let hard = BrushTip {
+        fade_h: 1.0,
+        fade_v: 1.0,
+        ..Default::default()
+    };
+    let mut brush = PixelBrush::new(PixelBrushParams {
+        size_option,
+        tip: hard,
+        ..Default::default()
+    });
+    brush.line_to(
+        &mut img,
+        &PenSample {
+            pressure: 0.25,
+            ..PenSample::mouse(32.0, 32.0)
+        },
+    );
+    assert!(
+        img.get(40, 32).a > 0.9,
+        "opção off: raio cheio mesmo a p=0.25"
+    );
 }
 
 #[test]
@@ -202,7 +302,11 @@ fn ratio_option_achata_o_dab() {
     ratio_option.strength = 0.5;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         ratio_option,
         ..Default::default()
     });
@@ -218,7 +322,10 @@ fn ratio_option_achata_o_dab() {
         }
     }
     // size default 24 → rx 12, ry 6 (bordas de AA ficam abaixo de 0.5)
-    assert!(max_dx >= 10 && max_dy <= 7, "ratio 0.5: esperava ~11×5, obteve {max_dx}×{max_dy}");
+    assert!(
+        max_dx >= 10 && max_dy <= 7,
+        "ratio 0.5: esperava ~11×5, obteve {max_dx}×{max_dy}"
+    );
 }
 
 #[test]
@@ -236,7 +343,11 @@ fn rotation_option_alinha_elipse_ao_traco() {
         da.is_active = true;
         rotation_option.sensors.push(da);
         PixelBrushParams {
-            tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+            tip: BrushTip {
+                fade_h: 1.0,
+                fade_v: 1.0,
+                ..Default::default()
+            },
             ratio_option,
             rotation_option,
             ..Default::default()
@@ -253,7 +364,10 @@ fn rotation_option_alinha_elipse_ao_traco() {
     let sem = band_width(false);
     let com = band_width(true);
     assert!(sem >= 20, "sem rotation: banda larga (~22px), obteve {sem}");
-    assert!(com + 8 <= sem, "com rotation: banda estreita (~12px), obteve {com} vs {sem}");
+    assert!(
+        com + 8 <= sem,
+        "com rotation: banda estreita (~12px), obteve {com} vs {sem}"
+    );
 }
 
 #[test]
@@ -266,7 +380,12 @@ fn spacing_option_encolhe_o_passo_dos_dabs() {
         let mut brush = PixelBrush::new(PixelBrushParams {
             size: 8.0,
             // Teste de spacing MANUAL: desliga o Auto (default do app = ligado).
-            tip: BrushTip { fade_h: 1.0, fade_v: 1.0, auto_spacing: false, ..Default::default() },
+            tip: BrushTip {
+                fade_h: 1.0,
+                fade_v: 1.0,
+                auto_spacing: false,
+                ..Default::default()
+            },
             spacing: 1.0,
             spacing_option,
             ..Default::default()
@@ -284,10 +403,12 @@ fn spacing_option_encolhe_o_passo_dos_dabs() {
     let denso = paint(denso);
     // Measure the shallowest point of the stroke: with step 8 (size 8) the
     // dabs only touch, leaving a visible valley; with step 4 they overlap.
-    let valley = |img: &Image| {
-        (2..58).map(|x| img.get(x, 32).a).fold(1.0f32, f32::min)
-    };
-    assert!(valley(&cheio) < 0.5, "passo 8px deixa vale: {}", valley(&cheio));
+    let valley = |img: &Image| (2..58).map(|x| img.get(x, 32).a).fold(1.0f32, f32::min);
+    assert!(
+        valley(&cheio) < 0.5,
+        "passo 8px deixa vale: {}",
+        valley(&cheio)
+    );
     assert!(valley(&denso) > 0.9, "passo 4px cobre: {}", valley(&denso));
 }
 
@@ -316,14 +437,21 @@ fn scatter_desloca_o_dab_aleatoriamente() {
     let mut img = Image::new(256, 256, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
         size: 16.0,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         scatter_option,
         ..Default::default()
     });
     brush.dab(&mut img, 128.0, 128.0, 1.0);
     let (cx, cy) = centro_de_massa(&img);
     let dist = ((cx - 128.0).powi(2) + (cy - 128.0).powi(2)).sqrt();
-    assert!(dist > 1.0, "scatter deveria deslocar o dab, centro em ({cx}, {cy})");
+    assert!(
+        dist > 1.0,
+        "scatter deveria deslocar o dab, centro em ({cx}, {cy})"
+    );
 }
 
 #[test]
@@ -347,7 +475,11 @@ fn sharpness_limita_o_alfa_da_mascara() {
         let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
         let brush = PixelBrush::new(PixelBrushParams {
             size: 32.0,
-            tip: BrushTip { fade_h: 0.2, fade_v: 0.2, ..Default::default() },
+            tip: BrushTip {
+                fade_h: 0.2,
+                fade_v: 0.2,
+                ..Default::default()
+            },
             sharpness_option,
             ..Default::default()
         });
@@ -360,8 +492,15 @@ fn sharpness_limita_o_alfa_da_mascara() {
     on.is_checked = true;
     let suave = paint(off);
     let duro = paint(on);
-    assert!(conta_intermediarios(&suave) > 10, "máscara soft deveria ter falloff");
-    assert_eq!(conta_intermediarios(&duro), 0, "sharpness torna o alfa binário");
+    assert!(
+        conta_intermediarios(&suave) > 10,
+        "máscara soft deveria ter falloff"
+    );
+    assert_eq!(
+        conta_intermediarios(&duro),
+        0,
+        "sharpness torna o alfa binário"
+    );
     assert!(duro.get(32, 32).a > 0.9, "centro continua opaco");
 }
 
@@ -372,16 +511,27 @@ fn auto_mix_mistura_azul_com_amarelo_do_canvas() {
     let mut img = Image::new(64, 64, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrush::new(PixelBrushParams {
         size: 24.0,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.0, 1.0),
         color_mix_mode: ColorMixMode::Spectral,
-        auto_mix: Some(AutoMix { amount: 0.5, sample_radius: 8.0, sample_mode: SampleMode::RegionMean }),
+        auto_mix: Some(AutoMix {
+            amount: 0.5,
+            sample_radius: 8.0,
+            sample_mode: SampleMode::RegionMean,
+        }),
         ..Default::default()
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
     let c = img.get(32, 32);
-    assert!(c.g > c.r && c.g > c.b, "azul + amarelo deveria dar verde: {c:?}");
+    assert!(
+        c.g > c.r && c.g > c.b,
+        "azul + amarelo deveria dar verde: {c:?}"
+    );
     assert!(c.r < 0.6 && c.b < 0.6, "mistura não pode ser cinza: {c:?}");
 }
 
@@ -390,14 +540,25 @@ fn auto_mix_nao_suja_em_canvas_vazio() {
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
         size: 24.0,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         color: Rgba::rgb(0.0, 0.0, 1.0),
-        auto_mix: Some(AutoMix { amount: 1.0, sample_radius: 8.0, sample_mode: SampleMode::RegionMean }),
+        auto_mix: Some(AutoMix {
+            amount: 1.0,
+            sample_radius: 8.0,
+            sample_mode: SampleMode::RegionMean,
+        }),
         ..Default::default()
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
     let c = img.get(32, 32);
-    assert!(c.b > 0.9 && c.r < 0.1 && c.g < 0.1, "papel vazio mantém a cor pura: {c:?}");
+    assert!(
+        c.b > 0.9 && c.r < 0.1 && c.g < 0.1,
+        "papel vazio mantém a cor pura: {c:?}"
+    );
 }
 
 #[test]
@@ -405,9 +566,17 @@ fn auto_mix_amount_zero_e_noop() {
     let mut img = Image::new(64, 64, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrush::new(PixelBrushParams {
         size: 24.0,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         color: Rgba::rgb(0.0, 0.0, 1.0),
-        auto_mix: Some(AutoMix { amount: 0.0, sample_radius: 8.0, sample_mode: SampleMode::RegionMean }),
+        auto_mix: Some(AutoMix {
+            amount: 0.0,
+            sample_radius: 8.0,
+            sample_mode: SampleMode::RegionMean,
+        }),
         ..Default::default()
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
@@ -422,19 +591,33 @@ fn auto_mix_uses_brush_color_mix_mode_pbm() {
     let mut img = Image::new(64, 64, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrush::new(PixelBrushParams {
         size: 24.0,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.0, 1.0),
         color_mix_mode: ColorMixMode::Pbm,
-        auto_mix: Some(AutoMix { amount: 0.5, sample_radius: 8.0, sample_mode: SampleMode::RegionMean }),
+        auto_mix: Some(AutoMix {
+            amount: 0.5,
+            sample_radius: 8.0,
+            sample_mode: SampleMode::RegionMean,
+        }),
         ..Default::default()
     });
     brush.dab(&mut img, 32.0, 32.0, 1.0);
     let c = img.get(32, 32);
-    assert!(c.g > c.r && c.g > c.b, "PBM: azul + amarelo deveria dar verde: {c:?}");
+    assert!(
+        c.g > c.r && c.g > c.b,
+        "PBM: azul + amarelo deveria dar verde: {c:?}"
+    );
     // Compara com a mixagem direta da engine para garantir o mesmo modelo.
     let mixed = crita_brush_engine::pbm_mix([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.5);
-    assert!((c.g - mixed[1]).abs() < 0.2, "brush usa PBM (esperado ~{mixed:?}, veio {c:?})");
+    assert!(
+        (c.g - mixed[1]).abs() < 0.2,
+        "brush usa PBM (esperado ~{mixed:?}, veio {c:?})"
+    );
 }
 
 #[test]
@@ -443,8 +626,8 @@ fn per_dab_mix_picks_up_canvas_under_each_dab() {
     // direita amarela, um traço de pincel azul com "mix per dab" pinta AZUL
     // no vazio e VERDE ao entrar na zona amarela — cada dab mistura com o que
     // está embaixo dele. `amount` 1.0 → o dab assume a cor misturada.
-    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::StrokeSession;
     let mut img = Image::new(120, 40, Rgba::TRANSPARENT);
     for y in 0..40 {
@@ -455,7 +638,11 @@ fn per_dab_mix_picks_up_canvas_under_each_dab() {
     let brush = PixelBrushParams {
         size: 16.0,
         spacing: 0.1,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.0, 1.0),
         color_mix_mode: ColorMixMode::Pbm,
@@ -463,21 +650,35 @@ fn per_dab_mix_picks_up_canvas_under_each_dab() {
         color_mix_amount: 0.5,
         ..Default::default()
     };
-    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
+    let mut session = StrokeSession::new(
+        Box::new(PixelBrush::new(brush)),
+        Stabilization::csp_default(),
+    );
     // Traço horizontal de x=20 (vazio) a x=100 (amarelo), y=20.
-    session.point(&mut img, StrokeSample::new(PenSample::mouse(20.0, 20.0), 0.0, 0.0));
+    session.point(
+        &mut img,
+        StrokeSample::new(PenSample::mouse(20.0, 20.0), 0.0, 0.0),
+    );
     for x in (20..=100).step_by(4) {
-        session.point(&mut img, StrokeSample::new(PenSample::mouse(x as f32, 20.0), 0.0, 0.0));
+        session.point(
+            &mut img,
+            StrokeSample::new(PenSample::mouse(x as f32, 20.0), 0.0, 0.0),
+        );
     }
     session.finish(&mut img);
     // No vazio: azul puro (sem pickup).
     let blue = img.get(25, 20);
-    assert!(blue.b > blue.r && blue.b > blue.g, "vazio deveria ser azul: {blue:?}");
+    assert!(
+        blue.b > blue.r && blue.b > blue.g,
+        "vazio deveria ser azul: {blue:?}"
+    );
     // Na zona amarela: azul + amarelo = verde por dab.
     let green = img.get(95, 20);
     // Misturou (não é azul puro nem amarelo puro): G/R sobem e B cai vs. o azul.
-    assert!(green.g > 0.25 && green.b < blue.b - 0.2 && green.r > 0.1,
-        "sobre amarelo deveria misturar (esverdear): {green:?} vs azul {blue:?}");
+    assert!(
+        green.g > 0.25 && green.b < blue.b - 0.2 && green.r > 0.1,
+        "sobre amarelo deveria misturar (esverdear): {green:?} vs azul {blue:?}"
+    );
 }
 
 #[test]
@@ -486,13 +687,17 @@ fn per_dab_mix_single_dab_blends_canvas_toward_tint() {
     // (azul), absorve o canvas por `amount` → pbm(azul, amarelo, 0.5), e a
     // reposição inicial é pequena. Resultado: esverdeado (G sobe, B cai vs.
     // azul puro), próximo do blend mas puxado um tico para o azul.
-    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::StrokeSession;
     let mut img = Image::new(48, 48, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrushParams {
         size: 16.0,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.0, 1.0),
         color_mix_mode: ColorMixMode::Pbm,
@@ -500,38 +705,62 @@ fn per_dab_mix_single_dab_blends_canvas_toward_tint() {
         color_mix_amount: 0.5,
         ..Default::default()
     };
-    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
-    session.point(&mut img, StrokeSample::new(PenSample::mouse(24.0, 24.0), 0.0, 0.0));
+    let mut session = StrokeSession::new(
+        Box::new(PixelBrush::new(brush)),
+        Stabilization::csp_default(),
+    );
+    session.point(
+        &mut img,
+        StrokeSample::new(PenSample::mouse(24.0, 24.0), 0.0, 0.0),
+    );
     session.finish(&mut img);
     let c = img.get(24, 24);
     let blend = crita_brush_engine::pbm_mix([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.5);
-    assert!(c.g > 0.3 && c.b < 0.95, "deveria misturar p/ verde, veio {c:?}");
-    assert!((c.g - blend[1]).abs() < 0.2 && (c.b - blend[2]).abs() < 0.2,
-        "próximo do blend {blend:?}, veio {c:?}");
+    assert!(
+        c.g > 0.3 && c.b < 0.95,
+        "deveria misturar p/ verde, veio {c:?}"
+    );
+    assert!(
+        (c.g - blend[1]).abs() < 0.2 && (c.b - blend[2]).abs() < 0.2,
+        "próximo do blend {blend:?}, veio {c:?}"
+    );
 }
 
 #[test]
 fn per_dab_mix_off_paints_brush_color_everywhere() {
     // Com mix_per_dab desligado, o traço pinta a cor do pincel também sobre a
     // zona colorida (fast path: nenhuma coleta por dab).
-    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::StrokeSession;
     let mut img = Image::new(120, 40, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrushParams {
         size: 16.0,
         spacing: 0.1,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.0, 1.0),
         color_mix_mode: ColorMixMode::Pbm,
         mix_per_dab: false,
         ..Default::default()
     };
-    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
-    session.point(&mut img, StrokeSample::new(PenSample::mouse(20.0, 20.0), 0.0, 0.0));
+    let mut session = StrokeSession::new(
+        Box::new(PixelBrush::new(brush)),
+        Stabilization::csp_default(),
+    );
+    session.point(
+        &mut img,
+        StrokeSample::new(PenSample::mouse(20.0, 20.0), 0.0, 0.0),
+    );
     for x in (20..=100).step_by(4) {
-        session.point(&mut img, StrokeSample::new(PenSample::mouse(x as f32, 20.0), 0.0, 0.0));
+        session.point(
+            &mut img,
+            StrokeSample::new(PenSample::mouse(x as f32, 20.0), 0.0, 0.0),
+        );
     }
     session.finish(&mut img);
     // Sobre o amarelo continua AZUL (sem pickup).
@@ -546,14 +775,18 @@ fn per_dab_mix_long_stroke_keeps_blend_not_pure_cyan() {
     // puro em poucos dabs. Com o estado de carga persistente, o traço deve
     // permanecer esverdeado (G alto, B < ciano puro 0.8) ao longo de TODO o
     // percurso, não só no primeiro dab.
-    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::StrokeSession;
     let mut img = Image::new(900, 200, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrushParams {
         size: 120.0,
         spacing: 0.09,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.7, 0.8), // ciano
         color_mix_mode: ColorMixMode::Pbm,
@@ -561,11 +794,20 @@ fn per_dab_mix_long_stroke_keeps_blend_not_pure_cyan() {
         color_mix_amount: 0.5,
         ..Default::default()
     };
-    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
+    let mut session = StrokeSession::new(
+        Box::new(PixelBrush::new(brush)),
+        Stabilization::csp_default(),
+    );
     // Traço horizontal de x=100 a x=800, y=100 (bem dentro do amarelo).
-    session.point(&mut img, StrokeSample::new(PenSample::mouse(100.0, 100.0), 0.0, 0.0));
+    session.point(
+        &mut img,
+        StrokeSample::new(PenSample::mouse(100.0, 100.0), 0.0, 0.0),
+    );
     for x in (100..=800).step_by(8) {
-        session.point(&mut img, StrokeSample::new(PenSample::mouse(x as f32, 100.0), 0.0, 0.0));
+        session.point(
+            &mut img,
+            StrokeSample::new(PenSample::mouse(x as f32, 100.0), 0.0, 0.0),
+        );
     }
     session.finish(&mut img);
     let cyan = [0.0f32, 0.7, 0.8];
@@ -581,21 +823,28 @@ fn per_dab_mix_long_stroke_keeps_blend_not_pure_cyan() {
     // Compara com o ciano puro do pincel: B deve ter caído (tinta amarela
     // entrou) e R deve ter subido em boa parte do traço.
     let mid = img.get(450, 100);
-    assert!(mid.b < cyan[2] - 0.1 && mid.r > 0.1, "meio do traço pouco misturado: {mid:?}");
+    assert!(
+        mid.b < cyan[2] - 0.1 && mid.r > 0.1,
+        "meio do traço pouco misturado: {mid:?}"
+    );
 }
 
 #[test]
 fn per_dab_mix_amount_zero_is_pure_brush_color() {
     // Mix amount = 0 → fast path sem amostragem: pinta a cor pura do pincel,
     // mesmo sobre uma zona colorida.
-    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::StrokeSession;
     let mut img = Image::new(300, 100, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrushParams {
         size: 60.0,
         spacing: 0.09,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.7, 0.8),
         color_mix_mode: ColorMixMode::Pbm,
@@ -603,29 +852,44 @@ fn per_dab_mix_amount_zero_is_pure_brush_color() {
         color_mix_amount: 0.0,
         ..Default::default()
     };
-    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
-    session.point(&mut img, StrokeSample::new(PenSample::mouse(60.0, 50.0), 0.0, 0.0));
+    let mut session = StrokeSession::new(
+        Box::new(PixelBrush::new(brush)),
+        Stabilization::csp_default(),
+    );
+    session.point(
+        &mut img,
+        StrokeSample::new(PenSample::mouse(60.0, 50.0), 0.0, 0.0),
+    );
     for x in (60..=240).step_by(8) {
-        session.point(&mut img, StrokeSample::new(PenSample::mouse(x as f32, 50.0), 0.0, 0.0));
+        session.point(
+            &mut img,
+            StrokeSample::new(PenSample::mouse(x as f32, 50.0), 0.0, 0.0),
+        );
     }
     session.finish(&mut img);
     let c = img.get(150, 50);
-    assert!(c.r < 0.05 && (c.b - 0.8).abs() < 0.05 && (c.g - 0.7).abs() < 0.05,
-        "amount 0 = ciano puro em todo o traço: {c:?}");
+    assert!(
+        c.r < 0.05 && (c.b - 0.8).abs() < 0.05 && (c.g - 0.7).abs() < 0.05,
+        "amount 0 = ciano puro em todo o traço: {c:?}"
+    );
 }
 
 #[test]
 fn per_dab_mix_amount_full_takes_canvas() {
     // Mix amount = 100 → o dab assume a cor do canvas (amarelo puro) logo no
     // primeiro dab; na região amarela o traço fica amarelo.
-    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::StrokeSession;
     let mut img = Image::new(300, 100, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrushParams {
         size: 40.0,
         spacing: 0.09,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.7, 0.8),
         color_mix_mode: ColorMixMode::Pbm,
@@ -633,29 +897,45 @@ fn per_dab_mix_amount_full_takes_canvas() {
         color_mix_amount: 1.0,
         ..Default::default()
     };
-    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
-    session.point(&mut img, StrokeSample::new(PenSample::mouse(60.0, 50.0), 0.0, 0.0));
+    let mut session = StrokeSession::new(
+        Box::new(PixelBrush::new(brush)),
+        Stabilization::csp_default(),
+    );
+    session.point(
+        &mut img,
+        StrokeSample::new(PenSample::mouse(60.0, 50.0), 0.0, 0.0),
+    );
     for x in (60..=240).step_by(8) {
-        session.point(&mut img, StrokeSample::new(PenSample::mouse(x as f32, 50.0), 0.0, 0.0));
+        session.point(
+            &mut img,
+            StrokeSample::new(PenSample::mouse(x as f32, 50.0), 0.0, 0.0),
+        );
     }
     session.finish(&mut img);
     let c = img.get(150, 50);
     // Assume o amarelo do canvas (B baixo); a reposição é 0 (1-amount=0).
-    assert!(c.b < 0.2 && c.r > 0.8, "amount 100 = pega a cor do canvas (amarelo): {c:?}");
+    assert!(
+        c.b < 0.2 && c.r > 0.8,
+        "amount 100 = pega a cor do canvas (amarelo): {c:?}"
+    );
 }
 
 #[test]
 fn per_dab_mix_at_canvas_edges_does_not_panic() {
     // Limites do canvas: traço encostado nas bordas (amostragem clampada e
     // sem tinta fora) não pode entrar em pânico nem gerar NaN.
-    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::Stabilization;
+    use crita_brush_engine::StrokeSample;
     use crita_brush_engine::StrokeSession;
     let mut img = Image::new(80, 80, Rgba::rgb(1.0, 1.0, 0.0));
     let brush = PixelBrushParams {
         size: 40.0,
         spacing: 0.2,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            ..Default::default()
+        },
         opacity: 1.0,
         color: Rgba::rgb(0.0, 0.7, 0.8),
         color_mix_mode: ColorMixMode::Pbm,
@@ -663,23 +943,38 @@ fn per_dab_mix_at_canvas_edges_does_not_panic() {
         color_mix_amount: 0.5,
         ..Default::default()
     };
-    let mut session = StrokeSession::new(Box::new(PixelBrush::new(brush)), Stabilization::csp_default());
+    let mut session = StrokeSession::new(
+        Box::new(PixelBrush::new(brush)),
+        Stabilization::csp_default(),
+    );
     // Diagonal de canto a canto (fora da imagem nas pontas).
-    session.point(&mut img, StrokeSample::new(PenSample::mouse(0.0, 0.0), 0.0, 0.0));
+    session.point(
+        &mut img,
+        StrokeSample::new(PenSample::mouse(0.0, 0.0), 0.0, 0.0),
+    );
     for i in (0..=80).step_by(6) {
-        session.point(&mut img, StrokeSample::new(PenSample::mouse(i as f32, i as f32), 0.0, 0.0));
+        session.point(
+            &mut img,
+            StrokeSample::new(PenSample::mouse(i as f32, i as f32), 0.0, 0.0),
+        );
     }
     session.finish(&mut img);
     for y in [10usize, 40, 70] {
         let c = img.get(40, y);
-        assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite(), "NaN em {y}: {c:?}");
+        assert!(
+            c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite(),
+            "NaN em {y}: {c:?}"
+        );
     }
 }
 
 #[test]
 fn color_mix_mode_default_is_none() {
     // Sem mistura por padrão (fast path); o usuário escolhe Spectral/Pbm.
-    assert_eq!(PixelBrushParams::default().color_mix_mode, ColorMixMode::None);
+    assert_eq!(
+        PixelBrushParams::default().color_mix_mode,
+        ColorMixMode::None
+    );
     assert!(!ColorMixMode::None.is_active());
 }
 
@@ -710,12 +1005,18 @@ fn brush_tip_ratio_e_angle_base_compõem_com_o_paint_op() {
         brush.dab(&mut img, 32.0, 32.0, 1.0);
         bbox(&img)
     };
-    let (w, h) = paint(BrushTip { ratio: 0.5, ..Default::default() });
+    let (w, h) = paint(BrushTip {
+        ratio: 0.5,
+        ..Default::default()
+    });
     assert!(w > h, "ratio base 0.5 achata: {w}x{h}");
-    let (w, h) = paint(BrushTip { ratio: 0.5, angle: FRAC_PI_2, ..Default::default() });
+    let (w, h) = paint(BrushTip {
+        ratio: 0.5,
+        angle: FRAC_PI_2,
+        ..Default::default()
+    });
     assert!(h > w, "angle base 90° gira a elipse: {w}x{h}");
 }
-
 
 #[test]
 fn dab_usa_posicao_subpixel() {
@@ -726,7 +1027,10 @@ fn dab_usa_posicao_subpixel() {
     fn centroid(x: f32) -> (f32, (f32, f32)) {
         let mut img = Image::new(64, 40, Rgba::TRANSPARENT);
         // radius 10 → no supersampling (Krita: only below 10 px).
-        let brush = PixelBrush::new(PixelBrushParams { size: 20.0, ..Default::default() });
+        let brush = PixelBrush::new(PixelBrushParams {
+            size: 20.0,
+            ..Default::default()
+        });
         brush.dab(&mut img, x, 20.0, 1.0);
         let (mut sx, mut sy, mut w) = (0.0f32, 0.0f32, 0.0f32);
         for y in 0..img.height() {
@@ -743,10 +1047,17 @@ fn dab_usa_posicao_subpixel() {
     }
     let (_, integer) = centroid(30.0);
     // Krita's intentional half-pixel: device centre at cursor − 0.5.
-    assert!((integer.0 - 29.5).abs() < 0.2, "centro inteiro em cursor−0.5: {:?}", integer);
+    assert!(
+        (integer.0 - 29.5).abs() < 0.2,
+        "centro inteiro em cursor−0.5: {:?}",
+        integer
+    );
     let (_, half) = centroid(30.5);
     let shift = half.0 - integer.0;
-    assert!((shift - 0.5).abs() < 0.2, "cursor 30→30.5 move o dab ~0.5px: {shift}");
+    assert!(
+        (shift - 0.5).abs() < 0.2,
+        "cursor 30→30.5 move o dab ~0.5px: {shift}"
+    );
 }
 
 #[test]
@@ -770,7 +1081,10 @@ fn auto_spacing_usa_raiz_do_diametro() {
         let mut brush = PixelBrush::new(PixelBrushParams {
             size: 64.0,
             spacing: 1.0,
-            tip: BrushTip { auto_spacing: auto, ..Default::default() },
+            tip: BrushTip {
+                auto_spacing: auto,
+                ..Default::default()
+            },
             ..Default::default()
         });
         brush.line_to(&mut img, &PenSample::mouse(32.0, 32.0));
@@ -779,10 +1093,13 @@ fn auto_spacing_usa_raiz_do_diametro() {
     };
     let linear = paint(false);
     let auto = paint(true);
-    let sum = |img: &Image| {
-        (0..img.width()).map(|x| img.get(x, 32).a).sum::<f32>()
-    };
-    assert!(sum(&auto) > sum(&linear) + 10.0, "auto spacing cobre mais: {} vs {}", sum(&auto), sum(&linear));
+    let sum = |img: &Image| (0..img.width()).map(|x| img.get(x, 32).a).sum::<f32>();
+    assert!(
+        sum(&auto) > sum(&linear) + 10.0,
+        "auto spacing cobre mais: {} vs {}",
+        sum(&auto),
+        sum(&linear)
+    );
 }
 
 #[test]
@@ -790,7 +1107,10 @@ fn paintop_ids_batem_com_krita() {
     // os ids do registry são os paintopids dos presets .kpp (ADR-0002)
     assert!(factory_for("defaultbrush").is_some());
     assert!(factory_for("colorsmudge").is_some());
-    assert!(factory_for("mypaintbrush").is_none(), "engine ainda não portada");
+    assert!(
+        factory_for("mypaintbrush").is_none(),
+        "engine ainda não portada"
+    );
 }
 
 #[test]
@@ -799,7 +1119,12 @@ fn registry_factories_produzem_engine_com_mesmo_id() {
     // entrada — é o que garante que preset carrega a engine certa (ADR-0006)
     for f in registry() {
         let op = (f.create)();
-        assert_eq!(op.id(), f.id, "factory {} produziu engine com id divergente", f.id);
+        assert_eq!(
+            op.id(),
+            f.id,
+            "factory {} produziu engine com id divergente",
+            f.id
+        );
     }
 }
 
@@ -816,9 +1141,13 @@ fn presets_exist() {
 fn factory_cria_engine_pelo_registry() {
     // Krita: KisPaintOpRegistry::factory(paintopid) — o chamador recebe só
     // Box<dyn PaintOp> e a identidade vem do paintopid do preset
-    let op = BrushPreset::pixel_default().create_paint_op().expect("pixel registrado");
+    let op = BrushPreset::pixel_default()
+        .create_paint_op()
+        .expect("pixel registrado");
     assert_eq!(op.id(), "defaultbrush");
-    let op = BrushPreset::smudge_default().create_paint_op().expect("smudge registrado");
+    let op = BrushPreset::smudge_default()
+        .create_paint_op()
+        .expect("smudge registrado");
     assert_eq!(op.id(), "colorsmudge");
 }
 
@@ -828,9 +1157,16 @@ fn tip_retangular_rotacionado_cabe_no_dirty_rect() {
     // Um retângulo rotacionado 45° pinta até o canto, raio·√2 do centro; se
     // o padding fosse só o raio, os cantos ficariam fora do upload e a borda
     // externa das curvas apareceria cortada.
-    let tip = BrushTip { shape: TipShape::Rectangle, ratio: 1.0, ..Default::default() };
+    let tip = BrushTip {
+        shape: TipShape::Rectangle,
+        ratio: 1.0,
+        ..Default::default()
+    };
     let extent = tip.max_alpha_half_extent(40.0, true);
-    assert!((extent - 40.0 * 2.0f32.sqrt()).abs() < 1e-4, "extent {extent}");
+    assert!(
+        (extent - 40.0 * 2.0f32.sqrt()).abs() < 1e-4,
+        "extent {extent}"
+    );
     // Sem rotação variável, um tip a 0° tem suporte exato = raio.
     let fixed = tip.max_alpha_half_extent(40.0, false);
     assert!((fixed - 40.0).abs() < 1e-4, "fixed extent {fixed}");
@@ -841,7 +1177,12 @@ fn tip_retangular_rotacionado_cabe_no_dirty_rect() {
     let brush = PixelBrush::new(PixelBrushParams {
         size: 80.0,
         color: Rgba::BLACK,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, angle: std::f32::consts::FRAC_PI_4, ..tip },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            angle: std::f32::consts::FRAC_PI_4,
+            ..tip
+        },
         ..Default::default()
     });
     brush.dab(&mut img, 80.0, 80.0, 1.0);
@@ -855,9 +1196,15 @@ fn tip_retangular_rotacionado_cabe_no_dirty_rect() {
             }
         }
     }
-    assert!(reach <= extent + 1.0, "dab alcançou {reach}px > extent {extent}px");
+    assert!(
+        reach <= extent + 1.0,
+        "dab alcançou {reach}px > extent {extent}px"
+    );
     // E o retângulo a 45° realmente passa do raio (o padding antigo falhava).
-    assert!(reach > 40.0 + 5.0, "esperava canto além do raio, obteve {reach}px");
+    assert!(
+        reach > 40.0 + 5.0,
+        "esperava canto além do raio, obteve {reach}px"
+    );
 }
 
 #[test]
@@ -888,7 +1235,10 @@ fn dab_pintado_respeita_o_ratio_com_spikes() {
     let wide = paint(1.0);
     let squashed = paint(0.5);
     assert!(squashed.get(100, 100).r < 0.5, "centro deve estar pintado");
-    assert_ne!(wide.data, squashed.data, "o dab pintado deve depender do ratio");
+    assert_ne!(
+        wide.data, squashed.data,
+        "o dab pintado deve depender do ratio"
+    );
 }
 
 #[test]
@@ -899,14 +1249,22 @@ fn antebraco_do_golden_usa_a_convencao_de_meio_pixel() {
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let brush = PixelBrush::new(PixelBrushParams {
         size: 20.0,
-        tip: BrushTip { fade_h: 1.0, fade_v: 1.0, antialias: false, ..Default::default() },
+        tip: BrushTip {
+            fade_h: 1.0,
+            fade_v: 1.0,
+            antialias: false,
+            ..Default::default()
+        },
         ..Default::default()
     });
     brush.dab(&mut img, 30.0, 30.0, 1.0);
     // centre 29.5: the diagonal pixels straddling the centre are symmetric.
     let a = img.get(29, 29).a;
     let b = img.get(30, 30).a;
-    assert!((a - b).abs() < 0.02, "dab simétrico em cursor−0.5: {a} vs {b}");
+    assert!(
+        (a - b).abs() < 0.02,
+        "dab simétrico em cursor−0.5: {a} vs {b}"
+    );
     // The disc stops at r = 10 from 29.5: pixel 39 at x is the last column
     // that can be touched, pixel 40 never is.
     assert_eq!(img.get(40, 29).a, 0.0, "fora do raio (29.5 + 10)");
@@ -958,7 +1316,10 @@ fn dab_subpixel_move_a_borda_continuamente() {
     // A área total coberta é invariante ao subpixel (AA só redistribui).
     let min = sums.iter().cloned().fold(f32::INFINITY, f32::min);
     let max = sums.iter().cloned().fold(0.0f32, f32::max);
-    assert!((max - min) / max < 0.01, "área total variou com o subpixel: {min}..{max}");
+    assert!(
+        (max - min) / max < 0.01,
+        "área total variou com o subpixel: {min}..{max}"
+    );
     // E a borda de fato varre os pixels sonda (o dab se moveu).
     assert!(
         first.iter().zip(&last).any(|(a, b)| (a - b).abs() > 0.1),
@@ -1030,7 +1391,10 @@ fn flow_baixo_abre_a_rampa_do_bordo() {
     }
     let profile: Vec<f32> = (96..128).map(|y| img.get(250, y).a).collect();
     let partial = profile.iter().filter(|a| **a > 0.02 && **a < 0.98).count();
-    assert!(partial >= 5, "flow baixo deveria manter uma rampa: {profile:?}");
+    assert!(
+        partial >= 5,
+        "flow baixo deveria manter uma rampa: {profile:?}"
+    );
 }
 
 #[test]
@@ -1060,7 +1424,10 @@ fn ratio_baixo_traco_vertical_sem_fresta() {
     for y in 45..155 {
         min_a = min_a.min(img.get(40, y).a);
     }
-    assert!(min_a > 0.95, "fresta no traço vertical: alfa mínimo {min_a}");
+    assert!(
+        min_a > 0.95,
+        "fresta no traço vertical: alfa mínimo {min_a}"
+    );
 }
 
 #[test]
@@ -1084,8 +1451,20 @@ fn spacing_acompanha_a_pressao_dentro_do_segmento() {
     let mut img = Image::new(500, 200, Rgba::TRANSPARENT);
     let mut op = PixelBrush::new(p);
     op.reset_stroke();
-    op.line_to(&mut img, &PenSample { pressure: 1.0, ..PenSample::mouse(40.0, 100.0) });
-    op.line_to(&mut img, &PenSample { pressure: 0.5, ..PenSample::mouse(440.0, 100.0) });
+    op.line_to(
+        &mut img,
+        &PenSample {
+            pressure: 1.0,
+            ..PenSample::mouse(40.0, 100.0)
+        },
+    );
+    op.line_to(
+        &mut img,
+        &PenSample {
+            pressure: 0.5,
+            ..PenSample::mouse(440.0, 100.0)
+        },
+    );
 
     // Alcança o fim (com pressão 0.5 o dab final ainda cobre a linha do eixo).
     let mut last_nonzero = 0;
@@ -1102,8 +1481,13 @@ fn spacing_acompanha_a_pressao_dentro_do_segmento() {
     for x in 80..420 {
         min_axis = min_axis.min(img.get(x, 100).a);
     }
-    assert!(min_axis > 0.3, "traço contínuo no eixo: alfa mínimo {min_axis}");
+    assert!(
+        min_axis > 0.3,
+        "traço contínuo no eixo: alfa mínimo {min_axis}"
+    );
     let width_at = |x: usize| (0..img.height).filter(|&y| img.get(x, y).a > 0.5).count();
-    assert!(width_at(85) > width_at(430) + 2, "largura cai com a pressão");
+    assert!(
+        width_at(85) > width_at(430) + 2,
+        "largura cai com a pressão"
+    );
 }
-

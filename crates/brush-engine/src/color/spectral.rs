@@ -138,7 +138,11 @@ pub fn spectral_mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 fn srgb_to_linear(srgb: [f32; 3]) -> [f64; 3] {
-    [uncompand(f64::from(srgb[0])), uncompand(f64::from(srgb[1])), uncompand(f64::from(srgb[2]))]
+    [
+        uncompand(f64::from(srgb[0])),
+        uncompand(f64::from(srgb[1])),
+        uncompand(f64::from(srgb[2])),
+    ]
 }
 
 fn uncompand(x: f64) -> f64 {
@@ -178,7 +182,10 @@ fn linear_to_reflectance(lrgb: [f64; 3]) -> [f64; SIZE] {
     let mut r = [0.0f64; SIZE];
     for i in 0..SIZE {
         r[i] = EPSILON.max(
-            w[0] + w[1] * SPD_C[i] + w[2] * SPD_M[i] + w[3] * SPD_Y[i] + w[4] * SPD_R[i]
+            w[0] + w[1] * SPD_C[i]
+                + w[2] * SPD_M[i]
+                + w[3] * SPD_Y[i]
+                + w[4] * SPD_R[i]
                 + w[5] * SPD_G[i]
                 + w[6] * SPD_B[i],
         );
@@ -227,7 +234,10 @@ mod tests {
         // spectral.py: spectral_mix([0,0,255], [255,255,0], 0.5)
         let got = spectral_mix([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.5);
         close(got, [0.21966, 0.561099, 0.329002]);
-        assert!(got[1] > got[0] && got[1] > got[2], "verde deveria dominar: {got:?}");
+        assert!(
+            got[1] > got[0] && got[1] > got[2],
+            "verde deveria dominar: {got:?}"
+        );
         assert!(got[2] - got[0] > 0.05, "nao pode virar cinza: {got:?}");
     }
 

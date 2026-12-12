@@ -4,7 +4,10 @@
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    match craft_i18n_build::Catalogs::new("crita").app_dir("i18n").write("craft_i18n.rs") {
+    match craft_i18n_build::Catalogs::new("crita")
+        .app_dir("i18n")
+        .write("craft_i18n.rs")
+    {
         Ok(locales) => {
             for locale in locales {
                 for path in locale.files() {

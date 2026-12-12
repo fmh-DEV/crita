@@ -38,8 +38,8 @@ use crate::color::{mix_colors_stable, ColorMixMode};
 use crate::mask::{dab_grid_bounds, AutoBrushMask, BrushTip, DabGeometry};
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
-use crate::stabilization::Stabilization;
 use crate::sensors::{wrap_value, CurveOption, MirrorOption, SensorInput, StrokeMetrics};
+use crate::stabilization::Stabilization;
 use crate::surface::{Rgba, SampleMode, Surface};
 
 /// Entrada desta engine no registry (ADR-0006).
@@ -278,7 +278,12 @@ impl Default for Airbrush {
         // no máximo do range (1.0). Rate fixo default = 60 dab/s.
         let mut option = CurveOption::new("Rate");
         option.is_checked = false;
-        Airbrush { enabled: false, rate: 60.0, override_spacing: true, option }
+        Airbrush {
+            enabled: false,
+            rate: 60.0,
+            override_spacing: true,
+            option,
+        }
     }
 }
 
@@ -298,7 +303,11 @@ impl Airbrush {
             return base;
         }
         let v = self.option.size_like_value(input, metrics, true) as f32;
-        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+        let v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let rate = base * v;
         if rate.is_finite() {
             rate.clamp(AIRBRUSH_RATE_MIN, AIRBRUSH_RATE_MAX)
@@ -353,10 +362,10 @@ impl MaskedBrush {
 /// `paintopid="defaultbrush"`). Crescer aqui = seguir o .kpp, não inventar.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PixelBrushParams {
-    pub size: f32,     // diâmetro em px (Krita: "Size")
-    pub opacity: f32,  // 0..1 (Krita: "Opacity")
-    pub spacing: f32,  // fração do diâmetro (Krita: "Spacing"; 0.25 = dab a cada ¼)
-    pub color: Rgba,   // cor de foreground (vem do seletor, não do preset)
+    pub size: f32,    // diâmetro em px (Krita: "Size")
+    pub opacity: f32, // 0..1 (Krita: "Opacity")
+    pub spacing: f32, // fração do diâmetro (Krita: "Spacing"; 0.25 = dab a cada ¼)
+    pub color: Rgba,  // cor de foreground (vem do seletor, não do preset)
     /// Cor secundária (Krita background) para o source Gradient.
     pub background: Rgba,
     /// Dinâmica do diâmetro (Krita: KisPressureSizeOption). Default: sensor
@@ -622,11 +631,7 @@ fn distance_spacing_enabled(air: &Airbrush) -> bool {
 ///
 /// A anisotropia é o que corrige as frestas de um pincel `ratio` baixo: num
 /// traço vertical o passo é `√(height)`, não `√(width)`.
-fn effective_spacing_px(
-    params: &PixelBrushParams,
-    scale: f32,
-    spacing_val: f32,
-) -> (f32, f32) {
+fn effective_spacing_px(params: &PixelBrushParams, scale: f32, spacing_val: f32) -> (f32, f32) {
     let ds = params.device_scale.max(1.0);
     let width_doc = (params.size * scale) / ds;
     let (wx_doc, wy_doc) = if params.tip.spikes > 2 {
@@ -642,7 +647,10 @@ fn effective_spacing_px(
             auto_spacing_coeff(wy_doc, params.tip.auto_spacing_coeff),
         )
     } else {
-        (wx_doc * params.spacing * spacing_val, wy_doc * params.spacing * spacing_val)
+        (
+            wx_doc * params.spacing * spacing_val,
+            wy_doc * params.spacing * spacing_val,
+        )
     };
     let min = 0.5 * ds;
     ((base_x * ds).max(min), (base_y * ds).max(min))
@@ -652,22 +660,36 @@ fn effective_spacing_px(
 /// Usa o diâmetro já calculado por `dynamics` (mesma fonte que o raio) e as
 /// opções de Spacing/ratio sensíveis à pressão — é o `effectiveSpacing(scale,
 /// rotation, ...)` que o Krita chama em `paintAt`, **por dab**.
-fn spacing_for(params: &PixelBrushParams, dyn_: &DabDynamics, input: &SensorInput, metrics: &StrokeMetrics) -> (f32, f32) {
+fn spacing_for(
+    params: &PixelBrushParams,
+    dyn_: &DabDynamics,
+    input: &SensorInput,
+    metrics: &StrokeMetrics,
+) -> (f32, f32) {
     let spacing_val = option_scale(&params.spacing_option, input, metrics);
     effective_spacing_px(params, dyn_.size, spacing_val)
 }
 
-    /// Marca (inclusive, px do documento) tocada por um dab na posição `pos`
-    /// com a dinâmica `dyn_`. Mesmo `dab_grid_bounds` da máscara (grade
-    /// rotacionada, spikes > 2 quadrada) e o deslocamento do scatter, com
-    /// margem para AA + subpixel; clampada a `size = [w, h]`. Alocação zero;
-    /// usada só para o dirty rect do `airbrush_tick` (a engine sabe o bbox, a
-    /// UI só re-uploada).
-    fn dab_bbox(params: &PixelBrushParams, dyn_: &DabDynamics, pos: (f32, f32), size: [usize; 2]) -> ([usize; 2], [usize; 2]) {
+/// Marca (inclusive, px do documento) tocada por um dab na posição `pos`
+/// com a dinâmica `dyn_`. Mesmo `dab_grid_bounds` da máscara (grade
+/// rotacionada, spikes > 2 quadrada) e o deslocamento do scatter, com
+/// margem para AA + subpixel; clampada a `size = [w, h]`. Alocação zero;
+/// usada só para o dirty rect do `airbrush_tick` (a engine sabe o bbox, a
+/// UI só re-uploada).
+fn dab_bbox(
+    params: &PixelBrushParams,
+    dyn_: &DabDynamics,
+    pos: (f32, f32),
+    size: [usize; 2],
+) -> ([usize; 2], [usize; 2]) {
     let radius = (params.size * dyn_.size * 0.5).max(0.5);
     // A sampled tip (Predefined/Text) has no spikes: its footprint is plain
     // `dab_bounds`, unlike the Auto path's square-grid-for-spikes>2 rule.
-    let spikes = if params.brush_type == crate::tip::BrushType::Auto { params.tip.spikes } else { 2 };
+    let spikes = if params.brush_type == crate::tip::BrushType::Auto {
+        params.tip.spikes
+    } else {
+        2
+    };
     let (hx, hy, _, _) = dab_grid_bounds(radius, &dyn_.geometry, spikes);
     // O dab em si é deslocado pelo scatter (Krita: cursor + scatter).
     let (cx, cy) = (pos.0 + dyn_.scatter.0, pos.1 + dyn_.scatter.1);
@@ -677,8 +699,14 @@ fn spacing_for(params: &PixelBrushParams, dyn_: &DabDynamics, input: &SensorInpu
         let hi = n.saturating_sub(1);
         v.round().clamp(0.0, hi as f32) as usize
     };
-    let min = [clamp((cx - hx).floor() - pad, size[0]), clamp((cy - hy).floor() - pad, size[1])];
-    let max = [clamp((cx + hx).ceil() + pad, size[0]), clamp((cy + hy).ceil() + pad, size[1])];
+    let min = [
+        clamp((cx - hx).floor() - pad, size[0]),
+        clamp((cy - hy).floor() - pad, size[1]),
+    ];
+    let max = [
+        clamp((cx + hx).ceil() + pad, size[0]),
+        clamp((cy + hy).ceil() + pad, size[1]),
+    ];
     (min, max)
 }
 
@@ -712,19 +740,24 @@ fn scatter_offset(
     let (_, _, width, height) = dab_grid_bounds(radius, geometry, params.tip.spikes);
     let diameter = width.max(height) as f64;
     let amount = option.size_like_value(input, metrics, true);
-    let jitter = |metrics: &mut StrokeMetrics| {
-        (2.0 * metrics.random_normalized() - 1.0) * diameter * amount
-    };
+    let jitter =
+        |metrics: &mut StrokeMetrics| (2.0 * metrics.random_normalized() - 1.0) * diameter * amount;
     if params.scatter_x && params.scatter_y {
         let x = jitter(metrics);
         let y = jitter(metrics);
         (x as f32, y as f32)
     } else if params.scatter_x {
         let j = jitter(metrics);
-        ((j * input.drawing_angle.cos()) as f32, (j * input.drawing_angle.sin()) as f32)
+        (
+            (j * input.drawing_angle.cos()) as f32,
+            (j * input.drawing_angle.sin()) as f32,
+        )
     } else {
         let j = jitter(metrics);
-        ((-j * input.drawing_angle.sin()) as f32, (j * input.drawing_angle.cos()) as f32)
+        (
+            (-j * input.drawing_angle.sin()) as f32,
+            (j * input.drawing_angle.cos()) as f32,
+        )
     }
 }
 
@@ -767,7 +800,10 @@ pub struct PrecisionMode {
 impl Default for PrecisionMode {
     /// Krita: `precisionLevel = 5`, `useAutoPrecision = false`.
     fn default() -> Self {
-        PrecisionMode { level: 5, auto: false }
+        PrecisionMode {
+            level: 5,
+            auto: false,
+        }
     }
 }
 
@@ -781,9 +817,9 @@ pub const PRECISION_AUTO_SIZE_THRESHOLD: f32 = 30.0;
 #[inline]
 fn precision_fraction(level: u8) -> f32 {
     match level {
-        1..=3 => 0.0,  // tolerância subpixel 1.0 → dab no pixel inteiro
-        4 => 0.5,      // tolerância 0.5
-        _ => 1.0,      // nível 5 (ou inválido→default): exato
+        1..=3 => 0.0, // tolerância subpixel 1.0 → dab no pixel inteiro
+        4 => 0.5,     // tolerância 0.5
+        _ => 1.0,     // nível 5 (ou inválido→default): exato
     }
 }
 
@@ -796,7 +832,11 @@ impl PrecisionMode {
         if !self.auto {
             return self.level.clamp(1, 5);
         }
-        let d = if diameter_px.is_finite() { diameter_px.max(0.0) } else { 0.0 };
+        let d = if diameter_px.is_finite() {
+            diameter_px.max(0.0)
+        } else {
+            0.0
+        };
         if d < PRECISION_AUTO_SIZE_THRESHOLD || !has_imprecise_position {
             5
         } else {
@@ -876,9 +916,13 @@ fn fan_corners_step(params: &PixelBrushParams) -> Option<f64> {
         &params.mirror_option.option,
     ];
     options.iter().find_map(|option| {
-        option.sensors.iter().find(|s| {
-            s.is_active && s.id == crate::sensors::SensorId::DrawingAngle && s.fan_corners
-        }).map(|s| f64::from(s.fan_corners_step.max(1)) * std::f64::consts::PI / 180.0)
+        option
+            .sensors
+            .iter()
+            .find(|s| {
+                s.is_active && s.id == crate::sensors::SensorId::DrawingAngle && s.fan_corners
+            })
+            .map(|s| f64::from(s.fan_corners_step.max(1)) * std::f64::consts::PI / 180.0)
     })
 }
 
@@ -890,10 +934,18 @@ fn lerp_angle(a: f64, b: f64, t: f64) -> f64 {
 /// Shortest signed angular distance, in (-pi, pi].
 fn shortest_angle(from: f64, to: f64) -> f64 {
     let d = (to - from).rem_euclid(std::f64::consts::TAU);
-    if d > std::f64::consts::PI { d - std::f64::consts::TAU } else { d }
+    if d > std::f64::consts::PI {
+        d - std::f64::consts::TAU
+    } else {
+        d
+    }
 }
 
-fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut StrokeMetrics) -> DabDynamics {
+fn dynamics(
+    params: &PixelBrushParams,
+    input: &SensorInput,
+    metrics: &mut StrokeMetrics,
+) -> DabDynamics {
     let (mirror_h, mirror_v) = params.mirror_option.apply(input, metrics);
     let size = option_scale(&params.size_option, input, metrics);
     let geometry = DabGeometry {
@@ -920,10 +972,16 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
     let has_imprecise_position = params.scatter_option.is_checked
         || params.rotation_option.is_checked
         || params.airbrush.enabled;
-    let precision = params.precision.effective(diameter_doc, has_imprecise_position);
+    let precision = params
+        .precision
+        .effective(diameter_doc, has_imprecise_position);
     let scatter = scatter_offset(params, input, metrics, radius, &geometry);
     let sharpness = if params.sharpness_option.is_checked {
-        Some(params.sharpness_option.size_like_value(input, metrics, true) as f32)
+        Some(
+            params
+                .sharpness_option
+                .size_like_value(input, metrics, true) as f32,
+        )
     } else {
         None
     };
@@ -947,7 +1005,11 @@ fn dynamics(params: &PixelBrushParams, input: &SensorInput, metrics: &mut Stroke
     // Source: factor for Gradient (source option sensor), plus a per-dab seed
     // for the random/pattern sources (consumed only when those modes are on).
     let source_factor = if params.color_dynamics.source.is_checked {
-        (params.color_dynamics.source.size_like_value(input, metrics, true) as f32).clamp(0.0, 1.0)
+        (params
+            .color_dynamics
+            .source
+            .size_like_value(input, metrics, true) as f32)
+            .clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -996,7 +1058,12 @@ fn source_color(mode: SourceMode, base: Rgba, bg: Rgba, factor: f32, seed: u64) 
             let mut h = seed.wrapping_mul(0x9E3779B97F4A7C15);
             h ^= h >> 29;
             let c = |k: u64| (h.wrapping_mul(k) >> 40) as f32 / (1u64 << 24) as f32;
-            Rgba { r: c(1), g: c(7), b: c(13), a: base.a }
+            Rgba {
+                r: c(1),
+                g: c(7),
+                b: c(13),
+                a: base.a,
+            }
         }
         // Per-pixel modes: the loop varies the colour by pixel hash from `seed`.
         SourceMode::TotalRandom | SourceMode::Pattern | SourceMode::LockedPattern => base,
@@ -1008,15 +1075,24 @@ fn source_color(mode: SourceMode, base: Rgba, bg: Rgba, factor: f32, seed: u64) 
 /// and TotalRandom). Deterministic, no allocation.
 fn source_pixel_color(mode: SourceMode, base: Rgba, seed: u64, wx: u32, wy: u32) -> Rgba {
     let hash = |x: u32, y: u32| -> u64 {
-        let mut h = seed ^ (u64::from(x).wrapping_mul(0x9E3779B1)) ^ (u64::from(y).wrapping_mul(0x85EBCA77));
-        h ^= h >> 33; h = h.wrapping_mul(0xFF51AFD7ED558CCD); h ^= h >> 29;
+        let mut h = seed
+            ^ (u64::from(x).wrapping_mul(0x9E3779B1))
+            ^ (u64::from(y).wrapping_mul(0x85EBCA77));
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xFF51AFD7ED558CCD);
+        h ^= h >> 29;
         h
     };
     match mode {
         SourceMode::TotalRandom => {
             let h = hash(wx, wy);
             let c = |k: u64| (h.wrapping_mul(k) >> 40) as f32 / (1u64 << 24) as f32;
-            Rgba { r: c(1), g: c(7), b: c(13), a: base.a }
+            Rgba {
+                r: c(1),
+                g: c(7),
+                b: c(13),
+                a: base.a,
+            }
         }
         SourceMode::Pattern | SourceMode::LockedPattern => {
             // Procedural tile (checker/noise) multiplying the base colour.
@@ -1024,7 +1100,12 @@ fn source_pixel_color(mode: SourceMode, base: Rgba, seed: u64, wx: u32, wy: u32)
             h ^= h >> 33;
             let t = (h >> 40) as f32 / (1u64 << 24) as f32; // 0..1 noise tile
             let k = 1.0 - t;
-            Rgba { r: base.r * k, g: base.g * k, b: base.b * k, a: base.a }
+            Rgba {
+                r: base.r * k,
+                g: base.g * k,
+                b: base.b * k,
+                a: base.a,
+            }
         }
         _ => base,
     }
@@ -1150,8 +1231,12 @@ fn apply_color_dynamics(
     if cd.val.is_checked && cd.val.strength > 0.0 {
         let (h, s, v) = rgb_to_hsv(c);
         let delta = (f.val.clamp(0.0, 1.0) - 0.5) * 2.0; // -1..1
-        // Escurece/clareia proporcionalmente (bias), neutro em 0.
-        let v2 = if delta < 0.0 { v * (1.0 + delta) } else { v + delta * (1.0 - v) };
+                                                         // Escurece/clareia proporcionalmente (bias), neutro em 0.
+        let v2 = if delta < 0.0 {
+            v * (1.0 + delta)
+        } else {
+            v + delta * (1.0 - v)
+        };
         c = hsv_to_rgb(h, s, v2.clamp(0.0, 1.0));
     }
     let _ = phase;
@@ -1241,7 +1326,11 @@ fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f32) -> f32 {
             // Xadrez 2×2 no tile: metade clara, metade escura.
             let cx = (u.floor() as i64).rem_euclid(2);
             let cy = (v.floor() as i64).rem_euclid(2);
-            if cx == cy { 1.0 } else { 0.15 }
+            if cx == cy {
+                1.0
+            } else {
+                0.15
+            }
         }
         TexturePattern::Dots => {
             // Ponto radial no centro de cada célula do tile.
@@ -1255,7 +1344,9 @@ fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f32) -> f32 {
             let ix = u.floor() as i64;
             let iy = v.floor() as i64;
             let mut h = (ix.wrapping_mul(73856093) ^ iy.wrapping_mul(19349663)) as u64;
-            h ^= h >> 33; h = h.wrapping_mul(0xff51afd7ed558ccd); h ^= h >> 33;
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51afd7ed558ccd);
+            h ^= h >> 33;
             (h >> 40) as f32 / (1u64 << 24) as f32
         }
     }
@@ -1291,7 +1382,11 @@ fn alpha_darken_alpha(
 ) -> f32 {
     let full_flow_alpha = if average_opacity > opacity {
         // reverseBlend = dstAlpha / averageOpacity
-        let reverse_blend = if average_opacity > 0.0 { dst_alpha / average_opacity } else { 0.0 };
+        let reverse_blend = if average_opacity > 0.0 {
+            dst_alpha / average_opacity
+        } else {
+            0.0
+        };
         if average_opacity > dst_alpha {
             src_alpha + (average_opacity - src_alpha) * reverse_blend.clamp(0.0, 1.0)
         } else {
@@ -1377,7 +1472,12 @@ impl PixelBrush {
             let l = [loaded.r, loaded.g, loaded.b];
             let c = [canvas.r, canvas.g, canvas.b];
             let m = mix_colors_stable(*mix, l, c, amount);
-            *loaded = Rgba { r: m[0], g: m[1], b: m[2], a: pure.a };
+            *loaded = Rgba {
+                r: m[0],
+                g: m[1],
+                b: m[2],
+                a: pure.a,
+            };
             *loaded_dist = 0.0;
             refill = (1.0 - amount) * REFILL_K;
         } else {
@@ -1390,7 +1490,12 @@ impl PixelBrush {
         let l = [loaded.r, loaded.g, loaded.b];
         let p = [pure.r, pure.g, pure.b];
         let m = mix_colors_stable(*mix, l, p, refill);
-        Rgba { r: m[0], g: m[1], b: m[2], a: pure.a }
+        Rgba {
+            r: m[0],
+            g: m[1],
+            b: m[2],
+            a: pure.a,
+        }
     }
 
     /// Cor efetiva do traço: sem auto-mix, a do pincel; com auto-mix, a cor
@@ -1419,7 +1524,12 @@ impl PixelBrush {
                             [canvas.r, canvas.g, canvas.b],
                             am.amount.clamp(0.0, 1.0),
                         );
-                        Rgba { r: mixed[0], g: mixed[1], b: mixed[2], a: params.color.a }
+                        Rgba {
+                            r: mixed[0],
+                            g: mixed[1],
+                            b: mixed[2],
+                            a: params.color.a,
+                        }
                     }
                     None => params.color,
                 }
@@ -1434,7 +1544,10 @@ impl PixelBrush {
     /// dinâmicas com um StrokeMetrics descartável (sem histórico de traço).
     pub fn dab<S: ?Sized + Surface>(&self, surface: &mut S, x: f32, y: f32, pressure: f32) {
         let mut metrics = StrokeMetrics::new(1);
-        let sample = PenSample { pressure, ..PenSample::mouse(x, y) };
+        let sample = PenSample {
+            pressure,
+            ..PenSample::mouse(x, y)
+        };
         let input = metrics.register_dab(&sample);
         let dyn_ = dynamics(&self.params, &input, &mut metrics);
         let mut cached = None;
@@ -1457,7 +1570,21 @@ impl PixelBrush {
         color: Rgba,
         average_opacity: &mut f32,
     ) {
-        Self::dab_with_prev(params, surface, x, y, dyn_, color, color, 0.0, 0.0, (0.0, 0.0), (0.0, 0.0), 0.0, average_opacity)
+        Self::dab_with_prev(
+            params,
+            surface,
+            x,
+            y,
+            dyn_,
+            color,
+            color,
+            0.0,
+            0.0,
+            (0.0, 0.0),
+            (0.0, 0.0),
+            0.0,
+            average_opacity,
+        )
     }
 
     /// Like [`dab_with`], but blends the colour from `color_prev` to `color`
@@ -1528,7 +1655,13 @@ impl PixelBrush {
         };
         // Fonte de cor (Krita colorSource): Plain/Gradient/UUniform resolvem
         // aqui (uma cor por dab); Total/Pattern/Locked variam por pixel abaixo.
-        let src = source_color(dyn_.source_mode, color, dyn_.background, dyn_.source_factor, dyn_.source_seed);
+        let src = source_color(
+            dyn_.source_mode,
+            color,
+            dyn_.background,
+            dyn_.source_factor,
+            dyn_.source_seed,
+        );
         // Cor contínua entre dabs: quando há dinâmica de cor ativa, o dab
         // mistura de `color_prev` a `src` ao longo do eixo do segmento, para
         // que um dab grande não carimbe um disco de cor única (que aparece
@@ -1542,7 +1675,8 @@ impl PixelBrush {
         // ramp bands on the zoomed display. NOT for Hue/Saturation: on a croma
         // transition the per-pixel dither noise shows up as colour grain
         // (measured: half the "dab step" residual in Saturation came from it).
-        let dither = params.color_dynamics.darken.is_checked || params.color_dynamics.mix.is_checked;
+        let dither =
+            params.color_dynamics.darken.is_checked || params.color_dynamics.mix.is_checked;
         // Transparent color: subtract coverage (destination-out) instead of
         // depositing paint. Coverage (`msk·opacity·src.a`) is what removes alpha;
         // colour dynamics/pickup are irrelevant in this mode.
@@ -1550,7 +1684,8 @@ impl PixelBrush {
         let left = left_f as i32;
         let top = top_f as i32;
         let (sw, sh) = (surface.width() as i32, surface.height() as i32);
-        if left >= sw || top >= sh || left + mask.width as i32 <= 0 || top + mask.height as i32 <= 0 {
+        if left >= sw || top >= sh || left + mask.width as i32 <= 0 || top + mask.height as i32 <= 0
+        {
             return;
         }
         // Krita: averageOpacity entra com a opacidade deste dab ANTES de
@@ -1589,7 +1724,8 @@ impl PixelBrush {
                 if px < 0 || py < 0 || px >= sw || py >= sh {
                     continue;
                 }
-                let mut msk = apply_sharpness(mask.at(mx, my), dyn_.sharpness, params.sharpness_softness);
+                let mut msk =
+                    apply_sharpness(mask.at(mx, my), dyn_.sharpness, params.sharpness_softness);
                 if let Some((m_mask, mhx, mhy)) = masked_mask.as_ref() {
                     // Posição do pixel no espaço da máscara secundária
                     // (centrada no mesmo dab, com hotSpot próprio).
@@ -1648,7 +1784,12 @@ impl PixelBrush {
                         let shift = (hv - 0.5) * 2.0;
                         let hh = (h0 + shift * 0.5).rem_euclid(1.0);
                         let cc = hsv_to_rgb(hh, s0, v0);
-                        Rgba { r: cc[0], g: cc[1], b: cc[2], a: src.a }
+                        Rgba {
+                            r: cc[0],
+                            g: cc[1],
+                            b: cc[2],
+                            a: src.a,
+                        }
                     } else {
                         // MIX/DARKEN: interpolação prev→src (RGB) por posição,
                         // como antes, para suavizar a cor entre dabs.
@@ -1673,7 +1814,16 @@ impl PixelBrush {
                     // by `src_alpha`; keep the destination colour (straight alpha
                     // surface, so only `a` shrinks). Nothing on empty canvas.
                     let a = (dst.a * (1.0 - src_alpha)).clamp(0.0, 1.0);
-                    surface.set_pixel(px as usize, py as usize, Rgba { r: dst.r, g: dst.g, b: dst.b, a });
+                    surface.set_pixel(
+                        px as usize,
+                        py as usize,
+                        Rgba {
+                            r: dst.r,
+                            g: dst.g,
+                            b: dst.b,
+                            a,
+                        },
+                    );
                     continue;
                 }
                 let (r, g, b) = if dst.a > f32::EPSILON {
@@ -1724,7 +1874,11 @@ impl PixelBrush {
     /// Retorna `(dabs emitidos, min, max)`: a bbox (inclusive, px do
     /// documento) de tudo que foi pintado, para a UI marcar o dirty rect (a
     /// engine conhece o bbox; a UI só re-uploada).
-    pub fn airbrush_tick(&mut self, surface: &mut dyn Surface, dt_s: f32) -> (u32, [usize; 2], [usize; 2]) {
+    pub fn airbrush_tick(
+        &mut self,
+        surface: &mut dyn Surface,
+        dt_s: f32,
+    ) -> (u32, [usize; 2], [usize; 2]) {
         let none = (0u32, [0, 0], [0, 0]);
         let Some(last) = self.airbrush_last else {
             return none;
@@ -1733,7 +1887,11 @@ impl PixelBrush {
         if !self.params.airbrush.enabled {
             return none;
         }
-        let dt = if dt_s.is_finite() && dt_s > 0.0 { dt_s.min(AIRBRUSH_DT_CLAMP_S) } else { 0.0 };
+        let dt = if dt_s.is_finite() && dt_s > 0.0 {
+            dt_s.min(AIRBRUSH_DT_CLAMP_S)
+        } else {
+            0.0
+        };
         self.airbrush_accum += dt;
         // Taxa efetiva (com clamp 1..1000 e a modulação dinâmica) uma vez por
         // tick, a partir do último sample real do traço (pressão/tilt).
@@ -1762,16 +1920,36 @@ impl PixelBrush {
             sample.time_ms = base_ms + elapsed_ms;
             let input = self.metrics.register_dab(&sample);
             let dyn_ = dynamics(&self.params, &input, &mut self.metrics);
-            let base = Self::resolve_color(&self.params, surface, sample.pos, &mut self.stroke_color);
+            let base =
+                Self::resolve_color(&self.params, surface, sample.pos, &mut self.stroke_color);
             let dab_radius = (self.params.size * dyn_.size * 0.5).max(0.5);
             let base = Self::mix_dab_color(
-                &self.params, &mut self.loaded, &mut self.loaded_dist, surface,
-                sample.pos, dab_radius, base,
+                &self.params,
+                &mut self.loaded,
+                &mut self.loaded_dist,
+                surface,
+                sample.pos,
+                dab_radius,
+                base,
             );
             let f = eval_color_dynamics(&self.params.color_dynamics, &input, &self.metrics);
-            let color = apply_color_dynamics(&self.params.color_dynamics, base, self.params.background, f, 0.0);
+            let color = apply_color_dynamics(
+                &self.params.color_dynamics,
+                base,
+                self.params.background,
+                f,
+                0.0,
+            );
             let mut avg = self.average_opacity;
-            Self::dab_with(&self.params, surface, sample.pos.0, sample.pos.1, &dyn_, color, &mut avg);
+            Self::dab_with(
+                &self.params,
+                surface,
+                sample.pos.0,
+                sample.pos.1,
+                &dyn_,
+                color,
+                &mut avg,
+            );
             self.average_opacity = avg;
             let (min, max) = dab_bbox(&self.params, &dyn_, sample.pos, size);
             bmin[0] = bmin[0].min(min[0]);
@@ -1868,124 +2046,171 @@ impl PaintOp for PixelBrush {
         let loaded_dist = &mut self.loaded_dist;
         let fan_step = fan_corners_step(&params);
         let mut last_step = (step_x, step_y);
-        self.state.line_to_aniso_dyn(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {
-            let dab_sample = PenSample { pos: (dx, dy), ..*sample };
-            let prev_pos = metrics.last_pos();
-            let prev_angle = metrics.last_angle();
-            let t = if seg_len > 1e-6 {
-                (f64::from(dx - seg_start.0).hypot(f64::from(dy - seg_start.1)) / f64::from(seg_len))
+        self.state
+            .line_to_aniso_dyn(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {
+                let dab_sample = PenSample {
+                    pos: (dx, dy),
+                    ..*sample
+                };
+                let prev_pos = metrics.last_pos();
+                let prev_angle = metrics.last_angle();
+                let t = if seg_len > 1e-6 {
+                    (f64::from(dx - seg_start.0).hypot(f64::from(dy - seg_start.1))
+                        / f64::from(seg_len))
                     .clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let angle = if seg_len > 1e-6 {
-                Some(lerp_angle(start_angle, end_angle, t))
-            } else {
-                None
-            };
-            // Krita: KisPaintInformation::mix interpola pressão e tilt ao longo
-            // do segmento. Sem isso o tamanho (via Size/pressão) salta a cada
-            // amostra e o bordo vira degraus com brushes grandes.
-            let tf = t as f32;
-            let prev = prev_sample;
-            let mixed = PenSample {
-                pos: (dx, dy),
-                pressure: prev.pressure + (sample.pressure - prev.pressure) * tf,
-                tilt: (
-                    prev.tilt.0 + (sample.tilt.0 - prev.tilt.0) * tf,
-                    prev.tilt.1 + (sample.tilt.1 - prev.tilt.1) * tf,
-                ),
-                rotation: prev.rotation + (sample.rotation - prev.rotation) * tf,
-                tangential_pressure: prev.tangential_pressure
-                    + (sample.tangential_pressure - prev.tangential_pressure) * tf,
-                perspective: prev.perspective + (sample.perspective - prev.perspective) * tf,
-                time_ms: prev.time_ms + (sample.time_ms - prev.time_ms) * f64::from(tf),
-                tip_type: sample.tip_type,
-            };
-            let input = metrics.register_dab_angled(&mixed, angle);
-            // Krita: paintFan — a sharp turn sweeps the stamp instead of
-            // jumping its angle: extra dabs along the segment, angle stepped.
-            if let (Some(step_rad), Some(prev)) = (fan_step, prev_pos) {
-                let delta = shortest_angle(prev_angle, input.drawing_angle);
-                let n = (delta.abs() / step_rad).floor() as usize;
-                if n > 0 {
-                    let sign = delta.signum();
-                    for i in 1..=n {
-                        let t = i as f32 / (n + 1) as f32;
-                        let (x, y) = (prev.0 + (dx - prev.0) * t, prev.1 + (dy - prev.1) * t);
-                        let angle = prev_angle + sign * step_rad * i as f64;
-                        let s = PenSample { pos: (x, y), ..dab_sample };
-                        let fi = metrics.register_dab_angled(&s, Some(angle));
-                        let fdyn = dynamics(&params, &fi, metrics);
-                        let fbase = Self::resolve_color(&params, surface, (x, y), stroke_color);
-                        let fr = (params.size * fdyn.size * 0.5).max(0.5);
-                        let fbase = Self::mix_dab_color(&params, loaded, loaded_dist, surface, (x, y), fr, fbase);
-                        let ff = eval_color_dynamics(&params.color_dynamics, &fi, metrics);
-                        let fphase = (fi.stroke_length as f32 * 0.02).fract();
-                        let fcolor = apply_color_dynamics(&params.color_dynamics, fbase, params.background, ff, fphase);
-                        Self::dab_with(&params, surface, x, y, &fdyn, fcolor, average_opacity);
-                        *last_dab_color = Some(fcolor);
-                        *last_dab_pos = Some((x, y));
-                        last_step = spacing_for(&params, &fdyn, &fi, metrics);
+                } else {
+                    1.0
+                };
+                let angle = if seg_len > 1e-6 {
+                    Some(lerp_angle(start_angle, end_angle, t))
+                } else {
+                    None
+                };
+                // Krita: KisPaintInformation::mix interpola pressão e tilt ao longo
+                // do segmento. Sem isso o tamanho (via Size/pressão) salta a cada
+                // amostra e o bordo vira degraus com brushes grandes.
+                let tf = t as f32;
+                let prev = prev_sample;
+                let mixed = PenSample {
+                    pos: (dx, dy),
+                    pressure: prev.pressure + (sample.pressure - prev.pressure) * tf,
+                    tilt: (
+                        prev.tilt.0 + (sample.tilt.0 - prev.tilt.0) * tf,
+                        prev.tilt.1 + (sample.tilt.1 - prev.tilt.1) * tf,
+                    ),
+                    rotation: prev.rotation + (sample.rotation - prev.rotation) * tf,
+                    tangential_pressure: prev.tangential_pressure
+                        + (sample.tangential_pressure - prev.tangential_pressure) * tf,
+                    perspective: prev.perspective + (sample.perspective - prev.perspective) * tf,
+                    time_ms: prev.time_ms + (sample.time_ms - prev.time_ms) * f64::from(tf),
+                    tip_type: sample.tip_type,
+                };
+                let input = metrics.register_dab_angled(&mixed, angle);
+                // Krita: paintFan — a sharp turn sweeps the stamp instead of
+                // jumping its angle: extra dabs along the segment, angle stepped.
+                if let (Some(step_rad), Some(prev)) = (fan_step, prev_pos) {
+                    let delta = shortest_angle(prev_angle, input.drawing_angle);
+                    let n = (delta.abs() / step_rad).floor() as usize;
+                    if n > 0 {
+                        let sign = delta.signum();
+                        for i in 1..=n {
+                            let t = i as f32 / (n + 1) as f32;
+                            let (x, y) = (prev.0 + (dx - prev.0) * t, prev.1 + (dy - prev.1) * t);
+                            let angle = prev_angle + sign * step_rad * i as f64;
+                            let s = PenSample {
+                                pos: (x, y),
+                                ..dab_sample
+                            };
+                            let fi = metrics.register_dab_angled(&s, Some(angle));
+                            let fdyn = dynamics(&params, &fi, metrics);
+                            let fbase = Self::resolve_color(&params, surface, (x, y), stroke_color);
+                            let fr = (params.size * fdyn.size * 0.5).max(0.5);
+                            let fbase = Self::mix_dab_color(
+                                &params,
+                                loaded,
+                                loaded_dist,
+                                surface,
+                                (x, y),
+                                fr,
+                                fbase,
+                            );
+                            let ff = eval_color_dynamics(&params.color_dynamics, &fi, metrics);
+                            let fphase = (fi.stroke_length as f32 * 0.02).fract();
+                            let fcolor = apply_color_dynamics(
+                                &params.color_dynamics,
+                                fbase,
+                                params.background,
+                                ff,
+                                fphase,
+                            );
+                            Self::dab_with(&params, surface, x, y, &fdyn, fcolor, average_opacity);
+                            *last_dab_color = Some(fcolor);
+                            *last_dab_pos = Some((x, y));
+                            last_step = spacing_for(&params, &fdyn, &fi, metrics);
+                        }
                     }
                 }
-            }
-            let dyn_ = dynamics(&params, &input, metrics);
-            // Com o spacing por distância desligado, o callback mantém o passo
-            // gigante: só a origem pintou (ramo `last == None`) e o movimento
-            // não dispara mais dabs por distância (os dabs por tempo saem do
-            // `airbrush_tick`).
-            last_step = if dist_spacing {
-                spacing_for(&params, &dyn_, &input, metrics)
-            } else {
-                (1.0e9, 1.0e9)
-            };
-            let base = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
-            // Mistura por dab com carga persistente: amostra ANTES de pintar
-            // (o dab atual ainda não está no canvas), atualiza a carga e pinta
-            // `loaded ⊕ cor pura` (reposição gradual). Fast path quando off.
-            let dab_radius = (params.size * dyn_.size * 0.5).max(0.5);
-            let base = Self::mix_dab_color(&params, loaded, loaded_dist, surface, (dx, dy), dab_radius, base);
-            let f = eval_color_dynamics(&params.color_dynamics, &input, metrics);
-            // Passa-baixa dos fatores de cor (média móvel) para remover o
-            // degrau residual entre dabs em brush grande; só nas dinâmicas
-            // ativas. A mesma constante (suavidade uniforme).
-            let f = smooth_color_factors(color_ema, &params.color_dynamics, f);
-            let stroke_phase = (input.stroke_length as f32 * 0.02).fract();
-            // Hue é aplicado por PIXEL em `dab_with_prev` (contínuo por
-            // posição); aqui a cor leva darken/mix/saturation/value (hue neutro).
-            let f_dab = ColorFactors { hue: 0.5, ..f };
-            let h = f.hue;
-            let color = apply_color_dynamics(&params.color_dynamics, base, params.background, f_dab, stroke_phase);
-            // Cor contínua entre dabs (só com dinâmica de cor ativa).
-            let (prev_color, seg_v, seg_l) = match (*last_dab_color, *last_dab_pos) {
-                (Some(pc), Some((lx, ly))) => {
-                    let v = (dx - lx, dy - ly);
-                    (pc, v, (v.0 * v.0 + v.1 * v.1).sqrt())
-                }
-                _ => (color, (0.0, 0.0), 0.0),
-            };
-            // Hue contínuo por pixel: interpola o VALOR da curva entre o dab
-            // anterior e o atual ao longo do segmento (mesmo `t` de qualquer
-            // dab que cubra o pixel → mesmo matiz na sobreposição).
-            let h_prev = last_dab_h.unwrap_or(h);
-            // Direção e comprimento do SEGMENTO inteiro (não do par de dabs),
-            // para o t absoluto do Hue por pixel.
-            let seg_dir = if seg_len > 1e-6 {
-                (seg_dx / seg_len, seg_dy / seg_len)
-            } else {
-                (0.0, 0.0)
-            };
-            let _ = (seg_v, seg_l);
-            Self::dab_with_prev(
-                &params, surface, dx, dy, &dyn_, prev_color, color, h_prev, h,
-                seg_start, seg_dir, seg_len, average_opacity,
-            );
-            *last_dab_color = Some(color);
-            *last_dab_pos = Some((dx, dy));
-            *last_dab_h = Some(h);
-            last_step
-        });
+                let dyn_ = dynamics(&params, &input, metrics);
+                // Com o spacing por distância desligado, o callback mantém o passo
+                // gigante: só a origem pintou (ramo `last == None`) e o movimento
+                // não dispara mais dabs por distância (os dabs por tempo saem do
+                // `airbrush_tick`).
+                last_step = if dist_spacing {
+                    spacing_for(&params, &dyn_, &input, metrics)
+                } else {
+                    (1.0e9, 1.0e9)
+                };
+                let base = Self::resolve_color(&params, surface, (dx, dy), stroke_color);
+                // Mistura por dab com carga persistente: amostra ANTES de pintar
+                // (o dab atual ainda não está no canvas), atualiza a carga e pinta
+                // `loaded ⊕ cor pura` (reposição gradual). Fast path quando off.
+                let dab_radius = (params.size * dyn_.size * 0.5).max(0.5);
+                let base = Self::mix_dab_color(
+                    &params,
+                    loaded,
+                    loaded_dist,
+                    surface,
+                    (dx, dy),
+                    dab_radius,
+                    base,
+                );
+                let f = eval_color_dynamics(&params.color_dynamics, &input, metrics);
+                // Passa-baixa dos fatores de cor (média móvel) para remover o
+                // degrau residual entre dabs em brush grande; só nas dinâmicas
+                // ativas. A mesma constante (suavidade uniforme).
+                let f = smooth_color_factors(color_ema, &params.color_dynamics, f);
+                let stroke_phase = (input.stroke_length as f32 * 0.02).fract();
+                // Hue é aplicado por PIXEL em `dab_with_prev` (contínuo por
+                // posição); aqui a cor leva darken/mix/saturation/value (hue neutro).
+                let f_dab = ColorFactors { hue: 0.5, ..f };
+                let h = f.hue;
+                let color = apply_color_dynamics(
+                    &params.color_dynamics,
+                    base,
+                    params.background,
+                    f_dab,
+                    stroke_phase,
+                );
+                // Cor contínua entre dabs (só com dinâmica de cor ativa).
+                let (prev_color, seg_v, seg_l) = match (*last_dab_color, *last_dab_pos) {
+                    (Some(pc), Some((lx, ly))) => {
+                        let v = (dx - lx, dy - ly);
+                        (pc, v, (v.0 * v.0 + v.1 * v.1).sqrt())
+                    }
+                    _ => (color, (0.0, 0.0), 0.0),
+                };
+                // Hue contínuo por pixel: interpola o VALOR da curva entre o dab
+                // anterior e o atual ao longo do segmento (mesmo `t` de qualquer
+                // dab que cubra o pixel → mesmo matiz na sobreposição).
+                let h_prev = last_dab_h.unwrap_or(h);
+                // Direção e comprimento do SEGMENTO inteiro (não do par de dabs),
+                // para o t absoluto do Hue por pixel.
+                let seg_dir = if seg_len > 1e-6 {
+                    (seg_dx / seg_len, seg_dy / seg_len)
+                } else {
+                    (0.0, 0.0)
+                };
+                let _ = (seg_v, seg_l);
+                Self::dab_with_prev(
+                    &params,
+                    surface,
+                    dx,
+                    dy,
+                    &dyn_,
+                    prev_color,
+                    color,
+                    h_prev,
+                    h,
+                    seg_start,
+                    seg_dir,
+                    seg_len,
+                    average_opacity,
+                );
+                *last_dab_color = Some(color);
+                *last_dab_pos = Some((dx, dy));
+                *last_dab_h = Some(h);
+                last_step
+            });
         // Guarda o cursor atual para o airbrush emitir no lugar. O relógio do
         // traço é re-sincronizado com o tempo real (nunca anda para trás).
         // O acumulador de tempo zera **só quando há movimento real E o spacing
@@ -2009,9 +2234,17 @@ impl PaintOp for PixelBrush {
     /// Avança o relógio do Airbrush e pinta os dabs por tempo (a UI chama isto
     /// por frame enquanto o traço com Airbrush está ativo). Delegado ao método
     /// inerente, que devolve a bbox do que foi pintado.
-    fn airbrush_tick(&mut self, surface: &mut dyn Surface, dt_s: f32) -> Option<([usize; 2], [usize; 2])> {
+    fn airbrush_tick(
+        &mut self,
+        surface: &mut dyn Surface,
+        dt_s: f32,
+    ) -> Option<([usize; 2], [usize; 2])> {
         let (n, min, max) = PixelBrush::airbrush_tick(self, surface, dt_s);
-        if n > 0 { Some((min, max)) } else { None }
+        if n > 0 {
+            Some((min, max))
+        } else {
+            None
+        }
     }
 }
 
@@ -2044,7 +2277,10 @@ mod tests {
         let mut p = PixelBrushParams::default();
         auto(&mut p, 80.0, 1.0, 1.0);
         let (sx, sy) = effective_spacing_px(&p, 1.0, 1.0);
-        assert!((sx - sy).abs() < 1e-5, "ratio 1 → espaçamento igual: {sx} vs {sy}");
+        assert!(
+            (sx - sy).abs() < 1e-5,
+            "ratio 1 → espaçamento igual: {sx} vs {sy}"
+        );
         assert!((sx - 80.0f32.sqrt()).abs() < 1e-4);
     }
 
@@ -2078,7 +2314,10 @@ mod tests {
         // Krita: com autoSpacingActive o valor da opção Spacing não multiplica.
         let mut p = PixelBrushParams::default();
         auto(&mut p, 64.0, 1.0, 1.0);
-        assert_eq!(effective_spacing_px(&p, 1.0, 1.0), effective_spacing_px(&p, 1.0, 4.0));
+        assert_eq!(
+            effective_spacing_px(&p, 1.0, 1.0),
+            effective_spacing_px(&p, 1.0, 4.0)
+        );
     }
 
     // ---- A/B/C coverage: composição em espaçamento denso e realocação ----
@@ -2094,7 +2333,12 @@ mod tests {
         p.opacity = 1.0;
         p.spacing = 0.05;
         p.device_scale = 1.0;
-        p.color = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        p.color = Rgba {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
         p.tip.shape = TipShape::Circle;
         p.tip.auto_spacing = false;
 
@@ -2114,14 +2358,20 @@ mod tests {
                 assert!(c.a <= 1.0 + 1e-5, "alfa não pode passar de 1 em ({x},{y})");
                 if c.a > 0.02 {
                     // Colour stays the brush red — dense overlaps never darken it.
-                    assert!((c.r - 1.0).abs() < 1e-3 && c.g.abs() < 1e-3, "cor contaminada em ({x},{y}): {c:?}");
+                    assert!(
+                        (c.r - 1.0).abs() < 1e-3 && c.g.abs() < 1e-3,
+                        "cor contaminada em ({x},{y}): {c:?}"
+                    );
                 }
                 if c.a > 0.05 && c.a < 0.95 {
                     soft_edge += 1;
                 }
             }
         }
-        assert!(soft_edge > 0, "a borda densa continua suave (há pixels de alfa parcial)");
+        assert!(
+            soft_edge > 0,
+            "a borda densa continua suave (há pixels de alfa parcial)"
+        );
         // The centre reaches the opacity and never exceeds it: the Creamy
         // alpha-darken unions overlapping dabs toward `opacity` without
         // overshoot.
@@ -2138,7 +2388,10 @@ mod tests {
         let first = alpha_darken_alpha(1.0, 1.0, 1.0, 0.5, 0.0, 0.5);
         let second = alpha_darken_alpha(1.0, 1.0, 1.0, 0.5, first, 0.5);
         assert!((first - 0.5).abs() < 1e-4, "primeiro dab: {first}");
-        assert!((second - 0.75).abs() < 1e-4, "união do segundo dab: {second}");
+        assert!(
+            (second - 0.75).abs() < 1e-4,
+            "união do segundo dab: {second}"
+        );
     }
 
     #[test]
@@ -2146,7 +2399,10 @@ mod tests {
         // Krita: dst já acima da opacidade (averageOpacity == opacity) fica
         // inalterado — o alpha-darken nunca reduz o alfa existente.
         let kept = alpha_darken_alpha(1.0, 0.6, 0.6, 1.0, 0.95, 1.0);
-        assert!((kept - 0.95).abs() < 1e-6, "dst acima da opacidade é preservado: {kept}");
+        assert!(
+            (kept - 0.95).abs() < 1e-6,
+            "dst acima da opacidade é preservado: {kept}"
+        );
         // Dab que aumenta vai no máximo até a opacidade.
         let a = alpha_darken_alpha(1.0, 0.6, 0.6, 1.0, 0.2, 1.0);
         assert!(a <= 0.6 + 1e-4, "não passa da opacidade: {a}");
@@ -2161,9 +2417,11 @@ mod tests {
         assert!((update_average_opacity(&mut avg, 0.8) - 0.8).abs() < 1e-6);
         // Já está acima do próximo valor → converge geometricamente (0.1).
         let v = update_average_opacity(&mut avg, 0.2);
-        assert!((v - (0.1 * 0.2 + 0.9 * 0.8)).abs() < 1e-6, "média móvel: {v}");
+        assert!(
+            (v - (0.1 * 0.2 + 0.9 * 0.8)).abs() < 1e-6,
+            "média móvel: {v}"
+        );
     }
-
 }
 
 #[cfg(test)]
@@ -2172,7 +2430,12 @@ mod texture_tests {
     use crate::{Image, Surface};
 
     fn base() -> PixelBrushParams {
-        let mut p = PixelBrushParams { size: 40.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size: 40.0,
+            opacity: 1.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
         p.tip.auto_spacing = false;
         p
     }
@@ -2192,7 +2455,9 @@ mod texture_tests {
             for x in 0..img.width {
                 let a = img.get(x, y).a;
                 sum += a;
-                if a > 0.02 && a < 0.98 { partial += 1; }
+                if a > 0.02 && a < 0.98 {
+                    partial += 1;
+                }
             }
         }
         (sum, partial as f32)
@@ -2202,7 +2467,13 @@ mod texture_tests {
     fn texture_strength_zero_is_the_fast_path() {
         let plain = paint(base());
         let mut p = base();
-        p.texture = Texture { enabled: true, pattern: TexturePattern::Noise, strength: 0.0, scale: 8.0, offset: (0.0, 0.0) };
+        p.texture = Texture {
+            enabled: true,
+            pattern: TexturePattern::Noise,
+            strength: 0.0,
+            scale: 8.0,
+            offset: (0.0, 0.0),
+        };
         let with_zero = paint(p);
         // Strength 0 (ou desligado) não muda um pixel.
         for y in 0..plain.height {
@@ -2223,17 +2494,36 @@ mod texture_tests {
     fn active_texture_reduces_coverage() {
         let plain = paint(base());
         let mut p = base();
-        p.texture = Texture { enabled: true, pattern: TexturePattern::Checker, strength: 1.0, scale: 8.0, offset: (0.0, 0.0) };
+        p.texture = Texture {
+            enabled: true,
+            pattern: TexturePattern::Checker,
+            strength: 1.0,
+            scale: 8.0,
+            offset: (0.0, 0.0),
+        };
         let tex = paint(p);
         let (sum_plain, _) = coverage(&plain);
         let (sum_tex, _) = coverage(&tex);
-        assert!(sum_tex < sum_plain * 0.95, "textura ativa reduz cobertura: {sum_tex} vs {sum_plain}");
+        assert!(
+            sum_tex < sum_plain * 0.95,
+            "textura ativa reduz cobertura: {sum_tex} vs {sum_plain}"
+        );
     }
 
     #[test]
     fn texture_patterns_are_deterministic() {
-        for pat in [TexturePattern::Checker, TexturePattern::Dots, TexturePattern::Noise] {
-            let t = Texture { enabled: true, pattern: pat, strength: 1.0, scale: 7.0, offset: (1.5, -2.0) };
+        for pat in [
+            TexturePattern::Checker,
+            TexturePattern::Dots,
+            TexturePattern::Noise,
+        ] {
+            let t = Texture {
+                enabled: true,
+                pattern: pat,
+                strength: 1.0,
+                scale: 7.0,
+                offset: (1.5, -2.0),
+            };
             let a = texture_pattern_value(&t, 12.3, 45.6);
             let b = texture_pattern_value(&t, 12.3, 45.6);
             assert_eq!(a, b, "{pat:?} determinístico");
@@ -2244,7 +2534,13 @@ mod texture_tests {
 
     #[test]
     fn texture_repeats_per_tile() {
-        let t = Texture { enabled: true, pattern: TexturePattern::Checker, strength: 1.0, scale: 10.0, offset: (0.0, 0.0) };
+        let t = Texture {
+            enabled: true,
+            pattern: TexturePattern::Checker,
+            strength: 1.0,
+            scale: 10.0,
+            offset: (0.0, 0.0),
+        };
         // Pontos separados por um múltiplo do tile caem no mesmo valor.
         let a = texture_pattern_value(&t, 3.0, 4.0);
         let b = texture_pattern_value(&t, 3.0 + 20.0, 4.0 + 20.0);
@@ -2257,8 +2553,22 @@ mod color_tests {
     use super::*;
 
     /// Test helper: apply with the given darken/mix/hue factors (sat/val 0).
-    fn apply_test(cd: &ColorDynamics, base: Rgba, bg: Rgba, d: f32, m: f32, h: f32, phase: f32) -> Rgba {
-        let f = ColorFactors { darken: d, mix: m, hue: h, sat: 0.0, val: 0.0 };
+    fn apply_test(
+        cd: &ColorDynamics,
+        base: Rgba,
+        bg: Rgba,
+        d: f32,
+        m: f32,
+        h: f32,
+        phase: f32,
+    ) -> Rgba {
+        let f = ColorFactors {
+            darken: d,
+            mix: m,
+            hue: h,
+            sat: 0.0,
+            val: 0.0,
+        };
         apply_color_dynamics(cd, base, bg, f, phase)
     }
     /// Test helper: apply with all factors.
@@ -2268,7 +2578,12 @@ mod color_tests {
     use crate::{Image, Surface};
 
     fn base() -> PixelBrushParams {
-        let mut p = PixelBrushParams { size: 30.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size: 30.0,
+            opacity: 1.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
         p.tip.auto_spacing = false;
         p.color = Rgba::rgb(0.2, 0.5, 0.8);
         p
@@ -2276,13 +2591,22 @@ mod color_tests {
 
     #[test]
     fn hsv_round_trips_and_is_safe() {
-        for c in [[0.2f32, 0.5, 0.8], [1.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]] {
+        for c in [
+            [0.2f32, 0.5, 0.8],
+            [1.0, 0.0, 0.0],
+            [0.5, 0.5, 0.5],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        ] {
             let (h, s, v) = rgb_to_hsv(c);
             assert!(h.is_finite() && (0.0..1.0).contains(&h));
             assert!(s.is_finite() && v.is_finite());
             let back = hsv_to_rgb(h, s, v);
             for i in 0..3 {
-                assert!((back[i] - c[i]).abs() < 1e-3, "round-trip {c:?} -> {back:?}");
+                assert!(
+                    (back[i] - c[i]).abs() < 1e-3,
+                    "round-trip {c:?} -> {back:?}"
+                );
             }
         }
         // Entradas inválidas não geram NaN.
@@ -2311,7 +2635,11 @@ mod color_tests {
         for i in 0..=20 {
             let d = i as f32 / 20.0;
             let c = apply_test(&cd, base, base, d, 0.0, 0.0, 0.0);
-            assert!(c.r <= prev + 1e-6, "darken deve ser monotônico (sem subir): {prev} -> {}", c.r);
+            assert!(
+                c.r <= prev + 1e-6,
+                "darken deve ser monotônico (sem subir): {prev} -> {}",
+                c.r
+            );
             assert!((0.0..=1.0).contains(&c.r) && c.r.is_finite());
             prev = c.r;
         }
@@ -2352,7 +2680,10 @@ mod color_tests {
             s.pressure = p;
             let inp = m.register_dab(&s);
             let d = eval_color_dynamics(&cd, &inp, &m).darken;
-            assert!(d.is_finite() && (0.0..=1.0).contains(&d), "fator finito: {d}");
+            assert!(
+                d.is_finite() && (0.0..=1.0).contains(&d),
+                "fator finito: {d}"
+            );
             assert!(d >= last - 1e-4, "fator não deve oscilar: {last} -> {d}");
             last = d;
         }
@@ -2363,12 +2694,22 @@ mod color_tests {
     /// Airbrush ligado com taxa dada e "Override Spacing" **desmarcado** (o
     /// spacing por distância continua ativo; é o caso de coexistência).
     fn air(rate: f32) -> Airbrush {
-        Airbrush { enabled: true, rate, override_spacing: false, ..Airbrush::default() }
+        Airbrush {
+            enabled: true,
+            rate,
+            override_spacing: false,
+            ..Airbrush::default()
+        }
     }
 
     /// Airbrush ligado com "Override Spacing" **marcado** (só dabs por tempo).
     fn air_override(rate: f32) -> Airbrush {
-        Airbrush { enabled: true, rate, override_spacing: true, ..Airbrush::default() }
+        Airbrush {
+            enabled: true,
+            rate,
+            override_spacing: true,
+            ..Airbrush::default()
+        }
     }
 
     #[test]
@@ -2398,10 +2739,16 @@ mod color_tests {
         // rate 10/s, dt 0.35s → 3 dabs no mesmo ponto.
         let (n, min, max) = brush.airbrush_tick(&mut img, 0.35);
         assert_eq!(n, 3, "rate 10/s por 0.35s = 3 dabs");
-        assert!(img.get(60, 60).a > 0.0, "airbrush pinta com o ponteiro parado");
+        assert!(
+            img.get(60, 60).a > 0.0,
+            "airbrush pinta com o ponteiro parado"
+        );
         assert!(img.get(60, 60).a >= before.a, "airbrush não apaga");
         // A bbox reportada cobre o dab (dirty rect válido, min ≤ max).
-        assert!(min[0] <= max[0] && min[1] <= max[1], "bbox válida: {min:?}..{max:?}");
+        assert!(
+            min[0] <= max[0] && min[1] <= max[1],
+            "bbox válida: {min:?}..{max:?}"
+        );
         assert!(min[0] <= 60 && max[0] >= 60 && min[1] <= 60 && max[1] >= 60);
     }
 
@@ -2413,8 +2760,16 @@ mod color_tests {
         lo.airbrush = air(AIRBRUSH_RATE_MIN);
         let mut b_lo = PixelBrush::new(lo);
         b_lo.line_to(&mut img, &PenSample::mouse(40.0, 40.0));
-        assert_eq!(b_lo.airbrush_tick(&mut img, 0.99).0, 0, "1 Hz: 0.99s < 1 período");
-        assert_eq!(b_lo.airbrush_tick(&mut img, 0.02).0, 1, "1 Hz: completa 1s → 1 dab");
+        assert_eq!(
+            b_lo.airbrush_tick(&mut img, 0.99).0,
+            0,
+            "1 Hz: 0.99s < 1 período"
+        );
+        assert_eq!(
+            b_lo.airbrush_tick(&mut img, 0.02).0,
+            1,
+            "1 Hz: completa 1s → 1 dab"
+        );
 
         // Rate máximo (1000.00 Hz): em 0.1s o acumulador cobre 100 períodos,
         // mas 0.1·1000 = 99.9999… (f32) é ligeiramente menor que 100 — o
@@ -2426,7 +2781,10 @@ mod color_tests {
         let mut b_hi = PixelBrush::new(hi);
         b_hi.line_to(&mut img2, &PenSample::mouse(40.0, 40.0));
         let n_hi = b_hi.airbrush_tick(&mut img2, 0.101).0;
-        assert!((99..=101).contains(&n_hi), "1000 Hz por ~0.1s ≈ 100 dabs (obtido {n_hi})");
+        assert!(
+            (99..=101).contains(&n_hi),
+            "1000 Hz por ~0.1s ≈ 100 dabs (obtido {n_hi})"
+        );
     }
 
     #[test]
@@ -2455,20 +2813,38 @@ mod color_tests {
 
         // Inalterado (opção desligada): usa a base clampada.
         let mut a = air(5000.0);
-        assert_eq!(a.effective_rate(&inp, &probe), AIRBRUSH_RATE_MAX, "base clampada ao teto");
+        assert_eq!(
+            a.effective_rate(&inp, &probe),
+            AIRBRUSH_RATE_MAX,
+            "base clampada ao teto"
+        );
         a.rate = -10.0;
-        assert!(a.effective_rate(&inp, &probe) >= AIRBRUSH_RATE_MIN, "base negativa → piso");
+        assert!(
+            a.effective_rate(&inp, &probe) >= AIRBRUSH_RATE_MIN,
+            "base negativa → piso"
+        );
         a.rate = f32::NAN;
-        assert_eq!(a.effective_rate(&inp, &probe), AIRBRUSH_RATE_MIN, "NaN → piso");
+        assert_eq!(
+            a.effective_rate(&inp, &probe),
+            AIRBRUSH_RATE_MIN,
+            "NaN → piso"
+        );
 
         // Opção dinâmica: valor ∈ [0,1] escala a base; nunca sai do range.
         let mut d = air(200.0);
         d.option.is_checked = true;
         d.option.use_curve = false;
         d.option.strength = 1.0;
-        assert!((d.effective_rate(&inp, &probe) - 200.0).abs() < 1e-3, "strength 1 → base");
+        assert!(
+            (d.effective_rate(&inp, &probe) - 200.0).abs() < 1e-3,
+            "strength 1 → base"
+        );
         d.option.strength = 0.0;
-        assert_eq!(d.effective_rate(&inp, &probe), AIRBRUSH_RATE_MIN, "strength 0 → piso");
+        assert_eq!(
+            d.effective_rate(&inp, &probe),
+            AIRBRUSH_RATE_MIN,
+            "strength 0 → piso"
+        );
         d.option.strength = 5.0; // fora de [0,1]: clampa
         assert!(d.effective_rate(&inp, &probe) <= AIRBRUSH_RATE_MAX);
     }
@@ -2509,7 +2885,11 @@ mod color_tests {
         brush.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
         brush.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
         // rate 10/s × 0.25s = 2 dabs por tempo (o acumulador sobreviveu).
-        assert_eq!(brush.airbrush_tick(&mut img, 0.25).0, 2, "amostras paradas não zeram o timer");
+        assert_eq!(
+            brush.airbrush_tick(&mut img, 0.25).0,
+            2,
+            "amostras paradas não zeram o timer"
+        );
     }
 
     #[test]
@@ -2524,7 +2904,10 @@ mod color_tests {
         brush.line_to(&mut img, &PenSample::mouse(60.0, 60.0));
         let (n, _, _) = brush.airbrush_tick(&mut img, 0.15);
         // 20 Hz × 0.15s = 3 dabs por tempo.
-        assert_eq!(n, 3, "Override: ponteiro parado emite por tempo (Rate=20, dt=0.15 → 3)");
+        assert_eq!(
+            n, 3,
+            "Override: ponteiro parado emite por tempo (Rate=20, dt=0.15 → 3)"
+        );
     }
 
     #[test]
@@ -2539,12 +2922,22 @@ mod color_tests {
         brush.line_to(&mut img, &PenSample::mouse(20.0, 40.0));
         brush.line_to(&mut img, &PenSample::mouse(220.0, 40.0));
         // O meio da linha NÃO foi pintado por spacing (09/10 > só a origem).
-        assert_eq!(img.get(120, 40).a, 0.0, "Override desliga o spacing por distância");
+        assert_eq!(
+            img.get(120, 40).a,
+            0.0,
+            "Override desliga o spacing por distância"
+        );
         assert!(img.get(20, 40).a > 0.0, "o dab inicial do press permanece");
         // O tick pinta no cursor ATUAL (220, 40), não na origem.
         let (n, min, max) = brush.airbrush_tick(&mut img, 0.15);
-        assert_eq!(n, 3, "Override em movimento: dabs por tempo (Rate=20, dt=0.15)");
-        assert!(max[0] >= 220 && min[0] <= 220, "tick pinta no cursor atual: {min:?}..{max:?}");
+        assert_eq!(
+            n, 3,
+            "Override em movimento: dabs por tempo (Rate=20, dt=0.15)"
+        );
+        assert!(
+            max[0] >= 220 && min[0] <= 220,
+            "tick pinta no cursor atual: {min:?}..{max:?}"
+        );
         assert!(img.get(220, 40).a > 0.0, "tick pintou no cursor atual");
     }
 
@@ -2558,8 +2951,15 @@ mod color_tests {
         let mut brush = PixelBrush::new(p);
         brush.line_to(&mut img, &PenSample::mouse(20.0, 40.0));
         brush.line_to(&mut img, &PenSample::mouse(220.0, 40.0));
-        assert!(img.get(120, 40).a > 0.0, "Override off: movimento pinta via spacing");
-        assert_eq!(brush.airbrush_tick(&mut img, 0.15).0, 3, "Override off: tempo ainda emite");
+        assert!(
+            img.get(120, 40).a > 0.0,
+            "Override off: movimento pinta via spacing"
+        );
+        assert_eq!(
+            brush.airbrush_tick(&mut img, 0.15).0,
+            3,
+            "Override off: tempo ainda emite"
+        );
     }
 
     #[test]
@@ -2604,7 +3004,9 @@ mod color_tests {
         let p1 = source_pixel_color(SourceMode::TotalRandom, base, 7, 10, 20);
         let p2 = source_pixel_color(SourceMode::TotalRandom, base, 7, 10, 20);
         assert_eq!(p1, p2);
-        for v in [p1.r, p1.g, p1.b] { assert!(v.is_finite() && (0.0..=1.0).contains(&v)); }
+        for v in [p1.r, p1.g, p1.b] {
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v));
+        }
     }
 
     #[test]
@@ -2621,7 +3023,12 @@ mod color_tests {
         // salto de tom). Mede a 2ª diferença de `r` e exige ausência de saltos.
         use crate::{Image, Surface};
         let size = 101.0f32;
-        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.10, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size,
+            opacity: 1.0,
+            spacing: 0.10,
+            ..Default::default()
+        };
         p.color = Rgba::rgb(0.8, 0.2, 0.2);
         p.tip.auto_spacing = false;
         p.tip.antialias = true;
@@ -2642,13 +3049,20 @@ mod color_tests {
         }
         let cy = y as usize;
         let mut max_d2 = 0.0f32;
-        let mut p0: Option<f32> = None; let mut p1: Option<f32> = None;
+        let mut p0: Option<f32> = None;
+        let mut p1: Option<f32> = None;
         for x in 30..(w - 30) {
             let c = img.get(x, cy).r;
-            if let (Some(a), Some(v)) = (p0, p1) { max_d2 = max_d2.max((2.0 * v - a - c).abs()); }
-            p0 = p1; p1 = Some(c);
+            if let (Some(a), Some(v)) = (p0, p1) {
+                max_d2 = max_d2.max((2.0 * v - a - c).abs());
+            }
+            p0 = p1;
+            p1 = Some(c);
         }
-        assert!(max_d2 < 0.02, "bandas de dab visíveis em brush grande: 2ª dif {max_d2}");
+        assert!(
+            max_d2 < 0.02,
+            "bandas de dab visíveis em brush grande: 2ª dif {max_d2}"
+        );
     }
 
     #[test]
@@ -2661,13 +3075,23 @@ mod color_tests {
         // Pressão subindo em degraus (pior caso): fator sobe 0,0.1,..,1.
         for i in 0..=10 {
             let d = i as f32 / 10.0;
-            if ema < 0.0 { ema = d; } else { ema += (d - ema) * A; }
-            assert!(ema >= prev - 1e-6, "EMA não deve cair numa subida: {prev} -> {ema}");
+            if ema < 0.0 {
+                ema = d;
+            } else {
+                ema += (d - ema) * A;
+            }
+            assert!(
+                ema >= prev - 1e-6,
+                "EMA não deve cair numa subida: {prev} -> {ema}"
+            );
             prev = ema;
         }
         // Converge gradualmente (resposta suave); 11 dabs chegam a ~0.64 com
         // A=0.2, e segue subindo — sem overshoot nem oscilação.
-        assert!(ema > 0.5 && ema < 1.0, "convergência suave sem overshoot: {ema}");
+        assert!(
+            ema > 0.5 && ema < 1.0,
+            "convergência suave sem overshoot: {ema}"
+        );
     }
 
     #[test]
@@ -2681,9 +3105,18 @@ mod color_tests {
         let c_fg = apply_test(&cd, fg, bg, 0.0, 1.0, 0.0, 0.0);
         let c_bg = apply_test(&cd, fg, bg, 0.0, 0.0, 0.0, 0.0);
         let c_mid = apply_test(&cd, fg, bg, 0.0, 0.5, 0.0, 0.0);
-        assert!((c_fg.r - fg.r).abs() < 1e-6 && (c_fg.b - fg.b).abs() < 1e-6, "1=fundo do fg: {c_fg:?}");
-        assert!((c_bg.r - bg.r).abs() < 1e-6 && (c_bg.b - bg.b).abs() < 1e-6, "0=bg: {c_bg:?}");
-        assert!(c_mid.r < c_fg.r && c_mid.b > c_fg.b, "meio entre fg e bg: {c_mid:?}");
+        assert!(
+            (c_fg.r - fg.r).abs() < 1e-6 && (c_fg.b - fg.b).abs() < 1e-6,
+            "1=fundo do fg: {c_fg:?}"
+        );
+        assert!(
+            (c_bg.r - bg.r).abs() < 1e-6 && (c_bg.b - bg.b).abs() < 1e-6,
+            "0=bg: {c_bg:?}"
+        );
+        assert!(
+            c_mid.r < c_fg.r && c_mid.b > c_fg.b,
+            "meio entre fg e bg: {c_mid:?}"
+        );
         // Monotônico de fg para bg ao variar o fator 1→0.
         let mut prev_r = c_fg.r;
         for i in 0..=10 {
@@ -2722,7 +3155,12 @@ mod color_tests {
     #[test]
     fn pbm_mix_per_dab_black_stroke_stays_neutral() {
         let mut img = Image::new(400, 60, Rgba::TRANSPARENT);
-        let mut p = PixelBrushParams { size: 20.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size: 20.0,
+            opacity: 1.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
         p.tip.auto_spacing = false;
         p.mix_per_dab = true;
         p.color_mix_mode = ColorMixMode::Pbm;
@@ -2744,7 +3182,10 @@ mod color_tests {
         }
         // Brush colour itself has r=0.078, b=0.102 (skew 0.024). The drift used
         // to reach ~0.8; allow a small margin above the base skew.
-        assert!(max_skew < 0.05, "traço preto vazou para colorido: skew {max_skew:.3}");
+        assert!(
+            max_skew < 0.05,
+            "traço preto vazou para colorido: skew {max_skew:.3}"
+        );
     }
 
     /// Distinct-pigment pickup must still work: a black brush dragged over a red
@@ -2758,7 +3199,12 @@ mod color_tests {
                 img.set_pixel(x, y, Rgba::rgb(0.9, 0.05, 0.05));
             }
         }
-        let mut p = PixelBrushParams { size: 20.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size: 20.0,
+            opacity: 1.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
         p.tip.auto_spacing = false;
         p.mix_per_dab = true;
         p.color_mix_mode = ColorMixMode::Pbm;
@@ -2788,13 +3234,30 @@ mod color_tests {
         let mut prev = -1.0f32;
         for i in 0..=10 {
             let raw = i as f32 / 10.0;
-            let m = smooth_color_factors(&mut ema, &cd, ColorFactors { mix: raw, ..Default::default() }).mix;
+            let m = smooth_color_factors(
+                &mut ema,
+                &cd,
+                ColorFactors {
+                    mix: raw,
+                    ..Default::default()
+                },
+            )
+            .mix;
             assert!(m >= prev - 1e-6, "EMA do Mix não deve cair: {prev} -> {m}");
             prev = m;
         }
         assert!(prev > 0.5 && prev < 1.0, "convergência suave: {prev}");
         // Dinâmicas inativas passam cru (sem suavização).
-        let sf = smooth_color_factors(&mut ema, &cd, ColorFactors { darken: 0.9, mix: 0.3, hue: 0.8, ..Default::default() });
+        let sf = smooth_color_factors(
+            &mut ema,
+            &cd,
+            ColorFactors {
+                darken: 0.9,
+                mix: 0.3,
+                hue: 0.8,
+                ..Default::default()
+            },
+        );
         let (d, h) = (sf.darken, sf.hue);
         // d=darken, h=hsv — inativos, então crus.
         assert!((d - 0.9).abs() < 1e-6);
@@ -2807,7 +3270,12 @@ mod color_tests {
         // (sem degraus de dab). 2ª diferença do canal azul abaixo do limiar.
         use crate::{Image, Surface};
         let size = 81.0f32;
-        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.15, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size,
+            opacity: 1.0,
+            spacing: 0.15,
+            ..Default::default()
+        };
         p.color = Rgba::rgb(0.9, 0.1, 0.1);
         p.background = Rgba::rgb(0.1, 0.1, 0.9);
         p.tip.auto_spacing = false;
@@ -2833,7 +3301,10 @@ mod color_tests {
             let b = (x + 6).min(img.width - 1);
             let mut s = 0.0f32;
             let mut n = 0u32;
-            for k in a..=b { s += img.get(k, cy).b; n += 1; }
+            for k in a..=b {
+                s += img.get(k, cy).b;
+                n += 1;
+            }
             s / n.max(1) as f32
         };
         let mut max_d2 = 0.0f32;
@@ -2847,7 +3318,10 @@ mod color_tests {
             p0 = p1;
             p1 = Some(c);
         }
-        assert!(max_d2 < 0.01, "degraus de dab no Mix em brush grande: 2ª dif {max_d2}");
+        assert!(
+            max_d2 < 0.01,
+            "degraus de dab no Mix em brush grande: 2ª dif {max_d2}"
+        );
     }
 
     #[test]
@@ -2857,7 +3331,10 @@ mod color_tests {
             let a = dither_level(x, y, 0);
             let b = dither_level(x, y, 0);
             assert_eq!(a, b, "dither determinístico");
-            assert!((-0.5..=0.5).contains(&a) && a.is_finite(), "dither em [-0.5,0.5]: {a}");
+            assert!(
+                (-0.5..=0.5).contains(&a) && a.is_finite(),
+                "dither em [-0.5,0.5]: {a}"
+            );
         }
         // Canais diferentes não são idênticos em todos os pixels (correlação quebrada).
         let differs = (0..8u32).any(|x| dither_level(x, 3, 0) != dither_level(x, 3, 1));
@@ -2870,18 +3347,30 @@ mod color_tests {
         // banding de degrau) ao longo do eixo, e o dither mantém determinismo.
         use crate::{Image, Surface};
         let size = 81.0f32;
-        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.15, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size,
+            opacity: 1.0,
+            spacing: 0.15,
+            ..Default::default()
+        };
         p.color = Rgba::rgb(0.9, 0.1, 0.1);
         p.background = Rgba::rgb(0.1, 0.1, 0.9);
-        p.tip.auto_spacing = false; p.tip.antialias = true;
+        p.tip.auto_spacing = false;
+        p.tip.antialias = true;
         p.color_dynamics.mix.is_checked = true;
         p.color_dynamics.mix = p.color_dynamics.mix.clone().with_pressure_default();
         let run = |p: &PixelBrushParams| -> Image {
             let w = 1200usize;
             let mut img = Image::new(w, (size as usize) * 2 + 40, Rgba::TRANSPARENT);
-            let mut b = PixelBrush::new(p.clone()); b.reset_stroke();
+            let mut b = PixelBrush::new(p.clone());
+            b.reset_stroke();
             let y = img.height as f32 * 0.5;
-            for i in 0..=2000 { let t = i as f32 / 2000.0; let mut s = PenSample::mouse(20.0 + t * (w as f32 - 40.0), y); s.pressure = 0.2 + 0.8 * t; b.line_to(&mut img, &s); }
+            for i in 0..=2000 {
+                let t = i as f32 / 2000.0;
+                let mut s = PenSample::mouse(20.0 + t * (w as f32 - 40.0), y);
+                s.pressure = 0.2 + 0.8 * t;
+                b.line_to(&mut img, &s);
+            }
             img
         };
         let img = run(&p);
@@ -2893,17 +3382,33 @@ mod color_tests {
         let mean = |x: usize| {
             let a = x.saturating_sub(6);
             let b = (x + 6).min(img.width - 1);
-            let mut s = 0.0f32; let mut n = 0u32;
-            for k in a..=b { s += img.get(k, cy).b; n += 1; }
+            let mut s = 0.0f32;
+            let mut n = 0u32;
+            for k in a..=b {
+                s += img.get(k, cy).b;
+                n += 1;
+            }
             s / n.max(1) as f32
         };
-        let mut prev = mean(40); let mut prevdir = 0.0f32; let mut rever = 0;
+        let mut prev = mean(40);
+        let mut prevdir = 0.0f32;
+        let mut rever = 0;
         for x in (41..(img.width - 40)).step_by(4) {
-            let v = mean(x); let d = v - prev;
-            if d.abs() > 1e-4 { let dir = d.signum(); if prevdir != 0.0 && dir != prevdir { rever += 1; } prevdir = dir; }
+            let v = mean(x);
+            let d = v - prev;
+            if d.abs() > 1e-4 {
+                let dir = d.signum();
+                if prevdir != 0.0 && dir != prevdir {
+                    rever += 1;
+                }
+                prevdir = dir;
+            }
             prev = v;
         }
-        assert!(rever <= 2, "rampa contínua (janela), poucas reversões: {rever}");
+        assert!(
+            rever <= 2,
+            "rampa contínua (janela), poucas reversões: {rever}"
+        );
     }
 
     #[test]
@@ -2920,8 +3425,12 @@ mod color_tests {
         cd.hsv.is_checked = true;
         cd.hsv.strength = 1.0;
         let c = apply_test(&cd, base, base, 0.0, 0.0, 0.5, 0.7);
-        assert!((c.r - base.r).abs() < 1e-3 && (c.g - base.g).abs() < 1e-3 && (c.b - base.b).abs() < 1e-3,
-            "0.5 = neutro: {c:?}");
+        assert!(
+            (c.r - base.r).abs() < 1e-3
+                && (c.g - base.g).abs() < 1e-3
+                && (c.b - base.b).abs() < 1e-3,
+            "0.5 = neutro: {c:?}"
+        );
     }
 
     #[test]
@@ -2954,7 +3463,9 @@ mod color_tests {
             assert!(s.is_finite() && (0.0..=1.0).contains(&s));
             if let Some(ph) = prev_h {
                 let mut d = (h - ph).abs();
-                if d > 0.5 { d = 1.0 - d; }
+                if d > 0.5 {
+                    d = 1.0 - d;
+                }
                 assert!(d < 0.1, "salto de matiz: {ph} -> {h}");
             }
             prev_h = Some(h);
@@ -2982,7 +3493,12 @@ mod color_tests {
             }
             img
         };
-        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.10, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size,
+            opacity: 1.0,
+            spacing: 0.10,
+            ..Default::default()
+        };
         p.color = Rgba::rgb(0.9, 0.15, 0.15);
         p.tip.auto_spacing = false;
         p.tip.antialias = true;
@@ -2999,17 +3515,29 @@ mod color_tests {
             let mx = r.max(g).max(bl);
             let mn = r.min(g).min(bl);
             let d = mx - mn;
-            if d < 1e-6 { 0.0 } else if mx == r { ((g - bl) / d).rem_euclid(6.0) / 6.0 } else if mx == g { (((bl - r) / d) + 2.0) / 6.0 } else { (((r - g) / d) + 4.0) / 6.0 }
+            if d < 1e-6 {
+                0.0
+            } else if mx == r {
+                ((g - bl) / d).rem_euclid(6.0) / 6.0
+            } else if mx == g {
+                (((bl - r) / d) + 2.0) / 6.0
+            } else {
+                (((r - g) / d) + 4.0) / 6.0
+            }
         };
         let mut prev: Option<f32> = None;
         for x in 40..(a.width - 40) {
             let c = a.get(x, cy);
             assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite());
-            if c.a < 0.9 { continue; }
+            if c.a < 0.9 {
+                continue;
+            }
             let h = hue(c);
             if let Some(pv) = prev {
                 let mut d = (h - pv).abs();
-                if d > 0.5 { d = 1.0 - d; }
+                if d > 0.5 {
+                    d = 1.0 - d;
+                }
                 assert!(d < 0.25, "salto de matiz entre pixels vizinhos: {pv}->{h}");
             }
             prev = Some(h);
@@ -3019,20 +3547,53 @@ mod color_tests {
     #[test]
     fn saturation_neutral_at_half_and_no_effect_when_off() {
         let base = Rgba::rgb(0.8, 0.3, 0.3); // saturated red
-        // Desativado.
+                                             // Desativado.
         let mut cd = ColorDynamics::default();
         cd.sat.is_checked = false;
-        assert_eq!(apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: 0.9, ..Default::default() }), base);
+        assert_eq!(
+            apply_f(
+                &cd,
+                base,
+                base,
+                ColorFactors {
+                    hue: 0.5,
+                    sat: 0.9,
+                    ..Default::default()
+                }
+            ),
+            base
+        );
         // strength 0.
         let mut cd = ColorDynamics::default();
         cd.sat.is_checked = true;
         cd.sat.strength = 0.0;
-        assert_eq!(apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: 0.9, ..Default::default() }), base);
+        assert_eq!(
+            apply_f(
+                &cd,
+                base,
+                base,
+                ColorFactors {
+                    hue: 0.5,
+                    sat: 0.9,
+                    ..Default::default()
+                }
+            ),
+            base
+        );
         // Neutro 0.5 → saturação inalterada (round-trip).
         let mut cd = ColorDynamics::default();
         cd.sat.is_checked = true;
         cd.sat.strength = 1.0;
-        let c = apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: 0.5, ..Default::default() });
+        let c = apply_f(
+            &cd,
+            base,
+            base,
+            ColorFactors {
+                hue: 0.5,
+                sat: 0.5,
+                ..Default::default()
+            },
+        );
         let s0 = {
             let mx = base.r.max(base.g).max(base.b);
             let mn = base.r.min(base.g).min(base.b);
@@ -3053,21 +3614,47 @@ mod color_tests {
         let sat = |c: Rgba| {
             let mx = c.r.max(c.g).max(c.b);
             let mn = c.r.min(c.g).min(c.b);
-            if mx <= 1e-6 { 0.0 } else { (mx - mn) / mx }
+            if mx <= 1e-6 {
+                0.0
+            } else {
+                (mx - mn) / mx
+            }
         };
         let mut prev = -1.0f32;
         // sat 0..1: saturação deve crescer monotonicamente de baixa a alta.
         for i in 0..=20 {
             let v = i as f32 / 20.0;
-            let c = apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: v, ..Default::default() });
+            let c = apply_f(
+                &cd,
+                base,
+                base,
+                ColorFactors {
+                    hue: 0.5,
+                    sat: v,
+                    ..Default::default()
+                },
+            );
             assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite());
-            assert!((0.0..=1.0).contains(&c.r) && (0.0..=1.0).contains(&c.g) && (0.0..=1.0).contains(&c.b));
+            assert!(
+                (0.0..=1.0).contains(&c.r)
+                    && (0.0..=1.0).contains(&c.g)
+                    && (0.0..=1.0).contains(&c.b)
+            );
             let s = sat(c);
             assert!(s >= prev - 1e-4, "saturação monotônica: {prev} -> {s}");
             prev = s;
         }
         // Extremos: valor 0 = dessaturado (cinza), 1 = saturado.
-        let low = apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: 0.0, ..Default::default() });
+        let low = apply_f(
+            &cd,
+            base,
+            base,
+            ColorFactors {
+                hue: 0.5,
+                sat: 0.0,
+                ..Default::default()
+            },
+        );
         assert!(sat(low) < 0.1, "valor 0 → cinza: {}", sat(low));
     }
 
@@ -3078,8 +3665,26 @@ mod color_tests {
         cd.sat.is_checked = true;
         cd.sat.strength = 1.0;
         let v = 0.8;
-        let a = apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: v, ..Default::default() });
-        let b = apply_f(&cd, base, base, ColorFactors { hue: 0.5, sat: v, ..Default::default() });
+        let a = apply_f(
+            &cd,
+            base,
+            base,
+            ColorFactors {
+                hue: 0.5,
+                sat: v,
+                ..Default::default()
+            },
+        );
+        let b = apply_f(
+            &cd,
+            base,
+            base,
+            ColorFactors {
+                hue: 0.5,
+                sat: v,
+                ..Default::default()
+            },
+        );
         assert_eq!(a, b, "não depende da fase (consistente entre traços)");
     }
 
@@ -3090,7 +3695,12 @@ mod color_tests {
         // de forma suave, sem valores não-finitos, e o traço é determinístico.
         use crate::{Image, Surface};
         let size = 73.0f32;
-        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.15, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size,
+            opacity: 1.0,
+            spacing: 0.15,
+            ..Default::default()
+        };
         p.color = Rgba::rgb(0.85, 0.25, 0.25);
         p.tip.auto_spacing = false;
         p.tip.antialias = true;
@@ -3118,15 +3728,29 @@ mod color_tests {
         let sat = |c: Rgba| {
             let mx = c.r.max(c.g).max(c.b);
             let mn = c.r.min(c.g).min(c.b);
-            if mx <= 1e-6 { 0.0 } else { (mx - mn) / mx }
+            if mx <= 1e-6 {
+                0.0
+            } else {
+                (mx - mn) / mx
+            }
         };
-        let prof: Vec<f32> = (40..(a.width - 40)).filter_map(|x| { let c = a.get(x, cy); (c.a > 0.95).then(|| sat(c)) }).collect();
+        let prof: Vec<f32> = (40..(a.width - 40))
+            .filter_map(|x| {
+                let c = a.get(x, cy);
+                (c.a > 0.95).then(|| sat(c))
+            })
+            .collect();
         let mut hf = 0.0f32;
         for i in 1..prof.len().saturating_sub(1) {
             hf = hf.max((prof[i] - (prof[i - 1] + prof[i + 1]) * 0.5).abs());
         }
-        assert!(hf < 0.005, "sem grão de dither na saturação (rampa suave): HF {hf}");
-        for c in &a.data { assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite()); }
+        assert!(
+            hf < 0.005,
+            "sem grão de dither na saturação (rampa suave): HF {hf}"
+        );
+        for c in &a.data {
+            assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite());
+        }
     }
 
     #[test]
@@ -3134,16 +3758,49 @@ mod color_tests {
         let base = Rgba::rgb(0.5, 0.3, 0.2);
         let mut cd = ColorDynamics::default();
         cd.val.is_checked = false;
-        assert_eq!(apply_f(&cd, base, base, ColorFactors { hue: 0.5, val: 0.9, ..Default::default() }), base);
+        assert_eq!(
+            apply_f(
+                &cd,
+                base,
+                base,
+                ColorFactors {
+                    hue: 0.5,
+                    val: 0.9,
+                    ..Default::default()
+                }
+            ),
+            base
+        );
         let mut cd = ColorDynamics::default();
         cd.val.is_checked = true;
         cd.val.strength = 0.0;
-        assert_eq!(apply_f(&cd, base, base, ColorFactors { hue: 0.5, val: 0.9, ..Default::default() }), base);
+        assert_eq!(
+            apply_f(
+                &cd,
+                base,
+                base,
+                ColorFactors {
+                    hue: 0.5,
+                    val: 0.9,
+                    ..Default::default()
+                }
+            ),
+            base
+        );
         // 0.5 neutro → valor (máx do RGB) preservado.
         let mut cd = ColorDynamics::default();
         cd.val.is_checked = true;
         cd.val.strength = 1.0;
-        let c = apply_f(&cd, base, base, ColorFactors { hue: 0.5, val: 0.5, ..Default::default() });
+        let c = apply_f(
+            &cd,
+            base,
+            base,
+            ColorFactors {
+                hue: 0.5,
+                val: 0.5,
+                ..Default::default()
+            },
+        );
         let v0 = base.r.max(base.g).max(base.b);
         let v1 = c.r.max(c.g).max(c.b);
         assert!((v0 - v1).abs() < 1e-3, "0.5 neutro: {v0} vs {v1}");
@@ -3159,14 +3816,36 @@ mod color_tests {
         let mut prev = -1.0f32;
         for i in 0..=20 {
             let v = i as f32 / 20.0;
-            let c = apply_f(&cd, base, base, ColorFactors { hue: 0.5, val: v, ..Default::default() });
-            assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && (0.0..=1.0).contains(&c.r));
+            let c = apply_f(
+                &cd,
+                base,
+                base,
+                ColorFactors {
+                    hue: 0.5,
+                    val: v,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && (0.0..=1.0).contains(&c.r)
+            );
             let vv = val(c);
             assert!(vv >= prev - 1e-4, "valor monotônico: {prev} -> {vv}");
             prev = vv;
         }
         // 0 → escurece (menor valor); 1 → clareia.
-        assert!(val(apply_f(&cd, base, base, ColorFactors { hue: 0.5, val: 0.0, ..Default::default() })) < val(base));
+        assert!(
+            val(apply_f(
+                &cd,
+                base,
+                base,
+                ColorFactors {
+                    hue: 0.5,
+                    val: 0.0,
+                    ..Default::default()
+                }
+            )) < val(base)
+        );
     }
 
     #[test]
@@ -3175,15 +3854,26 @@ mod color_tests {
         let mut cd = ColorDynamics::default();
         cd.val.is_checked = true;
         cd.val.strength = 1.0;
-        let f = ColorFactors { hue: 0.5, val: 0.8, ..Default::default() };
-        assert_eq!(apply_color_dynamics(&cd, base, base, f, 0.0), apply_color_dynamics(&cd, base, base, f, 0.7));
+        let f = ColorFactors {
+            hue: 0.5,
+            val: 0.8,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_color_dynamics(&cd, base, base, f, 0.0),
+            apply_color_dynamics(&cd, base, base, f, 0.7)
+        );
     }
 
     #[test]
     fn default_spacing_is_010_with_auto_on() {
         // Padrão do app: Spacing 0.10 e Auto spacing ligado (Krita autoSpacingActive).
         let p = PixelBrushParams::default();
-        assert!((p.spacing - 0.10).abs() < 1e-6, "spacing default = 0.10: {}", p.spacing);
+        assert!(
+            (p.spacing - 0.10).abs() < 1e-6,
+            "spacing default = 0.10: {}",
+            p.spacing
+        );
         assert!(p.tip.auto_spacing, "Auto spacing ligado por padrão");
     }
 
@@ -3194,7 +3884,12 @@ mod color_tests {
         // deve manter a saída suave — sem degraus de dab na luminância.
         use crate::{Image, Surface};
         let size = 79.0f32;
-        let mut p = PixelBrushParams { size, opacity: 1.0, spacing: 0.09, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size,
+            opacity: 1.0,
+            spacing: 0.09,
+            ..Default::default()
+        };
         p.color = Rgba::rgb(0.9, 0.3, 0.3);
         p.tip.auto_spacing = true;
         p.tip.auto_spacing_coeff = 0.10;
@@ -3226,13 +3921,24 @@ mod color_tests {
         assert_eq!(a.data, b.data, "determinístico");
         let cy = (a.height as f32 * 0.5) as usize;
         let luma = |c: Rgba| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-        let prof: Vec<f32> = (40..(a.width - 40)).filter_map(|x| { let c = a.get(x, cy); (c.a > 0.95).then(|| luma(c)) }).collect();
+        let prof: Vec<f32> = (40..(a.width - 40))
+            .filter_map(|x| {
+                let c = a.get(x, cy);
+                (c.a > 0.95).then(|| luma(c))
+            })
+            .collect();
         let mut hf = 0.0f32;
         for i in 1..prof.len().saturating_sub(1) {
             hf = hf.max((prof[i] - (prof[i - 1] + prof[i + 1]) * 0.5).abs());
         }
-        assert!(hf < 0.005, "traço lento com jitter deve ficar suave: HF {hf} ({:.1} níveis)", hf * 255.0);
-        for c in &a.data { assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite()); }
+        assert!(
+            hf < 0.005,
+            "traço lento com jitter deve ficar suave: HF {hf} ({:.1} níveis)",
+            hf * 255.0
+        );
+        for c in &a.data {
+            assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite());
+        }
     }
 }
 
@@ -3242,7 +3948,12 @@ mod masked_tests {
     use crate::{Image, Surface};
 
     fn base() -> PixelBrushParams {
-        let mut p = PixelBrushParams { size: 40.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size: 40.0,
+            opacity: 1.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
         p.tip.auto_spacing = false;
         p
     }
@@ -3253,7 +3964,11 @@ mod masked_tests {
     }
     fn sum(img: &Image) -> f32 {
         let mut s = 0.0;
-        for y in 0..img.height { for x in 0..img.width { s += img.get(x, y).a; } }
+        for y in 0..img.height {
+            for x in 0..img.width {
+                s += img.get(x, y).a;
+            }
+        }
         s
     }
 
@@ -3263,9 +3978,14 @@ mod masked_tests {
         let mut p = base();
         p.masked_brush.enabled = false;
         let off = paint(p);
-        for y in 0..plain.height { for x in 0..plain.width {
-            assert!((plain.get(x,y).a - off.get(x,y).a).abs() < 1e-6, "desativado idêntico ({x},{y})");
-        }}
+        for y in 0..plain.height {
+            for x in 0..plain.width {
+                assert!(
+                    (plain.get(x, y).a - off.get(x, y).a).abs() < 1e-6,
+                    "desativado idêntico ({x},{y})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3277,12 +3997,20 @@ mod masked_tests {
             enabled: true,
             opacity: 1.0,
             flow: 1.0,
-            tip: BrushTip { ratio: 0.35, ..BrushTip::default() },
+            tip: BrushTip {
+                ratio: 0.35,
+                ..BrushTip::default()
+            },
             size: 1.0,
             angle: 0.3,
         };
         let masked = paint(p);
-        assert!(sum(&masked) < sum(&plain) * 0.95, "masked reduz cobertura: {} vs {}", sum(&masked), sum(&plain));
+        assert!(
+            sum(&masked) < sum(&plain) * 0.95,
+            "masked reduz cobertura: {} vs {}",
+            sum(&masked),
+            sum(&plain)
+        );
         // Nada fora do bbox primário (a secundária não "vaza").
         assert_eq!(masked.get(5, 5).a, 0.0);
     }
@@ -3290,7 +4018,11 @@ mod masked_tests {
     #[test]
     fn masked_zero_opacity_paints_nothing() {
         let mut p = base();
-        p.masked_brush = MaskedBrush { enabled: true, opacity: 0.0, ..MaskedBrush::default() };
+        p.masked_brush = MaskedBrush {
+            enabled: true,
+            opacity: 0.0,
+            ..MaskedBrush::default()
+        };
         let img = paint(p);
         assert_eq!(sum(&img), 0.0, "opacidade 0 da máscara = nada pintado");
     }
@@ -3302,7 +4034,12 @@ mod precision_tests {
     use crate::{Image, Surface};
 
     fn base() -> PixelBrushParams {
-        let mut p = PixelBrushParams { size: 30.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size: 30.0,
+            opacity: 1.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
         p.tip.auto_spacing = false;
         p
     }
@@ -3330,14 +4067,24 @@ mod precision_tests {
         assert_eq!(m.level, 5);
         assert!(!m.auto);
         assert_eq!(m.effective(10.0, false), 1.0);
-        assert_eq!(m.effective(5000.0, true), 1.0, "fixo no nível 5 = subpixel exato sempre");
+        assert_eq!(
+            m.effective(5000.0, true),
+            1.0,
+            "fixo no nível 5 = subpixel exato sempre"
+        );
     }
 
     #[test]
     fn level_maps_to_subpixel_fraction_like_krita() {
         // precision_s3 subPixel tolerances: levels 1..3 = 1.0 (no subpixel),
         // level 4 = 0.5, level 5 = ~0 (exact). Preserved fraction = 1 - tol.
-        let frac = |lvl: u8| PrecisionMode { level: lvl, auto: false }.effective(1000.0, false);
+        let frac = |lvl: u8| {
+            PrecisionMode {
+                level: lvl,
+                auto: false,
+            }
+            .effective(1000.0, false)
+        };
         assert_eq!(frac(1), 0.0);
         assert_eq!(frac(2), 0.0);
         assert_eq!(frac(3), 0.0);
@@ -3347,26 +4094,57 @@ mod precision_tests {
 
     #[test]
     fn level_is_clamped_to_1_5() {
-        assert_eq!(PrecisionMode { level: 0, auto: false }.effective_level(10.0, false), 1);
-        assert_eq!(PrecisionMode { level: 9, auto: false }.effective_level(10.0, false), 5);
+        assert_eq!(
+            PrecisionMode {
+                level: 0,
+                auto: false
+            }
+            .effective_level(10.0, false),
+            1
+        );
+        assert_eq!(
+            PrecisionMode {
+                level: 9,
+                auto: false
+            }
+            .effective_level(10.0, false),
+            5
+        );
     }
 
     #[test]
     fn auto_level_rules_match_krita() {
         // Krita effectivePrecisionLevel: auto -> (size < 30 || !imprecise) ? 5 : 3.
-        let m = PrecisionMode { level: 5, auto: true };
+        let m = PrecisionMode {
+            level: 5,
+            auto: true,
+        };
         assert_eq!(m.effective_level(29.9, true), 5, "dab pequeno → nível 5");
-        assert_eq!(m.effective_level(30.0, true), 3, ">=30 px com posição imprecisa → nível 3");
+        assert_eq!(
+            m.effective_level(30.0, true),
+            3,
+            ">=30 px com posição imprecisa → nível 3"
+        );
         assert_eq!(m.effective_level(1000.0, true), 3);
-        assert_eq!(m.effective_level(1000.0, false), 5, "sem posição imprecisa → nível 5");
+        assert_eq!(
+            m.effective_level(1000.0, false),
+            5,
+            "sem posição imprecisa → nível 5"
+        );
         // auto ignores the stored level.
-        let m2 = PrecisionMode { level: 1, auto: true };
+        let m2 = PrecisionMode {
+            level: 1,
+            auto: true,
+        };
         assert_eq!(m2.effective_level(10.0, false), 5);
     }
 
     #[test]
     fn auto_precision_falls_only_past_the_threshold() {
-        let m = PrecisionMode { level: 5, auto: true };
+        let m = PrecisionMode {
+            level: 5,
+            auto: true,
+        };
         // Small dab: exact subpixel.
         assert_eq!(m.effective(10.0, true), 1.0);
         assert_eq!(m.effective(29.9, true), 1.0);
@@ -3391,10 +4169,16 @@ mod precision_tests {
         // Level 5 (default) must not move any pixel: exact subpixel is the
         // pre-existing behaviour and the golden/fast path.
         let mut p = base();
-        p.precision = PrecisionMode { level: 5, auto: false };
+        p.precision = PrecisionMode {
+            level: 5,
+            auto: false,
+        };
         let a = dab_at(p.clone(), 40.3, 40.6);
         // Auto that resolves to level 5 for this tiny size must match too.
-        p.precision = PrecisionMode { level: 5, auto: true };
+        p.precision = PrecisionMode {
+            level: 5,
+            auto: true,
+        };
         let b = dab_at(p, 40.3, 40.6);
         assert_eq!(a.data, b.data, "nível 5 → mesmo dab, pixel a pixel");
     }
@@ -3406,14 +4190,23 @@ mod precision_tests {
         // sub-pixel alignment.
         let mut p = base();
         p.size = 8.0;
-        p.precision = PrecisionMode { level: 5, auto: false };
+        p.precision = PrecisionMode {
+            level: 5,
+            auto: false,
+        };
         let full = dab_at(p.clone(), 40.5, 40.5);
-        p.precision = PrecisionMode { level: 3, auto: false };
+        p.precision = PrecisionMode {
+            level: 3,
+            auto: false,
+        };
         let snapped = dab_at(p, 40.5, 40.5);
 
         assert_eq!((full.width, full.height), (snapped.width, snapped.height));
         let (sf, ss) = (sum(&full), sum(&snapped));
-        assert!((sf - ss).abs() < sf * 0.05, "cobertura total próxima: {sf} vs {ss}");
+        assert!(
+            (sf - ss).abs() < sf * 0.05,
+            "cobertura total próxima: {sf} vs {ss}"
+        );
         let mut differs = false;
         for y in 0..full.height {
             for x in 0..full.width {
@@ -3422,14 +4215,20 @@ mod precision_tests {
                 }
             }
         }
-        assert!(differs, "posicionamento inteiro deve mudar os pixels subpixel");
+        assert!(
+            differs,
+            "posicionamento inteiro deve mudar os pixels subpixel"
+        );
     }
 
     #[test]
     fn precision_does_not_change_the_dirty_rect() {
         // The dirty rect uses the tip support (dab_bbox) independent of
         // precision: precision never changes the painted footprint.
-        let p = PixelBrushParams { size: 400.0, ..base() };
+        let p = PixelBrushParams {
+            size: 400.0,
+            ..base()
+        };
         let mut metrics = StrokeMetrics::new(1);
         let input = metrics.register_dab(&PenSample::mouse(100.0, 100.0));
         let mut dyn_ = dynamics(&p, &input, &mut metrics);
@@ -3445,8 +4244,14 @@ mod precision_tests {
         // At level 3 the dab centre snaps onto the pixel grid, which can move
         // the painted column by up to 1 px. The dirty bbox (pad = 2) must still
         // cover every painted pixel.
-        let mut p = PixelBrushParams { size: 12.0, ..base() };
-        p.precision = PrecisionMode { level: 3, auto: false };
+        let mut p = PixelBrushParams {
+            size: 12.0,
+            ..base()
+        };
+        p.precision = PrecisionMode {
+            level: 3,
+            auto: false,
+        };
         let (cx, cy) = (40.7_f32, 40.3_f32);
         let mut metrics = StrokeMetrics::new(1);
         let input = metrics.register_dab(&PenSample::mouse(cx, cy));
@@ -3474,13 +4279,21 @@ mod precision_tests {
 mod sampled_tip_dab_tests {
     use super::*;
     use crate::tip::{BrushType, GrayTile, SampledTip};
-    use crate::{Image, Surface, Rgba};
+    use crate::{Image, Rgba, Surface};
 
     fn paint_with(bitmap: GrayTile) -> Image {
-        let mut p = PixelBrushParams { size: 24.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+        let mut p = PixelBrushParams {
+            size: 24.0,
+            opacity: 1.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
         p.tip.auto_spacing = false;
         p.brush_type = BrushType::Predefined;
-        p.sampled = SampledTip { bitmap, ..SampledTip::default() };
+        p.sampled = SampledTip {
+            bitmap,
+            ..SampledTip::default()
+        };
         let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
         PixelBrush::new(p).dab(&mut img, 40.0, 40.0, 1.0);
         img
@@ -3493,7 +4306,11 @@ mod sampled_tip_dab_tests {
         let full = GrayTile::from_fn(16, 16, |_, _| 1.0);
         let dot = GrayTile::from_fn(16, 16, |x, y| {
             let (dx, dy) = (x as f32 - 8.0, y as f32 - 8.0);
-            if dx * dx + dy * dy <= 9.0 { 1.0 } else { 0.0 }
+            if dx * dx + dy * dy <= 9.0 {
+                1.0
+            } else {
+                0.0
+            }
         });
         let a = paint_with(full);
         let b = paint_with(dot);
@@ -3501,7 +4318,11 @@ mod sampled_tip_dab_tests {
 
         let sum = |img: &Image| {
             let mut s = 0.0;
-            for y in 0..img.height { for x in 0..img.width { s += img.get(x, y).a; } }
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    s += img.get(x, y).a;
+                }
+            }
             s
         };
         assert!(sum(&a) > sum(&b), "tip cheio cobre mais que o pontinho");

@@ -22,7 +22,11 @@ pub struct Layer {
 
 impl Layer {
     pub fn new(image: Image) -> Layer {
-        Layer { image, opacity: 1.0, visible: true }
+        Layer {
+            image,
+            opacity: 1.0,
+            visible: true,
+        }
     }
 }
 
@@ -37,7 +41,10 @@ pub fn composite(layers: &[Layer]) -> Image {
         for y in 0..h {
             for x in 0..w {
                 let src = layer.image.get(x, y);
-                let src = Rgba { a: src.a * layer.opacity, ..src };
+                let src = Rgba {
+                    a: src.a * layer.opacity,
+                    ..src
+                };
                 out.blend_pixel(x, y, src);
             }
         }
@@ -52,20 +59,37 @@ mod tests {
     #[test]
     fn composite_applies_opacity() {
         let red = Image::new(4, 4, Rgba::rgb(1.0, 0.0, 0.0));
-        let layer = Layer { image: red, opacity: 0.5, visible: true };
+        let layer = Layer {
+            image: red,
+            opacity: 0.5,
+            visible: true,
+        };
         let out = composite(&[layer]);
         let c = out.get(0, 0);
         // vermelho opaco a 50% sobre branco: r fica em 1.0 (ambos são 1.0), g/b vão a 0.5
         assert!((c.r - 1.0).abs() < 1e-6, "canal r permanece 1.0: {c:?}");
-        assert!((c.g - 0.5).abs() < 1e-6, "canal g mistura com branco: {c:?}");
-        assert!((c.b - 0.5).abs() < 1e-6, "canal b mistura com branco: {c:?}");
-        assert!((c.a - 1.0).abs() < 1e-6, "alfa fica opaco sobre fundo branco: {c:?}");
+        assert!(
+            (c.g - 0.5).abs() < 1e-6,
+            "canal g mistura com branco: {c:?}"
+        );
+        assert!(
+            (c.b - 0.5).abs() < 1e-6,
+            "canal b mistura com branco: {c:?}"
+        );
+        assert!(
+            (c.a - 1.0).abs() < 1e-6,
+            "alfa fica opaco sobre fundo branco: {c:?}"
+        );
     }
 
     #[test]
     fn invisible_layers_are_skipped() {
         let red = Image::new(2, 2, Rgba::rgb(1.0, 0.0, 0.0));
-        let layer = Layer { image: red, opacity: 1.0, visible: false };
+        let layer = Layer {
+            image: red,
+            opacity: 1.0,
+            visible: false,
+        };
         let out = composite(&[layer]);
         let c = out.get(0, 0);
         assert_eq!(c, Rgba::WHITE);

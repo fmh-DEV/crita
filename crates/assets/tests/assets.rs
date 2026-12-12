@@ -17,7 +17,6 @@ fn write_png(path: &Path, w: u32, h: u32, gray: &[u8]) {
     writer.write_image_data(gray).unwrap();
 }
 
-
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
@@ -63,7 +62,11 @@ fn scan_discovers_assets_with_dimensions_tags_and_stable_ids() {
     // Stable id: rescanning gives the same id for the same bytes.
     let id_before = soft.id.clone();
     let (catalog2, _) = Catalog::scan(dir.path());
-    let soft2 = catalog2.assets().iter().find(|a| a.name == "soft_round").unwrap();
+    let soft2 = catalog2
+        .assets()
+        .iter()
+        .find(|a| a.name == "soft_round")
+        .unwrap();
     assert_eq!(id_before, soft2.id, "AssetId estável entre scans");
 }
 
@@ -101,8 +104,16 @@ fn search_filters_by_name_tag_and_kind() {
         source: PathBuf::from("/p.png"),
     });
 
-    assert_eq!(cat.search(BrushAssetKind::PredefinedTip, "soft", None).len(), 1);
-    assert_eq!(cat.search(BrushAssetKind::PredefinedTip, "", Some("chalk")).len(), 1);
+    assert_eq!(
+        cat.search(BrushAssetKind::PredefinedTip, "soft", None)
+            .len(),
+        1
+    );
+    assert_eq!(
+        cat.search(BrushAssetKind::PredefinedTip, "", Some("chalk"))
+            .len(),
+        1
+    );
     assert_eq!(cat.search(BrushAssetKind::PredefinedTip, "", None).len(), 2);
     assert_eq!(cat.search(BrushAssetKind::Pattern, "soft", None).len(), 1);
     // Tags list is deduped and sorted.
@@ -131,7 +142,10 @@ fn listing_metadata_does_not_decode_pixels_but_lazy_load_caches() {
 
     // Second get reuses the cached Arc (same allocation, no re-decode).
     let again = cache.get(&catalog, &id).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&tip, &again), "cache reutiliza a mesma alocação");
+    assert!(
+        std::sync::Arc::ptr_eq(&tip, &again),
+        "cache reutiliza a mesma alocação"
+    );
     assert_eq!(cache.loads(), 1, "não decodifica de novo");
     assert_eq!(cache.hits(), 1);
 }
@@ -162,7 +176,12 @@ fn prepared_tip_converts_for_alpha_lightness_and_gradient_without_realloc() {
     // An RGB (colour) tip → IMAGE; supports all applications and computes the
     // mean luminance once, so the engine's auto Neutral point is O(1) per dab.
     let rgb: Vec<u8> = (0..16).flat_map(|_| [200u8, 100, 50]).collect();
-    let tip = prepare_from_png_bytes(AssetId::from_raw("rgb"), "rgb".into(), &png_bytes_rgb(4, 4, &rgb)).unwrap();
+    let tip = prepare_from_png_bytes(
+        AssetId::from_raw("rgb"),
+        "rgb".into(),
+        &png_bytes_rgb(4, 4, &rgb),
+    )
+    .unwrap();
     assert_eq!(tip.kind, crita_brush_engine::TipKind::Image);
     assert!(tip.auto_midpoint > 0.0 && tip.auto_midpoint < 1.0);
 
@@ -174,7 +193,10 @@ fn prepared_tip_converts_for_alpha_lightness_and_gradient_without_realloc() {
     ] {
         let st = tip.to_sampled_tip(app);
         // The bitmap is shared (Arc), not copied per conversion.
-        assert!(std::sync::Arc::ptr_eq(&st.bitmap.data, &tip.bitmap.data), "bitmap compartilhado");
+        assert!(
+            std::sync::Arc::ptr_eq(&st.bitmap.data, &tip.bitmap.data),
+            "bitmap compartilhado"
+        );
         assert!((0.0..=1.0).contains(&st.auto_midpoint_value));
     }
 }
@@ -183,13 +205,25 @@ fn prepared_tip_converts_for_alpha_lightness_and_gradient_without_realloc() {
 fn engine_samples_a_prepared_tip_without_per_dab_allocation() {
     // Build a prepared tip, convert to a SampledTip, then paint dabs and assert
     // the bitmap Arc is not reallocated and dirty-rect coverage is preserved.
-    use crita_brush_engine::{dab_grid_bounds, DabGeometry, PixelBrush, PixelBrushParams, Rgba, Image, Surface, BrushType};
+    use crita_brush_engine::{
+        dab_grid_bounds, BrushType, DabGeometry, Image, PixelBrush, PixelBrushParams, Rgba, Surface,
+    };
     let gray: Vec<u8> = (0..16).map(|i| (i * 15) as u8).collect();
-    let tip = prepare_from_png_bytes(AssetId::from_raw("g"), "g".into(), &png_bytes_gray(4, 4, &gray)).unwrap();
+    let tip = prepare_from_png_bytes(
+        AssetId::from_raw("g"),
+        "g".into(),
+        &png_bytes_gray(4, 4, &gray),
+    )
+    .unwrap();
     let sampled = tip.to_sampled_tip(BrushApplication::AlphaMask);
     let arc_before = sampled.bitmap.data.clone();
 
-    let mut p = PixelBrushParams { size: 24.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+    let mut p = PixelBrushParams {
+        size: 24.0,
+        opacity: 1.0,
+        spacing: 0.1,
+        ..Default::default()
+    };
     p.tip.auto_spacing = false;
     p.brush_type = BrushType::Predefined;
     p.sampled = sampled.clone();

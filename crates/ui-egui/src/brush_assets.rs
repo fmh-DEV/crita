@@ -44,8 +44,14 @@ impl BrushAssets {
         if !report.errors.is_empty() {
             eprintln!("brush assets: {} skipped in scan", report.errors.len());
         }
-        let had_tips = !catalog.search(BrushAssetKind::PredefinedTip, "", None).is_empty();
-        BrushAssets { catalog, cache: TipCache::new(), root: had_tips.then(|| root.to_path_buf()) }
+        let had_tips = !catalog
+            .search(BrushAssetKind::PredefinedTip, "", None)
+            .is_empty();
+        BrushAssets {
+            catalog,
+            cache: TipCache::new(),
+            root: had_tips.then(|| root.to_path_buf()),
+        }
     }
 
     pub fn has_disk_tips(&self) -> bool {
@@ -57,7 +63,12 @@ impl BrushAssets {
         self.catalog
             .search(BrushAssetKind::PredefinedTip, "", None)
             .into_iter()
-            .map(|m| TipEntry { id: m.id.clone(), name: m.name.clone(), width: m.width, height: m.height })
+            .map(|m| TipEntry {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                width: m.width,
+                height: m.height,
+            })
             .collect()
     }
 
@@ -66,7 +77,12 @@ impl BrushAssets {
         self.catalog
             .search(BrushAssetKind::PredefinedTip, query, tag)
             .into_iter()
-            .map(|m| TipEntry { id: m.id.clone(), name: m.name.clone(), width: m.width, height: m.height })
+            .map(|m| TipEntry {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                width: m.width,
+                height: m.height,
+            })
             .collect()
     }
 
@@ -77,7 +93,11 @@ impl BrushAssets {
 
     /// Loads (and caches) the prepared tip for `id`, then converts it to an
     /// engine `SampledTip`. `None` if the asset is missing/corrupt (no panic).
-    pub fn load_sampled(&mut self, id: &AssetId, application: BrushApplication) -> Option<SampledTip> {
+    pub fn load_sampled(
+        &mut self,
+        id: &AssetId,
+        application: BrushApplication,
+    ) -> Option<SampledTip> {
         let prepared = self.cache.get(&self.catalog, id)?;
         Some(prepared.to_sampled_tip(application))
     }
@@ -95,7 +115,11 @@ impl BrushAssets {
 
 impl Default for BrushAssets {
     fn default() -> Self {
-        BrushAssets { catalog: Catalog::default(), cache: TipCache::new(), root: None }
+        BrushAssets {
+            catalog: Catalog::default(),
+            cache: TipCache::new(),
+            root: None,
+        }
     }
 }
 
@@ -142,16 +166,24 @@ mod tests {
         assert_eq!(assets.cached(), 0, "ver lista não carrega pixels");
 
         let id = tips[0].id.clone();
-        let sampled = assets.load_sampled(&id, BrushApplication::AlphaMask).expect("carrega sob demanda");
+        let sampled = assets
+            .load_sampled(&id, BrushApplication::AlphaMask)
+            .expect("carrega sob demanda");
         assert!(sampled.bitmap.is_valid());
         assert_eq!(assets.cached(), 1);
         // Second select reuses the cached bitmap (same Arc allocation).
-        let sampled2 = assets.load_sampled(&id, BrushApplication::AlphaMask).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&sampled.bitmap.data, &sampled2.bitmap.data),
-            "cache reutiliza a mesma alocação");
+        let sampled2 = assets
+            .load_sampled(&id, BrushApplication::AlphaMask)
+            .unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&sampled.bitmap.data, &sampled2.bitmap.data),
+            "cache reutiliza a mesma alocação"
+        );
 
         // Unknown id → None, no panic.
-        assert!(assets.load_sampled(&AssetId::from_raw("nope"), BrushApplication::AlphaMask).is_none());
+        assert!(assets
+            .load_sampled(&AssetId::from_raw("nope"), BrushApplication::AlphaMask)
+            .is_none());
         let _ = std::fs::remove_dir_all(&p);
     }
 }

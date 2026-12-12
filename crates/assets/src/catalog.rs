@@ -34,7 +34,9 @@ impl Catalog {
         let mut report = ScanReport::default();
         for kind in BrushAssetKind::ALL {
             let dir = root.join(kind.folder());
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             let mut paths: Vec<PathBuf> = entries
                 .flatten()
                 .map(|e| e.path())
@@ -80,7 +82,15 @@ impl Catalog {
         for tok in name.split(['_', '-', ' ']).filter(|t| !t.is_empty()) {
             tags.push(tok.to_ascii_lowercase());
         }
-        self.insert(AssetMetadata { id, name, kind, width, height, tags, source: path.to_path_buf() });
+        self.insert(AssetMetadata {
+            id,
+            name,
+            kind,
+            width,
+            height,
+            tags,
+            source: path.to_path_buf(),
+        });
         Ok(())
     }
 
@@ -103,7 +113,12 @@ impl Catalog {
 
     /// Lists assets of `kind` whose name/tags match `query`, optionally
     /// restricted to a `tag`. Never loads pixels.
-    pub fn search(&self, kind: BrushAssetKind, query: &str, tag: Option<&str>) -> Vec<&AssetMetadata> {
+    pub fn search(
+        &self,
+        kind: BrushAssetKind,
+        query: &str,
+        tag: Option<&str>,
+    ) -> Vec<&AssetMetadata> {
         self.assets
             .iter()
             .filter(|m| m.kind == kind)
@@ -127,11 +142,17 @@ impl Catalog {
 }
 
 fn stem(path: &Path) -> String {
-    path.file_stem().and_then(|s| s.to_str()).unwrap_or("tip").to_owned()
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tip")
+        .to_owned()
 }
 
 fn matches_ext(path: &Path, kind: BrushAssetKind) -> bool {
-    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
     matches!((ext, kind), (Some(e), k) if k.extensions().contains(&e.as_str()))
 }
 

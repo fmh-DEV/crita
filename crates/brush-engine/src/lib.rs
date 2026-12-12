@@ -26,18 +26,22 @@ pub use blend::{mix, src_over};
 pub use color::pbm::pbm_mix;
 pub use color::spectral::spectral_mix;
 pub use color::{mix_colors, mix_colors_stable, ColorMixMode};
-pub use curve::{CurvePoint, CubicCurve};
-pub use mask::{dab_bounds, dab_grid_bounds, dab_mask_size, AutoBrushMask, BrushTip, DabGeometry, MaskType, TipShape};
+pub use curve::{CubicCurve, CurvePoint};
+pub use mask::{
+    dab_bounds, dab_grid_bounds, dab_mask_size, AutoBrushMask, BrushTip, DabGeometry, MaskType,
+    TipShape,
+};
 pub use paintops::{
-    factory_for, registry, ColorSmudgeBrush, ColorSmudgeParams, PaintOp, PaintOpFactory,
-    PixelBrush, PixelBrushParams, StrokeState, AutoMix, Airbrush, ColorDynamics, MaskedBrush,
-    PaintingMode, PrecisionMode, SourceMode, Texture, TexturePattern, AIRBRUSH_RATE_MAX,
+    factory_for, registry, Airbrush, AutoMix, ColorDynamics, ColorSmudgeBrush, ColorSmudgeParams,
+    MaskedBrush, PaintOp, PaintOpFactory, PaintingMode, PixelBrush, PixelBrushParams,
+    PrecisionMode, SourceMode, StrokeState, Texture, TexturePattern, AIRBRUSH_RATE_MAX,
     AIRBRUSH_RATE_MIN,
 };
 pub use pen::{PenSample, TipType};
 pub use preset::BrushPreset;
 pub use sensors::{
-    CurveMode, CurveOption, MirrorOption, SensorData, SensorId, SensorInput, StrokeMetrics, ValueComponents,
+    CurveMode, CurveOption, MirrorOption, SensorData, SensorId, SensorInput, StrokeMetrics,
+    ValueComponents,
 };
 pub use stabilization::{Stabilization, StabilizationFilter, StabilizationMode, StrokeSample};
 pub use stroke::{finish_smoothed, paint_smoothed, StrokeCommand, StrokeSession};

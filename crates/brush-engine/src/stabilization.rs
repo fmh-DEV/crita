@@ -34,12 +34,28 @@ fn sanitize(mut pen: PenSample) -> Option<PenSample> {
     if !(pen.pos.0.is_finite() && pen.pos.1.is_finite()) {
         return None;
     }
-    pen.pressure = if pen.pressure.is_finite() { pen.pressure.clamp(0.0, 1.0) } else { 1.0 };
+    pen.pressure = if pen.pressure.is_finite() {
+        pen.pressure.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     pen.tilt = (
-        if pen.tilt.0.is_finite() { pen.tilt.0.clamp(-1.0, 1.0) } else { 0.0 },
-        if pen.tilt.1.is_finite() { pen.tilt.1.clamp(-1.0, 1.0) } else { 0.0 },
+        if pen.tilt.0.is_finite() {
+            pen.tilt.0.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        },
+        if pen.tilt.1.is_finite() {
+            pen.tilt.1.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        },
     );
-    pen.rotation = if pen.rotation.is_finite() { pen.rotation } else { 0.0 };
+    pen.rotation = if pen.rotation.is_finite() {
+        pen.rotation
+    } else {
+        0.0
+    };
     Some(pen)
 }
 
@@ -139,7 +155,10 @@ impl Stabilization {
     /// distância 50 px, tail 0.15, sensores estabilizados. O modo fica por
     /// conta de quem constrói (o app começa em `None` para não mudar o traço).
     pub fn krita_defaults(mode: StabilizationMode) -> Self {
-        Stabilization { mode, ..Default::default() }
+        Stabilization {
+            mode,
+            ..Default::default()
+        }
     }
 
     /// Default de um brush novo, **ligado** (estilo CSP: o brush já nasce
@@ -147,12 +166,18 @@ impl Stabilization {
     /// quebrar traços rápidos sem parecer "arrastado". Escolha do Crita,
     /// não existe no Krita (lá o default é `None` e é global).
     pub fn csp_default() -> Self {
-        Stabilization { mode: StabilizationMode::Basic, ..Default::default() }
+        Stabilization {
+            mode: StabilizationMode::Basic,
+            ..Default::default()
+        }
     }
 
     /// Desligado (`None`) — para presets que não querem estabilização.
     pub fn off() -> Self {
-        Stabilization { mode: StabilizationMode::None, ..Default::default() }
+        Stabilization {
+            mode: StabilizationMode::None,
+            ..Default::default()
+        }
     }
 
     /// Distância efetiva (px) pela velocidade; no Stabilizer com
@@ -162,14 +187,22 @@ impl Stabilization {
         let speed = speed.clamp(0.0, 1.0);
         if stabilizer && self.stabilizer_use_samples {
             let lo = self.stabilizer_samples_min.max(1) as f32;
-            let hi = self.stabilizer_samples_max.max(self.stabilizer_samples_min).max(1) as f32;
+            let hi = self
+                .stabilizer_samples_max
+                .max(self.stabilizer_samples_min)
+                .max(1) as f32;
             return (1.0 - speed) * hi + speed * lo;
         }
-        let base = (1.0 - speed) * self.smoothness_distance_max + speed * self.smoothness_distance_min;
+        let base =
+            (1.0 - speed) * self.smoothness_distance_max + speed * self.smoothness_distance_min;
         // Krita: `(type == STABILIZER) ^ useScalableDistance()` decide o
         // coeficiente de zoom. O stabilizer mede amostras, não distância.
         let invert = stabilizer ^ self.scalable_distance;
-        if invert { base / self.zoom.max(0.01) } else { base }
+        if invert {
+            base / self.zoom.max(0.01)
+        } else {
+            base
+        }
     }
 }
 
@@ -191,8 +224,16 @@ impl StrokeSample {
         pen.time_ms = time_ms;
         StrokeSample {
             pen,
-            speed: if speed.is_finite() { speed.clamp(0.0, 1.0) } else { 0.0 },
-            time_ms: if time_ms.is_finite() { time_ms.max(0.0) } else { 0.0 },
+            speed: if speed.is_finite() {
+                speed.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            time_ms: if time_ms.is_finite() {
+                time_ms.max(0.0)
+            } else {
+                0.0
+            },
         }
     }
 
@@ -303,7 +344,9 @@ impl Basic {
         if let Some(older) = self.older {
             if is_null(new_tangent) || is_null(self.prev_tangent) {
                 out.push(input.pen);
-            } else if let Some((c1, c2)) = bezier_controls(older.pen.pos, prev.pen.pos, self.prev_tangent, new_tangent) {
+            } else if let Some((c1, c2)) =
+                bezier_controls(older.pen.pos, prev.pen.pos, self.prev_tangent, new_tangent)
+            {
                 emit_bezier(&older, &prev, c1, c2, out);
             }
         }
@@ -318,7 +361,9 @@ impl Basic {
         }
         if let (Some(older), Some(prev)) = (self.older, self.prev) {
             let last_tangent = tangent(&older, &prev);
-            if let Some((c1, c2)) = bezier_controls(older.pen.pos, prev.pen.pos, self.prev_tangent, last_tangent) {
+            if let Some((c1, c2)) =
+                bezier_controls(older.pen.pos, prev.pen.pos, self.prev_tangent, last_tangent)
+            {
                 emit_bezier(&older, &prev, c1, c2, out);
             }
         }
@@ -342,7 +387,12 @@ const MAX_WEIGHTED_HISTORY: usize = 512;
 impl Weighted {
     fn push(&mut self, opts: &Stabilization, mut input: StrokeSample, out: &mut Vec<PenSample>) {
         let prev_speed = self.history.back().map_or(input.speed, |s| s.speed);
-        let prev_pos = self.history.back().map(|s| s.pen.pos).or(self.basic.prev.map(|s| s.pen.pos)).unwrap_or(input.pen.pos);
+        let prev_pos = self
+            .history
+            .back()
+            .map(|s| s.pen.pos)
+            .or(self.basic.prev.map(|s| s.pen.pos))
+            .unwrap_or(input.pen.pos);
         let distance = dist(input.pen.pos, prev_pos);
         self.history.push_back(input);
         self.distances.push_back(distance);
@@ -354,51 +404,52 @@ impl Weighted {
         if (opts.smoothness_distance_min > 0.0 || opts.smoothness_distance_max > 0.0)
             && self.history.len() > 3
         {
-                let sigma = (opts.effective_distance(prev_speed, false) / 3.0).max(1e-6);
-                let gaussian_weight = 1.0 / ((std::f32::consts::TAU).sqrt() * sigma);
-                let sigma2 = sigma * sigma;
-                let (mut distance_sum, mut scale_sum) = (0.0f32, 0.0f32);
-                let (mut x, mut y, mut pressure) = (0.0f32, 0.0f32, 0.0f32);
-                let mut base_rate = 0.0f32;
-                let n = self.history.len();
-                for i in (0..n).rev() {
-                    let mut d = self.distances[i];
-                    let next = self.history[i];
-                    if i + 1 < n {
-                        let mut pressure_grad = next.pen.pressure - self.history[i + 1].pen.pressure;
-                        if pressure_grad > 0.0 {
-                            let tail = 40.0 * opts.tail_aggressiveness;
-                            pressure_grad *= tail * (1.0 - next.pen.pressure);
-                            d += pressure_grad * 3.0 * sigma;
-                        }
-                    }
-                    distance_sum += d;
-                    let rate = gaussian_weight * (-(distance_sum * distance_sum) / (2.0 * sigma2)).exp();
-                    if n - i == 1 {
-                        base_rate = rate;
-                    } else if rate > 0.0 && base_rate / rate > 100.0 {
-                        break;
-                    }
-                    scale_sum += rate;
-                    x += rate * next.pen.pos.0;
-                    y += rate * next.pen.pos.1;
-                    if opts.smooth_pressure {
-                        pressure += rate * next.pen.pressure;
+            let sigma = (opts.effective_distance(prev_speed, false) / 3.0).max(1e-6);
+            let gaussian_weight = 1.0 / ((std::f32::consts::TAU).sqrt() * sigma);
+            let sigma2 = sigma * sigma;
+            let (mut distance_sum, mut scale_sum) = (0.0f32, 0.0f32);
+            let (mut x, mut y, mut pressure) = (0.0f32, 0.0f32, 0.0f32);
+            let mut base_rate = 0.0f32;
+            let n = self.history.len();
+            for i in (0..n).rev() {
+                let mut d = self.distances[i];
+                let next = self.history[i];
+                if i + 1 < n {
+                    let mut pressure_grad = next.pen.pressure - self.history[i + 1].pen.pressure;
+                    if pressure_grad > 0.0 {
+                        let tail = 40.0 * opts.tail_aggressiveness;
+                        pressure_grad *= tail * (1.0 - next.pen.pressure);
+                        d += pressure_grad * 3.0 * sigma;
                     }
                 }
-                if scale_sum != 0.0 {
-                    x /= scale_sum;
-                    y /= scale_sum;
-                    if opts.smooth_pressure {
-                        pressure /= scale_sum;
-                        input.pen.pressure = pressure;
-                    }
-                    input.pen.pos = (x, y);
-                    if let Some(last) = self.history.back_mut() {
-                        last.pen = input.pen;
-                    }
+                distance_sum += d;
+                let rate =
+                    gaussian_weight * (-(distance_sum * distance_sum) / (2.0 * sigma2)).exp();
+                if n - i == 1 {
+                    base_rate = rate;
+                } else if rate > 0.0 && base_rate / rate > 100.0 {
+                    break;
+                }
+                scale_sum += rate;
+                x += rate * next.pen.pos.0;
+                y += rate * next.pen.pos.1;
+                if opts.smooth_pressure {
+                    pressure += rate * next.pen.pressure;
                 }
             }
+            if scale_sum != 0.0 {
+                x /= scale_sum;
+                y /= scale_sum;
+                if opts.smooth_pressure {
+                    pressure /= scale_sum;
+                    input.pen.pressure = pressure;
+                }
+                input.pen.pos = (x, y);
+                if let Some(last) = self.history.back_mut() {
+                    last.pen = input.pen;
+                }
+            }
+        }
         self.basic.push(input, out);
     }
 
@@ -550,7 +601,10 @@ fn sub(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
 /// Krita: `(info.pos() - other.pos()) / max(1, dt)` (px/ms).
 fn tangent(a: &StrokeSample, b: &StrokeSample) -> (f32, f32) {
     let dt = (b.time_ms - a.time_ms).max(1.0) as f32;
-    ((b.pen.pos.0 - a.pen.pos.0) / dt, (b.pen.pos.1 - a.pen.pos.1) / dt)
+    (
+        (b.pen.pos.0 - a.pen.pos.0) / dt,
+        (b.pen.pos.1 - a.pen.pos.1) / dt,
+    )
 }
 
 fn is_null(v: (f32, f32)) -> bool {
@@ -580,7 +634,8 @@ fn mix_pen(a: &PenSample, b: &PenSample, t: f32) -> PenSample {
             a.tilt.1 + (b.tilt.1 - a.tilt.1) * t,
         ),
         rotation: a.rotation + wrap_angle(b.rotation - a.rotation) * t,
-        tangential_pressure: a.tangential_pressure + (b.tangential_pressure - a.tangential_pressure) * t,
+        tangential_pressure: a.tangential_pressure
+            + (b.tangential_pressure - a.tangential_pressure) * t,
         perspective: a.perspective + (b.perspective - a.perspective) * t,
         time_ms: a.time_ms + (b.time_ms - a.time_ms) * f64::from(t),
         tip_type: b.tip_type,
@@ -646,7 +701,12 @@ fn cross(a: (f32, f32), b: (f32, f32)) -> f32 {
 }
 
 /// Interseção de duas retas infinitas: `p1 + t*r`, `p2 + u*s`.
-fn intersect_lines(p1: (f32, f32), r: (f32, f32), p2: (f32, f32), s: (f32, f32)) -> Option<(f32, f32)> {
+fn intersect_lines(
+    p1: (f32, f32),
+    r: (f32, f32),
+    p2: (f32, f32),
+    s: (f32, f32),
+) -> Option<(f32, f32)> {
     let det = cross(r, s);
     if det.abs() < 1e-8 {
         return None;
@@ -657,7 +717,12 @@ fn intersect_lines(p1: (f32, f32), r: (f32, f32), p2: (f32, f32), s: (f32, f32))
 }
 
 /// Interseção delimitada de dois segmentos.
-fn intersect_bounded(p1: (f32, f32), r: (f32, f32), p2: (f32, f32), s: (f32, f32)) -> Option<(f32, f32)> {
+fn intersect_bounded(
+    p1: (f32, f32),
+    r: (f32, f32),
+    p2: (f32, f32),
+    s: (f32, f32),
+) -> Option<(f32, f32)> {
     let det = cross(r, s);
     if det.abs() < 1e-8 {
         return None;
@@ -665,7 +730,8 @@ fn intersect_bounded(p1: (f32, f32), r: (f32, f32), p2: (f32, f32), s: (f32, f32
     let qp = sub(p2, p1);
     let t = cross(qp, s) / det;
     let u = cross(qp, r) / det;
-    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some((p1.0 + r.0 * t, p1.1 + r.1 * t))
+    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u))
+        .then_some((p1.0 + r.0 * t, p1.1 + r.1 * t))
 }
 
 /// Emite o Bézier `p1→p2`, amostrado a ~1 px, com a pose interpolada.
@@ -727,7 +793,10 @@ mod tests {
 
     #[test]
     fn none_passes_every_point() {
-        let mut f = StabilizationFilter::new(Stabilization { mode: StabilizationMode::None, ..Default::default() });
+        let mut f = StabilizationFilter::new(Stabilization {
+            mode: StabilizationMode::None,
+            ..Default::default()
+        });
         let out = run(&mut f, &[(0.0, 0.0), (10.0, 0.0), (20.0, 10.0)]);
         assert_eq!(out.len(), 3);
         assert_eq!(out[2].pos, (20.0, 10.0));
@@ -735,7 +804,8 @@ mod tests {
 
     #[test]
     fn basic_emits_a_bezier_ending_on_the_previous_point() {
-        let mut f = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Basic));
+        let mut f =
+            StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Basic));
         let mut out = Vec::new();
         f.push(s(0.0, 0.0, 0.0), &mut out);
         assert_eq!(out.len(), 1, "first point paints immediately");
@@ -752,24 +822,36 @@ mod tests {
 
     #[test]
     fn basic_bends_at_a_corner() {
-        let mut f = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Basic));
+        let mut f =
+            StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Basic));
         let out = run(&mut f, &[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0)]);
         // A curva do primeiro segmento não é a reta y=0: a tangente final
         // aponta para o canto e o Bézier passa por baixo/acima dela.
-        assert!(out.iter().any(|p| p.pos.1.abs() > 0.05), "corner should curve: {:?}", out.iter().map(|p| p.pos).collect::<Vec<_>>());
+        assert!(
+            out.iter().any(|p| p.pos.1.abs() > 0.05),
+            "corner should curve: {:?}",
+            out.iter().map(|p| p.pos).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn weighted_smooths_jitter() {
-        let mut f = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Weighted));
+        let mut f =
+            StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Weighted));
         let mut out = Vec::new();
         for i in 0..30 {
             let y = if i % 2 == 0 { 0.0 } else { 20.0 };
             f.push(s(i as f32 * 10.0, y, i as f64 * 10.0), &mut out);
         }
         let tail = &out[out.len().saturating_sub(12)..];
-        let max_step = tail.windows(2).map(|w| (w[1].pos.1 - w[0].pos.1).abs()).fold(0.0f32, f32::max);
-        assert!(max_step < 5.0, "weighted should turn the ±10 jitter into a ramp, step {max_step}");
+        let max_step = tail
+            .windows(2)
+            .map(|w| (w[1].pos.1 - w[0].pos.1).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step < 5.0,
+            "weighted should turn the ±10 jitter into a ramp, step {max_step}"
+        );
     }
 
     #[test]
@@ -787,14 +869,21 @@ mod tests {
         f.push(s(0.0, 0.0, 0.0), &mut out);
         assert_eq!(out.len(), 1);
         f.push(s(10.0, 0.0, 10.0), &mut out);
-        assert!(out.last().unwrap().pos.0 < 5.0, "average should lag: {:?}", out.last().unwrap().pos);
+        assert!(
+            out.last().unwrap().pos.0 < 5.0,
+            "average should lag: {:?}",
+            out.last().unwrap().pos
+        );
         for i in 2..20 {
             f.push(s(i as f32 * 10.0, 0.0, i as f64 * 10.0), &mut out);
         }
         let last = out.last().unwrap().pos.0;
         assert!(last < 190.0 && last > 0.0, "lagging but advancing: {last}");
         f.finish(&mut out);
-        assert!((out.last().unwrap().pos.0 - 190.0).abs() < 1e-3, "finish reaches the pointer");
+        assert!(
+            (out.last().unwrap().pos.0 - 190.0).abs() < 1e-3,
+            "finish reaches the pointer"
+        );
     }
 
     #[test]
@@ -820,7 +909,8 @@ mod tests {
 
     #[test]
     fn pixel_perfect_snaps_and_flushes_tentative() {
-        let mut f = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Pixel));
+        let mut f =
+            StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Pixel));
         let mut out = Vec::new();
         f.push(s(0.1, 0.1, 0.0), &mut out);
         assert_eq!(out[0].pos, (0.5, 0.5));
@@ -836,7 +926,8 @@ mod tests {
 
     #[test]
     fn pixel_perfect_finish_flushes_a_pending_pixel() {
-        let mut f = StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Pixel));
+        let mut f =
+            StabilizationFilter::new(Stabilization::krita_defaults(StabilizationMode::Pixel));
         let mut out = Vec::new();
         f.push(s(0.1, 0.1, 0.0), &mut out);
         f.push(s(1.1, 0.1, 10.0), &mut out);
@@ -848,13 +939,19 @@ mod tests {
     #[test]
     fn bezier_controls_stay_on_a_straight_line() {
         let c = bezier_controls((0.0, 0.0), (10.0, 0.0), (10.0, 0.0), (10.0, 0.0)).unwrap();
-        assert!((c.0.1).abs() < 1e-6 && (c.1.1).abs() < 1e-6, "{c:?}");
+        assert!((c.0 .1).abs() < 1e-6 && (c.1 .1).abs() < 1e-6, "{c:?}");
     }
 
     #[test]
     fn rotation_mixes_the_short_way() {
-        let a = PenSample { rotation: 350f32.to_radians(), ..PenSample::mouse(0.0, 0.0) };
-        let b = PenSample { rotation: 10f32.to_radians(), ..PenSample::mouse(0.0, 0.0) };
+        let a = PenSample {
+            rotation: 350f32.to_radians(),
+            ..PenSample::mouse(0.0, 0.0)
+        };
+        let b = PenSample {
+            rotation: 10f32.to_radians(),
+            ..PenSample::mouse(0.0, 0.0)
+        };
         let m = mix_pen(&a, &b, 0.5);
         let deg = m.rotation.to_degrees();
         assert!(deg.abs() < 1e-3 || (deg - 360.0).abs() < 1e-3, "{deg}");
@@ -864,13 +961,25 @@ mod tests {
     fn nan_and_inf_never_propagate() {
         // Input inválido deve ser sanitizado na fronteira: posição não-finita
         // descarta o ponto; pressão/tilt/rotation viram valores válidos.
-        for mode in [StabilizationMode::None, StabilizationMode::Basic, StabilizationMode::Weighted, StabilizationMode::Stabilizer] {
+        for mode in [
+            StabilizationMode::None,
+            StabilizationMode::Basic,
+            StabilizationMode::Weighted,
+            StabilizationMode::Stabilizer,
+        ] {
             let mut f = StabilizationFilter::new(Stabilization::krita_defaults(mode));
             let mut out = Vec::new();
             // Ponto com posição NaN: descartado (não entra em `out`).
-            let bad = PenSample { pos: (f32::NAN, 5.0), ..PenSample::mouse(0.0, 0.0) };
+            let bad = PenSample {
+                pos: (f32::NAN, 5.0),
+                ..PenSample::mouse(0.0, 0.0)
+            };
             f.push(StrokeSample::new(bad, 0.0, 0.0), &mut out);
-            assert!(out.iter().all(|p| p.pos.0.is_finite() && p.pos.1.is_finite()), "{mode:?}: posição NaN vazou");
+            assert!(
+                out.iter()
+                    .all(|p| p.pos.0.is_finite() && p.pos.1.is_finite()),
+                "{mode:?}: posição NaN vazou"
+            );
             // Ponto válido com sensores inválidos: ainda pinta, com valores finitos.
             let weird = PenSample {
                 pos: (10.0, 10.0),
@@ -882,10 +991,25 @@ mod tests {
             f.push(StrokeSample::new(weird, 0.0, 10.0), &mut out);
             f.finish(&mut out);
             for p in &out {
-                assert!(p.pos.0.is_finite() && p.pos.1.is_finite(), "{mode:?}: posição não finita");
-                assert!(p.pressure.is_finite() && (0.0..=1.0).contains(&p.pressure), "{mode:?}: pressão {}", p.pressure);
-                assert!(p.tilt.0.is_finite() && p.tilt.0.abs() <= 1.0, "{mode:?}: tilt {}", p.tilt.0);
-                assert!(p.tilt.1.is_finite() && p.tilt.1.abs() <= 1.0, "{mode:?}: tilt {}", p.tilt.1);
+                assert!(
+                    p.pos.0.is_finite() && p.pos.1.is_finite(),
+                    "{mode:?}: posição não finita"
+                );
+                assert!(
+                    p.pressure.is_finite() && (0.0..=1.0).contains(&p.pressure),
+                    "{mode:?}: pressão {}",
+                    p.pressure
+                );
+                assert!(
+                    p.tilt.0.is_finite() && p.tilt.0.abs() <= 1.0,
+                    "{mode:?}: tilt {}",
+                    p.tilt.0
+                );
+                assert!(
+                    p.tilt.1.is_finite() && p.tilt.1.abs() <= 1.0,
+                    "{mode:?}: tilt {}",
+                    p.tilt.1
+                );
                 assert!(p.rotation.is_finite(), "{mode:?}: rotação {}", p.rotation);
             }
             assert!(!out.is_empty(), "{mode:?}: o ponto válido foi pintado");
@@ -895,14 +1019,23 @@ mod tests {
     #[test]
     fn valid_input_is_unchanged_by_sanitizing() {
         // Input válido passa inalterado (garante que a sanitização não muda pixels).
-        let p = PenSample { pos: (3.0, 4.0), pressure: 0.37, tilt: (-0.5, 0.9), rotation: 1.2, ..PenSample::mouse(3.0, 4.0) };
+        let p = PenSample {
+            pos: (3.0, 4.0),
+            pressure: 0.37,
+            tilt: (-0.5, 0.9),
+            rotation: 1.2,
+            ..PenSample::mouse(3.0, 4.0)
+        };
         assert_eq!(sanitize(p), Some(p));
         // E valores fora da faixa válida são clampados.
-        let hi = PenSample { pressure: 5.0, tilt: (2.0, -3.0), ..PenSample::mouse(0.0, 0.0) };
+        let hi = PenSample {
+            pressure: 5.0,
+            tilt: (2.0, -3.0),
+            ..PenSample::mouse(0.0, 0.0)
+        };
         let c = sanitize(hi).unwrap();
         assert_eq!((c.pressure, c.tilt), (1.0, (1.0, -1.0)));
     }
-
 
     #[test]
     fn stabilizer_sample_counts_scale_with_speed() {
@@ -931,9 +1064,11 @@ mod tests {
         st.stabilizer_samples_max = 5;
         let mut f = StabilizationFilter::new(st);
         let mut out = Vec::new();
-        f.push(StrokeSample::new(PenSample::mouse(0.0, 0.0), 0.0, 0.0), &mut out);
+        f.push(
+            StrokeSample::new(PenSample::mouse(0.0, 0.0), 0.0, 0.0),
+            &mut out,
+        );
         // A primeira amostra enche a fila com o próprio ponto.
         assert_eq!(out.len(), 1);
     }
-
 }

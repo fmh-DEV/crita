@@ -9,7 +9,12 @@
 use crita_brush_engine::*;
 
 fn params(color: [f32; 3], mix_on: bool) -> PixelBrushParams {
-    let mut p = PixelBrushParams { size: 24.0, opacity: 1.0, spacing: 0.05, ..Default::default() };
+    let mut p = PixelBrushParams {
+        size: 24.0,
+        opacity: 1.0,
+        spacing: 0.05,
+        ..Default::default()
+    };
     p.tip.auto_spacing = false;
     p.color = Rgba::rgb(color[0], color[1], color[2]);
     p.color_mix_mode = ColorMixMode::Pbm;
@@ -51,9 +56,15 @@ fn stroke_max_red(color: [f32; 3], mix_on: bool) -> (f32, Rgba) {
 fn pure_black_pbm_mix_off_and_on_stays_black() {
     for mix_on in [false, true] {
         let d = single_dab([0.0, 0.0, 0.0], mix_on);
-        assert!(d.r < 0.02 && d.g < 0.02 && d.b < 0.02, "dab preto mix_on={mix_on}: {d:?}");
+        assert!(
+            d.r < 0.02 && d.g < 0.02 && d.b < 0.02,
+            "dab preto mix_on={mix_on}: {d:?}"
+        );
         let (max_r, worst) = stroke_max_red([0.0, 0.0, 0.0], mix_on);
-        assert!(max_r < 0.02, "stroke preto vazou vermelho mix_on={mix_on}: {worst:?}");
+        assert!(
+            max_r < 0.02,
+            "stroke preto vazou vermelho mix_on={mix_on}: {worst:?}"
+        );
     }
 }
 
@@ -62,10 +73,19 @@ fn pure_and_dark_blue_pbm_mix_off_and_on_keep_blue_dominant() {
     for color in [[0.0f32, 0.0, 1.0], [0.02f32, 0.05, 0.8]] {
         for mix_on in [false, true] {
             let d = single_dab(color, mix_on);
-            assert!(d.r <= color[0] + 0.02, "azul {color:?} dab R subiu mix_on={mix_on}: {d:?}");
-            assert!(d.b >= color[2] - 0.02, "azul {color:?} dab B caiu mix_on={mix_on}: {d:?}");
+            assert!(
+                d.r <= color[0] + 0.02,
+                "azul {color:?} dab R subiu mix_on={mix_on}: {d:?}"
+            );
+            assert!(
+                d.b >= color[2] - 0.02,
+                "azul {color:?} dab B caiu mix_on={mix_on}: {d:?}"
+            );
             let (max_r, worst) = stroke_max_red(color, mix_on);
-            assert!(max_r <= color[0] + 0.03, "azul {color:?} stroke R subiu mix_on={mix_on}: {worst:?}");
+            assert!(
+                max_r <= color[0] + 0.03,
+                "azul {color:?} stroke R subiu mix_on={mix_on}: {worst:?}"
+            );
         }
     }
 }
@@ -77,7 +97,10 @@ fn yellow_green_cyan_are_not_regressed() {
             let d = single_dab(color, mix_on);
             for k in 0..3 {
                 let v = [d.r, d.g, d.b][k];
-                assert!((v - color[k]).abs() < 0.02, "{color:?} mix_on={mix_on} canal {k}: {d:?}");
+                assert!(
+                    (v - color[k]).abs() < 0.02,
+                    "{color:?} mix_on={mix_on} canal {k}: {d:?}"
+                );
             }
         }
     }
@@ -115,7 +138,10 @@ fn pbm_mixes_yellow_over_blue_into_green_on_existing_paint() {
             }
         }
     }
-    assert!(best.g > best.r && best.g > best.b, "amarelo sobre azul deveria dar verde em algum ponto: {best:?}");
+    assert!(
+        best.g > best.r && best.g > best.b,
+        "amarelo sobre azul deveria dar verde em algum ponto: {best:?}"
+    );
     assert!(best.g > 0.2, "verde deve ser visível: {best:?}");
 }
 
@@ -127,43 +153,78 @@ fn erase_mode_removes_coverage_and_keeps_colour() {
     use crita_brush_engine::PaintingMode;
     let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
     // Fill a solid red block.
-    for y in 0..80 { for x in 0..80 { img.set_pixel(x, y, Rgba::rgb(0.9, 0.1, 0.1)); } }
+    for y in 0..80 {
+        for x in 0..80 {
+            img.set_pixel(x, y, Rgba::rgb(0.9, 0.1, 0.1));
+        }
+    }
     let before = img.get(40, 40);
     assert!(before.a > 0.99);
 
-    let mut p = PixelBrushParams { size: 30.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+    let mut p = PixelBrushParams {
+        size: 30.0,
+        opacity: 1.0,
+        spacing: 0.1,
+        ..Default::default()
+    };
     p.tip.auto_spacing = false;
     p.color = Rgba::rgb(0.0, 0.0, 1.0); // colour ignored in erase
     p.color_dynamics.painting_mode = PaintingMode::Erase;
     let mut b = PixelBrush::new(p);
     b.reset_stroke();
     // Draw a stroke through the centre.
-    for i in 0..=20 { b.line_to(&mut img, &PenSample::mouse(40.0 + i as f32, 40.0)); }
+    for i in 0..=20 {
+        b.line_to(&mut img, &PenSample::mouse(40.0 + i as f32, 40.0));
+    }
     let after = img.get(40, 40);
     assert!(after.a < 0.05, "erase deve remover a cobertura: {after:?}");
-    assert!((after.r - before.r).abs() < 0.05 && (after.g - before.g).abs() < 0.05,
-        "erase preserva a cor de destino: {after:?}");
+    assert!(
+        (after.r - before.r).abs() < 0.05 && (after.g - before.g).abs() < 0.05,
+        "erase preserva a cor de destino: {after:?}"
+    );
 
     // Control: same brush in BuildUp deposits its colour (blue) opaque.
     let mut img2 = Image::new(80, 80, Rgba::TRANSPARENT);
-    let mut p2 = PixelBrushParams { size: 30.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
-    p2.tip.auto_spacing = false; p2.color = Rgba::rgb(0.0, 0.0, 1.0);
+    let mut p2 = PixelBrushParams {
+        size: 30.0,
+        opacity: 1.0,
+        spacing: 0.1,
+        ..Default::default()
+    };
+    p2.tip.auto_spacing = false;
+    p2.color = Rgba::rgb(0.0, 0.0, 1.0);
     let mut b2 = PixelBrush::new(p2);
     b2.reset_stroke();
-    for i in 0..=20 { b2.line_to(&mut img2, &PenSample::mouse(40.0 + i as f32, 40.0)); }
+    for i in 0..=20 {
+        b2.line_to(&mut img2, &PenSample::mouse(40.0 + i as f32, 40.0));
+    }
     let built = img2.get(40, 40);
-    assert!(built.a > 0.9 && built.b > 0.9, "BuildUp pinta azul: {built:?}");
+    assert!(
+        built.a > 0.9 && built.b > 0.9,
+        "BuildUp pinta azul: {built:?}"
+    );
 }
 
 #[test]
 fn erase_on_empty_canvas_is_a_noop() {
     use crita_brush_engine::PaintingMode;
     let mut img = Image::new(40, 40, Rgba::TRANSPARENT);
-    let mut p = PixelBrushParams { size: 20.0, opacity: 1.0, spacing: 0.1, ..Default::default() };
+    let mut p = PixelBrushParams {
+        size: 20.0,
+        opacity: 1.0,
+        spacing: 0.1,
+        ..Default::default()
+    };
     p.tip.auto_spacing = false;
     p.color_dynamics.painting_mode = PaintingMode::Erase;
     let mut b = PixelBrush::new(p);
     b.reset_stroke();
-    for i in 0..=10 { b.line_to(&mut img, &PenSample::mouse(10.0 + i as f32 * 2.0, 20.0)); }
-    for y in 0..40 { for x in 0..40 { assert_eq!(img.get(x, y).a, 0.0, "erase no vazio não pinta"); } }
+    for i in 0..=10 {
+        b.line_to(&mut img, &PenSample::mouse(10.0 + i as f32 * 2.0, 20.0));
+    }
+    for y in 0..40 {
+        for x in 0..40 {
+            assert_eq!(img.get(x, y).a, 0.0, "erase no vazio não pinta");
+        }
+    }
 }

@@ -12,17 +12,16 @@
 //! a pressure ramp (10% → 100%), so a curve edit is visible immediately —
 //! replacing the old "simulate pressure" slider as the way to test.
 
-use crita_brush_engine::{
-    AutoBrushMask, BrushApplication, BrushTip, BrushType, CubicCurve, CurveMode, CurveOption,
-    CurvePoint, DabGeometry, GrayTile, Image, MaskType, PaintOp, PenSample, PixelBrush,
-    PixelBrushParams, PrecisionMode, Rgba, SampledTip, SensorData, SensorId, Stabilization,
-    TipKind,
-    TipShape, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
-};
 use craft::ui::contract::Show as _;
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::list::ThumbSize;
 use craft::ui::primitives::Revision;
+use crita_brush_engine::{
+    AutoBrushMask, BrushApplication, BrushTip, BrushType, CubicCurve, CurveMode, CurveOption,
+    CurvePoint, DabGeometry, GrayTile, Image, MaskType, PaintOp, PenSample, PixelBrush,
+    PixelBrushParams, PrecisionMode, Rgba, SampledTip, SensorData, SensorId, Stabilization,
+    TipKind, TipShape, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
+};
 use eframe::egui::{self, Pos2, Sense, Stroke, Vec2};
 
 use crate::canvas::color_image;
@@ -271,7 +270,12 @@ struct TextUi {
 
 impl Default for TextUi {
     fn default() -> Self {
-        TextUi { text: "A".to_owned(), font_size: 128.0, pipe_mode: false, last_render: None }
+        TextUi {
+            text: "A".to_owned(),
+            font_size: 128.0,
+            pipe_mode: false,
+            last_render: None,
+        }
     }
 }
 
@@ -287,7 +291,11 @@ struct PrecisionUi {
 
 impl Default for PrecisionUi {
     fn default() -> Self {
-        PrecisionUi { level: 5, auto: false, last_written: None }
+        PrecisionUi {
+            level: 5,
+            auto: false,
+            last_written: None,
+        }
     }
 }
 
@@ -303,7 +311,10 @@ impl PrecisionUi {
     }
 
     fn to_mode(self) -> PrecisionMode {
-        PrecisionMode { level: self.level.clamp(1, 5), auto: self.auto }
+        PrecisionMode {
+            level: self.level.clamp(1, 5),
+            auto: self.auto,
+        }
     }
 }
 
@@ -389,14 +400,18 @@ impl BrushEditor {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::CollapsingHeader::new(egui::RichText::new(t("Brush Tip")).color(ui.visuals().text_color()))
-                    .default_open(true)
-                    .show(ui, |ui| self.tip_ui(ui));
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(t("Brush Tip")).color(ui.visuals().text_color()),
+                )
+                .default_open(true)
+                .show(ui, |ui| self.tip_ui(ui));
                 ui.add_space(4.0);
                 // Mesmo padrão recolhível do "Brush Tip" (setinha/disclosure).
-                egui::CollapsingHeader::new(egui::RichText::new(t("Stabilization")).color(ui.visuals().text_color()))
-                    .default_open(true)
-                    .show(ui, |ui| self.stabilization_ui(ui));
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(t("Stabilization")).color(ui.visuals().text_color()),
+                )
+                .default_open(true)
+                .show(ui, |ui| self.stabilization_ui(ui));
                 ui.add_space(4.0);
                 // Krita order in the brush settings tree: General, Color,
                 // Texture, Masked Brush. Every section is a CollapsingHeader
@@ -417,115 +432,128 @@ impl BrushEditor {
                         // squeeze the curve/sensor editor (right column) to
                         // zero width ("editor disappeared").
                         ui.set_width(nav_w);
-                        egui::CollapsingHeader::new(egui::RichText::new(t("General")).color(ui.visuals().text_color()))
-                            .id_salt("general_section")
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for id in OptionId::ALL {
-                                    let checked = option_of(&self.opts, id).is_checked;
-                                    ui.horizontal(|ui| {
-                                        // Visibility "eye": just the checkbox
-                                        // (no placeholder text); hover says it.
-                                        ui.checkbox(&mut self.exposed[id.index()], "")
-                                            .on_hover_text(t("show this setting in Tool Settings"));
-                                        if id.is_checkable() {
-                                            let mut on = checked;
-                                            if ui.checkbox(&mut on, "").changed() {
-                                                option_of_mut(&mut self.opts, id).is_checked = on;
-                                            }
-                                        } else {
-                                            // Krita: Flow is "not checkable" (always
-                                            // applied). Show a checked+disabled toggle
-                                            // so the second checkbox stays visible and
-                                            // aligned with the others (previously an
-                                            // empty 18px gap made it look missing).
-                                            let mut always_on = true;
-                                            ui.add_enabled(
-                                                false,
-                                                egui::Checkbox::without_text(&mut always_on),
-                                            )
-                                            .on_hover_text(t("Flow is always applied (not switchable)"));
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(t("General")).color(ui.visuals().text_color()),
+                        )
+                        .id_salt("general_section")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for id in OptionId::ALL {
+                                let checked = option_of(&self.opts, id).is_checked;
+                                ui.horizontal(|ui| {
+                                    // Visibility "eye": just the checkbox
+                                    // (no placeholder text); hover says it.
+                                    ui.checkbox(&mut self.exposed[id.index()], "")
+                                        .on_hover_text(t("show this setting in Tool Settings"));
+                                    if id.is_checkable() {
+                                        let mut on = checked;
+                                        if ui.checkbox(&mut on, "").changed() {
+                                            option_of_mut(&mut self.opts, id).is_checked = on;
                                         }
-                                        // Explicit primary-text colour always
-                                        // (dark on the light theme): readable
-                                        // in both states. Disabled (unchecked)
-                                        // options are the only muted ones.
-                                        // `selectable_label` paints the
-                                        // selection fill BEHIND the text, so
-                                        // the label stays visible when selected
-                                        // (the manual rect after the label
-                                        // covered "Size" before).
-                                        let ink = ui.visuals().text_color();
-                                        let text = if checked {
-                                            egui::RichText::new(t(id.label())).color(ink)
-                                        } else {
-                                            egui::RichText::new(t(id.label()))
-                                                .color(ink.gamma_multiply(0.45))
-                                        };
-                                        if ui
-                                            .selectable_label(self.selected == id && self.selected_color.is_none(), text)
-                                            .clicked()
-                                        {
-                                            self.selected = id;
-                                            self.selected_color = None;
-                                            self.drag_point = None;
+                                    } else {
+                                        // Krita: Flow is "not checkable" (always
+                                        // applied). Show a checked+disabled toggle
+                                        // so the second checkbox stays visible and
+                                        // aligned with the others (previously an
+                                        // empty 18px gap made it look missing).
+                                        let mut always_on = true;
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Checkbox::without_text(&mut always_on),
+                                        )
+                                        .on_hover_text(t(
+                                            "Flow is always applied (not switchable)",
+                                        ));
+                                    }
+                                    // Explicit primary-text colour always
+                                    // (dark on the light theme): readable
+                                    // in both states. Disabled (unchecked)
+                                    // options are the only muted ones.
+                                    // `selectable_label` paints the
+                                    // selection fill BEHIND the text, so
+                                    // the label stays visible when selected
+                                    // (the manual rect after the label
+                                    // covered "Size" before).
+                                    let ink = ui.visuals().text_color();
+                                    let text = if checked {
+                                        egui::RichText::new(t(id.label())).color(ink)
+                                    } else {
+                                        egui::RichText::new(t(id.label()))
+                                            .color(ink.gamma_multiply(0.45))
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            self.selected == id && self.selected_color.is_none(),
+                                            text,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.selected = id;
+                                        self.selected_color = None;
+                                        self.drag_point = None;
+                                    }
+                                });
+                            }
+                        });
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(t("Color")).color(ui.visuals().text_color()),
+                        )
+                        .id_salt("color_section")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let ink = ui.visuals().text_color();
+                            for item in ColorItem::ALL {
+                                let enabled = item.is_enabled(&self.opts);
+                                ui.horizontal(|ui| {
+                                    // Same two checkboxes as the General rows:
+                                    // the "eye" (show in Tool Settings) and the
+                                    // item's on/off toggle.
+                                    ui.checkbox(&mut self.color_exposed[item.index()], "")
+                                        .on_hover_text(t("show this setting in Tool Settings"));
+                                    if item.is_checkable() {
+                                        let mut on = enabled;
+                                        if ui.checkbox(&mut on, "").changed() {
+                                            item.set_enabled(&mut self.opts, on);
                                         }
-                                    });
-                                }
-                            });
-                        egui::CollapsingHeader::new(egui::RichText::new(t("Color")).color(ui.visuals().text_color()))
-                            .id_salt("color_section")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                let ink = ui.visuals().text_color();
-                                for item in ColorItem::ALL {
-                                    let enabled = item.is_enabled(&self.opts);
-                                    ui.horizontal(|ui| {
-                                        // Same two checkboxes as the General rows:
-                                        // the "eye" (show in Tool Settings) and the
-                                        // item's on/off toggle.
-                                        ui.checkbox(&mut self.color_exposed[item.index()], "")
-                                            .on_hover_text(t("show this setting in Tool Settings"));
-                                        if item.is_checkable() {
-                                            let mut on = enabled;
-                                            if ui.checkbox(&mut on, "").changed() {
-                                                item.set_enabled(&mut self.opts, on);
-                                            }
-                                        } else {
-                                            // Mode selector (Painting Mode, Color
-                                            // Mixing): no on/off flag — keep the
-                                            // column aligned like the disabled Flow
-                                            // toggle.
-                                            let mut always_on = true;
-                                            ui.add_enabled(
-                                                false,
-                                                egui::Checkbox::without_text(&mut always_on),
-                                            );
-                                        }
-                                        let text = if enabled {
-                                            egui::RichText::new(t(item.label())).color(ink)
-                                        } else {
-                                            egui::RichText::new(t(item.label()))
-                                                .color(ink.gamma_multiply(0.45))
-                                        };
-                                        if ui
-                                            .selectable_label(self.selected_color == Some(item), text)
-                                            .clicked()
-                                        {
-                                            self.selected_color = Some(item);
-                                            self.drag_point = None;
-                                        }
-                                    });
-                                }
-                            });
-                        egui::CollapsingHeader::new(egui::RichText::new(t("Texture")).color(ui.visuals().text_color()))
-                            .id_salt("texture_section")
-                            .default_open(false)
-                            .show(ui, |ui| self.texture_ui(ui));
-                        egui::CollapsingHeader::new(egui::RichText::new(t("Masked Brush")).color(ui.visuals().text_color()))
-                            .id_salt("masked_section")
-                            .default_open(false)
-                            .show(ui, |ui| self.masked_ui(ui));
+                                    } else {
+                                        // Mode selector (Painting Mode, Color
+                                        // Mixing): no on/off flag — keep the
+                                        // column aligned like the disabled Flow
+                                        // toggle.
+                                        let mut always_on = true;
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Checkbox::without_text(&mut always_on),
+                                        );
+                                    }
+                                    let text = if enabled {
+                                        egui::RichText::new(t(item.label())).color(ink)
+                                    } else {
+                                        egui::RichText::new(t(item.label()))
+                                            .color(ink.gamma_multiply(0.45))
+                                    };
+                                    if ui
+                                        .selectable_label(self.selected_color == Some(item), text)
+                                        .clicked()
+                                    {
+                                        self.selected_color = Some(item);
+                                        self.drag_point = None;
+                                    }
+                                });
+                            }
+                        });
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(t("Texture")).color(ui.visuals().text_color()),
+                        )
+                        .id_salt("texture_section")
+                        .default_open(false)
+                        .show(ui, |ui| self.texture_ui(ui));
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(t("Masked Brush")).color(ui.visuals().text_color()),
+                        )
+                        .id_salt("masked_section")
+                        .default_open(false)
+                        .show(ui, |ui| self.masked_ui(ui));
                         ui.add_space(4.0);
                         // Live preview toggle: when on, editing a brush parameter
                         // re-renders the last finished stroke on the canvas in
@@ -567,7 +595,9 @@ impl BrushEditor {
             let mut auto = self.precision_ui.auto;
             if ui
                 .checkbox(&mut auto, t("Auto"))
-                .on_hover_text(t("Pick the precision level automatically from the brush size"))
+                .on_hover_text(t(
+                    "Pick the precision level automatically from the brush size",
+                ))
                 .changed()
             {
                 self.precision_ui.auto = auto;
@@ -614,7 +644,11 @@ impl BrushEditor {
                     TexturePattern::Noise => t("Noise"),
                 })
                 .show_ui(ui, |ui| {
-                    for p in [TexturePattern::Checker, TexturePattern::Dots, TexturePattern::Noise] {
+                    for p in [
+                        TexturePattern::Checker,
+                        TexturePattern::Dots,
+                        TexturePattern::Noise,
+                    ] {
                         let label = match p {
                             TexturePattern::Checker => t("Checker"),
                             TexturePattern::Dots => t("Dots"),
@@ -630,7 +664,11 @@ impl BrushEditor {
             {
                 tex.strength = strength / 100.0;
             }
-            ui.add(egui::Slider::new(&mut tex.scale, 2.0..=64.0).text(t("Scale px")).fixed_decimals(0));
+            ui.add(
+                egui::Slider::new(&mut tex.scale, 2.0..=64.0)
+                    .text(t("Scale px"))
+                    .fixed_decimals(0),
+            );
         });
     }
 
@@ -791,21 +829,37 @@ impl BrushEditor {
             .on_hover_text(t("Second tip multiplied into the dab coverage"));
         ui.add_enabled_ui(mb.enabled, |ui| {
             let mut op = mb.opacity * 100.0;
-            if ui.add(egui::Slider::new(&mut op, 0.0..=100.0).text(t("Opacity %"))).changed() {
+            if ui
+                .add(egui::Slider::new(&mut op, 0.0..=100.0).text(t("Opacity %")))
+                .changed()
+            {
                 mb.opacity = op / 100.0;
             }
             let mut flow = mb.flow * 100.0;
-            if ui.add(egui::Slider::new(&mut flow, 0.0..=100.0).text(t("Flow %"))).changed() {
+            if ui
+                .add(egui::Slider::new(&mut flow, 0.0..=100.0).text(t("Flow %")))
+                .changed()
+            {
                 mb.flow = flow / 100.0;
             }
-            ui.add(egui::Slider::new(&mut mb.size, 0.1..=4.0).text(t("Size ×")).fixed_decimals(2));
+            ui.add(
+                egui::Slider::new(&mut mb.size, 0.1..=4.0)
+                    .text(t("Size ×"))
+                    .fixed_decimals(2),
+            );
             let mut ang = mb.angle.to_degrees();
-            if ui.add(egui::Slider::new(&mut ang, -180.0..=180.0).text(t("Angle °"))).changed() {
+            if ui
+                .add(egui::Slider::new(&mut ang, -180.0..=180.0).text(t("Angle °")))
+                .changed()
+            {
                 mb.angle = ang.to_radians();
             }
             // Tip secundário: shape/ratio (o resto herda o do brush principal).
             let mut ratio = mb.tip.ratio * 100.0;
-            if ui.add(egui::Slider::new(&mut ratio, 5.0..=100.0).text(t("Tip ratio %"))).changed() {
+            if ui
+                .add(egui::Slider::new(&mut ratio, 5.0..=100.0).text(t("Tip ratio %")))
+                .changed()
+            {
                 mb.tip.ratio = ratio / 100.0;
             }
         });
@@ -870,7 +924,11 @@ impl BrushEditor {
         let linked = st.keep_aspect_ratio;
         let mut max = st.smoothness_distance_max;
         if ui
-            .add(egui::Slider::new(&mut max, 0.0..=200.0).text(t("Distance at Max Speed")).step_by(1.0))
+            .add(
+                egui::Slider::new(&mut max, 0.0..=200.0)
+                    .text(t("Distance at Max Speed"))
+                    .step_by(1.0),
+            )
             .changed()
         {
             st.smoothness_distance_max = max;
@@ -880,9 +938,17 @@ impl BrushEditor {
         }
         // Min follows Max while linked (Krita's KeepAspectRatio default true),
         // so show the shared value; only grey when linked, with a hint.
-        let mut min = if linked { st.smoothness_distance_max } else { st.smoothness_distance_min };
-        let mut resp = ui
-            .add_enabled(!linked, egui::Slider::new(&mut min, 0.0..=200.0).text(t("Distance at Min Speed")).step_by(1.0));
+        let mut min = if linked {
+            st.smoothness_distance_max
+        } else {
+            st.smoothness_distance_min
+        };
+        let mut resp = ui.add_enabled(
+            !linked,
+            egui::Slider::new(&mut min, 0.0..=200.0)
+                .text(t("Distance at Min Speed"))
+                .step_by(1.0),
+        );
         if linked {
             resp = resp.on_disabled_hover_text(t("Linked to Distance at Max Speed"));
         }
@@ -891,7 +957,11 @@ impl BrushEditor {
         }
         let mut tail = st.tail_aggressiveness * 100.0;
         if ui
-            .add(egui::Slider::new(&mut tail, 0.0..=100.0).text(t("Stroke Ending")).suffix(" %"))
+            .add(
+                egui::Slider::new(&mut tail, 0.0..=100.0)
+                    .text(t("Stroke Ending"))
+                    .suffix(" %"),
+            )
             .changed()
         {
             st.tail_aggressiveness = tail / 100.0;
@@ -906,16 +976,17 @@ impl BrushEditor {
         ui.horizontal(|ui| {
             ui.label(t("Samples by speed"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                Self::link_toggle(ui, &mut st.keep_stabilizer_aspect, "stabilization_link_samples");
+                Self::link_toggle(
+                    ui,
+                    &mut st.keep_stabilizer_aspect,
+                    "stabilization_link_samples",
+                );
             });
         });
         let linked = st.keep_stabilizer_aspect;
         let mut max = st.stabilizer_samples_max;
         if ui
-            .add(
-                egui::Slider::new(&mut max, 1..=200)
-                    .text(t("Sample Count at Max Speed")),
-            )
+            .add(egui::Slider::new(&mut max, 1..=200).text(t("Sample Count at Max Speed")))
             .changed()
         {
             st.stabilizer_samples_max = max;
@@ -924,7 +995,11 @@ impl BrushEditor {
                 st.stabilizer_samples_min = max;
             }
         }
-        let mut min = if linked { st.stabilizer_samples_max } else { st.stabilizer_samples_min };
+        let mut min = if linked {
+            st.stabilizer_samples_max
+        } else {
+            st.stabilizer_samples_min
+        };
         let mut resp = ui.add_enabled(
             !linked,
             egui::Slider::new(&mut min, 1..=200).text(t("Sample Count at Min Speed")),
@@ -991,7 +1066,10 @@ impl BrushEditor {
                 (BrushType::Text, t("Text")),
             ];
             for (kind, label) in tabs {
-                if ui.selectable_label(self.opts.brush_type == kind, label).clicked() {
+                if ui
+                    .selectable_label(self.opts.brush_type == kind, label)
+                    .clicked()
+                {
                     self.opts.brush_type = kind;
                 }
             }
@@ -1019,8 +1097,12 @@ impl BrushEditor {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        let adj = (self.opts.sampled.auto_midpoint, self.opts.sampled.midpoint,
-            self.opts.sampled.brightness.to_bits(), self.opts.sampled.contrast.to_bits());
+        let adj = (
+            self.opts.sampled.auto_midpoint,
+            self.opts.sampled.midpoint,
+            self.opts.sampled.brightness.to_bits(),
+            self.opts.sampled.contrast.to_bits(),
+        );
         let revision = Revision::of(&format!(
             "{:?}|{:?}|{}x{}|{:?}|{h:x}",
             self.opts.brush_type, self.opts.tip, bmp.width, bmp.height, adj,
@@ -1059,9 +1141,17 @@ impl BrushEditor {
                             MaskType::Gaussian => t("Gaussian"),
                         })
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut tip.mask_type, MaskType::Default, t("Default"));
+                            ui.selectable_value(
+                                &mut tip.mask_type,
+                                MaskType::Default,
+                                t("Default"),
+                            );
                             ui.selectable_value(&mut tip.mask_type, MaskType::Soft, t("Soft"));
-                            ui.selectable_value(&mut tip.mask_type, MaskType::Gaussian, t("Gaussian"));
+                            ui.selectable_value(
+                                &mut tip.mask_type,
+                                MaskType::Gaussian,
+                                t("Gaussian"),
+                            );
                         });
                 });
                 ui.horizontal(|ui| {
@@ -1073,7 +1163,11 @@ impl BrushEditor {
                         })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut tip.shape, TipShape::Circle, t("Circle"));
-                            ui.selectable_value(&mut tip.shape, TipShape::Rectangle, t("Rectangle"));
+                            ui.selectable_value(
+                                &mut tip.shape,
+                                TipShape::Rectangle,
+                                t("Rectangle"),
+                            );
                         });
                 });
                 ui.checkbox(&mut tip.antialias, t("Antialias edges"));
@@ -1187,24 +1281,30 @@ impl BrushEditor {
         let disk_tips = self.assets.tips();
         if !disk_tips.is_empty() {
             let mut clicked: Option<crate::brush_assets::TipEntry> = None;
-            egui::Grid::new("asset-gallery").num_columns(5).spacing([4.0, 4.0]).show(ui, |ui| {
-                for (i, entry) in disk_tips.iter().enumerate() {
-                    if ui
-                        .add(egui::Button::new(&entry.name).min_size(egui::vec2(44.0, 26.0)))
-                        .on_hover_text(format!("{} × {}", entry.width, entry.height))
-                        .clicked()
-                    {
-                        clicked = Some(entry.clone());
+            egui::Grid::new("asset-gallery")
+                .num_columns(5)
+                .spacing([4.0, 4.0])
+                .show(ui, |ui| {
+                    for (i, entry) in disk_tips.iter().enumerate() {
+                        if ui
+                            .add(egui::Button::new(&entry.name).min_size(egui::vec2(44.0, 26.0)))
+                            .on_hover_text(format!("{} × {}", entry.width, entry.height))
+                            .clicked()
+                        {
+                            clicked = Some(entry.clone());
+                        }
+                        if (i + 1) % 5 == 0 {
+                            ui.end_row();
+                        }
                     }
-                    if (i + 1) % 5 == 0 {
-                        ui.end_row();
-                    }
-                }
-            });
+                });
             if let Some(entry) = clicked {
                 // Load (and cache) the prepared tip, then hand the engine a
                 // SampledTip whose bitmap is a shared Arc — no per-dab alloc.
-                if let Some(sampled) = self.assets.load_sampled(&entry.id, self.opts.sampled.effective_application()) {
+                if let Some(sampled) = self
+                    .assets
+                    .load_sampled(&entry.id, self.opts.sampled.effective_application())
+                {
                     self.opts.sampled = sampled;
                     self.opts.brush_type = BrushType::Predefined;
                     self.predefined_name = entry.name;
@@ -1212,32 +1312,39 @@ impl BrushEditor {
             }
         } else {
             // Gallery of procedural tips (no `.gbr` parser yet; a task of its own).
-            egui::Grid::new("predefined-gallery").num_columns(5).spacing([4.0, 4.0]).show(ui, |ui| {
-                for (i, (name, make)) in builtin_tips().into_iter().enumerate() {
-                    if ui
-                        .add(egui::Button::new(t(name)).min_size(egui::vec2(44.0, 26.0)))
-                        .clicked()
-                    {
-                        // Keep the brush-mode adjustments, swap the bitmap + name.
-                        // Built-in tips are generated grayscale images, treated as
-                        // IMAGE tips (they can use Color image/Lightness map, like a
-                        // colour .gbr in Krita).
-                        self.opts.sampled.bitmap = make();
-                        self.opts.sampled.kind = TipKind::Image;
-                        self.opts.sampled.refresh_auto_midpoint();
-                        self.opts.brush_type = BrushType::Predefined;
-                        self.predefined_name = name.to_owned();
+            egui::Grid::new("predefined-gallery")
+                .num_columns(5)
+                .spacing([4.0, 4.0])
+                .show(ui, |ui| {
+                    for (i, (name, make)) in builtin_tips().into_iter().enumerate() {
+                        if ui
+                            .add(egui::Button::new(t(name)).min_size(egui::vec2(44.0, 26.0)))
+                            .clicked()
+                        {
+                            // Keep the brush-mode adjustments, swap the bitmap + name.
+                            // Built-in tips are generated grayscale images, treated as
+                            // IMAGE tips (they can use Color image/Lightness map, like a
+                            // colour .gbr in Krita).
+                            self.opts.sampled.bitmap = make();
+                            self.opts.sampled.kind = TipKind::Image;
+                            self.opts.sampled.refresh_auto_midpoint();
+                            self.opts.brush_type = BrushType::Predefined;
+                            self.predefined_name = name.to_owned();
+                        }
+                        if (i + 1) % 5 == 0 {
+                            ui.end_row();
+                        }
                     }
-                    if (i + 1) % 5 == 0 {
-                        ui.end_row();
-                    }
-                }
-            });
+                });
         }
         ui.horizontal(|ui| {
             ui.label(t("Import"));
             ui.text_edit_singleline(&mut self.import_path);
-            if ui.button(t("Load")).on_hover_text(t("Load the typed image path (PNG) as a tip")).clicked() {
+            if ui
+                .button(t("Load"))
+                .on_hover_text(t("Load the typed image path (PNG) as a tip"))
+                .clicked()
+            {
                 if let Some(tile) = load_image_as_tip(&self.import_path) {
                     self.opts.sampled.bitmap = tile;
                     // An imported image carries colour → IMAGE tip.
@@ -1258,9 +1365,16 @@ impl BrushEditor {
             let b = &self.opts.sampled.bitmap;
             (b.width, b.height)
         };
-        let name = if self.predefined_name.is_empty() { t("Brush Tip") } else { self.predefined_name.clone() };
+        let name = if self.predefined_name.is_empty() {
+            t("Brush Tip")
+        } else {
+            self.predefined_name.clone()
+        };
         ui.label(egui::RichText::new(name).strong());
-        ui.label(format!("{} ({bw} × {bh})", brush_kind_label(self.opts.sampled.application)));
+        ui.label(format!(
+            "{} ({bw} × {bh})",
+            brush_kind_label(self.opts.sampled.application)
+        ));
         ui.add_space(4.0);
         // Size (Krita shows it here; it is the same value as Tool Settings'
         // "Brush size" — `opts.size` — not a second copy).
@@ -1387,7 +1501,11 @@ impl BrushEditor {
         self.rotation_and_spacing(ui);
         // Ensure the tip reflects the text whenever this tab is shown (e.g. the
         // very first time, or after switching tabs away and back).
-        let sig = (self.text.text.clone(), self.text.font_size.to_bits(), self.text.pipe_mode);
+        let sig = (
+            self.text.text.clone(),
+            self.text.font_size.to_bits(),
+            self.text.pipe_mode,
+        );
         if self.text.last_render.as_ref() != Some(&sig) && !self.text.text.trim().is_empty() {
             self.rebuild_text_tip();
         }
@@ -1410,11 +1528,15 @@ impl BrushEditor {
     fn spacing_row(&mut self, ui: &mut egui::Ui) {
         let tip = &mut self.opts.tip;
         ui.horizontal(|ui| {
-            ui.checkbox(&mut tip.auto_spacing, t("Auto")).on_hover_text(t("Automatic spacing"));
+            ui.checkbox(&mut tip.auto_spacing, t("Auto"))
+                .on_hover_text(t("Automatic spacing"));
             let d = self.opts.size.max(1.0);
             let sqrt_d = d.sqrt();
-            let mut spacing =
-                if tip.auto_spacing { (tip.auto_spacing_coeff / sqrt_d).clamp(0.02, 10.0) } else { self.opts.spacing };
+            let mut spacing = if tip.auto_spacing {
+                (tip.auto_spacing_coeff / sqrt_d).clamp(0.02, 10.0)
+            } else {
+                self.opts.spacing
+            };
             if spacing_slider(ui, &mut spacing, &t("Spacing")) {
                 if tip.auto_spacing {
                     tip.auto_spacing_coeff = (spacing * sqrt_d).clamp(0.05, 5.0);
@@ -1428,12 +1550,20 @@ impl BrushEditor {
     /// Rasterises the current text into `opts.sampled.bitmap`.
     fn rebuild_text_tip(&mut self) {
         let text = if self.text.pipe_mode {
-            self.text.text.chars().next().map(String::from).unwrap_or_default()
+            self.text
+                .text
+                .chars()
+                .next()
+                .map(String::from)
+                .unwrap_or_default()
         } else {
             self.text.text.clone()
         };
-        self.text.last_render =
-            Some((self.text.text.clone(), self.text.font_size.to_bits(), self.text.pipe_mode));
+        self.text.last_render = Some((
+            self.text.text.clone(),
+            self.text.font_size.to_bits(),
+            self.text.pipe_mode,
+        ));
         if let Some(tile) = rasterize_text(&text, self.text.font_size) {
             self.opts.sampled.bitmap = tile;
             self.opts.sampled.refresh_auto_midpoint();
@@ -1441,7 +1571,7 @@ impl BrushEditor {
         }
     }
 
-        /// Shared curve/sensor editor body used by both the General options and
+    /// Shared curve/sensor editor body used by both the General options and
     /// the Color dynamics (Krita: KisCurveOption widget). Renders strength,
     /// "Enable Pen Settings", the sensor list, the curve-mode picker, the
     /// shared curve and the per-sensor curve — exactly the existing widgets.
@@ -1454,7 +1584,10 @@ impl BrushEditor {
         if !opt.use_curve {
             return;
         }
-        ui.checkbox(&mut opt.use_same_curve, t("Share curve across all settings"));
+        ui.checkbox(
+            &mut opt.use_same_curve,
+            t("Share curve across all settings"),
+        );
         ui.add_space(4.0);
         ui.label(t("Sensors"));
         let mut selected_sensor = self.selected_sensor;
@@ -1527,9 +1660,7 @@ impl BrushEditor {
                 ui.checkbox(&mut opt.is_checked, "enabled");
             }
             let max = opt.strength_max.max(opt.strength);
-            ui.add(
-                egui::Slider::new(&mut opt.strength, opt.strength_min..=max).text("strength"),
-            );
+            ui.add(egui::Slider::new(&mut opt.strength, opt.strength_min..=max).text("strength"));
             ui.checkbox(&mut opt.use_curve, "Enable Pen Settings");
             if opt.use_curve {
                 ui.checkbox(&mut opt.use_same_curve, "Share curve across all settings");
@@ -1854,8 +1985,14 @@ fn curve_editor(ui: &mut egui::Ui, curve: &mut CubicCurve, drag: &mut Option<usi
     painter.rect_filled(rect, egui::CornerRadius::ZERO, bg);
     for i in 1..4 {
         let f = i as f32 / 4.0;
-        painter.line_segment([to_screen(f, 0.0), to_screen(f, 1.0)], Stroke::new(1.0, grid));
-        painter.line_segment([to_screen(0.0, f), to_screen(1.0, f)], Stroke::new(1.0, grid));
+        painter.line_segment(
+            [to_screen(f, 0.0), to_screen(f, 1.0)],
+            Stroke::new(1.0, grid),
+        );
+        painter.line_segment(
+            [to_screen(0.0, f), to_screen(1.0, f)],
+            Stroke::new(1.0, grid),
+        );
     }
     painter.line_segment(
         [to_screen(0.0, 0.0), to_screen(1.0, 1.0)],
@@ -1985,10 +2122,16 @@ fn builtin_tips() -> Vec<(&'static str, TipBuilder)> {
         ("Chalk", || GrayTile::from_fn(64, 64, chalk())),
         ("Splatter", || GrayTile::from_fn(64, 64, splatter())),
         ("Dots", || GrayTile::from_fn(64, 64, dots())),
-        ("Square", || GrayTile::from_fn(64, 64, |x, y| {
-            let d = ((x as f32 + 0.5 - 32.0).abs()).max((y as f32 + 0.5 - 32.0).abs());
-            if d <= 30.0 { 1.0 } else { 0.0 }
-        })),
+        ("Square", || {
+            GrayTile::from_fn(64, 64, |x, y| {
+                let d = ((x as f32 + 0.5 - 32.0).abs()).max((y as f32 + 0.5 - 32.0).abs());
+                if d <= 30.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+        }),
     ]
 }
 
@@ -2009,7 +2152,10 @@ fn disc(r: f32, inner: f32) -> impl Fn(u32, u32) -> f32 {
 
 /// Deterministic hash noise in 0..1 for the procedural tips.
 fn hash01(x: u32, y: u32, seed: u32) -> f32 {
-    let mut h = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)).wrapping_add(seed);
+    let mut h = x
+        .wrapping_mul(374761393)
+        .wrapping_add(y.wrapping_mul(668265263))
+        .wrapping_add(seed);
     h = (h ^ (h >> 13)).wrapping_mul(1274126177);
     ((h ^ (h >> 16)) & 0xffff) as f32 / 65535.0
 }
@@ -2024,7 +2170,11 @@ fn chalk() -> impl Fn(u32, u32) -> f32 {
             // Grainy interior: noise thresholded by distance falloff.
             let n = hash01(x / 2, y / 2, 7);
             let edge = 1.0 - (d / 30.0).powi(2);
-            if n < edge * 0.9 { (0.6 + 0.4 * n).clamp(0.0, 1.0) } else { 0.0 }
+            if n < edge * 0.9 {
+                (0.6 + 0.4 * n).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
         }
     }
 }
@@ -2038,7 +2188,11 @@ fn splatter() -> impl Fn(u32, u32) -> f32 {
         }
         // Sparse droplets: a few random blobs.
         let n = hash01(x / 3, y / 3, 11);
-        if n > 0.72 { 1.0 } else { 0.0 }
+        if n > 0.72 {
+            1.0
+        } else {
+            0.0
+        }
     }
 }
 
@@ -2048,7 +2202,11 @@ fn dots() -> impl Fn(u32, u32) -> f32 {
         let cell = 12.0;
         let (cx, cy) = (x as f32 % cell - cell * 0.5, y as f32 % cell - cell * 0.5);
         let d = (cx * cx + cy * cy).sqrt();
-        if d <= 3.0 { 1.0 } else { 0.0 }
+        if d <= 3.0 {
+            1.0
+        } else {
+            0.0
+        }
     }
 }
 
@@ -2081,8 +2239,14 @@ fn load_image_as_tip(path: &str) -> Option<GrayTile> {
         let (lum, alpha) = match channels {
             1 => (px[0], 255),
             2 => (px[0], px[1]),
-            3 => (((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8, 255),
-            _ => (((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8, px[3]),
+            3 => (
+                ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8,
+                255,
+            ),
+            _ => (
+                ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8,
+                px[3],
+            ),
         };
         // Alpha-0 pixels (transparent) become empty; otherwise use luminance.
         data.push(((u16::from(lum) * u16::from(alpha)) / 255) as u8);
@@ -2216,7 +2380,11 @@ mod color_tree_tests {
         let mut seen = std::collections::HashSet::new();
         for item in ColorItem::ALL {
             let i = item.index();
-            assert!(i < ColorItem::ALL.len(), "{:?} index {i} out of range", item);
+            assert!(
+                i < ColorItem::ALL.len(),
+                "{:?} index {i} out of range",
+                item
+            );
             assert!(seen.insert(i), "duplicate index {i} for {:?}", item);
         }
         assert_eq!(seen.len(), ColorItem::ALL.len());
@@ -2233,7 +2401,11 @@ mod color_tree_tests {
                 item.set_enabled(&mut b, !before);
                 assert_eq!(item.is_enabled(&b), !before, "{:?} não alternou", item);
             } else {
-                assert!(item.is_enabled(&b), "{:?} (mode) deve estar sempre on", item);
+                assert!(
+                    item.is_enabled(&b),
+                    "{:?} (mode) deve estar sempre on",
+                    item
+                );
             }
         }
         // Specific flags land where expected.
@@ -2249,7 +2421,10 @@ mod color_tree_tests {
         // Flow keeps Krita's "not checkable" semantics (engine ignores the
         // flag), so the tree must render a fixed/always-on second toggle — not
         // an empty gap that looks like the checkbox vanished.
-        assert!(!OptionId::Flow.is_checkable(), "Flow deve ser não-switchable");
+        assert!(
+            !OptionId::Flow.is_checkable(),
+            "Flow deve ser não-switchable"
+        );
         // And the default brush editor exposes a 10-slot table (one per General
         // option) plus a Color table sized to the Color tree.
         let ed = BrushEditor::default();
@@ -2264,28 +2439,64 @@ mod color_tree_tests {
 
         // Default edit-state matches Krita: level 5, Auto off.
         let mut ui = PrecisionUi::default();
-        assert_eq!(ui.to_mode(), PrecisionMode { level: 5, auto: false });
+        assert_eq!(
+            ui.to_mode(),
+            PrecisionMode {
+                level: 5,
+                auto: false
+            }
+        );
 
         // Level is clamped to 1..=5 and round-trips through the model.
         ui.level = 9;
-        assert_eq!(ui.to_mode(), PrecisionMode { level: 5, auto: false });
+        assert_eq!(
+            ui.to_mode(),
+            PrecisionMode {
+                level: 5,
+                auto: false
+            }
+        );
         ui.level = 0;
-        assert_eq!(ui.to_mode(), PrecisionMode { level: 1, auto: false });
+        assert_eq!(
+            ui.to_mode(),
+            PrecisionMode {
+                level: 1,
+                auto: false
+            }
+        );
         ui.level = 4;
         ui.auto = true;
-        assert_eq!(ui.to_mode(), PrecisionMode { level: 4, auto: true });
+        assert_eq!(
+            ui.to_mode(),
+            PrecisionMode {
+                level: 4,
+                auto: true
+            }
+        );
 
         // sync_from adopts an external preset value once, then is idempotent.
-        ui.sync_from(PrecisionMode { level: 2, auto: false });
+        ui.sync_from(PrecisionMode {
+            level: 2,
+            auto: false,
+        });
         assert_eq!(ui.level, 2);
         assert!(!ui.auto);
         ui.level = 3;
-        ui.sync_from(PrecisionMode { level: 2, auto: false }); // already adopted
-        assert_eq!(ui.level, 3, "não sobrescreve enquanto não mudou externamente");
+        ui.sync_from(PrecisionMode {
+            level: 2,
+            auto: false,
+        }); // already adopted
+        assert_eq!(
+            ui.level, 3,
+            "não sobrescreve enquanto não mudou externamente"
+        );
 
         // Every level has a distinct, non-empty tooltip (Krita text).
         for lvl in 1..=5u8 {
-            assert!(!precision_tooltip(lvl).is_empty(), "nível {lvl} sem tooltip");
+            assert!(
+                !precision_tooltip(lvl).is_empty(),
+                "nível {lvl} sem tooltip"
+            );
         }
         assert!(precision_tooltip(1).contains("fastest"));
         assert!(precision_tooltip(5).contains("best quality"));
@@ -2307,7 +2518,10 @@ mod color_tree_tests {
         s.refresh_auto_midpoint();
         // Effective midpoint is the mean (~0.2), and it is displayable (0..255).
         let shown = (s.effective_midpoint() * 255.0).round() as i32;
-        assert!((40..=60).contains(&shown), "auto mostra a média ~51: {shown}");
+        assert!(
+            (40..=60).contains(&shown),
+            "auto mostra a média ~51: {shown}"
+        );
         // Toggling Auto off keeps an effective value (the manual midpoint).
         s.auto_midpoint = false;
         s.midpoint = 109;

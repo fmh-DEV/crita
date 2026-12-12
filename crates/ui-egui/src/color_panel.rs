@@ -9,7 +9,9 @@
 //! not draw color itself and does not use the monolithic `ColorPanel`
 //! (whose built-in cube/ramp does not match Pigment.O's layout).
 
-use craft::color_ui::ui::{ChannelRow, ChannelRule, ChannelUnit, ColorWheel, PairWell, SwatchPair, SwatchPalette};
+use craft::color_ui::ui::{
+    ChannelRow, ChannelRule, ChannelUnit, ColorWheel, PairWell, SwatchPair, SwatchPalette,
+};
 use craft::color_ui::CmykModel;
 use craft::theme::{ColorModel as _, HsbModel, LabModel, ModelValues, RgbModel, Srgba};
 use craft::ui::contract::{Bind, Show as _};
@@ -151,7 +153,11 @@ impl ColorPanelCtx {
         // The slot the wheel/rows/palette edit. Read the active colour into a
         // local, edit it, then write it back to the correct slot — so editing
         // the background never overwrites the foreground (and vice versa).
-        let mut active = if self.active_is_background() { self.background } else { *color };
+        let mut active = if self.active_is_background() {
+            self.background
+        } else {
+            *color
+        };
         if active != self.wheel_echo {
             self.wheel = HsbModel.from_srgb(active);
         }
@@ -240,7 +246,11 @@ impl egui::Widget for NoColorToggle {
         let painter = ui.painter();
         // Checkerboard (grey/white) — the universal "transparent" pattern.
         let cell = (side / 4.0).max(3.0);
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_gray(230));
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_gray(230),
+        );
         let mut y = rect.top();
         let mut row = 0;
         while y < rect.bottom() {
@@ -268,7 +278,12 @@ impl egui::Widget for NoColorToggle {
         } else {
             egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
         };
-        painter.rect_stroke(rect, egui::CornerRadius::ZERO, stroke, egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
         response
     }
 }
@@ -309,7 +324,11 @@ mod tests {
         ctx.set_background(bg);
         ctx.swap_with(&mut fg);
         assert_eq!(fg, bg, "foreground recebe o antigo background");
-        assert_eq!(ctx.background(), Srgba::rgb(0.1, 0.2, 0.3), "background recebe o antigo foreground");
+        assert_eq!(
+            ctx.background(),
+            Srgba::rgb(0.1, 0.2, 0.3),
+            "background recebe o antigo foreground"
+        );
         // Swap de volta restaura.
         ctx.swap_with(&mut fg);
         assert_eq!(fg, Srgba::rgb(0.1, 0.2, 0.3));

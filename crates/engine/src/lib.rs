@@ -23,7 +23,10 @@ pub struct ToolState {
 
 impl Default for ToolState {
     fn default() -> Self {
-        ToolState { engine_id: "defaultbrush".to_string(), brush: PixelBrushParams::default() }
+        ToolState {
+            engine_id: "defaultbrush".to_string(),
+            brush: PixelBrushParams::default(),
+        }
     }
 }
 
@@ -49,14 +52,23 @@ impl ToolState {
         if st.keep_stabilizer_aspect || st.stabilizer_samples_min > st.stabilizer_samples_max {
             st.stabilizer_samples_min = st.stabilizer_samples_max;
         }
-        st.zoom = if st.zoom.is_finite() { st.zoom.max(0.01) } else { 1.0 };
+        st.zoom = if st.zoom.is_finite() {
+            st.zoom.max(0.01)
+        } else {
+            1.0
+        };
         brush
     }
 
     /// `tools.setBrush`: aplica o draft editado pela UI e registra no journal.
     /// Um `coalesce` igual ao do último `SetBrush` funde o arrasto num único
     /// comando (como o PhotoCraft faz por slider).
-    pub fn set_brush(&mut self, journal: &mut Journal, draft: PixelBrushParams, coalesce: Option<&str>) {
+    pub fn set_brush(
+        &mut self,
+        journal: &mut Journal,
+        draft: PixelBrushParams,
+        coalesce: Option<&str>,
+    ) {
         let after = Self::validate_brush(draft);
         if after == self.brush {
             return;
@@ -98,7 +110,12 @@ impl Journal {
         self.entries.is_empty()
     }
 
-    pub fn set_brush(&mut self, before: PixelBrushParams, after: PixelBrushParams, coalesce: Option<&str>) {
+    pub fn set_brush(
+        &mut self,
+        before: PixelBrushParams,
+        after: PixelBrushParams,
+        coalesce: Option<&str>,
+    ) {
         // Coalesce a drag: the same key replaces the pending after-state.
         if let (Some(key), Some(Entry::SetBrush(last))) = (coalesce, self.entries.last_mut()) {
             if last.coalesce.as_deref() == Some(key) {
@@ -150,9 +167,15 @@ mod tests {
         draft.size = 50.0;
         tool.set_brush(&mut journal, draft, Some("size"));
         assert_eq!(journal.entries().len(), 1, "um arrasto = um comando");
-        let Entry::SetBrush(edit) = &journal.entries()[0] else { panic!() };
+        let Entry::SetBrush(edit) = &journal.entries()[0] else {
+            panic!()
+        };
         assert_eq!(edit.after.size, 50.0);
-        assert_eq!(edit.before.size, PixelBrushParams::default().size, "before é o brush inicial");
+        assert_eq!(
+            edit.before.size,
+            PixelBrushParams::default().size,
+            "before é o brush inicial"
+        );
     }
 
     #[test]
@@ -169,7 +192,12 @@ mod tests {
 
     #[test]
     fn validate_clamps_ranges() {
-        let b = PixelBrushParams { size: 5000.0, spacing: 0.001, opacity: 3.0, ..Default::default() };
+        let b = PixelBrushParams {
+            size: 5000.0,
+            spacing: 0.001,
+            opacity: 3.0,
+            ..Default::default()
+        };
         let b = ToolState::validate_brush(b);
         assert_eq!(b.size, 1000.0);
         assert_eq!(b.spacing, 0.02);
@@ -179,7 +207,10 @@ mod tests {
     #[test]
     fn stroke_is_journaled() {
         let mut journal = Journal::default();
-        let stroke = StrokeCommand { points: Vec::new(), brush: PixelBrushParams::default() };
+        let stroke = StrokeCommand {
+            points: Vec::new(),
+            brush: PixelBrushParams::default(),
+        };
         journal.paint_stroke(stroke);
         assert!(matches!(journal.entries()[0], Entry::PaintStroke(_)));
     }
@@ -204,7 +235,11 @@ mod flow_tests {
             draft.size = size;
             tool.set_brush(&mut journal, draft, Some("brush.size"));
         }
-        assert_eq!(journal.entries().len(), 1, "o arrasto inteiro é um tools.setBrush");
+        assert_eq!(
+            journal.entries().len(),
+            1,
+            "o arrasto inteiro é um tools.setBrush"
+        );
         assert_eq!(tool.brush.size, 52.0);
 
         // The stroke captures the committed brush, not the draft's origin.
@@ -220,9 +255,16 @@ mod flow_tests {
 
         let entries = journal.entries();
         assert_eq!(entries.len(), 2);
-        let Entry::SetBrush(edit) = &entries[0] else { panic!("primeiro é tools.setBrush") };
-        assert_eq!((edit.before.size, edit.after.size), (PixelBrushParams::default().size, 52.0));
-        let Entry::PaintStroke(stroke) = &entries[1] else { panic!("segundo é paint.stroke") };
+        let Entry::SetBrush(edit) = &entries[0] else {
+            panic!("primeiro é tools.setBrush")
+        };
+        assert_eq!(
+            (edit.before.size, edit.after.size),
+            (PixelBrushParams::default().size, 52.0)
+        );
+        let Entry::PaintStroke(stroke) = &entries[1] else {
+            panic!("segundo é paint.stroke")
+        };
         assert_eq!(stroke.brush.size, 52.0, "o traço carrega o brush commitado");
     }
 }

@@ -37,7 +37,10 @@ impl BrushAssetKind {
     /// The kinds whose files are bitmap images (decoded to bytes) vs.
     /// text/JSON (metadata-only for now).
     pub fn is_bitmap(self) -> bool {
-        matches!(self, BrushAssetKind::PredefinedTip | BrushAssetKind::Pattern)
+        matches!(
+            self,
+            BrushAssetKind::PredefinedTip | BrushAssetKind::Pattern
+        )
     }
 
     /// Recognised file extensions (lowercase) for this kind.

@@ -34,8 +34,8 @@ pub struct ColorSmudgeParams {
     pub opacity: f32,
     pub spacing: f32,
     pub color: Rgba,
-    pub smudge: f32,      // 0 = cor pura do pincel; >0 = arraste (Krita: "SmudgeLength")
-    pub smudge_mix: f32,  // fração da cor do pincel no depósito (Krita: "ColorRate")
+    pub smudge: f32, // 0 = cor pura do pincel; >0 = arraste (Krita: "SmudgeLength")
+    pub smudge_mix: f32, // fração da cor do pincel no depósito (Krita: "ColorRate")
     pub deposit_rate: f32, // taxa de pull por dab (1.0 substituiria; 0.35 mistura)
 }
 
@@ -77,7 +77,10 @@ pub struct ColorSmudgeBrush {
 
 impl ColorSmudgeBrush {
     pub fn new(params: ColorSmudgeParams) -> Self {
-        ColorSmudgeBrush { params, state: ColorSmudgeState::default() }
+        ColorSmudgeBrush {
+            params,
+            state: ColorSmudgeState::default(),
+        }
     }
 
     fn step(params: &ColorSmudgeParams, pressure: f32) -> f32 {
@@ -85,7 +88,14 @@ impl ColorSmudgeBrush {
     }
 
     /// Cor depositada neste dab (tinta arrastada + cor do pincel, se smudge).
-    fn deposit_color<S: ?Sized + Surface>(params: &ColorSmudgeParams, surface: &S, smudge_color: &mut Option<Rgba>, x: f32, y: f32, radius: f32) -> Rgba {
+    fn deposit_color<S: ?Sized + Surface>(
+        params: &ColorSmudgeParams,
+        surface: &S,
+        smudge_color: &mut Option<Rgba>,
+        x: f32,
+        y: f32,
+        radius: f32,
+    ) -> Rgba {
         if params.smudge <= 0.0 {
             return params.color;
         }
@@ -101,7 +111,14 @@ impl ColorSmudgeBrush {
         mix(dragged, params.color, params.smudge_mix)
     }
 
-    fn dab_inner<S: ?Sized + Surface>(params: &ColorSmudgeParams, surface: &mut S, smudge_color: &mut Option<Rgba>, x: f32, y: f32, pressure: f32) {
+    fn dab_inner<S: ?Sized + Surface>(
+        params: &ColorSmudgeParams,
+        surface: &mut S,
+        smudge_color: &mut Option<Rgba>,
+        x: f32,
+        y: f32,
+        pressure: f32,
+    ) {
         let radius = (params.size * pressure * 0.5).max(0.5);
         let mask = AutoBrushMask::new(radius, params.hardness);
         let deposit = Self::deposit_color(params, surface, smudge_color, x, y, radius);
@@ -112,7 +129,8 @@ impl ColorSmudgeBrush {
             for mx in 0..mask.width {
                 let px = left + mx as i32;
                 let py = top + my as i32;
-                if px < 0 || py < 0 || px >= surface.width() as i32 || py >= surface.height() as i32 {
+                if px < 0 || py < 0 || px >= surface.width() as i32 || py >= surface.height() as i32
+                {
                     continue;
                 }
                 let w = mask.at(mx, my);
@@ -132,7 +150,14 @@ impl ColorSmudgeBrush {
     /// Carimba um dab em (x, y): cada pixel sob a máscara é puxado
     /// (lerp) em direção à cor depositada — mistura de dois lados.
     pub fn dab<S: ?Sized + Surface>(&mut self, surface: &mut S, x: f32, y: f32, pressure: f32) {
-        Self::dab_inner(&self.params, surface, &mut self.state.smudge_color, x, y, pressure);
+        Self::dab_inner(
+            &self.params,
+            surface,
+            &mut self.state.smudge_color,
+            x,
+            y,
+            pressure,
+        );
     }
 }
 
@@ -152,7 +177,12 @@ impl PaintOp for ColorSmudgeBrush {
         let pressure = sample.pressure;
         let step = Self::step(&params, pressure);
         let (x, y) = sample.pos;
-        let ColorSmudgeState { stroke, smudge_color } = &mut self.state;
-        stroke.line_to(step, x, y, |dx, dy| Self::dab_inner(&params, surface, smudge_color, dx, dy, pressure));
+        let ColorSmudgeState {
+            stroke,
+            smudge_color,
+        } = &mut self.state;
+        stroke.line_to(step, x, y, |dx, dy| {
+            Self::dab_inner(&params, surface, smudge_color, dx, dy, pressure)
+        });
     }
 }

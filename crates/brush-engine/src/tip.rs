@@ -33,13 +33,25 @@ impl GrayTile {
                 data.push((f(x, y).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
             }
         }
-        Self { width, height, data: data.into() }
+        Self {
+            width,
+            height,
+            data: data.into(),
+        }
     }
 
     /// Build from already-quantised 0..255 samples (`width × height`).
     pub fn from_u8(width: u32, height: u32, data: Vec<u8>) -> Self {
-        assert_eq!(data.len(), width as usize * height as usize, "GrayTile size mismatch");
-        Self { width, height, data: data.into() }
+        assert_eq!(
+            data.len(),
+            width as usize * height as usize,
+            "GrayTile size mismatch"
+        );
+        Self {
+            width,
+            height,
+            data: data.into(),
+        }
     }
 
     #[inline]
@@ -56,7 +68,11 @@ impl GrayTile {
     /// A single opaque pixel (used when a tip is missing so the stroke still
     /// paints something instead of nothing).
     pub fn dot() -> Self {
-        Self { width: 1, height: 1, data: Arc::from([255u8]) }
+        Self {
+            width: 1,
+            height: 1,
+            data: Arc::from([255u8]),
+        }
     }
 }
 
@@ -82,7 +98,10 @@ impl BrushApplication {
     /// Krita `adjustmentsEnabled = applicationIndex > 1`: the Neutral point,
     /// Brightness and Contrast only apply to the lightness-based modes.
     pub fn uses_lightness_adjustments(self) -> bool {
-        matches!(self, BrushApplication::LightnessMap | BrushApplication::GradientMap)
+        matches!(
+            self,
+            BrushApplication::LightnessMap | BrushApplication::GradientMap
+        )
     }
 }
 
@@ -221,7 +240,11 @@ impl SampledTip {
         // (identity) or at the extremes (0/1 would divide by zero).
         let mid = self.effective_midpoint();
         if mid > 1e-4 && mid < 1.0 - 1e-4 && (mid - 0.5).abs() > 1e-4 {
-            v = if v < mid { 0.5 * v / mid } else { 0.5 + 0.5 * (v - mid) / (1.0 - mid) };
+            v = if v < mid {
+                0.5 * v / mid
+            } else {
+                0.5 + 0.5 * (v - mid) / (1.0 - mid)
+            };
         }
         v = (v + self.brightness).clamp(0.0, 1.0);
         if self.contrast != 0.0 {
@@ -271,10 +294,21 @@ mod tests {
 
     #[test]
     fn adjust_brightness_lifts_and_contrast_steepens() {
-        let s = SampledTip { application: BrushApplication::LightnessMap, brightness: 0.2, ..SampledTip::default() };
-        assert!((s.adjust(0.5) - 0.7).abs() < 1e-6, "brightness soma e clampa");
+        let s = SampledTip {
+            application: BrushApplication::LightnessMap,
+            brightness: 0.2,
+            ..SampledTip::default()
+        };
+        assert!(
+            (s.adjust(0.5) - 0.7).abs() < 1e-6,
+            "brightness soma e clampa"
+        );
         assert_eq!(s.adjust(0.9), 1.0);
-        let s = SampledTip { application: BrushApplication::LightnessMap, contrast: 1.0, ..SampledTip::default() }; // gain 2 around 0.5
+        let s = SampledTip {
+            application: BrushApplication::LightnessMap,
+            contrast: 1.0,
+            ..SampledTip::default()
+        }; // gain 2 around 0.5
         assert!((s.adjust(0.75) - 1.0).abs() < 1e-6);
         assert!((s.adjust(0.25) - 0.0).abs() < 1e-6);
         assert!((s.adjust(0.5) - 0.5).abs() < 1e-6);
@@ -282,26 +316,50 @@ mod tests {
 
     #[test]
     fn adjust_midpoint_remaps_the_range() {
-        let mut s = SampledTip { application: BrushApplication::LightnessMap, auto_midpoint: false, midpoint: 128, ..SampledTip::default() }; // ~0.5 → identity-ish
+        let mut s = SampledTip {
+            application: BrushApplication::LightnessMap,
+            auto_midpoint: false,
+            midpoint: 128,
+            ..SampledTip::default()
+        }; // ~0.5 → identity-ish
         assert!((s.adjust(0.5) - 0.5).abs() < 0.01, "midpoint 0.5 é neutro");
         s.midpoint = 64; // 0.25 maps to 0.5 (darkens the low end)
-        assert!((s.adjust(0.25) - 0.5).abs() < 0.01, "meio do novo ponto neutro → 0.5");
+        assert!(
+            (s.adjust(0.25) - 0.5).abs() < 0.01,
+            "meio do novo ponto neutro → 0.5"
+        );
     }
     #[test]
     fn mask_tip_offers_only_alpha_and_disables_adjustments() {
         // Krita: a MASK tip has one application → the Brush-mode combo is
         // disabled; adjustments only apply to lightness modes.
-        let s = SampledTip { kind: TipKind::Mask, application: BrushApplication::ColorImage, ..Default::default() };
+        let s = SampledTip {
+            kind: TipKind::Mask,
+            application: BrushApplication::ColorImage,
+            ..Default::default()
+        };
         assert_eq!(s.supported_applications(), &[BrushApplication::AlphaMask]);
-        assert_eq!(s.effective_application(), BrushApplication::AlphaMask, "coage para alfa");
+        assert_eq!(
+            s.effective_application(),
+            BrushApplication::AlphaMask,
+            "coage para alfa"
+        );
         // Brightness ignored in Alpha mask.
-        let s = SampledTip { application: BrushApplication::AlphaMask, brightness: 0.5, ..Default::default() };
+        let s = SampledTip {
+            application: BrushApplication::AlphaMask,
+            brightness: 0.5,
+            ..Default::default()
+        };
         assert_eq!(s.adjust(0.5), 0.5);
     }
 
     #[test]
     fn image_tip_offers_all_and_lightness_enables_adjustments() {
-        let s = SampledTip { kind: TipKind::Image, application: BrushApplication::LightnessMap, ..Default::default() };
+        let s = SampledTip {
+            kind: TipKind::Image,
+            application: BrushApplication::LightnessMap,
+            ..Default::default()
+        };
         assert_eq!(s.supported_applications().len(), 4);
         assert_eq!(s.effective_application(), BrushApplication::LightnessMap);
         assert!(BrushApplication::LightnessMap.uses_lightness_adjustments());
@@ -309,7 +367,12 @@ mod tests {
         assert!(!BrushApplication::AlphaMask.uses_lightness_adjustments());
         assert!(!BrushApplication::ColorImage.uses_lightness_adjustments());
         // Brightness applies under Lightness map.
-        let s = SampledTip { kind: TipKind::Image, application: BrushApplication::LightnessMap, brightness: 0.2, ..Default::default() };
+        let s = SampledTip {
+            kind: TipKind::Image,
+            application: BrushApplication::LightnessMap,
+            brightness: 0.2,
+            ..Default::default()
+        };
         assert!((s.adjust(0.5) - 0.7).abs() < 1e-6);
     }
     #[test]
@@ -323,11 +386,17 @@ mod tests {
         };
         s.refresh_auto_midpoint();
         assert!((s.estimated_midpoint() - 0.25).abs() < 0.01);
-        assert!((s.effective_midpoint() - 0.25).abs() < 0.01, "auto usa a média");
+        assert!(
+            (s.effective_midpoint() - 0.25).abs() < 0.01,
+            "auto usa a média"
+        );
         // Auto off: the manual midpoint wins, regardless of the mean.
         s.auto_midpoint = false;
         s.midpoint = 200; // ~0.784
-        assert!((s.effective_midpoint() - 200.0 / 255.0).abs() < 1e-6, "manual vence com auto off");
+        assert!(
+            (s.effective_midpoint() - 200.0 / 255.0).abs() < 1e-6,
+            "manual vence com auto off"
+        );
         // Toggling auto back on returns to the mean.
         s.auto_midpoint = true;
         assert!((s.effective_midpoint() - 0.25).abs() < 0.01);
@@ -337,7 +406,10 @@ mod tests {
     fn deterministic_midpoint_independent_of_texel_order() {
         // Same bitmap → same estimated midpoint every time (pure scan).
         let bmp = GrayTile::from_fn(16, 16, |x, y| ((x * 7 + y * 13) % 256) as f32 / 255.0);
-        let s = SampledTip { bitmap: bmp, ..Default::default() };
+        let s = SampledTip {
+            bitmap: bmp,
+            ..Default::default()
+        };
         let a = s.estimated_midpoint();
         let c = s.estimated_midpoint();
         assert_eq!(a.to_bits(), c.to_bits(), "média determinística");
@@ -360,7 +432,10 @@ mod tests {
                     };
                     for &v in &[0.0f32, 0.03, 0.5, 0.97, 1.0] {
                         let out = s.adjust(v);
-                        assert!(out.is_finite() && (0.0..=1.0).contains(&out), "mid={mid} br={br} ct={ct} v={v} -> {out}");
+                        assert!(
+                            out.is_finite() && (0.0..=1.0).contains(&out),
+                            "mid={mid} br={br} ct={ct} v={v} -> {out}"
+                        );
                     }
                 }
             }
@@ -371,7 +446,11 @@ mod tests {
     fn auto_midpoint_and_manual_both_keep_neutral_slider_live() {
         // The model always exposes an effective midpoint (so the UI slider can
         // stay enabled whether Auto is on or off) and it is never NaN.
-        let mut s = SampledTip { kind: TipKind::Image, application: BrushApplication::LightnessMap, ..Default::default() };
+        let mut s = SampledTip {
+            kind: TipKind::Image,
+            application: BrushApplication::LightnessMap,
+            ..Default::default()
+        };
         s.refresh_auto_midpoint();
         assert!(s.effective_midpoint().is_finite());
         s.auto_midpoint = false;
@@ -380,5 +459,3 @@ mod tests {
         assert!((s.effective_midpoint() - 1.0).abs() < 1e-6);
     }
 }
-
-

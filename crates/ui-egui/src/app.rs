@@ -16,8 +16,8 @@ use craft::behavior::kurbo::{Point, Size};
 use craft::behavior::CanvasView;
 use craft::host::target::{Backend, ShellInfo};
 use craft::ui::canvas::{
-    tool_pass, Canvas, CanvasTool, NavigationOptions, PasteboardColor, RasterDisplay, ToolAction, ToolContext, ToolHost, ToolPath,
-    ToolPointer,
+    tool_pass, Canvas, CanvasTool, NavigationOptions, PasteboardColor, RasterDisplay, ToolAction,
+    ToolContext, ToolHost, ToolPath, ToolPointer,
 };
 use craft::ui::contract::{Bind, BodyCx, Show as _, ShowContainer as _, Tracked};
 use craft::ui::docking::{DockConfig, DockPanels};
@@ -28,23 +28,20 @@ use craft::ui::runtime::frame::FrameInput;
 use craft::ui::runtime::{InstallError, InstallSpec};
 use craft::ui::shell::embed::{self, CloseDecision};
 use craft::window::system::SystemWindows;
-use crita_engine::{Journal, ToolState};
 use crita_brush_engine::{
-    Stabilization, StrokeCommand, StrokeSample, StrokeSession,
-    factory_for, registry, Image, PaintOp, PenSample, PixelBrush,
-    PixelBrushParams, Rgba, Surface, TipType,
+    factory_for, registry, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba,
+    Stabilization, StrokeCommand, StrokeSample, StrokeSession, Surface, TipType,
 };
+use crita_engine::{Journal, ToolState};
 use crita_input::TabletSample;
 use eframe::egui;
 
-use craft::ui::runtime::env::Label;
-use craft::theme::Srgba;
 use crate::brush_editor::BrushEditor;
 use crate::canvas::{CanvasDamage, CanvasSource, DirtyRect};
 use crate::color_panel::ColorPanelCtx;
-use crate::panels::{
-    self, Specs, BRUSH_EDITOR, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS,
-};
+use crate::panels::{self, Specs, BRUSH_EDITOR, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS};
+use craft::theme::Srgba;
+use craft::ui::runtime::env::Label;
 
 /// Starting swatches for the color panel (trabalho de ilustração).
 const PALETTE: [[f32; 3]; 16] = [
@@ -243,10 +240,7 @@ impl CritaApp {
 
     /// Builds the shell with the frame decided by the caller, so `main` can
     /// apply the same frame to the viewport it opens.
-    pub fn with_decision(
-        cc: &eframe::CreationContext,
-        decision: crate::window::Decision,
-    ) -> Self {
+    pub fn with_decision(cc: &eframe::CreationContext, decision: crate::window::Decision) -> Self {
         // The craft runtime owns theming, fonts and the dock's window
         // system (ADR-0007). Installed once, at creation.
         let frame = decision.frame.clone();
@@ -472,7 +466,12 @@ impl CritaApp {
         // dab's AA at 1 document px (same AA/brush ratio as before, without a
         // spurious 2x from the old doc×ppp buffer convention).
         params.device_scale = 1.0;
-        params.color = Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 };
+        params.color = Rgba {
+            r: self.brush_color.r,
+            g: self.brush_color.g,
+            b: self.brush_color.b,
+            a: 1.0,
+        };
         // "Transparent color": the brush erases (destination-out) instead of
         // painting; the active colour is ignored while it is set.
         if self.color_ctx.no_color() {
@@ -480,7 +479,12 @@ impl CritaApp {
         }
         // Background colour feeds Mix/Gradient sources in Color dynamics.
         let bg = self.color_ctx.background();
-        params.background = Rgba { r: bg.r, g: bg.g, b: bg.b, a: 1.0 };
+        params.background = Rgba {
+            r: bg.r,
+            g: bg.g,
+            b: bg.b,
+            a: 1.0,
+        };
         // Stabilization in physical units (the replay must not re-scale).
         params.stabilization = self.physical_smoothing();
         params
@@ -499,7 +503,11 @@ impl CritaApp {
                     tangential_pressure: 0.0,
                     perspective: 1.0,
                     time_ms: 0.0, // set by StrokeSample::new from the pass time
-                    tip_type: if t.eraser { TipType::Eraser } else { TipType::Pen },
+                    tip_type: if t.eraser {
+                        TipType::Eraser
+                    } else {
+                        TipType::Pen
+                    },
                 },
                 false,
             ),
@@ -535,7 +543,12 @@ impl CritaApp {
         }
         let px = self.canvas.get(x as usize, y as usize);
         let over = |v: f32| (v * px.a + (1.0 - px.a)).clamp(0.0, 1.0);
-        self.brush_color = Srgba { r: over(px.r), g: over(px.g), b: over(px.b), a: 1.0 };
+        self.brush_color = Srgba {
+            r: over(px.r),
+            g: over(px.g),
+            b: over(px.b),
+            a: 1.0,
+        };
     }
 
     fn snapshot(&mut self) {
@@ -544,7 +557,6 @@ impl CritaApp {
             self.undo_stack.remove(0);
         }
     }
-
 
     fn tick_stats(&mut self, ctx: &egui::Context) {
         if self.stats_since.elapsed() >= Duration::from_millis(500) {
@@ -633,7 +645,8 @@ impl CritaApp {
                 }
                 if drag.double_clicked() {
                     let maximized = ui.ctx().input(|i| i.viewport().maximized).unwrap_or(false);
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
             }
         });
@@ -643,7 +656,12 @@ impl CritaApp {
     /// Color panel: composited craft pieces (ADRs 0009) — persistent wheel,
     /// channel rows and swatch palette.
     fn color_panel(&mut self, ui: &mut egui::Ui) {
-        self.color_ctx.show(ui, &mut self.brush_color, &self.palette, &self.color_history);
+        self.color_ctx.show(
+            ui,
+            &mut self.brush_color,
+            &self.palette,
+            &self.color_history,
+        );
     }
 
     fn brush_editor_panel(&mut self, ui: &mut egui::Ui) {
@@ -651,7 +669,12 @@ impl CritaApp {
         // it keeps the logical `brush_size`; the real canvas below paints in
         // physical pixels via `physical_brush_size`.
         let mut preview = self.brush_editor.opts.clone();
-        preview.color = Rgba { r: self.brush_color.r, g: self.brush_color.g, b: self.brush_color.b, a: 1.0 };
+        preview.color = Rgba {
+            r: self.brush_color.r,
+            g: self.brush_color.g,
+            b: self.brush_color.b,
+            a: 1.0,
+        };
         self.brush_editor.show(ui, &preview);
     }
 
@@ -698,17 +721,29 @@ impl CritaApp {
             }
             match id {
                 OptionId::Size => {
-                    ui.add(egui::Slider::new(&mut self.brush_editor.opts.size, 2.0..=120.0).text(crate::i18n::t("Brush size")));
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_editor.opts.size, 2.0..=120.0)
+                            .text(crate::i18n::t("Brush size")),
+                    );
                 }
                 OptionId::Opacity => {
                     let mut v = self.brush_editor.opts.opacity * 100.0;
-                    if ui.add(egui::Slider::new(&mut v, 1.0..=100.0).text(crate::i18n::t("Opacity %"))).changed() {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut v, 1.0..=100.0)
+                                .text(crate::i18n::t("Opacity %")),
+                        )
+                        .changed()
+                    {
                         self.brush_editor.opts.opacity = f64::from(v / 100.0) as f32;
                     }
                 }
                 OptionId::Flow => {
                     let mut v = (self.brush_editor.opts.flow_option.strength * 100.0) as f32;
-                    if ui.add(egui::Slider::new(&mut v, 1.0..=100.0).text(crate::i18n::t("Flow %"))).changed() {
+                    if ui
+                        .add(egui::Slider::new(&mut v, 1.0..=100.0).text(crate::i18n::t("Flow %")))
+                        .changed()
+                    {
                         self.brush_editor.opts.flow_option.strength = f64::from(v / 100.0);
                     }
                 }
@@ -724,35 +759,53 @@ impl CritaApp {
                 }
                 OptionId::Rotation => {
                     let mut deg = self.brush_editor.opts.tip.angle.to_degrees();
-                    if ui.add(egui::Slider::new(&mut deg, -180.0..=180.0).text(crate::i18n::t("Angle °"))).changed() {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut deg, -180.0..=180.0)
+                                .text(crate::i18n::t("Angle °")),
+                        )
+                        .changed()
+                    {
                         self.brush_editor.opts.tip.angle = deg.to_radians();
                         opt_changed = true;
                     }
                 }
                 OptionId::Ratio => {
                     let mut v = self.brush_editor.opts.ratio_option.strength as f32;
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Ratio"))).changed() {
+                    if ui
+                        .add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Ratio")))
+                        .changed()
+                    {
                         self.brush_editor.opts.ratio_option.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Softness => {
                     let mut v = self.brush_editor.opts.softness_option.strength as f32;
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Softness"))).changed() {
+                    if ui
+                        .add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Softness")))
+                        .changed()
+                    {
                         self.brush_editor.opts.softness_option.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Sharpness => {
                     let mut v = self.brush_editor.opts.sharpness_option.strength as f32;
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Sharpness"))).changed() {
+                    if ui
+                        .add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Sharpness")))
+                        .changed()
+                    {
                         self.brush_editor.opts.sharpness_option.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Scatter => {
                     let mut v = self.brush_editor.opts.scatter_option.strength as f32;
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=5.0).text(crate::i18n::t("Scatter"))).changed() {
+                    if ui
+                        .add(egui::Slider::new(&mut v, 0.0..=5.0).text(crate::i18n::t("Scatter")))
+                        .changed()
+                    {
                         self.brush_editor.opts.scatter_option.strength = f64::from(v);
                         opt_changed = true;
                     }
@@ -761,10 +814,16 @@ impl CritaApp {
                     ui.horizontal(|ui| {
                         ui.label(crate::i18n::t("Mirror"));
                         opt_changed |= ui
-                            .checkbox(&mut self.brush_editor.opts.mirror_option.enable_horizontal, "H")
+                            .checkbox(
+                                &mut self.brush_editor.opts.mirror_option.enable_horizontal,
+                                "H",
+                            )
                             .changed();
                         opt_changed |= ui
-                            .checkbox(&mut self.brush_editor.opts.mirror_option.enable_vertical, "V")
+                            .checkbox(
+                                &mut self.brush_editor.opts.mirror_option.enable_vertical,
+                                "V",
+                            )
                             .changed();
                     });
                 }
@@ -799,9 +858,10 @@ impl CritaApp {
         }
         let _ = opt_changed;
         ui.add_space(6.0);
-        ui.label(crate::i18n::t("More options in the Advanced Tool Settings tab"));
+        ui.label(crate::i18n::t(
+            "More options in the Advanced Tool Settings tab",
+        ));
         ui.add_space(6.0);
-
 
         ui.separator();
         ui.label(crate::i18n::t("Document"));
@@ -830,7 +890,9 @@ impl CritaApp {
             }
             if ui
                 .button(crate::i18n::t("Save diagnostic dump"))
-                .on_hover_text(crate::i18n::t("Writes the canvas and window pixels to target/tmp"))
+                .on_hover_text(crate::i18n::t(
+                    "Writes the canvas and window pixels to target/tmp",
+                ))
                 .clicked()
             {
                 dump_canvas(&self.canvas);
@@ -892,7 +954,10 @@ impl CritaApp {
                 .pasteboard(PasteboardColor::Default);
             let _ = canvas.show_at(ui, rect, |ui, body| {
                 if let Some(pass) = tool_pass(&body.env) {
-                    let mut tool = BrushTool { app, ctx: ctx.clone() };
+                    let mut tool = BrushTool {
+                        app,
+                        ctx: ctx.clone(),
+                    };
                     let _ = ToolHost::new().run(ui, &pass, &mut tool);
                 }
                 // Airbrush timer: while the stroke is active, feed the elapsed
@@ -910,7 +975,10 @@ impl CritaApp {
                 // The tool painted into the canvas above: the display reads the
                 // same pass's pixels with this pass's prefilter.
                 let source = CanvasSource::new(&app.canvas, &app.canvas_damage, prefilter);
-                let display = RasterDisplay::new("canvas-display", &source as &dyn craft::ui::canvas::RasterSource);
+                let display = RasterDisplay::new(
+                    "canvas-display",
+                    &source as &dyn craft::ui::canvas::RasterSource,
+                );
                 let _ = display.show_at(ui, body.rect);
             });
         }
@@ -1053,7 +1121,10 @@ impl CritaApp {
                 .stroke_brush
                 .take()
                 .unwrap_or_else(|| self.physical_brush_params());
-            self.journal.paint_stroke(StrokeCommand { points: points.clone(), brush });
+            self.journal.paint_stroke(StrokeCommand {
+                points: points.clone(),
+                brush,
+            });
             // This stroke is now the live/editable one (parameter edits
             // re-render it in place); the previous live stroke is already baked
             // into `baseline`, so dropping it is correct.
@@ -1079,7 +1150,9 @@ impl CritaApp {
     /// path as `paint.stroke`/undo), so the result is pixel-identical to having
     /// painted the stroke with the current parameters. No-op when idle/none.
     fn rerender_live_stroke(&mut self) {
-        let Some(live) = self.live_stroke.as_ref() else { return };
+        let Some(live) = self.live_stroke.as_ref() else {
+            return;
+        };
         // Restore the pre-stroke canvas (undoes the previous render, so the
         // stroke never doubles on itself when replaying again).
         self.canvas.data.clone_from_slice(&live.baseline);
@@ -1135,7 +1208,6 @@ impl CritaApp {
         // Keep animating while the stroke is alive (the pointer may be still).
         ctx.request_repaint();
     }
-
 }
 
 /// The selected tool as craft's `CanvasTool`: the host calls it for the
@@ -1218,7 +1290,9 @@ impl CanvasTool for BrushTool<'_> {
         draw.stroke(
             &circle,
             craft::ui::primitives::DataWidth::points(1.0),
-            craft::ui::style::DataColor::new(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 170)),
+            craft::ui::style::DataColor::new(egui::Color32::from_rgba_unmultiplied(
+                255, 255, 255, 170,
+            )),
         );
         draw.stroke(
             &craft::ui::primitives::PaintShape::Circle(pointer.pos, radius + 1.0),
@@ -1250,7 +1324,6 @@ impl DockPanels<String> for Bodies<'_> {
             _ => {}
         }
     }
-
 }
 
 impl eframe::App for CritaApp {
@@ -1315,7 +1388,11 @@ impl eframe::App for CritaApp {
         }
         // UI edits the draft; commit it as one `tools.setBrush` command per
         // gesture (a drag = one command, like PhotoCraft's coalesce).
-        let coalesce = if ui.input(|i| i.pointer.any_down()) { Some("brush") } else { None };
+        let coalesce = if ui.input(|i| i.pointer.any_down()) {
+            Some("brush")
+        } else {
+            None
+        };
         let brush_before = self.tools.brush.clone();
         self.tools
             .set_brush(&mut self.journal, self.brush_editor.opts.clone(), coalesce);
@@ -1324,7 +1401,9 @@ impl eframe::App for CritaApp {
         // Live preview: re-render the last stroke when a brush parameter changed
         // OR the paint colour changed (the colour lives in `brush_color`, outside
         // `tools.brush`, so it needs its own check). Only if the user enabled it.
-        let color_changed = self.live_render_for_color.is_some_and(|c| c != self.brush_color);
+        let color_changed = self
+            .live_render_for_color
+            .is_some_and(|c| c != self.brush_color);
         if brush_changed || color_changed {
             self.maybe_rerender_live_stroke();
         }
@@ -1349,7 +1428,12 @@ fn dump_dir() -> std::path::PathBuf {
 /// `target/tmp/<stem>.png` (opens directly in any image viewer — no `sips`
 /// needed). The PPM is the byte-exact diagnostic; the PNG is a convenience
 /// copy of the same pixels. Both paths are logged to stderr.
-pub(crate) fn write_dumps(stem: &str, width: usize, height: usize, rgb: impl Iterator<Item = [u8; 3]> + Clone) {
+pub(crate) fn write_dumps(
+    stem: &str,
+    width: usize,
+    height: usize,
+    rgb: impl Iterator<Item = [u8; 3]> + Clone,
+) {
     let dir = dump_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         eprintln!("dump {}: {e}", dir.display());
@@ -1360,7 +1444,12 @@ pub(crate) fn write_dumps(stem: &str, width: usize, height: usize, rgb: impl Ite
 }
 
 /// Writes a binary PPM (P6) with no external dep.
-fn write_ppm(path: &std::path::Path, width: usize, height: usize, rgb: impl Iterator<Item = [u8; 3]>) {
+fn write_ppm(
+    path: &std::path::Path,
+    width: usize,
+    height: usize,
+    rgb: impl Iterator<Item = [u8; 3]>,
+) {
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
     for p in rgb {
         out.extend_from_slice(&p);
@@ -1373,7 +1462,12 @@ fn write_ppm(path: &std::path::Path, width: usize, height: usize, rgb: impl Iter
 
 /// Writes an RGB8 PNG via the `png` crate (a small, well-tested encoder, same
 /// as the `image` crate uses). Any image viewer can open it.
-fn write_png(path: &std::path::Path, width: usize, height: usize, rgb: impl Iterator<Item = [u8; 3]>) {
+fn write_png(
+    path: &std::path::Path,
+    width: usize,
+    height: usize,
+    rgb: impl Iterator<Item = [u8; 3]>,
+) {
     let mut data = Vec::with_capacity(width * height * 3);
     for p in rgb {
         data.extend_from_slice(&p);
@@ -1389,7 +1483,10 @@ fn write_png(path: &std::path::Path, width: usize, height: usize, rgb: impl Iter
     let mut encoder = png::Encoder::new(w, width as u32, height as u32);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
-    match encoder.write_header().and_then(|mut writer| writer.write_image_data(&data)) {
+    match encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(&data))
+    {
         Ok(()) => eprintln!("dump: {}", path.display()),
         Err(e) => eprintln!("dump {}: {e}", path.display()),
     }
@@ -1443,7 +1540,11 @@ fn verify_ppm_header(bytes: &[u8], width: usize, height: usize) -> Result<(), St
     if tokens[0] != b"P6" {
         return Err(format!("magic não é P6: {:?}", tokens[0]));
     }
-    let parse = |t: &[u8]| std::str::from_utf8(t).ok().and_then(|s| s.parse::<usize>().ok());
+    let parse = |t: &[u8]| {
+        std::str::from_utf8(t)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+    };
     if parse(tokens[1]) != Some(width) || parse(tokens[2]) != Some(height) {
         return Err(format!(
             "dimensões no header != {width}×{height}: {:?} {:?}",
@@ -1473,8 +1574,12 @@ mod dump_tests {
     fn sample_pixels() -> Vec<[u8; 3]> {
         // 3×2 RGB image with distinct colors.
         vec![
-            [255, 0, 0], [0, 255, 0], [0, 0, 255],
-            [10, 20, 30], [40, 50, 60], [70, 80, 90],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [10, 20, 30],
+            [40, 50, 60],
+            [70, 80, 90],
         ]
     }
 
@@ -1521,8 +1626,14 @@ mod dump_tests {
 
         let mut truncated = bytes.clone();
         truncated.truncate(bytes.len() - 1);
-        assert!(verify_ppm_header(&truncated, 3, 2).is_err(), "truncado deve falhar");
-        assert!(verify_ppm_header(&bytes, 4, 2).is_err(), "dimensão errada deve falhar");
+        assert!(
+            verify_ppm_header(&truncated, 3, 2).is_err(),
+            "truncado deve falhar"
+        );
+        assert!(
+            verify_ppm_header(&bytes, 4, 2).is_err(),
+            "dimensão errada deve falhar"
+        );
     }
 }
 
@@ -1541,8 +1652,16 @@ mod doc_preset_tests {
         for p in DocPreset::ALL {
             let (w, h) = p.size();
             let (ew, eh) = expect(p.dpi());
-            assert!((w as i64 - ew as i64).abs() <= 1, "{} w: {w} vs {ew}", p.label());
-            assert!((h as i64 - eh as i64).abs() <= 1, "{} h: {h} vs {eh}", p.label());
+            assert!(
+                (w as i64 - ew as i64).abs() <= 1,
+                "{} w: {w} vs {ew}",
+                p.label()
+            );
+            assert!(
+                (h as i64 - eh as i64).abs() <= 1,
+                "{} h: {h} vs {eh}",
+                p.label()
+            );
             assert!(w < h, "A4 é retrato (w<h): {w}x{h}");
         }
         assert_eq!(DocPreset::A4_300.size(), (2480, 3508));
@@ -1580,7 +1699,10 @@ mod airbrush_app_tests {
         app.tool = Tool::Brush;
         app.pressure_sim = 100.0;
 
-        let (cx, cy) = (app.canvas.width as f32 / 2.0, app.canvas.height as f32 / 2.0);
+        let (cx, cy) = (
+            app.canvas.width as f32 / 2.0,
+            app.canvas.height as f32 / 2.0,
+        );
         app.begin_stroke((cx, cy), 0.0);
         assert!(app.stroke.is_some(), "stroke started");
         let (px, py) = (app.canvas.width / 2, app.canvas.height / 2);
@@ -1606,7 +1728,10 @@ mod airbrush_app_tests {
         let mut app = make();
         app.tool = Tool::Brush;
         app.pressure_sim = 100.0;
-        let (cx, cy) = (app.canvas.width as f32 / 2.0, app.canvas.height as f32 / 2.0);
+        let (cx, cy) = (
+            app.canvas.width as f32 / 2.0,
+            app.canvas.height as f32 / 2.0,
+        );
         app.begin_stroke((cx, cy), 0.0);
         let (px, py) = (app.canvas.width / 2, app.canvas.height / 2);
         let a0 = app.canvas.get(px, py).a;
@@ -1615,7 +1740,11 @@ mod airbrush_app_tests {
             app.airbrush_clock = Some(Instant::now() - Duration::from_millis(8));
             app.airbrush_step(&ctx);
         }
-        assert_eq!(app.canvas.get(px, py).a, a0, "Airbrush off não pinta por tempo");
+        assert_eq!(
+            app.canvas.get(px, py).a,
+            a0,
+            "Airbrush off não pinta por tempo"
+        );
         app.end_stroke(&ctx);
     }
 
@@ -1658,7 +1787,10 @@ mod airbrush_app_tests {
 
         // Reference: paint the same path with the new brush on a clean canvas.
         let mut reference = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
-        let command = StrokeCommand { points, brush: app.physical_brush_params() };
+        let command = StrokeCommand {
+            points,
+            brush: app.physical_brush_params(),
+        };
         command.play_from_brush(&mut reference);
 
         assert_eq!(
@@ -1699,12 +1831,18 @@ mod airbrush_app_tests {
         app.brush_editor.opts = app.tools.brush.clone();
         app.maybe_rerender_live_stroke();
 
-        assert_eq!(app.canvas.data, painted, "live preview off não altera o canvas");
+        assert_eq!(
+            app.canvas.data, painted,
+            "live preview off não altera o canvas"
+        );
 
         // Turning it back on and running the step re-renders the last stroke.
         app.brush_editor.live_preview = true;
         app.maybe_rerender_live_stroke();
-        assert_ne!(app.canvas.data, painted, "live preview on volta a alterar o traço");
+        assert_ne!(
+            app.canvas.data, painted,
+            "live preview on volta a alterar o traço"
+        );
     }
 
     /// Changing the paint colour (colour wheel) re-renders the last stroke with
@@ -1739,13 +1877,21 @@ mod airbrush_app_tests {
         // Change the colour to blue and run the same per-frame computation the
         // UI hook does (colour_changed ⇒ maybe_rerender).
         app.brush_color = Srgba::rgb(0.0, 0.0, 1.0);
-        let color_changed = app.live_render_for_color.is_some_and(|c| c != app.brush_color);
+        let color_changed = app
+            .live_render_for_color
+            .is_some_and(|c| c != app.brush_color);
         assert!(color_changed, "mudança de cor detectada");
         app.maybe_rerender_live_stroke();
 
         let after = app.canvas.get(px, py);
-        assert!(before.r > before.b, "traço original era vermelho ({before:?})");
-        assert!(after.b > after.r, "após a cor azul, o traço fica azul ({after:?})");
+        assert!(
+            before.r > before.b,
+            "traço original era vermelho ({before:?})"
+        );
+        assert!(
+            after.b > after.r,
+            "após a cor azul, o traço fica azul ({after:?})"
+        );
         assert_eq!(app.live_render_for_color, Some(app.brush_color));
     }
 
@@ -1774,12 +1920,18 @@ mod airbrush_app_tests {
         app.end_stroke(&ctx);
         let second_points = app.live_stroke.as_ref().unwrap().points.clone();
 
-        assert_ne!(first_points, second_points, "o novo traço assumiu o papel live");
+        assert_ne!(
+            first_points, second_points,
+            "o novo traço assumiu o papel live"
+        );
         // The first stroke is still on the canvas (frozen), so its region is
         // not transparent.
         let fx = (w * 0.3) as usize;
         let fy = (h * 0.3) as usize;
-        assert!(app.canvas.get(fx, fy).a > 0.0, "o traço anterior permanece congelado na canvas");
+        assert!(
+            app.canvas.get(fx, fy).a > 0.0,
+            "o traço anterior permanece congelado na canvas"
+        );
     }
 
     /// "Transparent color": with the color panel's no-color toggle on, the brush
@@ -1805,7 +1957,11 @@ mod airbrush_app_tests {
 
         // Enable transparent color and draw a stroke through the centre.
         app.color_ctx.set_no_color(true);
-        assert!(app.physical_brush_params().color_dynamics.painting_mode.is_erase());
+        assert!(app
+            .physical_brush_params()
+            .color_dynamics
+            .painting_mode
+            .is_erase());
         let ctx = egui::Context::default();
         app.begin_stroke((cx - 40.0, cy), 0.0);
         for i in 1..=8 {
@@ -1814,16 +1970,26 @@ mod airbrush_app_tests {
         app.end_stroke(&ctx);
 
         let after = app.canvas.get(cx as usize, cy as usize);
-        assert!(after.a < 0.05, "no-color deve apagar a cobertura: {after:?}");
+        assert!(
+            after.a < 0.05,
+            "no-color deve apagar a cobertura: {after:?}"
+        );
 
         // With the toggle back off, the same brush paints again.
         app.color_ctx.set_no_color(false);
-        assert!(!app.physical_brush_params().color_dynamics.painting_mode.is_erase());
+        assert!(!app
+            .physical_brush_params()
+            .color_dynamics
+            .painting_mode
+            .is_erase());
         app.begin_stroke((cx - 40.0, cy), 100.0);
         for i in 1..=8 {
             app.continue_stroke((cx - 40.0 + i as f32 * 10.0, cy), 100.0 + i as f64 * 16.0);
         }
         app.end_stroke(&ctx);
-        assert!(app.canvas.get(cx as usize, cy as usize).a > 0.5, "cor normal volta a pintar");
+        assert!(
+            app.canvas.get(cx as usize, cy as usize).a > 0.5,
+            "cor normal volta a pintar"
+        );
     }
 }

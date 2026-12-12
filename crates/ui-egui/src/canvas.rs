@@ -138,7 +138,11 @@ pub struct CanvasSource<'a> {
 
 impl<'a> CanvasSource<'a> {
     pub fn new(image: &'a Image, damage: &'a CanvasDamage, prefilter: u32) -> Self {
-        CanvasSource { image, damage, prefilter: prefilter.max(1) }
+        CanvasSource {
+            image,
+            damage,
+            prefilter: prefilter.max(1),
+        }
     }
 }
 
@@ -203,14 +207,27 @@ fn prefilter_region(image: &Image, region: RenderPixelRect, window: u32) -> Imag
     let mut sub = Image::new(pw, ph, Rgba::TRANSPARENT);
     for y in 0..ph {
         for x in 0..pw {
-            sub.set_pixel(x, y, image.get((padded.x0 + x as i32) as usize, (padded.y0 + y as i32) as usize));
+            sub.set_pixel(
+                x,
+                y,
+                image.get(
+                    (padded.x0 + x as i32) as usize,
+                    (padded.y0 + y as i32) as usize,
+                ),
+            );
         }
     }
     box_blur_premultiplied(&mut sub, window);
     // Crop `inside` back into the requested region (offset within `out`).
-    let (ox, oy) = ((inside.x0 - region.x0) as usize, (inside.y0 - region.y0) as usize);
+    let (ox, oy) = (
+        (inside.x0 - region.x0) as usize,
+        (inside.y0 - region.y0) as usize,
+    );
     let (iw2, ih2) = (inside.width() as usize, inside.height() as usize);
-    let (sx, sy) = ((inside.x0 - padded.x0) as usize, (inside.y0 - padded.y0) as usize);
+    let (sx, sy) = (
+        (inside.x0 - padded.x0) as usize,
+        (inside.y0 - padded.y0) as usize,
+    );
     for y in 0..ih2 {
         for x in 0..iw2 {
             out.set_pixel(ox + x, oy + y, sub.get(sx + x, sy + y));
@@ -254,11 +271,21 @@ fn box_blur_premultiplied(image: &mut Image, window: u32) {
             let hi = ((x as i32 + r) as usize).min(w - 1);
             let n = (hi - lo + 1) as f32;
             let (a, b) = (prefix[hi + 1], prefix[lo]);
-            *slot = [(a[0] - b[0]) / n, (a[1] - b[1]) / n, (a[2] - b[2]) / n, (a[3] - b[3]) / n];
+            *slot = [
+                (a[0] - b[0]) / n,
+                (a[1] - b[1]) / n,
+                (a[2] - b[2]) / n,
+                (a[3] - b[3]) / n,
+            ];
         }
         for x in 0..w {
             let v = line[x];
-            image.data[at(x, y)] = Rgba { r: v[0], g: v[1], b: v[2], a: v[3] };
+            image.data[at(x, y)] = Rgba {
+                r: v[0],
+                g: v[1],
+                b: v[2],
+                a: v[3],
+            };
         }
     }
     // Vertical pass, one column at a time.
@@ -274,13 +301,27 @@ fn box_blur_premultiplied(image: &mut Image, window: u32) {
             let hi = ((y as i32 + r) as usize).min(h - 1);
             let n = (hi - lo + 1) as f32;
             let (a, b) = (prefix[hi + 1], prefix[lo]);
-            *slot = [(a[0] - b[0]) / n, (a[1] - b[1]) / n, (a[2] - b[2]) / n, (a[3] - b[3]) / n];
+            *slot = [
+                (a[0] - b[0]) / n,
+                (a[1] - b[1]) / n,
+                (a[2] - b[2]) / n,
+                (a[3] - b[3]) / n,
+            ];
         }
         for y in 0..h {
             let acc = line[y];
             let alpha = acc[3];
-            let (rr, gg, bb) = if alpha > 1e-8 { (acc[0] / alpha, acc[1] / alpha, acc[2] / alpha) } else { (0.0, 0.0, 0.0) };
-            image.data[at(x, y)] = Rgba { r: rr, g: gg, b: bb, a: alpha };
+            let (rr, gg, bb) = if alpha > 1e-8 {
+                (acc[0] / alpha, acc[1] / alpha, acc[2] / alpha)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            image.data[at(x, y)] = Rgba {
+                r: rr,
+                g: gg,
+                b: bb,
+                a: alpha,
+            };
         }
     }
 }
@@ -311,11 +352,24 @@ mod tests {
         // return it at factor 1, not box it down into logical texels.
         let mut img = Image::new(16, 2, Rgba::TRANSPARENT);
         for (x, a) in [(4, 1.0f32), (5, 0.98), (6, 0.50), (7, 0.0)] {
-            img.set_pixel(x, 0, Rgba { r: 0.0, g: 0.0, b: 0.0, a });
+            img.set_pixel(
+                x,
+                0,
+                Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a,
+                },
+            );
         }
         let damage = CanvasDamage::new();
         let source = CanvasSource::new(&img, &damage, 1);
-        assert_eq!(source.size(), PixelSize::new(16, 2), "document = physical buffer");
+        assert_eq!(
+            source.size(),
+            PixelSize::new(16, 2),
+            "document = physical buffer"
+        );
 
         let mut out = egui::ColorImage::default();
         source.read(CraftPixelRect::new(4, 0, 8, 1), 1, &mut out);
@@ -324,7 +378,10 @@ mod tests {
         // over white: alpha 1 → 0, 0.98 → 5, 0.50 → 128, 0 → 255.
         assert!(gray[0] < 8, "opaco: {gray:?}");
         assert!((0..=12).contains(&gray[1]), "0.98 preservado: {gray:?}");
-        assert!((118..=138).contains(&gray[2]), "0.50 preservado (não 0.25): {gray:?}");
+        assert!(
+            (118..=138).contains(&gray[2]),
+            "0.50 preservado (não 0.25): {gray:?}"
+        );
         assert!(gray[3] > 245, "transparente: {gray:?}");
     }
 
@@ -338,7 +395,16 @@ mod tests {
         let mut img = Image::new(8, 4, Rgba::TRANSPARENT);
         for x in 0..4 {
             for y in 0..4 {
-                img.set_pixel(x, y, Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
+                img.set_pixel(
+                    x,
+                    y,
+                    Rgba {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                );
             }
         }
         let damage = CanvasDamage::new();
@@ -346,7 +412,8 @@ mod tests {
         let mut sharp = egui::ColorImage::default();
         CanvasSource::new(&img, &damage, 1).read(CraftPixelRect::new(0, 0, 8, 4), 1, &mut sharp);
         assert_eq!(sharp.size, [8, 4], "prefilter keeps the document size");
-        let row = |img: &egui::ColorImage| -> Vec<u8> { (0..8).map(|x| img.pixels[x].r()).collect() };
+        let row =
+            |img: &egui::ColorImage| -> Vec<u8> { (0..8).map(|x| img.pixels[x].r()).collect() };
         let s = row(&sharp);
         // The step is a hard 0→255 in one texel.
         assert!(s[3] < 4 && s[4] > 250, "sem prefilter é degrau: {s:?}");
@@ -359,7 +426,10 @@ mod tests {
         // values instead of a single step.
         assert!(f[3] > 20 && f[3] < 235, "pré-filtro suaviza a borda: {f:?}");
         assert!(f[4] > 20 && f[4] < 235, "pré-filtro suaviza a borda: {f:?}");
-        assert!(s[0] != f[0] || s[7] == f[7], "pré-filtro muda só a vizinhança da borda");
+        assert!(
+            s[0] != f[0] || s[7] == f[7],
+            "pré-filtro muda só a vizinhança da borda"
+        );
     }
 
     #[test]
@@ -367,26 +437,54 @@ mod tests {
         use crita_brush_engine::Surface;
         // A region reaching past the document (Extent::Region) must clip, not
         // index past the buffer.
-        let mut img = Image::new(4, 4, Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
-        img.set_pixel(0, 0, Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+        let mut img = Image::new(
+            4,
+            4,
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+        img.set_pixel(
+            0,
+            0,
+            Rgba {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
         let damage = CanvasDamage::new();
         let source = CanvasSource::new(&img, &damage, 5);
         let mut out = egui::ColorImage::default();
         // Region starts left/above the origin and ends past the size.
         source.read(CraftPixelRect::new(-3, -3, 6, 6), 1, &mut out);
-        assert_eq!(out.size, [9, 9], "out = tamanho pedido, transparência fora do documento");
+        assert_eq!(
+            out.size,
+            [9, 9],
+            "out = tamanho pedido, transparência fora do documento"
+        );
     }
 
     #[test]
     fn damage_reports_changes_since_a_revision() {
         let mut d = CanvasDamage::new();
-        d.mark(DirtyRect { min: [1, 1], max: [3, 3] });
+        d.mark(DirtyRect {
+            min: [1, 1],
+            max: [3, 3],
+        });
         assert_eq!(d.revision(), 1);
         assert_eq!(d.damage(Revision::new(0)), Some(PixelRect::new(1, 1, 4, 4)));
         // Nothing new for a display already at revision 1.
         assert_eq!(d.damage(Revision::new(1)), Some(PixelRect::default()));
 
-        d.mark(DirtyRect { min: [5, 5], max: [6, 6] });
+        d.mark(DirtyRect {
+            min: [5, 5],
+            max: [6, 6],
+        });
         assert_eq!(d.revision(), 2);
         assert_eq!(d.damage(Revision::new(1)), Some(PixelRect::new(5, 5, 7, 7)));
         // Older than the kept history: the display must read everything.
@@ -396,8 +494,14 @@ mod tests {
     #[test]
     fn damage_merges_a_frame_of_several_marks() {
         let mut d = CanvasDamage::new();
-        d.mark(DirtyRect { min: [0, 0], max: [1, 1] });
-        d.mark(DirtyRect { min: [4, 2], max: [5, 3] });
+        d.mark(DirtyRect {
+            min: [0, 0],
+            max: [1, 1],
+        });
+        d.mark(DirtyRect {
+            min: [4, 2],
+            max: [5, 3],
+        });
         assert_eq!(d.damage(Revision::new(0)), Some(PixelRect::new(0, 0, 6, 4)));
     }
 
@@ -405,7 +509,10 @@ mod tests {
     fn mark_all_is_the_whole_document() {
         let mut d = CanvasDamage::new();
         d.mark_all([10, 8]);
-        assert_eq!(d.damage(Revision::new(0)), Some(PixelRect::new(0, 0, 10, 8)));
+        assert_eq!(
+            d.damage(Revision::new(0)),
+            Some(PixelRect::new(0, 0, 10, 8))
+        );
     }
 }
 
@@ -420,7 +527,16 @@ mod detail_tests {
         for y in 0..h {
             for x in 0..w {
                 let t = x as f32 / (w.max(2) - 1) as f32;
-                img.set_pixel(x, y, Rgba { r: t, g: 1.0 - t, b: 0.5, a: 1.0 });
+                img.set_pixel(
+                    x,
+                    y,
+                    Rgba {
+                        r: t,
+                        g: 1.0 - t,
+                        b: 0.5,
+                        a: 1.0,
+                    },
+                );
             }
         }
         img
@@ -474,7 +590,10 @@ mod detail_tests {
         let mut detail = egui::ColorImage::default();
         src.read(region, 1, &mut detail);
         assert_eq!(base.size, detail.size);
-        assert_eq!(base.pixels, detail.pixels, "detalhe==base na mesma região/factor");
+        assert_eq!(
+            base.pixels, detail.pixels,
+            "detalhe==base na mesma região/factor"
+        );
     }
 
     #[test]
@@ -492,7 +611,10 @@ mod detail_tests {
         // Primeiro texel: média do 4x4 do gradiente em x (t≈0..3/63) → r baixo.
         let first = out.pixels[0].r();
         let last = out.pixels[15].r();
-        assert!(first < last, "gradiente preservado na redução: {first} < {last}");
+        assert!(
+            first < last,
+            "gradiente preservado na redução: {first} < {last}"
+        );
     }
 }
 
@@ -510,7 +632,10 @@ mod detail_ppp_tests {
         for ppp in [1.0f32, 2.0, 1.5] {
             let zoom = CanvasView::points_per_unit(1.0, ppp);
             let device = zoom * f64::from(ppp);
-            assert!((device - 1.0).abs() < 1e-9, "100% a ppp={ppp}: device_zoom={device}");
+            assert!(
+                (device - 1.0).abs() < 1e-9,
+                "100% a ppp={ppp}: device_zoom={device}"
+            );
             // 200% → 2.0
             let zoom2 = CanvasView::points_per_unit(2.0, ppp);
             assert!((zoom2 * f64::from(ppp) - 2.0).abs() < 1e-9);

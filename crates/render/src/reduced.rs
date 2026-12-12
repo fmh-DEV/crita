@@ -163,7 +163,10 @@ mod tests {
         let out = reduce_by_factor(&img, PixelRect::of_size(2, 1), 2);
         assert_eq!((out.width(), out.height()), (1, 1));
         let c = out.get(0, 0);
-        assert!((c.r - 0.5).abs() < 1e-6 && (c.b - 0.5).abs() < 1e-6 && (c.a - 1.0).abs() < 1e-6, "{c:?}");
+        assert!(
+            (c.r - 0.5).abs() < 1e-6 && (c.b - 0.5).abs() < 1e-6 && (c.a - 1.0).abs() < 1e-6,
+            "{c:?}"
+        );
     }
 
     #[test]
@@ -196,7 +199,10 @@ mod tests {
         let out = reduce_by_factor(&img, PixelRect::of_size(5, 1), 2);
         assert_eq!(out.width(), 3);
         let last = out.get(2, 0);
-        assert!((last.r - 0.8).abs() < 1e-6, "última célula = coluna 4: {last:?}");
+        assert!(
+            (last.r - 0.8).abs() < 1e-6,
+            "última célula = coluna 4: {last:?}"
+        );
     }
 
     #[test]
@@ -205,9 +211,15 @@ mod tests {
         let out = reduce_by_factor(&img, PixelRect::new(-2, 0, 2, 2), 2);
         assert_eq!(out.width(), 2);
         let left = out.get(0, 0);
-        assert!((left.r).abs() < 1e-6 && (left.a).abs() < 1e-6, "margem transparente: {left:?}");
+        assert!(
+            (left.r).abs() < 1e-6 && (left.a).abs() < 1e-6,
+            "margem transparente: {left:?}"
+        );
         let right = out.get(1, 0);
-        assert!((right.r - 1.0).abs() < 1e-6 && (right.a - 1.0).abs() < 1e-6, "{right:?}");
+        assert!(
+            (right.r - 1.0).abs() < 1e-6 && (right.a - 1.0).abs() < 1e-6,
+            "{right:?}"
+        );
     }
 
     #[test]
@@ -228,13 +240,22 @@ mod tests {
         // The part's texels are the full reduction's texels at the cell offset.
         let ox = ((snapped.x0 - origin.x0) / factor as i32) as usize;
         let oy = ((snapped.y0 - origin.y0) / factor as i32) as usize;
-        assert_eq!((part.width(), part.height()), (snapped.width() as usize / factor as usize, snapped.height() as usize / factor as usize));
+        assert_eq!(
+            (part.width(), part.height()),
+            (
+                snapped.width() as usize / factor as usize,
+                snapped.height() as usize / factor as usize
+            )
+        );
         for y in 0..part.height() {
             for x in 0..part.width() {
                 let a = part.get(x, y);
                 let b = full.get(ox + x, oy + y);
                 assert!(
-                    (a.r - b.r).abs() < 1e-6 && (a.g - b.g).abs() < 1e-6 && (a.b - b.b).abs() < 1e-6 && (a.a - b.a).abs() < 1e-6,
+                    (a.r - b.r).abs() < 1e-6
+                        && (a.g - b.g).abs() < 1e-6
+                        && (a.b - b.b).abs() < 1e-6
+                        && (a.a - b.a).abs() < 1e-6,
                     "({x},{y}): {a:?} != {b:?}"
                 );
             }
@@ -244,8 +265,14 @@ mod tests {
     #[test]
     fn snap_to_cells_widens_and_clamps() {
         let origin = PixelRect::new(0, 0, 10, 10);
-        assert_eq!(snap_to_cells(PixelRect::new(5, 6, 7, 8), origin, 4), PixelRect::new(4, 4, 8, 8));
-        assert_eq!(snap_to_cells(PixelRect::new(-3, -3, 2, 2), origin, 4), PixelRect::new(0, 0, 4, 4));
+        assert_eq!(
+            snap_to_cells(PixelRect::new(5, 6, 7, 8), origin, 4),
+            PixelRect::new(4, 4, 8, 8)
+        );
+        assert_eq!(
+            snap_to_cells(PixelRect::new(-3, -3, 2, 2), origin, 4),
+            PixelRect::new(0, 0, 4, 4)
+        );
         assert!(snap_to_cells(PixelRect::new(20, 20, 22, 22), origin, 4).is_empty());
     }
 }

@@ -75,7 +75,8 @@ fn bench_region_vs_grid() {
         let (ms_region, c_region) = run(SampleMode::RegionMean, radius);
         let (ms_grid4, c_grid4) = run(SampleMode::Grid(4), radius);
         let (ms_grid8, c_grid8) = run(SampleMode::Grid(8), radius);
-        let d = |a: Rgba, b: Rgba| ((a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs()) / 3.0;
+        let d =
+            |a: Rgba, b: Rgba| ((a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs()) / 3.0;
         println!(
             "radius={radius:5.1}: RegionMean {ms_region:7.3}ms  Grid(4) {ms_grid4:7.3}ms  Grid(8) {ms_grid8:7.3}ms | \
              colour d(grid4)={:.4} d(grid8)={:.4}",
@@ -83,7 +84,11 @@ fn bench_region_vs_grid() {
             d(c_region, c_grid8),
         );
         // Correctness: both modes converge on the same colour (no sampling bias).
-        assert!(d(c_region, c_grid8) < 0.06, "grid8 diverge da média: {}", d(c_region, c_grid8));
+        assert!(
+            d(c_region, c_grid8) < 0.06,
+            "grid8 diverge da média: {}",
+            d(c_region, c_grid8)
+        );
     }
 }
 
@@ -98,15 +103,28 @@ fn grid_matches_region_mean_on_uniform_canvas() {
         }
     }
     let r = 16.0;
-    let region = img.sampled_color_mode(64.0, 64.0, r, SampleMode::RegionMean).unwrap();
+    let region = img
+        .sampled_color_mode(64.0, 64.0, r, SampleMode::RegionMean)
+        .unwrap();
     for n in [3u32, 4, 8] {
-        let g = img.sampled_color_mode(64.0, 64.0, r, SampleMode::Grid(n)).unwrap();
-        assert!((region.r - g.r).abs() < 0.02, "n={n} r {} vs {}", region.r, g.r);
+        let g = img
+            .sampled_color_mode(64.0, 64.0, r, SampleMode::Grid(n))
+            .unwrap();
+        assert!(
+            (region.r - g.r).abs() < 0.02,
+            "n={n} r {} vs {}",
+            region.r,
+            g.r
+        );
         assert!((region.g - g.g).abs() < 0.02);
         assert!((region.b - g.b).abs() < 0.02);
     }
     // Empty canvas: no ink, auto-mix must not pick a colour.
     let empty = Image::new(64, 64, Rgba::TRANSPARENT);
-    assert!(empty.sampled_color_mode(32.0, 32.0, 8.0, SampleMode::RegionMean).is_none());
-    assert!(empty.sampled_color_mode(32.0, 32.0, 8.0, SampleMode::Grid(8)).is_none());
+    assert!(empty
+        .sampled_color_mode(32.0, 32.0, 8.0, SampleMode::RegionMean)
+        .is_none());
+    assert!(empty
+        .sampled_color_mode(32.0, 32.0, 8.0, SampleMode::Grid(8))
+        .is_none());
 }
