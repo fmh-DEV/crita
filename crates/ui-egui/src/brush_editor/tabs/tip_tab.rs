@@ -1,0 +1,541 @@
+//! Brush Tip tab of the brush editor: the Auto/Predefined/Text sub-tabs, the
+//! tip preview, the built-in gallery, image import and text rasterisation.
+
+use craft::ui::contract::Show as _;
+use craft::ui::display::{Picture, PictureSize};
+use craft::ui::list::ThumbSize;
+use craft::ui::primitives::Revision;
+use crita_brush_engine::{BrushType, MaskType, SampledTip, TipKind, TipShape};
+use eframe::egui;
+
+use crate::brush_editor::curve_widget::{curve_editor, spacing_slider};
+use crate::brush_editor::tip_preview::{
+    brush_kind_label, brush_tip_preview, builtin_tips, gray_tile_preview, load_image_as_tip,
+    rasterize_text,
+};
+use crate::brush_editor::BrushEditor;
+use crate::i18n::t;
+
+impl BrushEditor {
+    pub(crate) fn tip_ui(&mut self, ui: &mut egui::Ui) {
+        // Three exclusive tabs (Krita: Auto / Predefined / Text, each keeping
+        // its own settings). The active tab is `opts.brush_type`; switching it
+        // never loses the other tabs' data.
+        ui.horizontal(|ui| {
+            let tabs = [
+                (BrushType::Auto, t("Auto")),
+                (BrushType::Predefined, t("Predefined")),
+                (BrushType::Text, t("Text")),
+            ];
+            for (kind, label) in tabs {
+                if ui
+                    .selectable_label(self.opts.brush_type == kind, label)
+                    .clicked()
+                {
+                    self.opts.brush_type = kind;
+                }
+            }
+        });
+        ui.separator();
+        // Preview of the current tip (Krita: brush->image() fitted into the tab).
+        self.tip_preview(ui);
+        ui.separator();
+        match self.opts.brush_type {
+            BrushType::Auto => self.auto_tip_ui(ui),
+            BrushType::Predefined => self.predefined_tip_ui(ui),
+            BrushType::Text => self.text_tip_ui(ui),
+        }
+    }
+
+    /// The tip thumbnail for whichever tab is active.
+
+    pub(crate) fn tip_preview(&mut self, ui: &mut egui::Ui) {
+        // Revision must change whenever the *bitmap content* changes, not just
+        // its size (every built-in tip is the same 64×64, so `data.len()` is the
+        // same and the Picture cache would keep showing the first tip). Hash the
+        // bytes plus the adjustments that affect the preview.
+        let bmp = &self.opts.sampled.bitmap;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis
+        for &b in bmp.data.iter() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let adj = (
+            self.opts.sampled.auto_midpoint,
+            self.opts.sampled.midpoint,
+            self.opts.sampled.brightness.to_bits(),
+            self.opts.sampled.contrast.to_bits(),
+        );
+        let revision = Revision::of(&format!(
+            "{:?}|{:?}|{}x{}|{:?}|{h:x}",
+            self.opts.brush_type, self.opts.tip, bmp.width, bmp.height, adj,
+        ));
+        let image = || self.current_tip_preview();
+        ui.vertical_centered(|ui| {
+            Picture::new("", 0xC71A_7B5, &image)
+                .revision(revision)
+                .extent(PictureSize::Thumb(ThumbSize::Large))
+                .show(ui);
+        });
+    }
+
+    pub(crate) fn current_tip_preview(&self) -> egui::ColorImage {
+        match self.opts.brush_type {
+            BrushType::Auto => brush_tip_preview(&self.opts.tip),
+            BrushType::Predefined | BrushType::Text => {
+                gray_tile_preview(&self.opts.sampled.bitmap, &self.opts.sampled)
+            }
+        }
+    }
+
+    pub(crate) fn auto_tip_ui(&mut self, ui: &mut egui::Ui) {
+        {
+            {
+                let tip = &mut self.opts.tip;
+                // Krita's Brush Tip order: Mask Type, Shape, Anti-alias,
+                // Diameter (Size lives in Tool Settings), Ratio, Fade, Angle,
+                // Spikes, Randomness, Density, Spacing.
+                ui.horizontal(|ui| {
+                    ui.label(t("Mask Type"));
+                    egui::ComboBox::from_id_salt("tip-type")
+                        .selected_text(match tip.mask_type {
+                            MaskType::Default => t("Default"),
+                            MaskType::Soft => t("Soft"),
+                            MaskType::Gaussian => t("Gaussian"),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut tip.mask_type,
+                                MaskType::Default,
+                                t("Default"),
+                            );
+                            ui.selectable_value(&mut tip.mask_type, MaskType::Soft, t("Soft"));
+                            ui.selectable_value(
+                                &mut tip.mask_type,
+                                MaskType::Gaussian,
+                                t("Gaussian"),
+                            );
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t("Shape"));
+                    egui::ComboBox::from_id_salt("tip-shape")
+                        .selected_text(match tip.shape {
+                            TipShape::Circle => t("Circle"),
+                            TipShape::Rectangle => t("Rectangle"),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut tip.shape, TipShape::Circle, t("Circle"));
+                            ui.selectable_value(
+                                &mut tip.shape,
+                                TipShape::Rectangle,
+                                t("Rectangle"),
+                            );
+                        });
+                });
+                ui.checkbox(&mut tip.antialias, t("Antialias edges"));
+
+                let mut ratio = tip.ratio;
+                if ui
+                    .add(egui::Slider::new(&mut ratio, 0.01..=1.0).text(t("Ratio")))
+                    .changed()
+                {
+                    tip.ratio = ratio;
+                }
+
+                // Krita: the Soft mask replaces the Fade fields with its
+                // softness curve (the curve IS the falloff); showing Fade there
+                // would have no effect on the mask.
+                if tip.mask_type == MaskType::Soft {
+                    ui.add_space(4.0);
+                    ui.label(t("Softness curve"));
+                    curve_editor(ui, &mut tip.softness_curve, &mut self.soft_drag);
+                } else {
+                    ui.label(t("Fade"));
+                    ui.checkbox(&mut self.fade_link, t("Link fade H/V"));
+                    let mut fade_h = tip.fade_h * 100.0;
+                    let mut fade_v = tip.fade_v * 100.0;
+                    if self.fade_link {
+                        if ui
+                            .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade %")))
+                            .changed()
+                        {
+                            tip.fade_h = fade_h / 100.0;
+                            tip.fade_v = fade_h / 100.0;
+                        }
+                    } else {
+                        if ui
+                            .add(egui::Slider::new(&mut fade_h, 0.0..=100.0).text(t("Fade H %")))
+                            .changed()
+                        {
+                            tip.fade_h = fade_h / 100.0;
+                        }
+                        if ui
+                            .add(egui::Slider::new(&mut fade_v, 0.0..=100.0).text(t("Fade V %")))
+                            .changed()
+                        {
+                            tip.fade_v = fade_v / 100.0;
+                        }
+                    }
+                }
+
+                let mut angle = tip.angle.to_degrees();
+                if ui
+                    .add(egui::Slider::new(&mut angle, -180.0..=180.0).text(t("Angle °")))
+                    .changed()
+                {
+                    tip.angle = angle.to_radians();
+                }
+                ui.add(egui::Slider::new(&mut tip.spikes, 2..=20).text(t("Spikes")));
+                let mut randomness = tip.randomness * 100.0;
+                if ui
+                    .add(egui::Slider::new(&mut randomness, 0.0..=100.0).text(t("Randomness %")))
+                    .changed()
+                {
+                    tip.randomness = randomness / 100.0;
+                }
+                let mut density = tip.density * 100.0;
+                if ui
+                    .add(egui::Slider::new(&mut density, 0.0..=100.0).text(t("Density %")))
+                    .changed()
+                {
+                    tip.density = density / 100.0;
+                }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut tip.auto_spacing, t("Auto"))
+                        .on_hover_text(t("Automatic spacing: coeff·√diameter"));
+                    // Krita: Spacing stays editable with Auto on (it is not
+                    // greyed out). The engine ignores `params.spacing` while
+                    // auto drives the step, so with Auto we edit the *effective
+                    // fraction* (coeff/√diameter) and write it back into the auto
+                    // coefficient — dragging always changes the painted stroke
+                    // and nothing is overwritten on the next frame. With Auto
+                    // off, the same field is the manual fraction.
+                    let d = self.opts.size.max(1.0);
+                    let sqrt_d = d.sqrt();
+                    let mut spacing = if tip.auto_spacing {
+                        // coeff/√d is the equivalent fraction of the diameter.
+                        (tip.auto_spacing_coeff / sqrt_d).clamp(0.02, 10.0)
+                    } else {
+                        self.opts.spacing
+                    };
+                    if spacing_slider(ui, &mut spacing, &t("Spacing")) {
+                        if tip.auto_spacing {
+                            // fraction → coeff so auto spacing uses it.
+                            tip.auto_spacing_coeff = (spacing * sqrt_d).clamp(0.05, 5.0);
+                        } else {
+                            self.opts.spacing = spacing;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Predefined tab (Krita: `kis_predefined_brush_chooser`). Order matches
+    /// Krita's panel top-to-bottom: the tip gallery/import first, then the
+    /// current tip's name/details, then **Size → Rotation → Spacing → Brush
+    /// mode (+ adjustments) → Reset Predefined Tip**.
+
+    pub(crate) fn predefined_tip_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(t("Predefined brush tips"));
+        // Disk-backed tips first (from the brush-asset catalog; metadata only —
+        // pixels load lazily on click). Falls back to built-in procedural tips
+        // when no `assets/tips` folder is present.
+        let disk_tips = self.assets.tips();
+        if !disk_tips.is_empty() {
+            let mut clicked: Option<crate::brush_assets::TipEntry> = None;
+            egui::Grid::new("asset-gallery")
+                .num_columns(5)
+                .spacing([4.0, 4.0])
+                .show(ui, |ui| {
+                    for (i, entry) in disk_tips.iter().enumerate() {
+                        if ui
+                            .add(egui::Button::new(&entry.name).min_size(egui::vec2(44.0, 26.0)))
+                            .on_hover_text(format!("{} × {}", entry.width, entry.height))
+                            .clicked()
+                        {
+                            clicked = Some(entry.clone());
+                        }
+                        if (i + 1) % 5 == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            if let Some(entry) = clicked {
+                // Load (and cache) the prepared tip, then hand the engine a
+                // SampledTip whose bitmap is a shared Arc — no per-dab alloc.
+                if let Some(sampled) = self
+                    .assets
+                    .load_sampled(&entry.id, self.opts.sampled.effective_application())
+                {
+                    self.opts.sampled = sampled;
+                    self.opts.brush_type = BrushType::Predefined;
+                    self.predefined_name = entry.name;
+                }
+            }
+        } else {
+            // Gallery of procedural tips (no `.gbr` parser yet; a task of its own).
+            egui::Grid::new("predefined-gallery")
+                .num_columns(5)
+                .spacing([4.0, 4.0])
+                .show(ui, |ui| {
+                    for (i, (name, make)) in builtin_tips().into_iter().enumerate() {
+                        if ui
+                            .add(egui::Button::new(t(name)).min_size(egui::vec2(44.0, 26.0)))
+                            .clicked()
+                        {
+                            // Keep the brush-mode adjustments, swap the bitmap + name.
+                            // Built-in tips are generated grayscale images, treated as
+                            // IMAGE tips (they can use Color image/Lightness map, like a
+                            // colour .gbr in Krita).
+                            self.opts.sampled.bitmap = make();
+                            self.opts.sampled.kind = TipKind::Image;
+                            self.opts.sampled.refresh_auto_midpoint();
+                            self.opts.brush_type = BrushType::Predefined;
+                            self.predefined_name = name.to_owned();
+                        }
+                        if (i + 1) % 5 == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        }
+        ui.horizontal(|ui| {
+            ui.label(t("Import"));
+            ui.text_edit_singleline(&mut self.import_path);
+            if ui
+                .button(t("Load"))
+                .on_hover_text(t("Load the typed image path (PNG) as a tip"))
+                .clicked()
+            {
+                if let Some(tile) = load_image_as_tip(&self.import_path) {
+                    self.opts.sampled.bitmap = tile;
+                    // An imported image carries colour → IMAGE tip.
+                    self.opts.sampled.kind = TipKind::Image;
+                    self.opts.sampled.refresh_auto_midpoint();
+                    self.opts.brush_type = BrushType::Predefined;
+                    self.predefined_name = std::path::Path::new(self.import_path.trim())
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Imported")
+                        .to_owned();
+                }
+            }
+        });
+        ui.separator();
+        // Current tip name + details (Krita: name label + "Mask/Image (W × H)").
+        let (bw, bh) = {
+            let b = &self.opts.sampled.bitmap;
+            (b.width, b.height)
+        };
+        let name = if self.predefined_name.is_empty() {
+            t("Brush Tip")
+        } else {
+            self.predefined_name.clone()
+        };
+        ui.label(egui::RichText::new(name).strong());
+        ui.label(format!(
+            "{} ({bw} × {bh})",
+            brush_kind_label(self.opts.sampled.application)
+        ));
+        ui.add_space(4.0);
+        // Size (Krita shows it here; it is the same value as Tool Settings'
+        // "Brush size" — `opts.size` — not a second copy).
+        ui.add(egui::Slider::new(&mut self.opts.size, 1.0..=1000.0).text(t("Size")));
+        // Rotation.
+        let mut angle = self.opts.tip.angle.to_degrees();
+        if ui
+            .add(egui::Slider::new(&mut angle, -180.0..=180.0).text(t("Rotation °")))
+            .changed()
+        {
+            self.opts.tip.angle = angle.to_radians();
+        }
+        // Spacing (Auto + value), same semantics as the Auto tab.
+        self.spacing_row(ui);
+        ui.separator();
+        // Brush mode (Krita: the combo is disabled when the tip offers a single
+        // application — an alpha-only MASK tip; and the Neutral point/Brightness/
+        // Contrast only enable for the lightness-based modes, `adjustmentsEnabled
+        // = currentIndex > 1`).
+        let supported = self.opts.sampled.supported_applications();
+        let app_enabled = supported.len() > 1;
+        let mut app = self.opts.sampled.effective_application();
+        ui.horizontal(|ui| {
+            ui.label(t("Brush mode"));
+            ui.add_enabled_ui(app_enabled, |ui| {
+                egui::ComboBox::from_id_salt("predefined-application")
+                    .selected_text(brush_kind_label(app))
+                    .show_ui(ui, |ui| {
+                        for &a in supported {
+                            ui.selectable_value(&mut app, a, brush_kind_label(a));
+                        }
+                    });
+            });
+        });
+        // Keep the stored application consistent with what the tip supports.
+        self.opts.sampled.application = app;
+        let adj_enabled = app.uses_lightness_adjustments();
+        ui.add_enabled_ui(adj_enabled, |ui| {
+            let mut auto_mid = self.opts.sampled.auto_midpoint;
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut auto_mid, t("Auto")).changed() {
+                    self.opts.sampled.auto_midpoint = auto_mid;
+                }
+                // Krita keeps the Neutral point slider enabled even with Auto on:
+                // Auto only makes the *effective* neutral point follow the tip's
+                // mean; the field stays interactive (and shows that mean).
+                let mut mid = if auto_mid {
+                    (self.opts.sampled.effective_midpoint() * 255.0).round() as i32
+                } else {
+                    self.opts.sampled.midpoint as i32
+                };
+                let resp = ui.add(egui::Slider::new(&mut mid, 0..=255).text(t("Neutral point")));
+                if resp.changed() && !auto_mid {
+                    // While Auto is off, a drag sets the manual midpoint.
+                    self.opts.sampled.midpoint = mid.clamp(0, 255) as u8;
+                }
+                resp.on_hover_text(if auto_mid {
+                    t("Auto: the neutral point follows the tip's mean luminance")
+                } else {
+                    t("Manual neutral point")
+                });
+            });
+            let mut bright = self.opts.sampled.brightness * 100.0;
+            if ui
+                .add(egui::Slider::new(&mut bright, -100.0..=100.0).text(t("Brightness %")))
+                .changed()
+            {
+                self.opts.sampled.brightness = (bright / 100.0).clamp(-1.0, 1.0);
+            }
+            let mut contrast = self.opts.sampled.contrast * 100.0;
+            if ui
+                .add(egui::Slider::new(&mut contrast, -100.0..=100.0).text(t("Contrast %")))
+                .changed()
+            {
+                self.opts.sampled.contrast = (contrast / 100.0).clamp(-1.0, 1.0);
+            }
+            if ui.button(t("Reset Adjustments")).clicked() {
+                self.opts.sampled.auto_midpoint = true;
+                self.opts.sampled.midpoint = 127;
+                self.opts.sampled.brightness = 0.0;
+                self.opts.sampled.contrast = 0.0;
+            }
+        });
+        ui.add_space(6.0);
+        if ui
+            .button(t("Reset Predefined Tip"))
+            .on_hover_text(t("Restore the tip bitmap and its adjustments to defaults"))
+            .clicked()
+        {
+            self.opts.sampled = SampledTip::default();
+            self.predefined_name.clear();
+        }
+    }
+
+    /// Text tab (Krita: `kis_text_brush_chooser`): text, font size, spacing,
+    /// pipe mode. Rasterised with `fontdue` to a grayscale mask stored in
+    /// `opts.sampled` (Krita rasterises its text tips the same way).
+
+    pub(crate) fn text_tip_ui(&mut self, ui: &mut egui::Ui) {
+        let mut text_changed = false;
+        ui.horizontal(|ui| {
+            ui.label(t("Text"));
+            text_changed = ui.text_edit_singleline(&mut self.text.text).changed();
+        });
+        if text_changed {
+            self.rebuild_text_tip();
+        }
+        let mut size = self.text.font_size;
+        if ui
+            .add(egui::Slider::new(&mut size, 8.0..=512.0).text(t("Font size")))
+            .changed()
+        {
+            self.text.font_size = size;
+            self.rebuild_text_tip();
+        }
+        let mut pipe = self.text.pipe_mode;
+        if ui
+            .checkbox(&mut pipe, t("Pipe mode"))
+            .on_hover_text(t("Use only one character at a time"))
+            .changed()
+        {
+            self.text.pipe_mode = pipe;
+            self.rebuild_text_tip();
+        }
+        self.rotation_and_spacing(ui);
+        // Ensure the tip reflects the text whenever this tab is shown (e.g. the
+        // very first time, or after switching tabs away and back).
+        let sig = (
+            self.text.text.clone(),
+            self.text.font_size.to_bits(),
+            self.text.pipe_mode,
+        );
+        if self.text.last_render.as_ref() != Some(&sig) && !self.text.text.trim().is_empty() {
+            self.rebuild_text_tip();
+        }
+    }
+
+    /// Rotation (Angle) and Spacing shared by the Predefined and Text tabs
+    /// (Krita: `CommonData` angle/spacing live here, not per tab).
+
+    pub(crate) fn rotation_and_spacing(&mut self, ui: &mut egui::Ui) {
+        let mut angle = self.opts.tip.angle.to_degrees();
+        if ui
+            .add(egui::Slider::new(&mut angle, -180.0..=180.0).text(t("Rotation °")))
+            .changed()
+        {
+            self.opts.tip.angle = angle.to_radians();
+        }
+        self.spacing_row(ui);
+    }
+
+    /// The Auto + Spacing row (shared by the Predefined and Text tabs).
+
+    pub(crate) fn spacing_row(&mut self, ui: &mut egui::Ui) {
+        let tip = &mut self.opts.tip;
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut tip.auto_spacing, t("Auto"))
+                .on_hover_text(t("Automatic spacing"));
+            let d = self.opts.size.max(1.0);
+            let sqrt_d = d.sqrt();
+            let mut spacing = if tip.auto_spacing {
+                (tip.auto_spacing_coeff / sqrt_d).clamp(0.02, 10.0)
+            } else {
+                self.opts.spacing
+            };
+            if spacing_slider(ui, &mut spacing, &t("Spacing")) {
+                if tip.auto_spacing {
+                    tip.auto_spacing_coeff = (spacing * sqrt_d).clamp(0.05, 5.0);
+                } else {
+                    self.opts.spacing = spacing;
+                }
+            }
+        });
+    }
+
+    /// Rasterises the current text into `opts.sampled.bitmap`.
+
+    pub(crate) fn rebuild_text_tip(&mut self) {
+        let text = if self.text.pipe_mode {
+            self.text
+                .text
+                .chars()
+                .next()
+                .map(String::from)
+                .unwrap_or_default()
+        } else {
+            self.text.text.clone()
+        };
+        self.text.last_render = Some((
+            self.text.text.clone(),
+            self.text.font_size.to_bits(),
+            self.text.pipe_mode,
+        ));
+        if let Some(tile) = rasterize_text(&text, self.text.font_size) {
+            self.opts.sampled.bitmap = tile;
+            self.opts.sampled.refresh_auto_midpoint();
+            self.opts.brush_type = BrushType::Text;
+        }
+    }
+}

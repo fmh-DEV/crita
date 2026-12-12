@@ -1,0 +1,185 @@
+#[cfg(test)]
+mod spacing_curve_tests {
+    use super::super::{spacing_curve_frac, spacing_from_frac};
+
+    #[test]
+    fn spacing_curve_round_trips_and_places_one_near_the_middle() {
+        // Idempotência valor→fração→valor em toda a faixa.
+        for v in [0.02_f64, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 5.0, 10.0] {
+            let back = spacing_from_frac(spacing_curve_frac(v));
+            assert!((back - v).abs() < 1e-3, "round-trip {v} -> {back}");
+        }
+        // Curva não linear: 1.00 perto do meio; 5.00 bem acima; extremos fixos.
+        assert!((spacing_curve_frac(1.0) - 0.5).abs() < 0.05, "1.00 ~ meio");
+        assert!(spacing_curve_frac(5.0) > 0.75, "5.00 bem acima do meio");
+        assert!(spacing_curve_frac(0.02) < 1e-6);
+        assert!((spacing_curve_frac(10.0) - 1.0).abs() < 1e-6);
+        // Mais resolução na faixa baixa: 0.02..=1.00 ocupa ~metade da barra.
+        assert!(spacing_curve_frac(1.0) > 0.45, "faixa baixa ocupa ~metade");
+    }
+}
+
+#[cfg(test)]
+mod color_tree_tests {
+    use super::super::{BrushEditor, ColorItem, OptionId};
+    use crita_brush_engine::PixelBrushParams;
+
+    #[test]
+    fn color_items_have_distinct_indices_into_visibility_table() {
+        // The `Color` tree rows write `color_exposed[item.index()]`; indices
+        // must be unique and in range so each row's eye is independent.
+        let mut seen = std::collections::HashSet::new();
+        for item in ColorItem::ALL {
+            let i = item.index();
+            assert!(
+                i < ColorItem::ALL.len(),
+                "{:?} index {i} out of range",
+                item
+            );
+            assert!(seen.insert(i), "duplicate index {i} for {:?}", item);
+        }
+        assert_eq!(seen.len(), ColorItem::ALL.len());
+    }
+
+    #[test]
+    fn color_toggle_roundtrips_through_is_enabled() {
+        // is_enabled reflects set_enabled for checkable items (the tree's on/off
+        // checkbox); mode-only items are always "on".
+        let mut b = PixelBrushParams::default();
+        for item in ColorItem::ALL {
+            if item.is_checkable() {
+                let before = item.is_enabled(&b);
+                item.set_enabled(&mut b, !before);
+                assert_eq!(item.is_enabled(&b), !before, "{:?} não alternou", item);
+            } else {
+                assert!(
+                    item.is_enabled(&b),
+                    "{:?} (mode) deve estar sempre on",
+                    item
+                );
+            }
+        }
+        // Specific flags land where expected.
+        let mut b = PixelBrushParams::default();
+        ColorItem::Airbrush.set_enabled(&mut b, true);
+        assert!(b.airbrush.enabled);
+        ColorItem::Darken.set_enabled(&mut b, true);
+        assert!(b.color_dynamics.darken.is_checked);
+    }
+
+    #[test]
+    fn flow_row_has_a_visible_second_toggle_and_is_not_checkable() {
+        // Flow keeps Krita's "not checkable" semantics (engine ignores the
+        // flag), so the tree must render a fixed/always-on second toggle — not
+        // an empty gap that looks like the checkbox vanished.
+        assert!(
+            !OptionId::Flow.is_checkable(),
+            "Flow deve ser não-switchable"
+        );
+        // And the default brush editor exposes a 10-slot table (one per General
+        // option) plus a Color table sized to the Color tree.
+        let ed = BrushEditor::default();
+        assert_eq!(ed.exposed.len(), OptionId::ALL.len());
+        assert_eq!(ed.color_exposed.len(), ColorItem::ALL.len());
+    }
+
+    #[test]
+    fn precision_ui_round_trips_and_syncs() {
+        use super::super::{precision_tooltip, PrecisionUi};
+        use crita_brush_engine::PrecisionMode;
+
+        // Default edit-state matches Krita: level 5, Auto off.
+        let mut ui = PrecisionUi::default();
+        assert_eq!(
+            ui.to_mode(),
+            PrecisionMode {
+                level: 5,
+                auto: false
+            }
+        );
+
+        // Level is clamped to 1..=5 and round-trips through the model.
+        ui.level = 9;
+        assert_eq!(
+            ui.to_mode(),
+            PrecisionMode {
+                level: 5,
+                auto: false
+            }
+        );
+        ui.level = 0;
+        assert_eq!(
+            ui.to_mode(),
+            PrecisionMode {
+                level: 1,
+                auto: false
+            }
+        );
+        ui.level = 4;
+        ui.auto = true;
+        assert_eq!(
+            ui.to_mode(),
+            PrecisionMode {
+                level: 4,
+                auto: true
+            }
+        );
+
+        // sync_from adopts an external preset value once, then is idempotent.
+        ui.sync_from(PrecisionMode {
+            level: 2,
+            auto: false,
+        });
+        assert_eq!(ui.level, 2);
+        assert!(!ui.auto);
+        ui.level = 3;
+        ui.sync_from(PrecisionMode {
+            level: 2,
+            auto: false,
+        }); // already adopted
+        assert_eq!(
+            ui.level, 3,
+            "não sobrescreve enquanto não mudou externamente"
+        );
+
+        // Every level has a distinct, non-empty tooltip (Krita text).
+        for lvl in 1..=5u8 {
+            assert!(
+                !precision_tooltip(lvl).is_empty(),
+                "nível {lvl} sem tooltip"
+            );
+        }
+        assert!(precision_tooltip(1).contains("fastest"));
+        assert!(precision_tooltip(5).contains("best quality"));
+    }
+
+    #[test]
+    fn auto_neutral_point_stays_available_and_resolves_the_mean() {
+        // Krita: in Lightness/Gradient map, Auto does NOT disable the Neutral
+        // point control; it makes the effective value follow the tip mean. The
+        // model must always expose an effective midpoint for the slider.
+        use crita_brush_engine::{BrushApplication, GrayTile, SampledTip, TipKind};
+        let mut s = SampledTip {
+            bitmap: GrayTile::from_fn(8, 8, |_, _| 0.2),
+            kind: TipKind::Image,
+            application: BrushApplication::LightnessMap,
+            auto_midpoint: true,
+            ..SampledTip::default()
+        };
+        s.refresh_auto_midpoint();
+        // Effective midpoint is the mean (~0.2), and it is displayable (0..255).
+        let shown = (s.effective_midpoint() * 255.0).round() as i32;
+        assert!(
+            (40..=60).contains(&shown),
+            "auto mostra a média ~51: {shown}"
+        );
+        // Toggling Auto off keeps an effective value (the manual midpoint).
+        s.auto_midpoint = false;
+        s.midpoint = 109;
+        let shown_manual = (s.effective_midpoint() * 255.0).round() as i32;
+        assert_eq!(shown_manual, 109, "manual exibe o valor configurado");
+        // Both application modes that enable adjustments allow this.
+        assert!(BrushApplication::LightnessMap.uses_lightness_adjustments());
+        assert!(BrushApplication::GradientMap.uses_lightness_adjustments());
+    }
+}
