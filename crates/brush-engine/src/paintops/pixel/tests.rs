@@ -2026,13 +2026,16 @@ mod masked_tests {
 
     #[test]
     fn masked_zero_opacity_leaves_primary_intact() {
-        // opacity == 0 ⇒ result == dst: the primary stroke is untouched.
+        // CSP/Photoshop uses opacity as the mix strength: opacity 0 ⇒ the
+        // primary is untouched. (Krita bakes opacity into the mask and forces
+        // Wash, so this invariant is specific to the dual-brush behavior.)
         let mut pb = base();
         pb.size = 20.0;
         pb.tip.auto_spacing = false;
         let plain = stroke(pb.clone());
         pb.masked_brush = MaskedBrush {
             enabled: true,
+            behavior: crate::MaskingBehavior::CspPhotoshop,
             composite_op: MaskingCompositeOp::Subtract,
             opacity: 0.0,
             size: 12.0,

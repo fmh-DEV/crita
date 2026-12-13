@@ -660,3 +660,55 @@ fn csp_behavior_runs_in_buildup_without_forcing_wash() {
         "CSP (BuildUp) != Krita (Wash) para o mesmo Multiply"
     );
 }
+
+#[test]
+fn wash_over_painted_background_caps_and_preserves() {
+    use crita_brush_engine::PaintingMode;
+    // Painted background (a>0), Wash with Opacity 0.5, several passes over the
+    // same point: alpha must not exceed the stroke opacity combo and the bg
+    // colour must be preserved off the stroke.
+    let bg = Rgba::rgb(0.2, 0.7, 0.2);
+    let mut p = wash_params(PaintingMode::Wash);
+    p.opacity = 0.5;
+    let mut img = Image::new(120, 60, Rgba::TRANSPARENT);
+    for y in 0..60 {
+        for x in 0..120 {
+            img.set_pixel(x, y, bg);
+        }
+    }
+    let mut b = PixelBrush::new(p);
+    b.reset_stroke();
+    for _ in 0..3 {
+        for i in 0..=40 {
+            b.line_to(&mut img, &PenSample::mouse(20.0 + i as f32 * 2.0, 30.0));
+        }
+    }
+    // Centre: stroke covered; effective alpha vs bg ≤ opacity-ish union, and the
+    // colour moved toward the blue brush but the pixel stays opaque (bg opaque).
+    let c = img.get(60, 30);
+    assert!(
+        (c.a - 1.0).abs() < 1e-3,
+        "Wash sobre bg opaco mantém alfa 1: {c:?}"
+    );
+    // Not the pure bg anymore (stroke covered), and not the pure brush either
+    // (capped by 0.5) → blue channel between bg and brush.
+    assert!(
+        c.b > bg.b && c.b < 0.9,
+        "mistura limitada pela opacidade: {c:?}"
+    );
+    // Far corner untouched.
+    let f = img.get(2, 2);
+    assert!(
+        (f.r - bg.r).abs() < 1e-6 && (f.g - bg.g).abs() < 1e-6,
+        "fundo preservado: {f:?}"
+    );
+}
+
+#[test]
+fn graytile_debug_is_short_and_never_dumps_bytes() {
+    use crita_brush_engine::GrayTile;
+    let t = GrayTile::from_u8(128, 128, vec![0u8; 16384]);
+    let s = format!("{t:?}");
+    assert!(s.len() < 200, "Debug curto: {}", s.len());
+    assert!(s.contains("width") && s.contains("128") && !s.contains("0, 0, 0"));
+}

@@ -17,11 +17,25 @@ use std::sync::Arc;
 /// A grayscale brush-tip bitmap (Krita/PhotoCraft: `GrayTile`). Row-major,
 /// 0 = transparent, 255 = full. Shared via `Arc` so cloning a brush setting on
 /// every pointer event copies a pointer, not a large tip.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GrayTile {
     pub width: u32,
     pub height: u32,
     pub data: Arc<[u8]>,
+}
+
+impl std::fmt::Debug for GrayTile {
+    /// O(1): never prints the bitmap bytes (a `Predefined`/`Text` tip can be
+    /// hundreds of KB; formatting it per frame was a UI bottleneck). Shows
+    /// dimensions, byte length and the `Arc` pointer instead.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrayTile")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("data_len", &self.data.len())
+            .field("ptr", &(Arc::as_ptr(&self.data) as *const u8))
+            .finish()
+    }
 }
 
 impl GrayTile {

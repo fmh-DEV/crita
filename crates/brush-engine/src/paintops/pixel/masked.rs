@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 
+use super::wash::TileHasher;
+
 use crate::mask::{dab_grid_bounds, AutoBrushMask, DabGeometry};
 use crate::paintops::StrokeState;
 use crate::pen::PenSample;
@@ -23,7 +25,7 @@ const TILE: usize = 64;
 /// Sparse per-stroke coverage buffer for the secondary tip.
 #[derive(Default)]
 pub struct MaskingBuffer {
-    tiles: HashMap<(i32, i32), Box<[f32; TILE * TILE]>>,
+    tiles: HashMap<(i32, i32), Box<[f32; TILE * TILE]>, std::hash::BuildHasherDefault<TileHasher>>,
     free: Vec<Box<[f32; TILE * TILE]>>,
     any: bool,
 }
@@ -118,9 +120,7 @@ impl MaskingBuffer {
     /// Clears the touched tiles back into the pool (capacity kept).
     pub fn reset(&mut self) {
         for (_, mut tile) in self.tiles.drain() {
-            for v in tile.iter_mut() {
-                *v = 0.0;
-            }
+            tile.fill(0.0);
             self.free.push(tile);
         }
         self.any = false;
@@ -136,6 +136,8 @@ pub(crate) struct MaskedStroke {
     /// Last effective opacity evaluated for the secondary (CSP/Photoshop uses
     /// it as the mix strength against the primary at compose time).
     pub last_eff_opacity: f32,
+    /// Reusable mask scratch (zero heap alloc per secondary dab).
+    pub mask_scratch: Vec<f32>,
 }
 
 impl Default for MaskedStroke {
@@ -145,6 +147,7 @@ impl Default for MaskedStroke {
             metrics: StrokeMetrics::new(0),
             average_opacity: 0.0,
             last_eff_opacity: 1.0,
+            mask_scratch: Vec::new(),
         }
     }
 }
@@ -223,10 +226,21 @@ pub(crate) fn rasterize_secondary_segment(
         // Deterministic tip seed from the secondary metrics (not 0).
         let tip_seed = (state.metrics.random_normalized() * u64::MAX as f64) as u64;
         let mask = match mb.brush_type {
-            BrushType::Auto => AutoBrushMask::with_tip(r, &geom, &mb.tip, tip_seed, [0.0, 0.0]),
-            BrushType::Predefined | BrushType::Text => {
-                AutoBrushMask::from_sampled(r, &geom, &mb.sampled, [0.0, 0.0])
-            }
+            BrushType::Auto => AutoBrushMask::with_tip_into(
+                &mut state.mask_scratch,
+                r,
+                &geom,
+                &mb.tip,
+                tip_seed,
+                [0.0, 0.0],
+            ),
+            BrushType::Predefined | BrushType::Text => AutoBrushMask::from_sampled_into(
+                &mut state.mask_scratch,
+                r,
+                &geom,
+                &mb.sampled,
+                [0.0, 0.0],
+            ),
         };
         // Evaluate opacity/flow dynamics for this secondary dab.
         let eff_opacity = if mb.opacity_option.is_checked {
@@ -268,6 +282,8 @@ pub(crate) fn rasterize_secondary_segment(
                 }
             }
         }
+        // Reclaim the scratch buffer for the next secondary dab (zero alloc).
+        state.mask_scratch = mask.into_data();
     };
     state.state.line_to(step, target.0, target.1, stamp);
 }

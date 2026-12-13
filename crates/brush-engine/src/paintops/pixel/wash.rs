@@ -7,18 +7,64 @@
 //! pixel is `blend(baseline, stroke)`, recomposed over the dirty region so the
 //! live preview stays real-time.
 //!
-//! Because everything is relative to `baseline`, later operations on the *same
-//! stroke* (Subtract/Multiply/Burn/Hard Mix via the Masked Brush) modulate or
-//! erase only this stroke's ink — the pre-existing canvas is restored from
-//! `baseline`, never corrupted. Sparse 64×64 tiles with a reusable pool keep it
-//! zero-allocation per dab after warm-up. Only active in `Wash` (BuildUp/Erase
-//! keep their direct paths).
+//! Crucially the stroke channel is **isolated from the baseline**: alpha is
+//! accumulated against the stroke's own coverage (`WashTexel.alpha`), never
+//! against the on-canvas alpha (which already contains earlier dabs of this
+//! stroke). Only the final `compose` reads the baseline. This keeps Wash from
+//! double-applying alpha or building past the stroke opacity over pre-existing
+//! art.
+//!
+//! Sparse 64×64 tiles with a reusable pool + a fast integer hasher keep the hot
+//! loop allocation-free and hash-light (one map lookup per touched tile row, not
+//! per pixel). Only active in `Wash` (BuildUp/Erase keep their direct paths).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::surface::Rgba;
 
 const TILE: usize = 64;
+const TILE_AREA: usize = TILE * TILE;
+
+/// Fast FNV-1a hasher for `(i32, i32)` tile coordinates — avoids SipHash on the
+/// per-tile lookups of the hot loop without adding a crate.
+#[derive(Default)]
+pub struct TileHasher(pub u64);
+
+impl Hasher for TileHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        // Mix the (tx,ty) packed word directly.
+        let mut h = n.wrapping_add(0xcbf2_9ce4_8422_2325);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        self.0 = h;
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        }
+    }
+}
+
+type TileMap<V> = HashMap<(i32, i32), Box<V>, BuildHasherDefault<TileHasher>>;
 
 #[derive(Clone, Copy)]
 struct WashTexel {
@@ -38,105 +84,86 @@ impl Default for WashTexel {
 
 #[derive(Default)]
 pub struct WashBuffer {
-    baseline: HashMap<(i32, i32), Box<[Rgba; TILE * TILE]>>,
-    stroke: HashMap<(i32, i32), Box<[WashTexel; TILE * TILE]>>,
-    free_rgba: Vec<Box<[Rgba; TILE * TILE]>>,
-    free_texel: Vec<Box<[WashTexel; TILE * TILE]>>,
+    baseline: TileMap<[Rgba; TILE_AREA]>,
+    stroke: TileMap<[WashTexel; TILE_AREA]>,
+    free_rgba: Vec<Box<[Rgba; TILE_AREA]>>,
+    free_texel: Vec<Box<[WashTexel; TILE_AREA]>>,
     touched: bool,
 }
 
 #[inline]
 fn tile_coord(px: i32, py: i32) -> (i32, i32) {
-    (px.div_euclid(TILE as i32), py.div_euclid(TILE as i32))
+    // 64 is a power of two: `div_euclid`/`rem_euclid` collapse to shifts.
+    (px >> 6, py >> 6)
 }
 
 #[inline]
-fn slot(px: i32, py: i32) -> usize {
-    let lx = px.rem_euclid(TILE as i32) as usize;
-    let ly = py.rem_euclid(TILE as i32) as usize;
-    ly * TILE + lx
+fn local_slot(px: i32, py: i32) -> usize {
+    ((py & 63) as usize) * TILE + (px & 63) as usize
 }
 
 impl WashBuffer {
-    /// Ensures the baseline tile for `(px,py)` holds the original surface pixel
-    /// (called on first touch of the pixel in this stroke).
-    fn ensure_baseline(&mut self, px: i32, py: i32, orig: Rgba) {
-        let (tx, ty) = tile_coord(px, py);
-        let idx = slot(px, py);
-        let tile = self.baseline.entry((tx, ty)).or_insert_with(|| {
-            self.free_rgba
-                .pop()
-                .unwrap_or_else(|| Box::new([Rgba::TRANSPARENT; TILE * TILE]))
-        });
-        tile[idx] = orig;
-    }
-
-    /// Accumulates a dab's `color`/`cov` into the stroke layer at `(px,py)`.
-    /// Coverage is the **union** (max) within the stroke — a Wash does not build
-    /// up past the stroke's own coverage regardless of dab overlap. Colour is
-    /// blended toward the newest dab weighted by its coverage.
+    /// Paints one dab texel: ensures the baseline tile (filling it once from
+    /// `orig_at`, the untouched surface), accumulates the dab's `color`/`cov`
+    /// into the **stroke channel only** (dst = stroke alpha, isolated from the
+    /// canvas — fixes Wash double-apply), and returns the composed visible pixel
+    /// (baseline over which the stroke is laid). 2 map lookups/pixel, fast hash.
     #[inline]
-    pub fn accumulate(&mut self, px: i32, py: i32, orig: Rgba, color: Rgba, cov: f32) {
+    pub fn paint_texel(
+        &mut self,
+        px: i32,
+        py: i32,
+        mut orig_at: impl FnMut(i32, i32) -> Rgba,
+        color: Rgba,
+        cov: f32,
+    ) -> Rgba {
         if cov <= 0.0 {
-            return;
-        }
-        if !self.baseline.contains_key(&tile_coord(px, py)) {
-            self.ensure_baseline(px, py, orig);
+            return orig_at(px, py);
         }
         let (tx, ty) = tile_coord(px, py);
-        let idx = slot(px, py);
-        let tile = self.stroke.entry((tx, ty)).or_insert_with(|| {
+        let idx = local_slot(px, py);
+        // Baseline tile (created + fully filled on first touch).
+        if !self.baseline.contains_key(&(tx, ty)) {
+            let mut tile = self
+                .free_rgba
+                .pop()
+                .unwrap_or_else(|| Box::new([Rgba::TRANSPARENT; TILE_AREA]));
+            let ox = tx * TILE as i32;
+            let oy = ty * TILE as i32;
+            for ly in 0..TILE {
+                for lx in 0..TILE {
+                    tile[ly * TILE + lx] = orig_at(ox + lx as i32, oy + ly as i32);
+                }
+            }
+            self.baseline.insert((tx, ty), tile);
+        }
+        let base = self.baseline[&(tx, ty)][idx];
+        let stroke = self.stroke.entry((tx, ty)).or_insert_with(|| {
             self.free_texel
                 .pop()
-                .unwrap_or_else(|| Box::new([WashTexel::default(); TILE * TILE]))
+                .unwrap_or_else(|| Box::new([WashTexel::default(); TILE_AREA]))
         });
-        let t = &mut tile[idx];
-        if cov >= t.alpha {
-            // New coverage dominates: take its colour for the union.
-            t.color = color;
-            t.alpha = cov;
+        let st = &mut stroke[idx];
+        if cov >= st.alpha {
+            st.color = color;
+            st.alpha = cov;
         } else {
-            // Blend colour toward the new dab in proportion to its coverage.
-            let w = cov / t.alpha.max(1e-6);
-            t.color = Rgba {
-                r: t.color.r + (color.r - t.color.r) * w,
-                g: t.color.g + (color.g - t.color.g) * w,
-                b: t.color.b + (color.b - t.color.b) * w,
+            let wgt = cov / st.alpha.max(1e-6);
+            st.color = Rgba {
+                r: st.color.r + (color.r - st.color.r) * wgt,
+                g: st.color.g + (color.g - st.color.g) * wgt,
+                b: st.color.b + (color.b - st.color.b) * wgt,
                 a: 1.0,
             };
         }
         self.touched = true;
-    }
-
-    /// Composes the visible pixel: `baseline` with the stroke layer over it.
-    #[inline]
-    pub fn compose(&self, px: i32, py: i32, baseline: Rgba) -> Rgba {
-        let (tx, ty) = tile_coord(px, py);
-        let Some(tile) = self.stroke.get(&(tx, ty)) else {
-            return baseline;
-        };
-        let t = tile[slot(px, py)];
-        if t.alpha <= 0.0 {
-            return baseline;
-        }
-        let a = t.alpha.clamp(0.0, 1.0);
-        // Stroke over baseline (straight alpha): out = lerp(baseline, stroke, a).
+        let a = st.alpha.clamp(0.0, 1.0);
+        let stc = st.color;
         Rgba {
-            r: baseline.r + (t.color.r - baseline.r) * a,
-            g: baseline.g + (t.color.g - baseline.g) * a,
-            b: baseline.b + (t.color.b - baseline.b) * a,
-            a: (baseline.a + (1.0 - baseline.a) * a).clamp(0.0, 1.0),
-        }
-    }
-
-    /// Restores the `baseline` pixel exactly (no stroke there) — used when a
-    /// mask removes the stroke's contribution entirely.
-    #[inline]
-    pub fn baseline_at(&self, px: i32, py: i32, fallback: Rgba) -> Rgba {
-        let (tx, ty) = tile_coord(px, py);
-        match self.baseline.get(&(tx, ty)) {
-            Some(t) => t[slot(px, py)],
-            None => fallback,
+            r: base.r + (stc.r - base.r) * a,
+            g: base.g + (stc.g - base.g) * a,
+            b: base.b + (stc.b - base.b) * a,
+            a: (base.a + (1.0 - base.a) * a).clamp(0.0, 1.0),
         }
     }
 
@@ -144,15 +171,11 @@ impl WashBuffer {
     /// `reset_stroke`; baseline is dropped too (a new stroke has new baseline).
     pub fn reset(&mut self) {
         for (_, mut t) in self.baseline.drain() {
-            for v in t.iter_mut() {
-                *v = Rgba::TRANSPARENT;
-            }
+            t.fill(Rgba::TRANSPARENT);
             self.free_rgba.push(t);
         }
         for (_, mut t) in self.stroke.drain() {
-            for v in t.iter_mut() {
-                *v = WashTexel::default();
-            }
+            t.fill(WashTexel::default());
             self.free_texel.push(t);
         }
         self.touched = false;

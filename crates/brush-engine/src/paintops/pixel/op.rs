@@ -509,9 +509,21 @@ impl PixelBrush {
                 // Wash: indirect painting — accumulate into the stroke layer and
                 // recompose the visible pixel over the untouched baseline.
                 if let Some(w) = wash.as_deref_mut() {
-                    let baseline = w.baseline_at(px, py, dst);
-                    w.accumulate(px, py, baseline, Rgba { r, g, b, a: 1.0 }, a);
-                    surface.set_pixel(px as usize, py as usize, w.compose(px, py, baseline));
+                    // Wash: accumulate into the stroke channel (isolated from
+                    // the canvas) and recompose over the untouched baseline.
+                    let (iw, ih) = (surface.width(), surface.height());
+                    let out = w.paint_texel(
+                        px,
+                        py,
+                        |qx, qy| {
+                            let x = (qx.max(0) as usize).min(iw - 1);
+                            let y = (qy.max(0) as usize).min(ih - 1);
+                            surface.get(x, y)
+                        },
+                        Rgba { r, g, b, a: 1.0 },
+                        src_alpha,
+                    );
+                    surface.set_pixel(px as usize, py as usize, out);
                 } else {
                     surface.set_pixel(px as usize, py as usize, Rgba { r, g, b, a });
                 }
@@ -606,6 +618,11 @@ impl PixelBrush {
             // Masked Brush: advance the secondary tip to the airbrush dab
             // position before painting, so the buffer is in sync with the dab.
             if self.params.masked_brush.enabled {
+                if self.params.masked_brush.behavior
+                    == crate::paintops::pixel::params::MaskingBehavior::CspPhotoshop
+                {
+                    self.mask_buffer.reset();
+                }
                 super::masked::rasterize_secondary_segment(
                     &self.params.masked_brush,
                     &self.params,
@@ -906,6 +923,14 @@ impl PaintOp for PixelBrush {
                 // position (own spacing/geometry) and accumulate its coverage
                 // into the per-stroke buffer BEFORE composing the primary dab.
                 if params.masked_brush.enabled {
+                    // CSP/Photoshop dual brush acts per primary dab: start each
+                    // dab from a clean secondary buffer (tiles reused from the
+                    // pool → no allocation) so old dabs' coverage doesn't leak in.
+                    if params.masked_brush.behavior
+                        == crate::paintops::pixel::params::MaskingBehavior::CspPhotoshop
+                    {
+                        mask_buffer.reset();
+                    }
                     super::masked::rasterize_secondary_segment(
                         &params.masked_brush,
                         &params,

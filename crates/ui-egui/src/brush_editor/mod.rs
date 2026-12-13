@@ -87,7 +87,10 @@ pub struct BrushEditor {
     /// Which sensor's own curve is being edited (when not sharing one).
     selected_sensor: SensorId,
     preview: Option<egui::TextureHandle>,
-    preview_key: String,
+    /// Last params the preview texture was built from (compared by value; the
+    /// GrayTile/dense tip compares by `Arc` pointer, so this is cheap and
+    /// allocation-free — no giant `format!` per frame).
+    preview_params: Option<PixelBrushParams>,
     fade_link: bool,
     soft_drag: Option<usize>,
     /// CSP "eye": whether the option is mirrored in the Tool Settings window.
@@ -209,7 +212,7 @@ impl Default for BrushEditor {
             drag_point: None,
             selected_sensor: SensorId::Pressure,
             preview: None,
-            preview_key: String::new(),
+            preview_params: None,
             fade_link: true,
             soft_drag: None,
             exposed: {
@@ -504,8 +507,7 @@ impl BrushEditor {
     }
 
     fn preview(&mut self, ui: &mut egui::Ui, params: &PixelBrushParams) {
-        let key = format!("{:?}", params);
-        if self.preview.is_none() || key != self.preview_key {
+        if self.preview.is_none() || self.preview_params.as_ref() != Some(params) {
             let (w, h) = (300usize, 84usize);
             let mut p = params.clone();
             // Preview: sem coleta do canvas (o canvas do preview é vazio e o
@@ -542,7 +544,7 @@ impl BrushEditor {
                     ));
                 }
             }
-            self.preview_key = key;
+            self.preview_params = Some(params.clone());
         }
         ui.label("preview: pressure 10% → 100%");
         if let Some(tex) = &self.preview {

@@ -106,6 +106,21 @@ impl AutoBrushMask {
         seed: u64,
         subpixel: [f32; 2],
     ) -> AutoBrushMask {
+        let mut buf = Vec::new();
+        Self::with_tip_into(&mut buf, radius, geom, tip, seed, subpixel)
+    }
+
+    /// Same as [`with_tip`](Self::with_tip) but reuses `buf` as the mask
+    /// scratch (zero heap allocation after the first dab). The caller reclaims
+    /// the buffer via [`AutoBrushMask::into_data`] after the dab.
+    pub fn with_tip_into(
+        buf: &mut Vec<f32>,
+        radius: f32,
+        geom: &DabGeometry,
+        tip: &BrushTip,
+        seed: u64,
+        subpixel: [f32; 2],
+    ) -> AutoBrushMask {
         assert!(radius > 0.0, "raio deve ser positivo");
         let fade_h = tip.fade_h.clamp(0.0, 1.0);
         let fade_v = tip.fade_v.clamp(0.0, 1.0);
@@ -171,7 +186,9 @@ impl AutoBrushMask {
         let rect_hw = rx;
         let rect_hh = ry.max(1e-6);
 
-        let mut data = vec![0.0f32; width * height];
+        let mut data = std::mem::take(buf);
+        data.clear();
+        data.resize(width * height, 0.0);
         // Krita: shouldSupersample — dabs menores que 10 px de documento usam
         // 3×3, menores que 1 px usam 6×6 (aplicador escalar). Em px físicos:
         // `10·aa` e `1·aa`.
@@ -306,6 +323,11 @@ impl AutoBrushMask {
         self.data[y * self.width + x]
     }
 
+    /// Reclaims the backing buffer (for per-stroke scratch reuse).
+    pub(crate) fn into_data(self) -> Vec<f32> {
+        self.data
+    }
+
     /// Generates the mask from a **sampled bitmap** tip (`Predefined`/`Text`,
     /// Krita: `KisImageMaskGenerator`/`KisGbrBrush`). The bitmap is treated as a
     /// square-ish source scaled to the dab diameter; each grid texel is mapped
@@ -314,6 +336,19 @@ impl AutoBrushMask {
     /// through the brush-mode adjustments. `ratio` shrinks along y, `rotation`
     /// turns the tip. Non-stamping paths never call this.
     pub fn from_sampled(
+        radius: f32,
+        geom: &DabGeometry,
+        tip: &crate::tip::SampledTip,
+        subpixel: [f32; 2],
+    ) -> AutoBrushMask {
+        let mut buf = Vec::new();
+        Self::from_sampled_into(&mut buf, radius, geom, tip, subpixel)
+    }
+
+    /// Same as [`from_sampled`](Self::from_sampled) but reuses `buf` (zero heap
+    /// allocation after the first dab); reclaim via `into_data`.
+    pub fn from_sampled_into(
+        buf: &mut Vec<f32>,
         radius: f32,
         geom: &DabGeometry,
         tip: &crate::tip::SampledTip,
@@ -335,7 +370,9 @@ impl AutoBrushMask {
         let rx = radius;
         let ry = radius * ratio;
         let bmp = &tip.bitmap;
-        let mut data = vec![0.0f32; width * height];
+        let mut data = std::mem::take(buf);
+        data.clear();
+        data.resize(width * height, 0.0);
         for my in 0..height {
             for mx in 0..width {
                 // Same texel-centre convention as `with_tip`: the grid cell
