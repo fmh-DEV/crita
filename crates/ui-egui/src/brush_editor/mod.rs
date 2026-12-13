@@ -464,6 +464,13 @@ impl BrushEditor {
 
     /// Publishes the edited precision to the preset draft (the app commits the
     /// draft to the tool state, like every other editor control).
+    /// Test-only: preselect a Masked sub-item without going through the tree.
+    #[cfg(test)]
+    pub(crate) fn select_masked_for_test(&mut self, item: crate::brush_editor::MaskedItem) {
+        self.selected_masked = Some(item);
+        self.selected_color = None;
+    }
+
     fn write_precision(&mut self) {
         let mode = self.precision_ui.to_mode();
         self.opts.precision = mode;

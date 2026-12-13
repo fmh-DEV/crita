@@ -294,4 +294,109 @@ mod color_tree_tests {
         // It did not change the editor selection to a masked item.
         assert!(harness.state().selected_masked.is_none());
     }
+    #[test]
+    fn kittest_clicking_color_item_selects_it() {
+        // Clicking a Color-only label selects that ColorItem (and only it).
+        use super::super::{BrushEditor, ColorItem};
+        use crita_brush_engine::PixelBrushParams;
+        use egui_kittest::kittest::Queryable;
+
+        let ed = BrushEditor::default();
+        let preview = PixelBrushParams::default();
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(eframe::egui::vec2(900.0, 1400.0))
+            .build_ui_state(
+                |ui, ed: &mut BrushEditor| {
+                    ed.show(ui, &preview);
+                },
+                ed,
+            );
+        harness.run();
+        // Open the Color section.
+        harness.get_by_label("Color").click();
+        harness.run();
+        // "Source" is a Color-only label (not in General/Masked).
+        harness.get_by_label("Source").click();
+        harness.run();
+        assert_eq!(harness.state().selected_color, Some(ColorItem::Source));
+        assert!(harness.state().selected_masked.is_none());
+    }
+
+    #[test]
+    fn kittest_toggle_masked_mirror_checkbox() {
+        // The Masked sub-tree Mirror row is checkable: clicking its checkbox
+        // flips mirror_option.option.is_checked (it used to be a locked toggle).
+        use super::super::{BrushEditor, MaskedItem};
+        use crita_brush_engine::PixelBrushParams;
+        use egui_kittest::kittest::Queryable;
+
+        let mut ed = BrushEditor::default();
+        ed.opts.masked_brush.enabled = true;
+        ed.select_masked_for_test(MaskedItem::Mirror);
+        assert!(!ed.opts.masked_brush.mirror_option.option.is_checked);
+        let preview = PixelBrushParams::default();
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(eframe::egui::vec2(900.0, 1600.0))
+            .build_ui_state(
+                |ui, ed: &mut BrushEditor| {
+                    ed.show(ui, &preview);
+                },
+                ed,
+            );
+        harness.run();
+        // Mirror is preselected, so the right panel shows the H/V checkboxes.
+        assert_eq!(harness.state().selected_masked, Some(MaskedItem::Mirror));
+        harness.get_by_label("Horizontal").click();
+        harness.run();
+        assert!(
+            harness
+                .state()
+                .opts
+                .masked_brush
+                .mirror_option
+                .enable_horizontal,
+            "H do Mirror marcou"
+        );
+    }
+
+    #[test]
+    fn kittest_tree_row_eye_is_a_checkbox_role_with_label() {
+        // Each visibility eye is exposed to AccessKit as a checkbox with a
+        // unique "Show <item> in Tool Settings" label (used by tree_row).
+        use super::super::BrushEditor;
+        use crita_brush_engine::PixelBrushParams;
+        use egui_kittest::kittest::Queryable;
+
+        let ed = BrushEditor::default();
+        let preview = PixelBrushParams::default();
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(eframe::egui::vec2(900.0, 1400.0))
+            .build_ui_state(
+                |ui, ed: &mut BrushEditor| {
+                    ed.show(ui, &preview);
+                },
+                ed,
+            );
+        harness.run();
+        // A General eye exists with the role CheckBox and the expected label.
+        let node = harness.get_by_role_and_label(
+            eframe::egui::accesskit::Role::CheckBox,
+            "Show Sharpness in Tool Settings",
+        );
+        // Click it and confirm exposure toggled in the model.
+        node.click();
+        harness.run();
+        // Sharpness is OptionId::Sharpness (index 9 in ALL); just assert *an*
+        // exposed flag flipped true for it.
+        assert!(
+            harness.state().exposed.iter().any(|&b| b),
+            "algum eye de General ficou exposto após o clique"
+        );
+    }
 }
