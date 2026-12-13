@@ -48,48 +48,57 @@ impl BrushEditor {
     /// Masked Brush section: `Enabled` toggle + the sub-item tree in Krita's
     /// order. Selecting a row drives the right panel (`masked_item_panel`).
     pub(crate) fn masked_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::brush_editor::tree_row::tree_row;
         use crate::brush_editor::MaskedItem;
 
-        ui.checkbox(&mut self.opts.masked_brush.enabled, t("Enabled"))
-            .on_hover_text(t("Second tip composed into the dab coverage"));
         let enabled = self.opts.masked_brush.enabled;
-        // Seed the sub-tree to Brush Tip when first opened.
-        if enabled && self.selected_masked.is_none() {
-            self.selected_masked = Some(MaskedItem::BrushTip);
-        }
-        ui.add_enabled_ui(enabled, |ui| {
-            let ink = ui.visuals().text_color();
-            for item in MaskedItem::ALL {
-                let checked = masked_item_checked(&self.opts.masked_brush, item);
-                ui.horizontal(|ui| {
-                    // Checkable sub-items (Size/Ratio/Rotation/Scatter) show
-                    // their on/off toggle; others show a disabled placeholder
-                    // to keep the column aligned (like the General tree).
-                    if masked_item_checkable(item) {
-                        let mut on = checked;
-                        if ui.checkbox(&mut on, "").changed() {
-                            masked_item_set_checked(&mut self.opts.masked_brush, item, on);
-                        }
-                    } else {
-                        let mut always = true;
-                        ui.add_enabled(false, egui::Checkbox::without_text(&mut always));
-                    }
-                    let text = if checked || !masked_item_checkable(item) {
-                        egui::RichText::new(t(item.label())).color(ink)
-                    } else {
-                        egui::RichText::new(t(item.label())).color(ink.gamma_multiply(0.45))
-                    };
-                    if ui
-                        .selectable_label(self.selected_masked == Some(item), text)
-                        .clicked()
-                    {
-                        self.selected_masked = Some(item);
-                        self.selected_color = None;
-                        self.drag_point = None;
-                    }
-                });
-            }
+        let ink = ui.visuals().text_color();
+        // Enabled row: eye (masked_enabled_exposed) + on/off + label.
+        let mut enabled_resp = None;
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.masked_enabled_exposed, "")
+                .on_hover_text(t("show this setting in Tool Settings"));
+            let resp = ui.checkbox(
+                &mut self.opts.masked_brush.enabled,
+                egui::RichText::new(t("Enabled")).color(ink),
+            );
+            resp.clone()
+                .on_hover_text(t("Second tip composed into the dab coverage"));
+            enabled_resp = Some(resp);
         });
+        if let Some(resp) = enabled_resp {
+            if resp.changed() && self.opts.masked_brush.enabled && self.selected_masked.is_none() {
+                self.selected_masked = Some(MaskedItem::BrushTip);
+                self.selected_color = None;
+            }
+        }
+        for item in MaskedItem::ALL {
+            let checked = masked_item_checked(&self.opts.masked_brush, item);
+            let checkable = masked_item_checkable(item);
+            let mut on = if checkable { Some(checked) } else { None };
+            // The eye stays clickable even when the masked brush is off; only
+            // the on/off toggle is gated by `enabled` (tree_row's toggle_enabled).
+            let out = tree_row(
+                ui,
+                &mut self.masked_exposed[item.index()],
+                on.as_mut(),
+                checked,
+                &t(item.label()),
+                self.selected_masked == Some(item),
+                item.label(),
+                enabled,
+            );
+            if let Some(v) = on {
+                if out.toggle_changed && v != checked {
+                    masked_item_set_checked(&mut self.opts.masked_brush, item, v);
+                }
+            }
+            if out.clicked {
+                self.selected_masked = Some(item);
+                self.selected_color = None;
+                self.drag_point = None;
+            }
+        }
     }
 
     /// Right-panel for the selected Masked Brush sub-item. Reuses the primary
@@ -139,17 +148,22 @@ impl BrushEditor {
                 let saved_tip = std::mem::replace(&mut self.opts.tip, mb.tip.clone());
                 let saved_sampled = std::mem::replace(&mut self.opts.sampled, mb.sampled.clone());
                 let saved_size = self.opts.size;
+                let saved_spacing = self.opts.spacing;
                 self.opts.brush_type = mb.brush_type;
                 self.opts.size = mb.size;
+                self.opts.spacing = mb.spacing;
                 self.tip_ui(ui);
                 // Read back what the tip editor changed.
                 let new_type = self.opts.brush_type;
                 let new_tip = std::mem::replace(&mut self.opts.tip, saved_tip);
                 let new_sampled = std::mem::replace(&mut self.opts.sampled, saved_sampled);
                 let new_size = self.opts.size;
+                let new_spacing = self.opts.spacing;
                 self.opts.brush_type = saved_type;
                 self.opts.size = saved_size;
+                self.opts.spacing = saved_spacing;
                 self.opts.masked_brush = mb;
+                self.opts.masked_brush.spacing = new_spacing;
                 self.opts.masked_brush.brush_type = new_type;
                 self.opts.masked_brush.tip = new_tip;
                 self.opts.masked_brush.sampled = new_sampled;
@@ -242,7 +256,11 @@ fn masked_item_checkable(item: crate::brush_editor::MaskedItem) -> bool {
     use crate::brush_editor::MaskedItem;
     matches!(
         item,
-        MaskedItem::Size | MaskedItem::Ratio | MaskedItem::Rotation | MaskedItem::Scatter
+        MaskedItem::Size
+            | MaskedItem::Ratio
+            | MaskedItem::Rotation
+            | MaskedItem::Mirror
+            | MaskedItem::Scatter
     )
 }
 
@@ -256,6 +274,7 @@ fn masked_item_set_checked(
         MaskedItem::Size => mb.size_option.is_checked = on,
         MaskedItem::Ratio => mb.ratio_option.is_checked = on,
         MaskedItem::Rotation => mb.rotation_option.is_checked = on,
+        MaskedItem::Mirror => mb.mirror_option.option.is_checked = on,
         MaskedItem::Scatter => mb.scatter_option.is_checked = on,
         _ => {}
     }

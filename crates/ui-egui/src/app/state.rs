@@ -821,6 +821,160 @@ impl CritaApp {
         if color_changed {
             opt_changed = true;
         }
+        // Masked Brush mirror: the `Enabled` toggle + any sub-items marked with
+        // the "eye" in Advanced Tool Settings. Compact controls edit
+        // `opts.masked_brush` exactly like the tree, so live preview still works
+        // through the normal set_brush flow.
+        {
+            use crate::brush_editor::MaskedItem;
+            use crita_brush_engine::MaskingCompositeOp;
+            let mut masked_changed = false;
+            if self.brush_editor.masked_enabled_exposed {
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.brush_editor.opts.masked_brush.enabled,
+                            crate::i18n::t("Masked Brush"),
+                        )
+                        .changed()
+                    {
+                        masked_changed = true;
+                    }
+                });
+            }
+            for item in MaskedItem::ALL {
+                if !self.brush_editor.masked_exposed[item.index()] {
+                    continue;
+                }
+                let mb = &mut self.brush_editor.opts.masked_brush;
+                match item {
+                    MaskedItem::BrushTip => {
+                        ui.horizontal(|ui| {
+                            ui.label(crate::i18n::t("Masked Blending"));
+                            let mut op = mb.composite_op;
+                            egui::ComboBox::from_id_salt("ts_masked_op")
+                                .selected_text(crate::i18n::t(op.label()))
+                                .show_ui(ui, |ui| {
+                                    for &m in &MaskingCompositeOp::ALL {
+                                        ui.selectable_value(&mut op, m, crate::i18n::t(m.label()));
+                                    }
+                                });
+                            if op != mb.composite_op {
+                                mb.composite_op = op;
+                                masked_changed = true;
+                            }
+                        });
+                    }
+                    MaskedItem::Opacity => {
+                        let mut pct = mb.opacity * 100.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pct, 0.0..=100.0)
+                                    .text(crate::i18n::t("Masked Opacity %")),
+                            )
+                            .changed()
+                        {
+                            mb.opacity = pct / 100.0;
+                            masked_changed = true;
+                        }
+                    }
+                    MaskedItem::Flow => {
+                        let mut pct = mb.flow * 100.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pct, 0.0..=100.0)
+                                    .text(crate::i18n::t("Masked Flow %")),
+                            )
+                            .changed()
+                        {
+                            mb.flow = pct / 100.0;
+                            masked_changed = true;
+                        }
+                    }
+                    MaskedItem::Size => {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut mb.use_master_size,
+                                    crate::i18n::t("Use master size"),
+                                )
+                                .changed()
+                            {
+                                masked_changed = true;
+                            }
+                            ui.add_enabled_ui(!mb.use_master_size, |ui| {
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut mb.size, 1.0..=500.0)
+                                            .text(crate::i18n::t("Masked Size")),
+                                    )
+                                    .changed()
+                                {
+                                    masked_changed = true;
+                                }
+                            });
+                        });
+                    }
+                    MaskedItem::Ratio => {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut mb.tip.ratio, 0.0..=1.0)
+                                    .text(crate::i18n::t("Masked Ratio")),
+                            )
+                            .changed()
+                        {
+                            masked_changed = true;
+                        }
+                    }
+                    MaskedItem::Rotation => {
+                        let mut deg = mb.tip.angle.to_degrees();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut deg, -180.0..=180.0)
+                                    .text(crate::i18n::t("Masked Angle °")),
+                            )
+                            .changed()
+                        {
+                            mb.tip.angle = deg.to_radians();
+                            masked_changed = true;
+                        }
+                    }
+                    MaskedItem::Mirror => {
+                        ui.horizontal(|ui| {
+                            ui.label(crate::i18n::t("Masked Mirror"));
+                            if ui
+                                .checkbox(&mut mb.mirror_option.enable_horizontal, "H")
+                                .changed()
+                            {
+                                masked_changed = true;
+                            }
+                            if ui
+                                .checkbox(&mut mb.mirror_option.enable_vertical, "V")
+                                .changed()
+                            {
+                                masked_changed = true;
+                            }
+                        });
+                    }
+                    MaskedItem::Scatter => {
+                        let mut amt = mb.scatter_option.strength as f32;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut amt, 0.0..=5.0)
+                                    .text(crate::i18n::t("Masked Scatter")),
+                            )
+                            .changed()
+                        {
+                            mb.scatter_option.strength = amt as f64;
+                            masked_changed = true;
+                        }
+                    }
+                }
+            }
+            if masked_changed {
+                opt_changed = true;
+            }
+        }
         let _ = opt_changed;
         ui.add_space(6.0);
         ui.label(crate::i18n::t(
@@ -828,50 +982,61 @@ impl CritaApp {
         ));
         ui.add_space(6.0);
 
+        // Document: a separate, visually delimited block below the tool
+        // settings (preset + history).
+        ui.add_space(8.0);
         ui.separator();
-        ui.label(crate::i18n::t("Document"));
-        let mut chosen = self.doc;
-        egui::ComboBox::from_id_salt("doc_preset")
-            .selected_text(self.doc.label())
-            .show_ui(ui, |ui| {
-                for preset in DocPreset::ALL {
-                    ui.selectable_value(&mut chosen, preset, preset.label());
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new(crate::i18n::t("Document")).strong());
+            let mut chosen = self.doc;
+            egui::ComboBox::from_id_salt("doc_preset")
+                .selected_text(self.doc.label())
+                .show_ui(ui, |ui| {
+                    for preset in DocPreset::ALL {
+                        ui.selectable_value(&mut chosen, preset, preset.label());
+                    }
+                });
+            if chosen != self.doc {
+                self.set_document(chosen);
+            }
+            ui.horizontal(|ui| {
+                if ui.button(crate::i18n::t("Undo")).clicked() {
+                    if let Some(snap) = self.undo_stack.pop() {
+                        self.canvas.data.clone_from(&snap);
+                        // The live stroke's baseline may be the snapshot we just
+                        // consumed or an older one; either way it is no longer valid.
+                        self.live_stroke = None;
+                        self.canvas_damage.mark_all(self.physical_size());
+                    }
                 }
-            });
-        if chosen != self.doc {
-            self.set_document(chosen);
-        }
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            if ui.button(crate::i18n::t("Undo")).clicked() {
-                if let Some(snap) = self.undo_stack.pop() {
-                    self.canvas.data.clone_from(&snap);
-                    // The live stroke's baseline may be the snapshot we just
-                    // consumed or an older one; either way it is no longer valid.
+                if ui.button(crate::i18n::t("Clear")).clicked() {
+                    self.snapshot();
+                    let (w, h) = self.doc.size();
+                    self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
+                    self.stroke = None;
                     self.live_stroke = None;
                     self.canvas_damage.mark_all(self.physical_size());
                 }
-            }
-            if ui
-                .button(crate::i18n::t("Save diagnostic dump"))
-                .on_hover_text(crate::i18n::t(
-                    "Writes the canvas and window pixels to target/tmp",
-                ))
-                .clicked()
-            {
-                dump_canvas(&self.canvas);
-                request_window_dump(ui.ctx());
-            }
-            if ui.button(crate::i18n::t("Clear")).clicked() {
-                self.snapshot();
-                let (w, h) = self.doc.size();
-                self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
-                self.stroke = None;
-                self.live_stroke = None;
-                self.canvas_damage.mark_all(self.physical_size());
-            }
+            });
         });
+
+        // Diagnostics: tucked away so it does not clutter the artist's flow.
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(crate::i18n::t("Diagnostics"))
+            .default_open(false)
+            .show(ui, |ui| {
+                if ui
+                    .button(crate::i18n::t("Save diagnostic dump"))
+                    .on_hover_text(crate::i18n::t(
+                        "Writes the canvas and window pixels to target/tmp",
+                    ))
+                    .clicked()
+                {
+                    dump_canvas(&self.canvas);
+                    request_window_dump(ui.ctx());
+                }
+            });
     }
 
     /// Status bar: latency telemetry and the live tablet readout (the

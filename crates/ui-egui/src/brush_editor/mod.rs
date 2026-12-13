@@ -21,6 +21,7 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 mod tip_preview;
+mod tree_row;
 
 pub(crate) use curve_widget::spacing_slider;
 #[cfg(test)]
@@ -61,6 +62,10 @@ impl MaskedItem {
         MaskedItem::Mirror,
         MaskedItem::Scatter,
     ];
+    /// Index into the `masked_exposed` visibility table.
+    pub(crate) fn index(self) -> usize {
+        MaskedItem::ALL.iter().position(|&x| x == self).unwrap_or(0)
+    }
     pub(crate) fn label(self) -> &'static str {
         match self {
             MaskedItem::BrushTip => "Brush Tip",
@@ -95,6 +100,11 @@ pub struct BrushEditor {
     selected_color: Option<ColorItem>,
     /// Which Masked Brush sub-item is selected (`None` = not in the masked tree).
     selected_masked: Option<MaskedItem>,
+    /// CSP "eye" for the Masked Brush `Enabled` toggle (show it in Tool
+    /// Settings). Same role as `exposed`/`color_exposed`.
+    pub masked_enabled_exposed: bool,
+    /// CSP "eye" per Masked Brush sub-item (indexed by `MaskedItem::index`).
+    pub masked_exposed: [bool; MaskedItem::ALL.len()],
     /// When on, brush edits re-render the last finished stroke on the canvas
     /// (live preview). When off, edits only change the current brush and the
     /// canvas is left untouched. Read by the app every frame.
@@ -208,6 +218,8 @@ impl Default for BrushEditor {
             color_exposed: [false; ColorItem::ALL.len()],
             selected_color: None,
             selected_masked: None,
+            masked_enabled_exposed: false,
+            masked_exposed: [false; MaskedItem::ALL.len()],
             live_preview: true,
             precision_ui: PrecisionUi::default(),
             text: TextUi::default(),
@@ -296,60 +308,36 @@ impl BrushEditor {
                         .show(ui, |ui| {
                             for id in OptionId::ALL {
                                 let checked = option_of(&self.opts, id).is_checked;
-                                ui.horizontal(|ui| {
-                                    // Visibility "eye": just the checkbox
-                                    // (no placeholder text); hover says it.
-                                    ui.checkbox(&mut self.exposed[id.index()], "")
-                                        .on_hover_text(t("show this setting in Tool Settings"));
-                                    if id.is_checkable() {
-                                        let mut on = checked;
-                                        if ui.checkbox(&mut on, "").changed() {
-                                            option_of_mut(&mut self.opts, id).is_checked = on;
-                                        }
-                                    } else {
-                                        // Krita: Flow is "not checkable" (always
-                                        // applied). Show a checked+disabled toggle
-                                        // so the second checkbox stays visible and
-                                        // aligned with the others (previously an
-                                        // empty 18px gap made it look missing).
-                                        let mut always_on = true;
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Checkbox::without_text(&mut always_on),
-                                        )
-                                        .on_hover_text(t(
-                                            "Flow is always applied (not switchable)",
-                                        ));
+                                let selected = self.selected == id
+                                    && self.selected_color.is_none()
+                                    && self.selected_masked.is_none();
+                                let checkable = if id.is_checkable() {
+                                    Some(checked)
+                                } else {
+                                    None
+                                };
+                                let mut on = checkable;
+                                let out = tree_row::tree_row(
+                                    ui,
+                                    &mut self.exposed[id.index()],
+                                    on.as_mut(),
+                                    checked,
+                                    &t(id.label()),
+                                    selected,
+                                    id.label(),
+                                    true,
+                                );
+                                if let Some(v) = on {
+                                    if out.toggle_changed && v != checked {
+                                        option_of_mut(&mut self.opts, id).is_checked = v;
                                     }
-                                    // Explicit primary-text colour always
-                                    // (dark on the light theme): readable
-                                    // in both states. Disabled (unchecked)
-                                    // options are the only muted ones.
-                                    // `selectable_label` paints the
-                                    // selection fill BEHIND the text, so
-                                    // the label stays visible when selected
-                                    // (the manual rect after the label
-                                    // covered "Size" before).
-                                    let ink = ui.visuals().text_color();
-                                    let text = if checked {
-                                        egui::RichText::new(t(id.label())).color(ink)
-                                    } else {
-                                        egui::RichText::new(t(id.label()))
-                                            .color(ink.gamma_multiply(0.45))
-                                    };
-                                    if ui
-                                        .selectable_label(
-                                            self.selected == id && self.selected_color.is_none(),
-                                            text,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.selected = id;
-                                        self.selected_color = None;
-                                        self.selected_masked = None;
-                                        self.drag_point = None;
-                                    }
-                                });
+                                }
+                                if out.clicked {
+                                    self.selected = id;
+                                    self.selected_color = None;
+                                    self.selected_masked = None;
+                                    self.drag_point = None;
+                                }
                             }
                         });
                         egui::CollapsingHeader::new(
@@ -358,46 +346,35 @@ impl BrushEditor {
                         .id_salt("color_section")
                         .default_open(false)
                         .show(ui, |ui| {
-                            let ink = ui.visuals().text_color();
                             for item in ColorItem::ALL {
                                 let enabled = item.is_enabled(&self.opts);
-                                ui.horizontal(|ui| {
-                                    // Same two checkboxes as the General rows:
-                                    // the "eye" (show in Tool Settings) and the
-                                    // item's on/off toggle.
-                                    ui.checkbox(&mut self.color_exposed[item.index()], "")
-                                        .on_hover_text(t("show this setting in Tool Settings"));
-                                    if item.is_checkable() {
-                                        let mut on = enabled;
-                                        if ui.checkbox(&mut on, "").changed() {
-                                            item.set_enabled(&mut self.opts, on);
-                                        }
-                                    } else {
-                                        // Mode selector (Painting Mode, Color
-                                        // Mixing): no on/off flag — keep the
-                                        // column aligned like the disabled Flow
-                                        // toggle.
-                                        let mut always_on = true;
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Checkbox::without_text(&mut always_on),
-                                        );
+                                let selected = self.selected_color == Some(item)
+                                    && self.selected_masked.is_none();
+                                let mut on = if item.is_checkable() {
+                                    Some(enabled)
+                                } else {
+                                    None
+                                };
+                                let out = tree_row::tree_row(
+                                    ui,
+                                    &mut self.color_exposed[item.index()],
+                                    on.as_mut(),
+                                    enabled,
+                                    &t(item.label()),
+                                    selected,
+                                    item.label(),
+                                    true,
+                                );
+                                if let Some(v) = on {
+                                    if out.toggle_changed && v != enabled {
+                                        item.set_enabled(&mut self.opts, v);
                                     }
-                                    let text = if enabled {
-                                        egui::RichText::new(t(item.label())).color(ink)
-                                    } else {
-                                        egui::RichText::new(t(item.label()))
-                                            .color(ink.gamma_multiply(0.45))
-                                    };
-                                    if ui
-                                        .selectable_label(self.selected_color == Some(item), text)
-                                        .clicked()
-                                    {
-                                        self.selected_color = Some(item);
-                                        self.selected_masked = None;
-                                        self.drag_point = None;
-                                    }
-                                });
+                                }
+                                if out.clicked {
+                                    self.selected_color = Some(item);
+                                    self.selected_masked = None;
+                                    self.drag_point = None;
+                                }
                             }
                         });
                         egui::CollapsingHeader::new(

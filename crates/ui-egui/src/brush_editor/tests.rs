@@ -213,4 +213,85 @@ mod color_tree_tests {
         assert_eq!(p.brush_type, primary_type);
         assert_eq!(p.size, primary_size);
     }
+    #[test]
+    fn masked_exposed_table_matches_items_and_defaults_false() {
+        use super::super::{BrushEditor, MaskedItem};
+        let ed = BrushEditor::default();
+        assert_eq!(ed.masked_exposed.len(), MaskedItem::ALL.len());
+        assert!(!ed.masked_enabled_exposed, "Enabled eye começa desmarcado");
+        assert!(ed.masked_exposed.iter().all(|&b| !b), "todos começam false");
+        // index() maps 0..len with no collision.
+        let mut seen = vec![false; MaskedItem::ALL.len()];
+        for item in MaskedItem::ALL {
+            let i = item.index();
+            assert!(i < MaskedItem::ALL.len());
+            assert!(!seen[i], "índice colidiu para {item:?}");
+            seen[i] = true;
+        }
+        assert!(seen.iter().all(|&b| b), "todos os índices 0..len usados");
+    }
+    #[test]
+    fn kittest_clicking_general_item_selects_it() {
+        // Headless (AccessKit): render the editor and click a General item.
+        use super::super::{BrushEditor, OptionId};
+        use crita_brush_engine::PixelBrushParams;
+        use egui_kittest::kittest::Queryable;
+
+        let ed = BrushEditor::default();
+        let preview = PixelBrushParams::default();
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(eframe::egui::vec2(900.0, 1400.0))
+            .build_ui_state(
+                |ui, ed: &mut BrushEditor| {
+                    ed.show(ui, &preview);
+                },
+                ed,
+            );
+        harness.run();
+        // "Sharpness" is a General-only label (not duplicated in Masked).
+        harness.get_by_label("Sharpness").click();
+        harness.run();
+        assert_eq!(harness.state().selected, OptionId::Sharpness);
+        assert!(harness.state().selected_color.is_none());
+        assert!(harness.state().selected_masked.is_none());
+    }
+
+    #[test]
+    fn kittest_masked_eye_toggles_visibility_without_selecting() {
+        // The Masked Brush eye exposes an item in Tool Settings even while the
+        // masked brush is off, and does not steal the selection.
+        use super::super::BrushEditor;
+        use crita_brush_engine::PixelBrushParams;
+        use egui_kittest::kittest::Queryable;
+
+        let ed = BrushEditor::default();
+        let preview = PixelBrushParams::default();
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(eframe::egui::vec2(900.0, 1400.0))
+            .build_ui_state(
+                |ui, ed: &mut BrushEditor| {
+                    ed.show(ui, &preview);
+                },
+                ed,
+            );
+        harness.run();
+        // Open the Masked Brush section so its rows exist.
+        harness.get_by_label("Masked Brush").click();
+        harness.run();
+        assert!(!harness.state().masked_exposed[0], "começa oculto");
+        harness
+            .get_by_label("Show Brush Tip in Tool Settings")
+            .click();
+        harness.run();
+        assert!(
+            harness.state().masked_exposed[0],
+            "eye marcou a visibilidade"
+        );
+        // It did not change the editor selection to a masked item.
+        assert!(harness.state().selected_masked.is_none());
+    }
 }
