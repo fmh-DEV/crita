@@ -228,3 +228,163 @@ fn erase_on_empty_canvas_is_a_noop() {
         }
     }
 }
+
+// ---- Masked Brush fidelity (Krita KisMaskingBrushCompositeOp) ----------
+
+use crita_brush_engine::{
+    Image, MaskedBrush, MaskingCompositeOp, PenSample, PixelBrush, PixelBrushParams, Rgba,
+    Stabilization, StrokeCommand, Surface,
+};
+
+fn masked_params(op: MaskingCompositeOp, opacity: f32, flow: f32) -> PixelBrushParams {
+    let mut p = PixelBrushParams {
+        size: 20.0,
+        opacity: 1.0,
+        spacing: 0.1,
+        ..Default::default()
+    };
+    p.tip.auto_spacing = false;
+    p.color = Rgba::rgb(0.2, 0.6, 0.9);
+    p.stabilization = Stabilization::off();
+    p.masked_brush = MaskedBrush {
+        enabled: true,
+        composite_op: op,
+        opacity,
+        flow,
+        size: 10.0,
+        use_master_size: false,
+        spacing: 0.1,
+        ..MaskedBrush::default()
+    };
+    p
+}
+
+fn paint_stroke(p: PixelBrushParams) -> Image {
+    let mut img = Image::new(160, 60, Rgba::TRANSPARENT);
+    let mut b = PixelBrush::new(p);
+    b.reset_stroke();
+    for i in 0..=50 {
+        b.line_to(&mut img, &PenSample::mouse(20.0 + i as f32 * 2.5, 30.0));
+    }
+    img
+}
+
+fn total_alpha(img: &Image) -> f32 {
+    let mut s = 0.0;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            s += img.get(x, y).a;
+        }
+    }
+    s
+}
+
+#[test]
+fn masked_off_matches_plain_pipeline() {
+    let mut plain = PixelBrushParams {
+        size: 20.0,
+        opacity: 1.0,
+        spacing: 0.1,
+        ..Default::default()
+    };
+    plain.tip.auto_spacing = false;
+    plain.color = Rgba::rgb(0.2, 0.6, 0.9);
+    plain.stabilization = Stabilization::off();
+    let a = paint_stroke(plain.clone());
+    // Same params but masked_brush.enabled == false → identical pixels (fast path).
+    plain.masked_brush = MaskedBrush::default(); // enabled: false
+    let b = paint_stroke(plain);
+    assert_eq!(a.data, b.data, "masked off = pipeline idêntico");
+}
+
+#[test]
+fn masked_opacity_zero_keeps_primary_all_ops() {
+    for op in [
+        MaskingCompositeOp::Multiply,
+        MaskingCompositeOp::Subtract,
+        MaskingCompositeOp::Addition,
+    ] {
+        let mut p = masked_params(op, 0.0, 1.0);
+        p.masked_brush.enabled = true;
+        let with = paint_stroke(p.clone());
+        p.masked_brush.enabled = false;
+        let without = paint_stroke(p);
+        let (a, b) = (total_alpha(&with), total_alpha(&without));
+        assert!(
+            (a - b).abs() < 1e-3,
+            "{op:?}: opacity 0 não altera a primária: {a} vs {b}"
+        );
+    }
+}
+
+#[test]
+fn masked_flow_changes_secondary_accumulation() {
+    let low = paint_stroke(masked_params(MaskingCompositeOp::Multiply, 1.0, 0.2));
+    let high = paint_stroke(masked_params(MaskingCompositeOp::Multiply, 1.0, 1.0));
+    // Flow changes the accumulated secondary coverage measurably. (With
+    // Multiply, a fully-saturated secondary (=1) keeps dst, so *higher* flow
+    // can reduce *less* — what matters is that flow has a visible effect.)
+    let (a, b) = (total_alpha(&high), total_alpha(&low));
+    assert!(
+        (a - b).abs() > a.max(b) * 0.05,
+        "flow altera a acumulação da secundária: {a} vs {b}"
+    );
+}
+
+#[test]
+fn masked_all_composite_ops_run_without_panics_and_distinct_results() {
+    let mut totals = Vec::new();
+    for op in MaskingCompositeOp::ALL {
+        let img = paint_stroke(masked_params(op, 1.0, 1.0));
+        // finite, within range
+        for y in 0..img.height {
+            for x in 0..img.width {
+                let a = img.get(x, y).a;
+                assert!(a.is_finite() && (0.0..=1.0).contains(&a), "{op:?} a={a}");
+            }
+        }
+        totals.push(total_alpha(&img));
+    }
+    // At least multiply/subtract/lighten differ from each other.
+    assert!(
+        totals[0] != totals[3] || totals[2] != totals[4],
+        "ops distintos → resultados distintos: {totals:?}"
+    );
+}
+
+#[test]
+fn masked_secondary_is_independent_of_primary_geometry() {
+    // Primary: circular, no rotation. Secondary: thin square (ratio 0.25),
+    // spacing 1.0 → its own sparse pattern, not the primary's geometry.
+    let mut p = masked_params(MaskingCompositeOp::Multiply, 1.0, 1.0);
+    p.size = 24.0;
+    p.tip.shape = crita_brush_engine::TipShape::Circle;
+    p.masked_brush.tip.shape = crita_brush_engine::TipShape::Rectangle;
+    p.masked_brush.tip.ratio = 0.25;
+    p.masked_brush.size = 18.0;
+    p.masked_brush.spacing = 1.0;
+    p.masked_brush.tip.auto_spacing = false;
+    let img = paint_stroke(p);
+    // Some coverage exists (secondary didn't erase everything), finite.
+    assert!(total_alpha(&img) > 0.0);
+}
+
+#[test]
+fn masked_replay_is_deterministic() {
+    let p = masked_params(MaskingCompositeOp::Multiply, 1.0, 1.0);
+    let points: Vec<_> = (0..=50)
+        .map(|i| {
+            crita_brush_engine::StrokeSample::new(
+                PenSample::mouse(20.0 + i as f32 * 2.5, 30.0),
+                0.0,
+                i as f64 * 16.0,
+            )
+        })
+        .collect();
+    let cmd = StrokeCommand { points, brush: p };
+    let mut a = Image::new(160, 60, Rgba::TRANSPARENT);
+    let mut b = Image::new(160, 60, Rgba::TRANSPARENT);
+    cmd.play_from_brush(&mut a);
+    cmd.play_from_brush(&mut b);
+    assert_eq!(a.data, b.data, "replay bit-a-bit idêntico");
+}

@@ -9,6 +9,7 @@ use crate::mask::BrushTip;
 use crate::sensors::{CurveOption, MirrorOption, SensorInput, StrokeMetrics};
 use crate::stabilization::Stabilization;
 use crate::surface::{Rgba, SampleMode};
+use crate::tip::{BrushType, SampledTip};
 
 /// Textura do dab (Krita: KisTextureOptionData, subconjunto procedural).
 /// Modula a cobertura do dab por um padrão em *tile*, dentro do bbox do dab.
@@ -279,44 +280,167 @@ impl Airbrush {
     }
 }
 
-/// Segunda ponta mascaradora (Krita: KisMaskingBrushOption em Masked Brush).
-/// Desativada (default) = só a ponta primária (fast path). Quando ativa,
-/// gera a máscara secundária com seu próprio tip/tamanho/etc e MULTIPLICA a
-/// cobertura primária pelo valor da secundária no bbox do dab (sem alocação
-/// por dab: lê a máscara primária e amostra a secundária no ponto).
+/// Composição entre a cobertura primária (`dst`) e a secundária acumulada
+/// (`src`) da Masked Brush (Krita: `KisMaskingBrushCompositeOpFactory`). Os
+/// nomes seguem os ids de `KoCompositeOpRegistry` usados pelo Krita. Todos
+/// operam em `0.0..=1.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MaskingCompositeOp {
+    /// `COMPOSITE_MULT` (default): `dst * src`.
+    #[default]
+    Multiply,
+    /// `COMPOSITE_ADD`: `(dst + src).min(1)`.
+    Addition,
+    /// `COMPOSITE_SUBTRACT`: `(dst - src).max(0)`.
+    Subtract,
+    /// `COMPOSITE_DARKEN`: `min(dst, src)`.
+    Darken,
+    /// `COMPOSITE_LIGHTEN`: `max(dst, src)`.
+    Lighten,
+    /// `COMPOSITE_LINEAR_BURN`: `(dst + src - 1).max(0)`.
+    LinearBurn,
+    /// `COMPOSITE_HEIGHT` (Krita's masking "Height" op): the secondary shapes a
+    /// relief. Krita's formula raises `dst` toward the "height" `src` where the
+    /// secondary is solid and keeps it where empty: `dst + (1 - dst) * src`, i.e.
+    /// a screen-like lift (`COMPOSITE_SCREEN`-style) used as a height/bump mask.
+    Height,
+}
+
+impl MaskingCompositeOp {
+    /// `blended(dst, src)`, the pure operator (both `0..=1`).
+    #[inline]
+    pub fn blended(self, dst: f32, src: f32) -> f32 {
+        match self {
+            MaskingCompositeOp::Multiply => dst * src,
+            MaskingCompositeOp::Addition => (dst + src).min(1.0),
+            MaskingCompositeOp::Subtract => (dst - src).max(0.0),
+            MaskingCompositeOp::Darken => dst.min(src),
+            MaskingCompositeOp::Lighten => dst.max(src),
+            MaskingCompositeOp::LinearBurn => (dst + src - 1.0).max(0.0),
+            MaskingCompositeOp::Height => dst + (1.0 - dst) * src,
+        }
+    }
+
+    /// Final coverage of the primary dab after the masked brush:
+    /// `result = dst + opacity * (blended(dst, src) - dst)` clamped to 0..=1.
+    /// `opacity == 0` ⇒ `result == dst` (the primary stroke is untouched).
+    /// `src == 0` (outside the secondary) still goes through the operator
+    /// (e.g. Multiply zeroes, Lighten keeps dst) — never cut blindly.
+    #[inline]
+    pub fn combine(self, dst: f32, src: f32, opacity: f32) -> f32 {
+        let blended = self.blended(dst.clamp(0.0, 1.0), src.clamp(0.0, 1.0));
+        let o = opacity.clamp(0.0, 1.0);
+        (dst + o * (blended - dst)).clamp(0.0, 1.0)
+    }
+
+    /// Label for the brush editor.
+    pub fn label(self) -> &'static str {
+        match self {
+            MaskingCompositeOp::Multiply => "Multiply",
+            MaskingCompositeOp::Addition => "Addition",
+            MaskingCompositeOp::Subtract => "Subtract",
+            MaskingCompositeOp::Darken => "Darken",
+            MaskingCompositeOp::Lighten => "Lighten",
+            MaskingCompositeOp::LinearBurn => "Linear Burn",
+            MaskingCompositeOp::Height => "Height",
+        }
+    }
+
+    pub const ALL: [MaskingCompositeOp; 7] = [
+        MaskingCompositeOp::Multiply,
+        MaskingCompositeOp::Addition,
+        MaskingCompositeOp::Subtract,
+        MaskingCompositeOp::Darken,
+        MaskingCompositeOp::Lighten,
+        MaskingCompositeOp::LinearBurn,
+        MaskingCompositeOp::Height,
+    ];
+}
+
+/// Segunda ponta completa da Masked Brush (Krita: `MaskingBrushData` +
+/// `KisMaskingBrushRenderer`): tem a própria tip (Auto/Predefined/Text), o
+/// próprio diâmetro, spacing e dinâmicas (opacity/flow/size/ratio/rotation/
+/// mirror/scatter). A cobertura acumulada (`src`) é combinada com a primária
+/// por um `MaskingCompositeOp`. Desligada = fast path (nenhum custo).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskedBrush {
     pub enabled: bool,
-    /// Opacidade extra aplicada após o produto (0..1; 1 = sem perda).
-    pub opacity: f32,
-    /// Flow extra (taxa de aproximação) da máscara secundária.
-    pub flow: f32,
-    /// Segunda ponta (Krita: KisBrush da masked brush).
+    /// Composição contra a cobertura primária (default `Multiply`).
+    pub composite_op: MaskingCompositeOp,
+    /// Tipo da ponta secundária (Auto/Predefined/Text), como a primária.
+    pub brush_type: BrushType,
+    /// Ponta procedural da secundária (espelha `PixelBrushParams.tip`).
     pub tip: BrushTip,
-    /// Escala do diâmetro da ponta secundária (relativa ao brush principal).
+    /// Ponta amostrada da secundária (Predefined/Text).
+    pub sampled: SampledTip,
+    /// Diâmetro próprio da ponta secundária, em px.
     pub size: f32,
-    /// Rotação extra (somada à do dab principal).
-    pub angle: f32,
+    /// Quando true, o diâmetro segue o do pincel principal por `master_size_ratio`
+    /// (Krita: `useMasterSize` + `masterSizeCoeff`).
+    pub use_master_size: bool,
+    /// Razão `mask.size / primary.size` quando `use_master_size` (Krita: coeff).
+    pub master_size_ratio: f32,
+    /// Spacing próprio da segunda ponta (fração do diâmetro). O `tip.auto_spacing`
+    /// continua valendo.
+    pub spacing: f32,
+    /// Opacidade da mistura na composição final (`combine`, 0..1; 0 = primária
+    /// intacta). Krita: slider "Opacity" do Masked Brush.
+    pub opacity: f32,
+    pub opacity_option: CurveOption,
+    /// Flow interno do acúmulo no buffer de máscara (AlphaDarken do renderer).
+    pub flow: f32,
+    pub flow_option: CurveOption,
+    pub size_option: CurveOption,
+    pub ratio_option: CurveOption,
+    pub rotation_option: CurveOption,
+    pub mirror_option: MirrorOption,
+    pub scatter_option: CurveOption,
+    pub scatter_x: bool,
+    pub scatter_y: bool,
 }
 
 impl Default for MaskedBrush {
     fn default() -> Self {
-        // BrushTip default é círculo neutro; desligado por padrão.
+        // Defaults coerentes com o Krita: desligada, Multiply, diâmetro 24 px,
+        // spacing 0.10, opacity/flow 1.0, size-opção com Pressure (como o Krita).
         MaskedBrush {
             enabled: false,
-            opacity: 1.0,
-            flow: 1.0,
+            composite_op: MaskingCompositeOp::Multiply,
+            brush_type: BrushType::Auto,
             tip: BrushTip::default(),
-            size: 1.0,
-            angle: 0.0,
+            sampled: SampledTip::default(),
+            size: 24.0,
+            use_master_size: false,
+            master_size_ratio: 1.0,
+            spacing: 0.10,
+            opacity: 1.0,
+            opacity_option: CurveOption::new("maskopacity"),
+            flow: 1.0,
+            flow_option: CurveOption::new("maskflow"),
+            size_option: CurveOption::new("masksize").with_pressure_default(),
+            ratio_option: CurveOption::new("maskratio"),
+            rotation_option: CurveOption::new("maskrotation"),
+            mirror_option: MirrorOption::new(),
+            scatter_option: CurveOption::new("maskscatter"),
+            scatter_x: false,
+            scatter_y: false,
         }
     }
 }
 
 impl MaskedBrush {
     pub fn is_active(&self) -> bool {
-        // Ativa quando ligada; opacity 0 zera a cobertura (não desliga).
         self.enabled
+    }
+
+    /// Effective secondary diameter for a primary diameter `master_size`
+    /// (Krita: `useMasterSize ? coeff * masterBrushSize : own size`).
+    pub fn effective_size(&self, _master_size: f32) -> f32 {
+        if self.use_master_size {
+            (self.master_size_ratio * _master_size).max(0.5)
+        } else {
+            self.size.max(0.5)
+        }
     }
 }
 

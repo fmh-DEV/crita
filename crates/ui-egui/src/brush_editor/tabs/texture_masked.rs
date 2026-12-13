@@ -45,49 +45,218 @@ impl BrushEditor {
         });
     }
 
-    /// Right-panel editor for the selected `Color` item. The dynamics
-    /// (Darken/Mix/Hue/Saturation/Value/Rate) open the same curve/sensor
-    /// editor as the General options (`curve_panel`); Source and Painting
-    /// Mode are radio groups; Airbrush shows rate + override.
+    /// Masked Brush section: `Enabled` toggle + the sub-item tree in Krita's
+    /// order. Selecting a row drives the right panel (`masked_item_panel`).
     pub(crate) fn masked_ui(&mut self, ui: &mut egui::Ui) {
-        let mb = &mut self.opts.masked_brush;
-        ui.checkbox(&mut mb.enabled, t("Enabled"))
-            .on_hover_text(t("Second tip multiplied into the dab coverage"));
-        ui.add_enabled_ui(mb.enabled, |ui| {
-            let mut op = mb.opacity * 100.0;
-            if ui
-                .add(egui::Slider::new(&mut op, 0.0..=100.0).text(t("Opacity %")))
-                .changed()
-            {
-                mb.opacity = op / 100.0;
-            }
-            let mut flow = mb.flow * 100.0;
-            if ui
-                .add(egui::Slider::new(&mut flow, 0.0..=100.0).text(t("Flow %")))
-                .changed()
-            {
-                mb.flow = flow / 100.0;
-            }
-            ui.add(
-                egui::Slider::new(&mut mb.size, 0.1..=4.0)
-                    .text(t("Size ×"))
-                    .fixed_decimals(2),
-            );
-            let mut ang = mb.angle.to_degrees();
-            if ui
-                .add(egui::Slider::new(&mut ang, -180.0..=180.0).text(t("Angle °")))
-                .changed()
-            {
-                mb.angle = ang.to_radians();
-            }
-            // Tip secundário: shape/ratio (o resto herda o do brush principal).
-            let mut ratio = mb.tip.ratio * 100.0;
-            if ui
-                .add(egui::Slider::new(&mut ratio, 5.0..=100.0).text(t("Tip ratio %")))
-                .changed()
-            {
-                mb.tip.ratio = ratio / 100.0;
+        use crate::brush_editor::MaskedItem;
+
+        ui.checkbox(&mut self.opts.masked_brush.enabled, t("Enabled"))
+            .on_hover_text(t("Second tip composed into the dab coverage"));
+        let enabled = self.opts.masked_brush.enabled;
+        // Seed the sub-tree to Brush Tip when first opened.
+        if enabled && self.selected_masked.is_none() {
+            self.selected_masked = Some(MaskedItem::BrushTip);
+        }
+        ui.add_enabled_ui(enabled, |ui| {
+            let ink = ui.visuals().text_color();
+            for item in MaskedItem::ALL {
+                let checked = masked_item_checked(&self.opts.masked_brush, item);
+                ui.horizontal(|ui| {
+                    // Checkable sub-items (Size/Ratio/Rotation/Scatter) show
+                    // their on/off toggle; others show a disabled placeholder
+                    // to keep the column aligned (like the General tree).
+                    if masked_item_checkable(item) {
+                        let mut on = checked;
+                        if ui.checkbox(&mut on, "").changed() {
+                            masked_item_set_checked(&mut self.opts.masked_brush, item, on);
+                        }
+                    } else {
+                        let mut always = true;
+                        ui.add_enabled(false, egui::Checkbox::without_text(&mut always));
+                    }
+                    let text = if checked || !masked_item_checkable(item) {
+                        egui::RichText::new(t(item.label())).color(ink)
+                    } else {
+                        egui::RichText::new(t(item.label())).color(ink.gamma_multiply(0.45))
+                    };
+                    if ui
+                        .selectable_label(self.selected_masked == Some(item), text)
+                        .clicked()
+                    {
+                        self.selected_masked = Some(item);
+                        self.selected_color = None;
+                        self.drag_point = None;
+                    }
+                });
             }
         });
+    }
+
+    /// Right-panel for the selected Masked Brush sub-item. Reuses the primary
+    /// tip editor (`tip_ui`) for the secondary tip (by swapping its tip fields
+    /// in/out of `opts`) and the `curve_panel` for the dynamics — no duplicated
+    /// widget code.
+    pub(crate) fn masked_item_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: crate::brush_editor::MaskedItem,
+    ) {
+        use crate::brush_editor::MaskedItem;
+        use crita_brush_engine::MaskingCompositeOp;
+
+        match item {
+            MaskedItem::BrushTip => {
+                // Blending mode + use-master-size (Krita: compositeOp + useMasterSize).
+                ui.horizontal(|ui| {
+                    ui.label(t("Blending Mode"));
+                    let mut op = self.opts.masked_brush.composite_op;
+                    egui::ComboBox::from_id_salt("masked-composite")
+                        .selected_text(t(op.label()))
+                        .show_ui(ui, |ui| {
+                            for &m in &MaskingCompositeOp::ALL {
+                                ui.selectable_value(&mut op, m, t(m.label()));
+                            }
+                        });
+                    self.opts.masked_brush.composite_op = op;
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.opts.masked_brush.use_master_size,
+                        t("Use master size"),
+                    );
+                    ui.add_enabled_ui(!self.opts.masked_brush.use_master_size, |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.opts.masked_brush.size, 1.0..=500.0)
+                                .text(t("Size")),
+                        );
+                    });
+                });
+                ui.separator();
+                // Reuse the full Brush Tip editor on the secondary tip by
+                // temporarily swapping it into `opts`.
+                let mb = std::mem::take(&mut self.opts.masked_brush);
+                let saved_type = self.opts.brush_type;
+                let saved_tip = std::mem::replace(&mut self.opts.tip, mb.tip.clone());
+                let saved_sampled = std::mem::replace(&mut self.opts.sampled, mb.sampled.clone());
+                let saved_size = self.opts.size;
+                self.opts.brush_type = mb.brush_type;
+                self.opts.size = mb.size;
+                self.tip_ui(ui);
+                // Read back what the tip editor changed.
+                let new_type = self.opts.brush_type;
+                let new_tip = std::mem::replace(&mut self.opts.tip, saved_tip);
+                let new_sampled = std::mem::replace(&mut self.opts.sampled, saved_sampled);
+                let new_size = self.opts.size;
+                self.opts.brush_type = saved_type;
+                self.opts.size = saved_size;
+                self.opts.masked_brush = mb;
+                self.opts.masked_brush.brush_type = new_type;
+                self.opts.masked_brush.tip = new_tip;
+                self.opts.masked_brush.sampled = new_sampled;
+                if !self.opts.masked_brush.use_master_size {
+                    self.opts.masked_brush.size = new_size;
+                }
+            }
+            MaskedItem::Opacity => {
+                let mut pct = self.opts.masked_brush.opacity * 100.0;
+                if ui
+                    .add(egui::Slider::new(&mut pct, 0.0..=100.0).text(t("Opacity %")))
+                    .changed()
+                {
+                    self.opts.masked_brush.opacity = pct / 100.0;
+                }
+                let mut opt = self.opts.masked_brush.opacity_option.clone();
+                self.curve_panel(ui, &mut opt, "Opacity");
+                self.opts.masked_brush.opacity_option = opt;
+            }
+            MaskedItem::Flow => {
+                let mut pct = self.opts.masked_brush.flow * 100.0;
+                if ui
+                    .add(egui::Slider::new(&mut pct, 0.0..=100.0).text(t("Flow %")))
+                    .changed()
+                {
+                    self.opts.masked_brush.flow = pct / 100.0;
+                }
+                let mut opt = self.opts.masked_brush.flow_option.clone();
+                self.curve_panel(ui, &mut opt, "Flow");
+                self.opts.masked_brush.flow_option = opt;
+            }
+            MaskedItem::Size => {
+                let mut opt = self.opts.masked_brush.size_option.clone();
+                self.curve_panel(ui, &mut opt, "Size");
+                self.opts.masked_brush.size_option = opt;
+            }
+            MaskedItem::Ratio => {
+                let mut opt = self.opts.masked_brush.ratio_option.clone();
+                self.curve_panel(ui, &mut opt, "Ratio");
+                self.opts.masked_brush.ratio_option = opt;
+            }
+            MaskedItem::Rotation => {
+                let mut opt = self.opts.masked_brush.rotation_option.clone();
+                self.curve_panel(ui, &mut opt, "Rotation");
+                self.opts.masked_brush.rotation_option = opt;
+            }
+            MaskedItem::Mirror => {
+                let mo = &mut self.opts.masked_brush.mirror_option.clone();
+                let mut mo = mo.clone();
+                self.curve_panel(ui, &mut mo.option, "Mirror");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut mo.enable_horizontal, t("Horizontal"));
+                    ui.checkbox(&mut mo.enable_vertical, t("Vertical"));
+                });
+                self.opts.masked_brush.mirror_option = mo;
+            }
+            MaskedItem::Scatter => {
+                let mut opt = self.opts.masked_brush.scatter_option.clone();
+                self.curve_panel(ui, &mut opt, "Scatter");
+                self.opts.masked_brush.scatter_option = opt;
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.opts.masked_brush.scatter_x, t("Horizontal"));
+                    ui.checkbox(&mut self.opts.masked_brush.scatter_y, t("Vertical"));
+                });
+            }
+        }
+    }
+}
+
+/// Whether a masked sub-item's option is checked (drives the tree checkbox
+/// and the muted label).
+fn masked_item_checked(
+    mb: &crita_brush_engine::MaskedBrush,
+    item: crate::brush_editor::MaskedItem,
+) -> bool {
+    use crate::brush_editor::MaskedItem;
+    match item {
+        MaskedItem::BrushTip => true,
+        MaskedItem::Opacity => mb.opacity_option.is_checked,
+        MaskedItem::Flow => mb.flow_option.is_checked,
+        MaskedItem::Size => mb.size_option.is_checked,
+        MaskedItem::Ratio => mb.ratio_option.is_checked,
+        MaskedItem::Rotation => mb.rotation_option.is_checked,
+        MaskedItem::Mirror => mb.mirror_option.option.is_checked,
+        MaskedItem::Scatter => mb.scatter_option.is_checked,
+    }
+}
+
+fn masked_item_checkable(item: crate::brush_editor::MaskedItem) -> bool {
+    use crate::brush_editor::MaskedItem;
+    matches!(
+        item,
+        MaskedItem::Size | MaskedItem::Ratio | MaskedItem::Rotation | MaskedItem::Scatter
+    )
+}
+
+fn masked_item_set_checked(
+    mb: &mut crita_brush_engine::MaskedBrush,
+    item: crate::brush_editor::MaskedItem,
+    on: bool,
+) {
+    use crate::brush_editor::MaskedItem;
+    match item {
+        MaskedItem::Size => mb.size_option.is_checked = on,
+        MaskedItem::Ratio => mb.ratio_option.is_checked = on,
+        MaskedItem::Rotation => mb.rotation_option.is_checked = on,
+        MaskedItem::Scatter => mb.scatter_option.is_checked = on,
+        _ => {}
     }
 }

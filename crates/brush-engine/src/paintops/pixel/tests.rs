@@ -1986,43 +1986,66 @@ mod masked_tests {
         }
     }
 
+    // A short stroke (secondary dabs need a segment to accumulate).
+    fn stroke(p: PixelBrushParams) -> Image {
+        use crate::{Image, PenSample};
+        let mut img = Image::new(120, 60, Rgba::TRANSPARENT);
+        let mut b = PixelBrush::new(p);
+        b.reset_stroke();
+        for i in 0..=40 {
+            b.line_to(&mut img, &PenSample::mouse(20.0 + i as f32 * 2.0, 30.0));
+        }
+        img
+    }
+
     #[test]
-    fn masked_active_combines_and_reduces_coverage() {
-        let plain = paint(base());
-        let mut p = base();
-        // Ponta secundária fina (ratio baixo) reduz a área coberta.
-        p.masked_brush = MaskedBrush {
+    fn masked_multiply_reduces_coverage() {
+        let mut pb = base();
+        pb.size = 20.0;
+        pb.tip.auto_spacing = false;
+        let plain = stroke(pb.clone());
+        // Secondary tip: thinner (ratio 0.35) multiply → reduces coverage.
+        pb.masked_brush = MaskedBrush {
             enabled: true,
-            opacity: 1.0,
-            flow: 1.0,
+            composite_op: MaskingCompositeOp::Multiply,
+            size: 12.0,
+            use_master_size: false,
+            spacing: 0.1,
             tip: BrushTip {
                 ratio: 0.35,
                 ..BrushTip::default()
             },
-            size: 1.0,
-            angle: 0.3,
+            ..MaskedBrush::default()
         };
-        let masked = paint(p);
+        let masked = stroke(pb);
         assert!(
-            sum(&masked) < sum(&plain) * 0.95,
-            "masked reduz cobertura: {} vs {}",
-            sum(&masked),
-            sum(&plain)
+            sum(&masked) < sum(&plain) * 0.98,
+            "multiply reduz cobertura"
         );
-        // Nada fora do bbox primário (a secundária não "vaza").
-        assert_eq!(masked.get(5, 5).a, 0.0);
     }
 
     #[test]
-    fn masked_zero_opacity_paints_nothing() {
-        let mut p = base();
-        p.masked_brush = MaskedBrush {
+    fn masked_zero_opacity_leaves_primary_intact() {
+        // opacity == 0 ⇒ result == dst: the primary stroke is untouched.
+        let mut pb = base();
+        pb.size = 20.0;
+        pb.tip.auto_spacing = false;
+        let plain = stroke(pb.clone());
+        pb.masked_brush = MaskedBrush {
             enabled: true,
+            composite_op: MaskingCompositeOp::Subtract,
             opacity: 0.0,
+            size: 12.0,
+            spacing: 0.1,
             ..MaskedBrush::default()
         };
-        let img = paint(p);
-        assert_eq!(sum(&img), 0.0, "opacidade 0 da máscara = nada pintado");
+        let masked = stroke(pb);
+        // Identical to the primary stroke (within a hair for AA).
+        let (a, b) = (sum(&plain), sum(&masked));
+        assert!(
+            (a - b).abs() < 1e-3,
+            "opacity 0 não altera a primária: {a} vs {b}"
+        );
     }
 }
 

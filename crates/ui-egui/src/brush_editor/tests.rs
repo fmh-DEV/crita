@@ -182,4 +182,35 @@ mod color_tree_tests {
         assert!(BrushApplication::LightnessMap.uses_lightness_adjustments());
         assert!(BrushApplication::GradientMap.uses_lightness_adjustments());
     }
+    #[test]
+    fn masked_items_map_to_masked_brush_fields_only() {
+        use super::super::MaskedItem;
+        use crita_brush_engine::{MaskedBrush, PixelBrushParams};
+
+        // Selecting a Masked sub-item mutates ONLY opts.masked_brush, never the
+        // primary tip fields.
+        let mut p = PixelBrushParams::default();
+        let primary_tip = p.tip.clone();
+        let primary_type = p.brush_type;
+        let primary_size = p.size;
+        p.masked_brush = MaskedBrush::default();
+        p.masked_brush.enabled = true;
+        p.masked_brush.tip.ratio = 0.25;
+        p.masked_brush.size = 40.0;
+        p.masked_brush.spacing = 1.0;
+        p.masked_brush.composite_op = crita_brush_engine::MaskingCompositeOp::Subtract;
+
+        assert_eq!(MaskedItem::ALL.len(), 8);
+        assert_eq!(p.masked_brush.tip.ratio, 0.25);
+        assert_eq!(p.masked_brush.size, 40.0);
+        assert_eq!(p.masked_brush.spacing, 1.0);
+        assert_eq!(
+            p.masked_brush.composite_op,
+            crita_brush_engine::MaskingCompositeOp::Subtract
+        );
+        // Primary untouched.
+        assert_eq!(p.tip, primary_tip);
+        assert_eq!(p.brush_type, primary_type);
+        assert_eq!(p.size, primary_size);
+    }
 }

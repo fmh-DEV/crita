@@ -37,6 +37,44 @@ use crate::i18n::t;
 
 /// Editor state that is not part of the preset: selection, drag and the
 /// cached preview.
+/// Sub-items of the Masked Brush tree (Krita order under "Masked Brush").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaskedItem {
+    BrushTip,
+    Opacity,
+    Flow,
+    Size,
+    Ratio,
+    Rotation,
+    Mirror,
+    Scatter,
+}
+
+impl MaskedItem {
+    pub(crate) const ALL: [MaskedItem; 8] = [
+        MaskedItem::BrushTip,
+        MaskedItem::Opacity,
+        MaskedItem::Flow,
+        MaskedItem::Size,
+        MaskedItem::Ratio,
+        MaskedItem::Rotation,
+        MaskedItem::Mirror,
+        MaskedItem::Scatter,
+    ];
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            MaskedItem::BrushTip => "Brush Tip",
+            MaskedItem::Opacity => "Opacity",
+            MaskedItem::Flow => "Flow",
+            MaskedItem::Size => "Size",
+            MaskedItem::Ratio => "Ratio",
+            MaskedItem::Rotation => "Rotation",
+            MaskedItem::Mirror => "Mirror",
+            MaskedItem::Scatter => "Scatter",
+        }
+    }
+}
+
 pub struct BrushEditor {
     pub opts: PixelBrushParams,
     pub selected: OptionId,
@@ -55,6 +93,8 @@ pub struct BrushEditor {
     pub color_exposed: [bool; ColorItem::ALL.len()],
     /// Which Color item is selected in the tree (`None` = General option panel).
     selected_color: Option<ColorItem>,
+    /// Which Masked Brush sub-item is selected (`None` = not in the masked tree).
+    selected_masked: Option<MaskedItem>,
     /// When on, brush edits re-render the last finished stroke on the canvas
     /// (live preview). When off, edits only change the current brush and the
     /// canvas is left untouched. Read by the app every frame.
@@ -167,6 +207,7 @@ impl Default for BrushEditor {
             },
             color_exposed: [false; ColorItem::ALL.len()],
             selected_color: None,
+            selected_masked: None,
             live_preview: true,
             precision_ui: PrecisionUi::default(),
             text: TextUi::default(),
@@ -305,6 +346,7 @@ impl BrushEditor {
                                     {
                                         self.selected = id;
                                         self.selected_color = None;
+                                        self.selected_masked = None;
                                         self.drag_point = None;
                                     }
                                 });
@@ -352,6 +394,7 @@ impl BrushEditor {
                                         .clicked()
                                     {
                                         self.selected_color = Some(item);
+                                        self.selected_masked = None;
                                         self.drag_point = None;
                                     }
                                 });
@@ -384,9 +427,12 @@ impl BrushEditor {
                     ui.vertical(|ui| {
                         ui.set_min_width(0.0);
                         ui.set_max_width(ui.available_width());
-                        match self.selected_color {
-                            Some(item) => self.color_item_panel(ui, item),
-                            None => self.option_panel(ui),
+                        if let Some(mi) = self.selected_masked {
+                            self.masked_item_panel(ui, mi);
+                        } else if let Some(item) = self.selected_color {
+                            self.color_item_panel(ui, item);
+                        } else {
+                            self.option_panel(ui);
                         }
                     });
                 });
