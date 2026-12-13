@@ -111,10 +111,39 @@ impl BrushEditor {
         item: crate::brush_editor::MaskedItem,
     ) {
         use crate::brush_editor::MaskedItem;
-        use crita_brush_engine::MaskingCompositeOp;
+        use crita_brush_engine::{MaskingBehavior, MaskingCompositeOp};
 
         match item {
             MaskedItem::BrushTip => {
+                // Behavior: mutually exclusive Krita (Mask) vs CSP/Photoshop (Dual).
+                ui.horizontal(|ui| {
+                    ui.label(t("Behavior"));
+                    let mut beh = self.opts.masked_brush.behavior;
+                    egui::ComboBox::from_id_salt("masked-behavior")
+                        .selected_text(match beh {
+                            MaskingBehavior::Krita => t("Krita (Mask)"),
+                            MaskingBehavior::CspPhotoshop => t("CSP / Photoshop (Dual)"),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut beh,
+                                MaskingBehavior::Krita,
+                                t("Krita (Mask)"),
+                            )
+                            .on_hover_text(t(
+                                "Krita: Opacity/Flow paint the mask (AlphaDarken); the mode combines dst and src directly",
+                            ));
+                            ui.selectable_value(
+                                &mut beh,
+                                MaskingBehavior::CspPhotoshop,
+                                t("CSP / Photoshop (Dual)"),
+                            )
+                            .on_hover_text(t(
+                                "Dual brush: Flow builds coverage; Opacity is the mix strength over the primary",
+                            ));
+                        });
+                    self.opts.masked_brush.behavior = beh;
+                });
                 // Blending mode + use-master-size (Krita: compositeOp + useMasterSize).
                 ui.horizontal(|ui| {
                     ui.label(t("Blending Mode"));

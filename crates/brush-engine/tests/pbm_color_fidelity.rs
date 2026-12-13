@@ -298,13 +298,18 @@ fn masked_off_matches_plain_pipeline() {
 }
 
 #[test]
-fn masked_opacity_zero_keeps_primary_all_ops() {
+fn masked_opacity_zero_keeps_primary_csp_behavior() {
+    // Only CSP/Photoshop uses opacity as the mix strength: opacity 0 leaves the
+    // primary untouched. (In Krita behavior, opacity flows into the mask via
+    // AlphaDarken, so opacity 0 masks to 0 with Multiply.)
+    use crita_brush_engine::MaskingBehavior;
     for op in [
         MaskingCompositeOp::Multiply,
         MaskingCompositeOp::Subtract,
-        MaskingCompositeOp::Addition,
+        MaskingCompositeOp::LinearDodge,
     ] {
         let mut p = masked_params(op, 0.0, 1.0);
+        p.masked_brush.behavior = MaskingBehavior::CspPhotoshop;
         p.masked_brush.enabled = true;
         let with = paint_stroke(p.clone());
         p.masked_brush.enabled = false;
@@ -387,4 +392,146 @@ fn masked_replay_is_deterministic() {
     cmd.play_from_brush(&mut a);
     cmd.play_from_brush(&mut b);
     assert_eq!(a.data, b.data, "replay bit-a-bit idêntico");
+}
+
+// ---- Masking behaviors + 10 composite ops (Krita fidelity) ---------------
+
+use crita_brush_engine::MaskingBehavior;
+
+#[test]
+fn composite_ops_formulas_and_edges_are_finite() {
+    // Each op is finite in [0,1] over a grid incl. the ColorDodge/Burn edges.
+    for op in MaskingCompositeOp::ALL {
+        for &d in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            for &s in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                let v = op.blended(d, s);
+                assert!(
+                    v.is_finite() && (0.0..=1.0).contains(&v),
+                    "{op:?}({d},{s})={v}"
+                );
+            }
+        }
+    }
+    // Spot-check a few exact values.
+    use MaskingCompositeOp::*;
+    assert_eq!(Multiply.blended(0.5, 0.5), 0.25);
+    assert_eq!(LinearDodge.blended(0.8, 0.5), 1.0);
+    assert_eq!(LinearBurn.blended(0.3, 0.3), 0.0);
+    assert_eq!(Subtract.blended(0.8, 0.3), 0.5);
+    assert_eq!(HardMix.blended(0.6, 0.6), 1.0);
+    assert_eq!(HardMix.blended(0.3, 0.3), 0.0);
+    // HardMixSofter = clamp(3*d - 2*(1-s)).
+    assert!((HardMixSofter.blended(0.5, 0.5) - 0.5).abs() < 1e-6);
+    assert_eq!(HardMixSofter.blended(0.0, 0.0), 0.0);
+    assert_eq!(ColorDodge.blended(0.0, 0.5), 0.0);
+    assert_eq!(ColorDodge.blended(0.5, 1.0), 1.0);
+    assert_eq!(Burn.blended(1.0, 0.5), 1.0);
+    assert_eq!(Burn.blended(0.5, 0.0), 0.0);
+    assert!(Overlay.blended(0.25, 0.5).is_finite());
+    assert_eq!(Darken.blended(0.3, 0.7), 0.3);
+}
+
+#[test]
+fn krita_vs_csp_multiply_opacity_point_three_two() {
+    // Multiply, opacity 0.32. Krita: outside the mask the buffer stays... With
+    // Multiply and a buffer painted, dst*src. CSP: opacity is the mix strength.
+    let op = MaskingCompositeOp::Multiply;
+    // Direct operator comparison via combine vs blended+opacity.
+    // Krita uses blended directly (opacity already in the buffer).
+    let krita_inside = op.blended(1.0, 0.32); // dst=1, src=0.32 → 0.32
+    assert!((krita_inside - 0.32).abs() < 1e-6);
+    // CSP: dst + opacity*(blended - dst) with dst=1, src=0 → blended=0 →
+    // 1 + 0.32*(0-1) = 0.68 (primary mostly preserved outside the mask).
+    let csp_outside = op.combine(1.0, 0.0, 0.32);
+    assert!(
+        (csp_outside - 0.68).abs() < 1e-4,
+        "csp outside ~0.68: {csp_outside}"
+    );
+}
+
+#[test]
+fn krita_multiply_opacity_zero_paints_zero() {
+    // Krita + Multiply with masked opacity 0 (and empty-ish buffer) must yield
+    // 0 (the && !is_empty bug used to leak a solid primary). We force the mask
+    // to solid over the whole dab by a large secondary; opacity 0 in Krita
+    // drives the AlphaDarken to 0 everywhere it covers, but outside the mask
+    // src=0 → Multiply dst*0 = 0 too. So a fully masked stroke is 0.
+    let mut p = masked_params(MaskingCompositeOp::Multiply, 0.0, 1.0);
+    p.masked_brush.behavior = MaskingBehavior::Krita;
+    p.masked_brush.size = 30.0; // cover the primary fully
+    p.masked_brush.enabled = true;
+    let img = paint_stroke(p);
+    // Multiply with src 0 everywhere → every painted pixel becomes 0 alpha.
+    assert!(
+        total_alpha(&img) < 1e-2,
+        "Krita multiply opacity 0 → 0: {}",
+        total_alpha(&img)
+    );
+}
+
+#[test]
+fn masked_opacity_and_flow_dynamics_modulate() {
+    // opacity_option / flow_option ramps change the result measurably.
+    let base = masked_params(MaskingCompositeOp::Multiply, 1.0, 1.0);
+    let reference = paint_stroke(base.clone());
+
+    let mut dyn_flow = base.clone();
+    dyn_flow.masked_brush.flow_option = dyn_flow
+        .masked_brush
+        .flow_option
+        .clone()
+        .with_pressure_default();
+    dyn_flow.masked_brush.flow = 0.5;
+    let with_dyn = paint_stroke(dyn_flow);
+    // Different pixels/sum than the constant reference.
+    assert!((total_alpha(&reference) - total_alpha(&with_dyn)).abs() > 1.0);
+}
+
+#[test]
+fn secondary_scatter_does_not_perturb_primary_rng() {
+    // Isolation proof: CSP behavior with opacity 0 leaves the primary untouched
+    // (result == dst). With the secondary using Scatter + Fuzzy-like randomness,
+    // the primary stroke must be pixel-identical to the unmasked pipeline —
+    // i.e. the secondary never perturbs the primary dab positions/RNG.
+    let mut with = masked_params(MaskingCompositeOp::Multiply, 0.0, 1.0);
+    with.masked_brush.behavior = MaskingBehavior::CspPhotoshop;
+    with.masked_brush.scatter_option = with
+        .masked_brush
+        .scatter_option
+        .clone()
+        .with_pressure_default();
+    with.masked_brush.scatter_x = true;
+    with.masked_brush.scatter_y = true;
+    with.masked_brush.size = 6.0;
+    with.masked_brush.tip.randomness = 1.0;
+    with.masked_brush.tip.density = 0.5;
+    let a = paint_stroke(with.clone());
+    with.masked_brush.enabled = false;
+    let b = paint_stroke(with);
+    assert_eq!(
+        a.data, b.data,
+        "secundária com scatter/fuzzy não altera o primário"
+    );
+}
+
+#[test]
+fn airbrush_with_masked_replay_is_deterministic() {
+    // A masked brush stroke replayed twice must be bit-identical (deterministic
+    // secondary RNG seeded per stroke).
+    let p = masked_params(MaskingCompositeOp::Multiply, 1.0, 1.0);
+    let points: Vec<_> = (0..=40)
+        .map(|i| {
+            crita_brush_engine::StrokeSample::new(
+                PenSample::mouse(20.0 + i as f32 * 2.5, 30.0),
+                0.0,
+                i as f64 * 16.0,
+            )
+        })
+        .collect();
+    let cmd = StrokeCommand { points, brush: p };
+    let mut a = Image::new(160, 60, Rgba::TRANSPARENT);
+    let mut b = Image::new(160, 60, Rgba::TRANSPARENT);
+    cmd.play_from_brush(&mut a);
+    cmd.play_from_brush(&mut b);
+    assert_eq!(a.data, b.data, "replay mascarado bit-a-bit idêntico");
 }

@@ -41,9 +41,9 @@ mod params;
 
 pub use op::{PixelBrush, FACTORY};
 pub use params::{
-    Airbrush, AutoMix, ColorDynamics, MaskedBrush, MaskingCompositeOp, PaintingMode,
-    PixelBrushParams, PrecisionMode, SourceMode, Texture, TexturePattern, AIRBRUSH_RATE_MAX,
-    AIRBRUSH_RATE_MIN,
+    Airbrush, AutoMix, ColorDynamics, MaskedBrush, MaskingBehavior, MaskingCompositeOp,
+    PaintingMode, PixelBrushParams, PrecisionMode, SourceMode, Texture, TexturePattern,
+    AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
 };
 
 // Re-exported for the paintop registry / other engines that read the constant.

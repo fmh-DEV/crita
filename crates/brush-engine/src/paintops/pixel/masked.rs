@@ -1,32 +1,29 @@
 //! Masked Brush: the secondary tip and its per-stroke coverage buffer
-//! (Krita: `KisMaskingBrushRenderer` + `KisMaskingBrushCompositeOp`).
+//! (Krita: `KisMaskingBrushRenderer` + `KisMaskingBrushCompositeOp`), plus the
+//! optional CSP/Photoshop dual-brush behavior.
 //!
-//! The secondary tip has its **own** tip (Auto/Predefined/Text), diameter,
-//! spacing, scatter, mirror, rotation and dynamics. It paints into its own
-//! sparse alpha buffer (`MaskingBuffer`) with AlphaDarken/Wash accumulation.
-//! The primary dab then reads that coverage (`src`, 0 where the secondary
-//! never touched) and combines it with its own coverage (`dst`) through a
-//! `MaskingCompositeOp`.
-//!
-//! Storage is **sparse tiles** (64×64 `f32`) in a reusable pool: touching a
-//! texel allocates a tile once; `begin_stroke` clears the touched tiles but
-//! keeps their capacity, so the paint loop does not allocate per dab after
-//! warm-up. When the masked brush is disabled the buffer stays empty and none
-//! of this runs (fast path intact).
+//! Storage is sparse 64×64 `f32` tiles with a reusable pool (alloc once; `reset`
+//! returns tiles so the paint loop does not allocate per dab after warm-up).
+//! The secondary tip has its **own** metrics/RNG/spacing so it never perturbs
+//! the primary brush's dab count, distance or random sequence.
 
 use std::collections::HashMap;
 
+use crate::mask::{dab_grid_bounds, AutoBrushMask, DabGeometry};
 use crate::paintops::StrokeState;
+use crate::pen::PenSample;
+use crate::sensors::{SensorInput, StrokeMetrics};
+use crate::tip::BrushType;
 
-/// Tile edge (px). 64×64 f32 = 16 KiB per tile; a dab touches only a few.
+use super::dynamics::{alpha_darken_alpha, rotation_angle, update_average_opacity};
+use super::params::{MaskedBrush, MaskingBehavior, MaskingCompositeOp, PixelBrushParams};
+
 const TILE: usize = 64;
 
 /// Sparse per-stroke coverage buffer for the secondary tip.
 #[derive(Default)]
 pub struct MaskingBuffer {
     tiles: HashMap<(i32, i32), Box<[f32; TILE * TILE]>>,
-    /// Reusable pool of cleared tiles, so re-touching a region after a clear
-    /// does not reallocate.
     free: Vec<Box<[f32; TILE * TILE]>>,
     any: bool,
 }
@@ -54,17 +51,15 @@ impl MaskingBuffer {
         }
     }
 
-    /// Accumulates `add` coverage into `(px, py)` (clamped to 1). Allocates the
-    /// tile on first touch (pooled).
+    /// Raw accumulation (used by `CspPhotoshop`): `prev + dab_alpha * flow`,
+    /// clamped to 1.
     #[inline]
     pub fn accumulate(&mut self, px: i32, py: i32, add: f32) {
         if add <= 0.0 {
             return;
         }
+        let idx = self.slot(px, py);
         let (tx, ty) = Self::tile_coord(px, py);
-        let lx = px.rem_euclid(TILE as i32) as usize;
-        let ly = py.rem_euclid(TILE as i32) as usize;
-        let idx = ly * TILE + lx;
         let tile = self.tiles.entry((tx, ty)).or_insert_with(|| {
             self.free
                 .pop()
@@ -74,8 +69,53 @@ impl MaskingBuffer {
         self.any = true;
     }
 
-    /// Clears the touched tiles back into the pool (capacity kept). Called by
-    /// `begin_stroke`.
+    /// Krita `AlphaDarken` accumulation for one secondary texel (reuses
+    /// `alpha_darken_alpha` — no duplicated math).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_alpha_darken(
+        &mut self,
+        px: i32,
+        py: i32,
+        dab_alpha: f32,
+        flow: f32,
+        opacity: f32,
+        average_opacity: f32,
+    ) {
+        if dab_alpha <= 0.0 {
+            return;
+        }
+        let (tx, ty) = Self::tile_coord(px, py);
+        let idx = self.slot(px, py);
+        let prev = match self.tiles.get(&(tx, ty)) {
+            Some(t) => t[idx],
+            None => 0.0,
+        };
+        let a = alpha_darken_alpha(
+            flow,
+            opacity,
+            average_opacity,
+            dab_alpha * opacity,
+            prev,
+            dab_alpha,
+        );
+        let tile = self.tiles.entry((tx, ty)).or_insert_with(|| {
+            self.free
+                .pop()
+                .unwrap_or_else(|| Box::new([0.0f32; TILE * TILE]))
+        });
+        tile[idx] = a.clamp(0.0, 1.0);
+        self.any = true;
+    }
+
+    #[inline]
+    fn slot(&self, px: i32, py: i32) -> usize {
+        let lx = px.rem_euclid(TILE as i32) as usize;
+        let ly = py.rem_euclid(TILE as i32) as usize;
+        ly * TILE + lx
+    }
+
+    /// Clears the touched tiles back into the pool (capacity kept).
     pub fn reset(&mut self) {
         for (_, mut tile) in self.tiles.drain() {
             for v in tile.iter_mut() {
@@ -85,46 +125,50 @@ impl MaskingBuffer {
         }
         self.any = false;
     }
-
-    /// Whether any secondary texel has coverage.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        !self.any
-    }
 }
 
-/// Per-stroke state of the secondary tip (its own spacing and AlphaDarken
-/// average). Reset in `begin_stroke`.
-#[derive(Default)]
+/// Per-stroke state of the secondary tip: its **own** spacing, sensors/RNG and
+/// AlphaDarken average — fully isolated from the primary brush.
 pub(crate) struct MaskedStroke {
     pub state: StrokeState,
+    pub metrics: StrokeMetrics,
+    pub average_opacity: f32,
+    /// Last effective opacity evaluated for the secondary (CSP/Photoshop uses
+    /// it as the mix strength against the primary at compose time).
+    pub last_eff_opacity: f32,
+}
+
+impl Default for MaskedStroke {
+    fn default() -> Self {
+        MaskedStroke {
+            state: StrokeState::default(),
+            metrics: StrokeMetrics::new(0),
+            average_opacity: 0.0,
+            last_eff_opacity: 1.0,
+        }
+    }
 }
 
 impl MaskedStroke {
-    pub fn reset(&mut self) {
+    /// Deterministic per-stroke reset: own metrics seeded from the stroke seed
+    /// (so a replay reproduces identical secondary dabs).
+    pub fn reset_with_seed(&mut self, seed: u64) {
         self.state.reset();
+        self.metrics = StrokeMetrics::new(seed);
+        self.average_opacity = 0.0;
+        self.last_eff_opacity = 1.0;
     }
 }
-use crate::mask::{dab_grid_bounds, AutoBrushMask, DabGeometry};
-use crate::pen::PenSample;
-use crate::sensors::{SensorInput, StrokeMetrics};
-use crate::tip::BrushType;
-
-use super::params::{MaskedBrush, MaskingCompositeOp, PixelBrushParams};
 
 /// Advances the secondary tip from its last position up to `target` (the
-/// primary dab position), stamping its own dabs (own spacing/geometry/scatter)
-/// into `buffer`. The secondary tip paints its coverage with `flow` (AlphaDarken
-/// style: each secondary dab adds `coverage * flow`, accumulated to 1). Its
-/// dynamics (size/ratio/rotation/mirror/scatter) come from its OWN options, not
-/// the primary's. Returns the last secondary angle for next-segment continuity.
+/// primary dab position) and stamps its own dabs (own spacing/geometry/scatter)
+/// into `buffer`, using `behavior` for the accumulation model.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_secondary_segment(
     mb: &MaskedBrush,
     params: &PixelBrushParams,
     buffer: &mut MaskingBuffer,
     state: &mut MaskedStroke,
-    metrics: &mut StrokeMetrics,
     sample: &PenSample,
     primary_diameter: f32,
 ) {
@@ -135,43 +179,38 @@ pub(crate) fn rasterize_secondary_segment(
     if diameter <= 0.25 {
         return;
     }
-    // Spacing of the secondary tip (its own fraction; auto-spacing uses the tip).
     let step = {
         let d = diameter.max(1.0);
-        let frac = if mb.tip.auto_spacing {
-            mb.tip.auto_spacing_coeff / d.sqrt()
-        } else {
-            mb.spacing
-        };
+        let frac = mb.spacing;
         (frac * d).max(0.5)
     };
-    let flow = mb.flow.clamp(0.0, 1.0);
     let target = sample.pos;
     let stamp = |x: f32, y: f32| {
         let s = PenSample {
             pos: (x, y),
             ..*sample
         };
-        let input = metrics.register_dab(&s);
+        let input = state.metrics.register_dab(&s);
         // Secondary dynamics (independent curves/mirror/scatter).
         let size = if mb.size_option.is_checked {
-            mb.size_option.size_like_value(&input, metrics, true) as f32
+            mb.size_option.size_like_value(&input, &state.metrics, true) as f32
         } else {
             1.0
         };
         let ratio = (if mb.ratio_option.is_checked {
-            mb.ratio_option.size_like_value(&input, metrics, true) as f32
+            mb.ratio_option
+                .size_like_value(&input, &state.metrics, true) as f32
         } else {
             1.0
         }) * mb.tip.ratio;
         let rot = mb.tip.angle
             + if mb.rotation_option.is_checked {
-                super::dynamics::rotation_angle(&mb.rotation_option, &input, metrics)
+                rotation_angle(&mb.rotation_option, &input, &state.metrics)
             } else {
                 0.0
             };
-        let (mh, mv) = mb.mirror_option.apply(&input, metrics);
-        let (sx, sy) = scatter_secondary(mb, &input, metrics, diameter * size * 0.5);
+        let (mh, mv) = mb.mirror_option.apply(&input, &state.metrics);
+        let (sx, sy) = scatter_secondary(mb, &input, &mut state.metrics, diameter * size * 0.5);
         let geom = DabGeometry {
             ratio: ratio.clamp(0.0, 1.0),
             rotation: rot,
@@ -181,12 +220,31 @@ pub(crate) fn rasterize_secondary_segment(
             device_scale: params.device_scale.max(1.0),
         };
         let r = (diameter * size * 0.5).max(0.25);
+        // Deterministic tip seed from the secondary metrics (not 0).
+        let tip_seed = (state.metrics.random_normalized() * u64::MAX as f64) as u64;
         let mask = match mb.brush_type {
-            BrushType::Auto => AutoBrushMask::with_tip(r, &geom, &mb.tip, 0, [0.0, 0.0]),
+            BrushType::Auto => AutoBrushMask::with_tip(r, &geom, &mb.tip, tip_seed, [0.0, 0.0]),
             BrushType::Predefined | BrushType::Text => {
                 AutoBrushMask::from_sampled(r, &geom, &mb.sampled, [0.0, 0.0])
             }
         };
+        // Evaluate opacity/flow dynamics for this secondary dab.
+        let eff_opacity = if mb.opacity_option.is_checked {
+            (mb.opacity
+                * mb.opacity_option
+                    .size_like_value(&input, &state.metrics, true) as f32)
+                .clamp(0.0, 1.0)
+        } else {
+            mb.opacity.clamp(0.0, 1.0)
+        };
+        let eff_flow = if mb.flow_option.is_checked {
+            (mb.flow * mb.flow_option.size_like_value(&input, &state.metrics, true) as f32)
+                .clamp(0.0, 1.0)
+        } else {
+            mb.flow.clamp(0.0, 1.0)
+        };
+        state.last_eff_opacity = eff_opacity;
+        let avg = update_average_opacity(&mut state.average_opacity, eff_opacity);
         let cx = x + sx;
         let cy = y + sy;
         let (hx, hy, _, _) = dab_grid_bounds(r, &geom, mb.tip.spikes);
@@ -200,16 +258,20 @@ pub(crate) fn rasterize_secondary_segment(
                 }
                 let px = left + mx as i32;
                 let py = top + my as i32;
-                buffer.accumulate(px, py, a * flow);
+                match mb.behavior {
+                    MaskingBehavior::Krita => {
+                        buffer.paint_alpha_darken(px, py, a, eff_flow, eff_opacity, avg);
+                    }
+                    MaskingBehavior::CspPhotoshop => {
+                        buffer.accumulate(px, py, a * eff_flow);
+                    }
+                }
             }
         }
     };
-    // Walk the segment with the secondary's own spacing.
     state.state.line_to(step, target.0, target.1, stamp);
 }
 
-/// Scatter of the secondary tip (its own option/x-y flags), independent of the
-/// primary. 0 when the option is off.
 fn scatter_secondary(
     mb: &MaskedBrush,
     input: &SensorInput,
@@ -231,20 +293,26 @@ fn scatter_secondary(
 }
 
 /// Composes the primary dab coverage (`dst`) with the accumulated secondary
-/// coverage from `buffer` at `(px,py)` using the configured op and opacity.
-#[inline]
+/// coverage from `buffer` at `(px,py)`, honoring the `MaskingBehavior`.
 pub(crate) fn compose_masked(
     mb: &MaskedBrush,
     buffer: &MaskingBuffer,
     px: i32,
     py: i32,
     dst: f32,
+    opacity: f32,
 ) -> f32 {
     if !mb.enabled {
         return dst;
     }
     let src = buffer.get(px, py);
-    // Always go through the operator (even src == 0): e.g. Multiply zeroes,
-    // Lighten keeps dst. Opacity 0 returns dst untouched.
-    MaskingCompositeOp::combine(mb.composite_op, dst, src, mb.opacity)
+    match mb.behavior {
+        // Krita: combine dst and src directly (opacity/flow already went into
+        // the buffer via AlphaDarken).
+        MaskingBehavior::Krita => mb.composite_op.blended(dst, src).clamp(0.0, 1.0),
+        // CSP/Photoshop: opacity is the blend strength against the primary.
+        MaskingBehavior::CspPhotoshop => {
+            MaskingCompositeOp::combine(mb.composite_op, dst, src, opacity)
+        }
+    }
 }

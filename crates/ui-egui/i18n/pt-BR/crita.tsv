@@ -158,3 +158,18 @@
 	Per-pixel random noise.	Ruído aleatório por pixel.
 	Canvas pattern (canvas-aligned).	Padrão alinhado ao canvas.
 	Pattern locked to the dab.	Padrão travado ao dab.
+	Behavior	Comportamento
+	Krita (Mask)	Krita (Máscara)
+	CSP / Photoshop (Dual)	CSP / Photoshop (Dupla)
+	Blending Mode	Modo de mistura
+	Masked Opacity %	Opacidade da máscara %
+	Masked Flow %	Fluxo da máscara %
+	Masked Size	Tamanho da máscara
+	Masked Ratio	Proporção da máscara
+	Masked Angle °	Ângulo da máscara °
+	Masked Mirror	Espelho da máscara
+	Masked Scatter	Dispersão da máscara
+	Masked Blending	Mistura da máscara
+	Diagnostics	Diagnósticos
+	Krita: Opacity/Flow paint the mask (AlphaDarken); the mode combines dst and src directly	Krita: Opacidade/Fluxo pintam a máscara (AlphaDarken); o modo combina dst e src diretamente
+	Dual brush: Flow builds coverage; Opacity is the mix strength over the primary	Pincel duplo: Fluxo acumula cobertura; Opacidade é a força da mistura sobre o primário

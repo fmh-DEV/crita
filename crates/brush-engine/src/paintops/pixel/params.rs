@@ -280,80 +280,138 @@ impl Airbrush {
     }
 }
 
+/// How the secondary tip is combined with the primary (Krita by default;
+/// the CSP/Photoshop "dual brush" behavior is an optional, mutually exclusive
+/// alternative).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaskingBehavior {
+    /// 100% Krita (`KisMaskingBrushRenderer` + `KisMaskingBrushCompositeOp`):
+    /// `opacity`/`flow` paint the `MaskingBuffer` via AlphaDarken
+    /// (`alpha_darken_alpha`); the Blending Mode combines `dst` and `src`
+    /// directly. E.g. Multiply with `opacity = 0.32` gives `0.0` outside the
+    /// mask and at most `0.32` inside it.
+    #[default]
+    Krita,
+    /// CSP / Photoshop "dual brush": `flow` accumulates secondary coverage to
+    /// 1.0 in the buffer; `opacity` controls how strongly the blended result
+    /// replaces the primary: `dst + opacity * (blended(dst, src) - dst)`.
+    CspPhotoshop,
+}
+
 /// Composição entre a cobertura primária (`dst`) e a secundária acumulada
 /// (`src`) da Masked Brush (Krita: `KisMaskingBrushCompositeOpFactory`). Os
-/// nomes seguem os ids de `KoCompositeOpRegistry` usados pelo Krita. Todos
-/// operam em `0.0..=1.0`.
+/// nomes/ordem seguem o dropdown do Krita; operam em `0.0..=1.0` e são
+/// protegidos contra 0/0 e NaN (fórmulas de `KoCompositeOpFunctions.h`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MaskingCompositeOp {
     /// `COMPOSITE_MULT` (default): `dst * src`.
     #[default]
     Multiply,
-    /// `COMPOSITE_ADD`: `(dst + src).min(1)`.
-    Addition,
-    /// `COMPOSITE_SUBTRACT`: `(dst - src).max(0)`.
-    Subtract,
     /// `COMPOSITE_DARKEN`: `min(dst, src)`.
     Darken,
-    /// `COMPOSITE_LIGHTEN`: `max(dst, src)`.
-    Lighten,
+    /// `COMPOSITE_OVERLAY` (`cfOverlay`).
+    Overlay,
+    /// `COMPOSITE_COLOR_DODGE` (`cfColorDodge`).
+    ColorDodge,
+    /// `COMPOSITE_BURN` (`cfColorBurn`).
+    Burn,
     /// `COMPOSITE_LINEAR_BURN`: `(dst + src - 1).max(0)`.
     LinearBurn,
-    /// `COMPOSITE_HEIGHT` (Krita's masking "Height" op): the secondary shapes a
-    /// relief. Krita's formula raises `dst` toward the "height" `src` where the
-    /// secondary is solid and keeps it where empty: `dst + (1 - dst) * src`, i.e.
-    /// a screen-like lift (`COMPOSITE_SCREEN`-style) used as a height/bump mask.
-    Height,
+    /// `COMPOSITE_LINEAR_DODGE`: `(dst + src).min(1)`.
+    LinearDodge,
+    /// `COMPOSITE_HARD_MIX` (`CFHardMixPhotoshop`): `1` if `dst+src >= 1` else `0`.
+    HardMix,
+    /// `COMPOSITE_HARD_MIX_SOFTER` (`CFHardMixSofterPhotoshop`):
+    /// `clamp(3*dst - 2*(1 - src))` — the antialiased Photoshop hard mix.
+    HardMixSofter,
+    /// `COMPOSITE_SUBTRACT` (`cfSubtract`): `(dst - src).max(0)`.
+    Subtract,
 }
 
 impl MaskingCompositeOp {
-    /// `blended(dst, src)`, the pure operator (both `0..=1`).
+    /// `blended(dst, src)` — the pure operator (both `0..=1`, clamped).
     #[inline]
     pub fn blended(self, dst: f32, src: f32) -> f32 {
+        let d = dst.clamp(0.0, 1.0);
+        let s = src.clamp(0.0, 1.0);
         match self {
-            MaskingCompositeOp::Multiply => dst * src,
-            MaskingCompositeOp::Addition => (dst + src).min(1.0),
-            MaskingCompositeOp::Subtract => (dst - src).max(0.0),
-            MaskingCompositeOp::Darken => dst.min(src),
-            MaskingCompositeOp::Lighten => dst.max(src),
-            MaskingCompositeOp::LinearBurn => (dst + src - 1.0).max(0.0),
-            MaskingCompositeOp::Height => dst + (1.0 - dst) * src,
+            MaskingCompositeOp::Multiply => d * s,
+            MaskingCompositeOp::Darken => d.min(s),
+            MaskingCompositeOp::Overlay => {
+                if d < 0.5 {
+                    2.0 * d * s
+                } else {
+                    1.0 - 2.0 * (1.0 - d) * (1.0 - s)
+                }
+            }
+            MaskingCompositeOp::ColorDodge => {
+                if d <= 0.0 {
+                    0.0
+                } else if s >= 1.0 {
+                    1.0
+                } else {
+                    (d / (1.0 - s)).min(1.0)
+                }
+            }
+            MaskingCompositeOp::Burn => {
+                if d >= 1.0 {
+                    1.0
+                } else if s <= 0.0 {
+                    0.0
+                } else {
+                    (1.0 - (1.0 - d) / s).max(0.0)
+                }
+            }
+            MaskingCompositeOp::LinearBurn => (d + s - 1.0).max(0.0),
+            MaskingCompositeOp::LinearDodge => (d + s).min(1.0),
+            MaskingCompositeOp::HardMix => {
+                if d + s >= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            MaskingCompositeOp::HardMixSofter => (3.0 * d - 2.0 * (1.0 - s)).clamp(0.0, 1.0),
+            MaskingCompositeOp::Subtract => (d - s).max(0.0),
         }
     }
 
-    /// Final coverage of the primary dab after the masked brush:
-    /// `result = dst + opacity * (blended(dst, src) - dst)` clamped to 0..=1.
-    /// `opacity == 0` ⇒ `result == dst` (the primary stroke is untouched).
-    /// `src == 0` (outside the secondary) still goes through the operator
-    /// (e.g. Multiply zeroes, Lighten keeps dst) — never cut blindly.
+    /// CSP/Photoshop composition: `dst + opacity * (blended - dst)` (opacity 0 ⇒
+    /// the primary is untouched). Used only in `MaskingBehavior::CspPhotoshop`.
     #[inline]
     pub fn combine(self, dst: f32, src: f32, opacity: f32) -> f32 {
-        let blended = self.blended(dst.clamp(0.0, 1.0), src.clamp(0.0, 1.0));
+        let blended = self.blended(dst, src);
         let o = opacity.clamp(0.0, 1.0);
         (dst + o * (blended - dst)).clamp(0.0, 1.0)
     }
 
-    /// Label for the brush editor.
     pub fn label(self) -> &'static str {
         match self {
             MaskingCompositeOp::Multiply => "Multiply",
-            MaskingCompositeOp::Addition => "Addition",
-            MaskingCompositeOp::Subtract => "Subtract",
             MaskingCompositeOp::Darken => "Darken",
-            MaskingCompositeOp::Lighten => "Lighten",
+            MaskingCompositeOp::Overlay => "Overlay",
+            MaskingCompositeOp::ColorDodge => "Color Dodge",
+            MaskingCompositeOp::Burn => "Burn",
             MaskingCompositeOp::LinearBurn => "Linear Burn",
-            MaskingCompositeOp::Height => "Height",
+            MaskingCompositeOp::LinearDodge => "Linear Dodge",
+            MaskingCompositeOp::HardMix => "Hard Mix (Photoshop)",
+            MaskingCompositeOp::HardMixSofter => "Hard Mix Softer (Photoshop)",
+            MaskingCompositeOp::Subtract => "Subtract",
         }
     }
 
-    pub const ALL: [MaskingCompositeOp; 7] = [
+    /// Krita's dropdown order.
+    pub const ALL: [MaskingCompositeOp; 10] = [
         MaskingCompositeOp::Multiply,
-        MaskingCompositeOp::Addition,
-        MaskingCompositeOp::Subtract,
         MaskingCompositeOp::Darken,
-        MaskingCompositeOp::Lighten,
+        MaskingCompositeOp::Overlay,
+        MaskingCompositeOp::ColorDodge,
+        MaskingCompositeOp::Burn,
         MaskingCompositeOp::LinearBurn,
-        MaskingCompositeOp::Height,
+        MaskingCompositeOp::LinearDodge,
+        MaskingCompositeOp::HardMix,
+        MaskingCompositeOp::HardMixSofter,
+        MaskingCompositeOp::Subtract,
     ];
 }
 
@@ -365,6 +423,8 @@ impl MaskingCompositeOp {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskedBrush {
     pub enabled: bool,
+    /// Krita (default) vs CSP/Photoshop dual-brush behavior (mutually exclusive).
+    pub behavior: MaskingBehavior,
     /// Composição contra a cobertura primária (default `Multiply`).
     pub composite_op: MaskingCompositeOp,
     /// Tipo da ponta secundária (Auto/Predefined/Text), como a primária.
@@ -405,6 +465,7 @@ impl Default for MaskedBrush {
         // spacing 0.10, opacity/flow 1.0, size-opção com Pressure (como o Krita).
         MaskedBrush {
             enabled: false,
+            behavior: MaskingBehavior::Krita,
             composite_op: MaskingCompositeOp::Multiply,
             brush_type: BrushType::Auto,
             tip: BrushTip::default(),

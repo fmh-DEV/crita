@@ -254,6 +254,7 @@ impl PixelBrush {
             0.0,
             average_opacity,
             None,
+            1.0,
         )
     }
 
@@ -278,6 +279,7 @@ impl PixelBrush {
         seg_len: f32,
         average_opacity: &mut f32,
         mask_buffer: Option<&super::masked::MaskingBuffer>,
+        mask_opacity_hint: f32,
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
@@ -371,8 +373,12 @@ impl PixelBrush {
         // traço (antes deste dab) pela segunda ponta. Aqui só compomos `dst`
         // (cobertura primária) com `src` (buffer) via o composite op + opacity.
         let masked = &params.masked_brush;
-        let masked_active = masked.is_active() && mask_buffer.is_some_and(|b| !b.is_empty());
-        let _ = &params.masked_brush;
+        // Always compose when the masked brush is enabled: src = 0 where the
+        // buffer was never painted (isEmpty() must NOT disable compose — with
+        // opacity/flow 0 in Krita+Multiply the buffer can be empty yet the
+        // primary must still be masked to 0).
+        let masked_active = masked.is_active() && mask_buffer.is_some();
+        let mask_opacity = mask_opacity_hint;
 
         for my in 0..mask.height {
             for mx in 0..mask.width {
@@ -385,7 +391,7 @@ impl PixelBrush {
                     apply_sharpness(mask.at(mx, my), dyn_.sharpness, params.sharpness_softness);
                 if masked_active {
                     let buf = mask_buffer.unwrap();
-                    msk = super::masked::compose_masked(masked, buf, px, py, msk);
+                    msk = super::masked::compose_masked(masked, buf, px, py, msk, mask_opacity);
                 }
                 if tex_active {
                     // Krita: textura multiplica a cobertura pela amostra do
@@ -583,15 +589,40 @@ impl PixelBrush {
                 f,
                 0.0,
             );
+            // Masked Brush: advance the secondary tip to the airbrush dab
+            // position before painting, so the buffer is in sync with the dab.
+            if self.params.masked_brush.enabled {
+                super::masked::rasterize_secondary_segment(
+                    &self.params.masked_brush,
+                    &self.params,
+                    &mut self.mask_buffer,
+                    &mut self.mask_state,
+                    &sample,
+                    self.params.size * dyn_.size,
+                );
+            }
+            let mask_ref = if self.params.masked_brush.enabled {
+                Some(&self.mask_buffer)
+            } else {
+                None
+            };
             let mut avg = self.average_opacity;
-            Self::dab_with(
+            Self::dab_with_prev(
                 &self.params,
                 surface,
                 sample.pos.0,
                 sample.pos.1,
                 &dyn_,
                 color,
+                color,
+                0.0,
+                0.0,
+                (0.0, 0.0),
+                (0.0, 0.0),
+                0.0,
                 &mut avg,
+                mask_ref,
+                self.mask_state.last_eff_opacity,
             );
             self.average_opacity = avg;
             let (min, max) = dab_bbox(&self.params, &dyn_, sample.pos, size);
@@ -625,6 +656,10 @@ impl PaintOp for PixelBrush {
         self.average_opacity = 0.0;
         self.stroke_seed += 1;
         self.metrics = StrokeMetrics::new(self.stroke_seed);
+        // Secondary tip: own deterministic metrics seeded per stroke (replay
+        // reproduces identical secondary dabs, isolated from the primary).
+        self.mask_state
+            .reset_with_seed(self.stroke_seed ^ 0x9E37_79B9_7F4A_7C15);
         self.stroke_color = None;
         self.airbrush_accum = 0.0;
         self.airbrush_last = None;
@@ -635,7 +670,6 @@ impl PaintOp for PixelBrush {
         self.loaded = None;
         self.loaded_dist = 0.0;
         self.mask_buffer.reset();
-        self.mask_state.reset();
     }
 
     /// Continua o traço até `sample.pos`, posicionando dabs com o spacing
@@ -848,7 +882,6 @@ impl PaintOp for PixelBrush {
                         &params,
                         mask_buffer,
                         mask_state,
-                        metrics,
                         &mixed,
                         params.size * dyn_.size,
                     );
@@ -873,6 +906,7 @@ impl PaintOp for PixelBrush {
                     seg_len,
                     average_opacity,
                     mask_ref,
+                    mask_state.last_eff_opacity,
                 );
                 *last_dab_color = Some(color);
                 *last_dab_pos = Some((dx, dy));
