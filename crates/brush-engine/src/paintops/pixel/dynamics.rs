@@ -778,3 +778,19 @@ pub(crate) fn alpha_darken_alpha(
         dst_alpha + (full_flow_alpha - dst_alpha) * flow
     }
 }
+
+/// Effective painting mode for this stroke. Krita's Masked Brush (behavior
+/// Krita) forces `Wash` unless the art is erased; CSP/Photoshop does not.
+#[inline]
+pub(crate) fn effective_painting_mode(params: &PixelBrushParams) -> crate::paintops::PaintingMode {
+    use crate::paintops::PaintingMode;
+    let mb = &params.masked_brush;
+    if mb.enabled
+        && mb.behavior == crate::paintops::pixel::params::MaskingBehavior::Krita
+        && params.color_dynamics.painting_mode == PaintingMode::BuildUp
+    {
+        PaintingMode::Wash
+    } else {
+        params.color_dynamics.painting_mode
+    }
+}

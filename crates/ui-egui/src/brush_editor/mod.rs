@@ -105,6 +105,9 @@ pub struct BrushEditor {
     pub masked_enabled_exposed: bool,
     /// CSP "eye" per Masked Brush sub-item (indexed by `MaskedItem::index`).
     pub masked_exposed: [bool; MaskedItem::ALL.len()],
+    /// Saved Painting Mode before the Krita Masked Brush forced Wash (restored
+    /// when the mask is disabled or switched to CSP/Photoshop).
+    saved_painting_mode: Option<crita_brush_engine::PaintingMode>,
     /// When on, brush edits re-render the last finished stroke on the canvas
     /// (live preview). When off, edits only change the current brush and the
     /// canvas is left untouched. Read by the app every frame.
@@ -220,6 +223,7 @@ impl Default for BrushEditor {
             selected_masked: None,
             masked_enabled_exposed: false,
             masked_exposed: [false; MaskedItem::ALL.len()],
+            saved_painting_mode: None,
             live_preview: true,
             precision_ui: PrecisionUi::default(),
             text: TextUi::default(),
@@ -253,6 +257,8 @@ pub(crate) const SENSORS: [(SensorId, &str); 16] = [
 
 impl BrushEditor {
     pub fn show(&mut self, ui: &mut egui::Ui, preview: &PixelBrushParams) {
+        // Keep the Painting Mode lock in sync with the Masked Brush state.
+        self.sync_painting_mode_lock();
         ui.add_space(4.0);
         ui.label(t("Advanced Tool Settings"));
         ui.separator();
@@ -469,6 +475,26 @@ impl BrushEditor {
     pub(crate) fn select_masked_for_test(&mut self, item: crate::brush_editor::MaskedItem) {
         self.selected_masked = Some(item);
         self.selected_color = None;
+    }
+
+    /// Krita Masked Brush forces `Wash`: save the user's Painting Mode on
+    /// entering the lock and restore it on leaving (disabled or CSP behavior).
+    /// Idempotent per frame; only acts on the enabled/behavior transition.
+    pub(crate) fn sync_painting_mode_lock(&mut self) {
+        use crita_brush_engine::{MaskingBehavior, PaintingMode};
+        let mb = &self.opts.masked_brush;
+        let locked = mb.enabled && mb.behavior == MaskingBehavior::Krita;
+        let cd = &mut self.opts.color_dynamics;
+        if locked {
+            if cd.painting_mode != PaintingMode::Wash {
+                if self.saved_painting_mode.is_none() {
+                    self.saved_painting_mode = Some(cd.painting_mode);
+                }
+                cd.painting_mode = PaintingMode::Wash;
+            }
+        } else if let Some(prev) = self.saved_painting_mode.take() {
+            cd.painting_mode = prev;
+        }
     }
 
     fn write_precision(&mut self) {

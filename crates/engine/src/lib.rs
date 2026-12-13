@@ -14,8 +14,8 @@ mod live_stroke;
 pub use live_stroke::LiveStroke;
 
 use crita_brush_engine::{
-    factory_for, PaintOp, PaintingMode, PixelBrush, PixelBrushParams, Rgba, Stabilization,
-    StrokeCommand,
+    factory_for, MaskingBehavior, PaintOp, PaintingMode, PixelBrush, PixelBrushParams, Rgba,
+    Stabilization, StrokeCommand,
 };
 
 /// O estado da ferramenta ativa: engine e preset do brush. A estabilização de
@@ -73,6 +73,24 @@ impl ToolState {
         } else {
             1.0
         };
+        // Masked Brush: clamp the secondary-tip fields to sane ranges.
+        let mb = &mut brush.masked_brush;
+        mb.size = mb.size.clamp(0.5, 1000.0);
+        mb.master_size_ratio = mb.master_size_ratio.clamp(0.05, 10.0);
+        mb.spacing = mb.spacing.clamp(0.02, 10.0);
+        mb.opacity = mb.opacity.clamp(0.0, 1.0);
+        mb.flow = mb.flow.clamp(0.0, 1.0);
+        mb.tip.ratio = mb.tip.ratio.clamp(0.0, 1.0);
+        mb.tip.auto_spacing_coeff = mb.tip.auto_spacing_coeff.clamp(0.05, 5.0);
+        // Krita Masked Brush forces Wash (unless the art is erased) — normalize
+        // non-destructively so a BuildUp preset painted with the mask behaves
+        // like Krita.
+        if mb.enabled
+            && mb.behavior == MaskingBehavior::Krita
+            && brush.color_dynamics.painting_mode == PaintingMode::BuildUp
+        {
+            brush.color_dynamics.painting_mode = PaintingMode::Wash;
+        }
         brush
     }
 

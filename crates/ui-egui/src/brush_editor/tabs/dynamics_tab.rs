@@ -181,12 +181,21 @@ impl BrushEditor {
                 });
             }
             ColorItem::PaintingMode => {
-                let cd = &mut self.opts.color_dynamics;
+                // Krita Masked Brush forces Wash: lock the radios and explain.
+                let locked = self.opts.masked_brush.enabled
+                    && self.opts.masked_brush.behavior
+                        == crita_brush_engine::MaskingBehavior::Krita;
                 ui.label(t("Painting Mode"));
-                ui.radio_value(&mut cd.painting_mode, PaintingMode::BuildUp, t("Build up"));
-                ui.small(t("Accumulate dabs (creamy build-up)."));
-                ui.radio_value(&mut cd.painting_mode, PaintingMode::Wash, t("Wash"));
-                ui.small(t("Uniform coverage without build-up."));
+                ui.add_enabled_ui(!locked, |ui| {
+                    let cd = &mut self.opts.color_dynamics;
+                    ui.radio_value(&mut cd.painting_mode, PaintingMode::BuildUp, t("Build up"));
+                    ui.small(t("Accumulate dabs (creamy build-up)."));
+                    ui.radio_value(&mut cd.painting_mode, PaintingMode::Wash, t("Wash"));
+                    ui.small(t("Uniform coverage without build-up."));
+                });
+                if locked {
+                    ui.small(t("Locked to Wash while Krita Masked Brush is active"));
+                }
             }
             ColorItem::ColorMixing => {
                 // Propriedade do brush (como o tip): modelo de mistura de tinta.

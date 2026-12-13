@@ -38,6 +38,7 @@ mod dynamics;
 mod masked;
 mod op;
 mod params;
+mod wash;
 
 pub use op::{PixelBrush, FACTORY};
 pub use params::{

@@ -535,3 +535,128 @@ fn airbrush_with_masked_replay_is_deterministic() {
     cmd.play_from_brush(&mut b);
     assert_eq!(a.data, b.data, "replay mascarado bit-a-bit idêntico");
 }
+
+// ---- Wash (indirect per-stroke painting) ---------------------------------
+
+fn stroke_with(p: PixelBrushParams, prefill: Option<Rgba>) -> Image {
+    let mut img = Image::new(120, 60, Rgba::TRANSPARENT);
+    if let Some(c) = prefill {
+        for y in 0..60 {
+            for x in 0..120 {
+                img.set_pixel(x, y, c);
+            }
+        }
+    }
+    let mut b = PixelBrush::new(p);
+    b.reset_stroke();
+    // Paint the same lane twice (overlap) to test Wash build-up limiting.
+    for _ in 0..2 {
+        for i in 0..=40 {
+            b.line_to(&mut img, &PenSample::mouse(20.0 + i as f32 * 2.0, 30.0));
+        }
+    }
+    img
+}
+
+fn wash_params(mode: crita_brush_engine::PaintingMode) -> PixelBrushParams {
+    use crita_brush_engine::PaintingMode;
+    let mut p = PixelBrushParams {
+        size: 16.0,
+        opacity: 0.5,
+        spacing: 0.1,
+        ..Default::default()
+    };
+    p.tip.auto_spacing = false;
+    p.color = Rgba::rgb(0.1, 0.4, 0.9);
+    p.stabilization = Stabilization::off();
+    p.color_dynamics.painting_mode = mode;
+    let _ = PaintingMode::BuildUp;
+    p
+}
+
+#[test]
+fn wash_does_not_exceed_stroke_coverage_and_differs_from_buildup() {
+    use crita_brush_engine::PaintingMode;
+    let wash = stroke_with(wash_params(PaintingMode::Wash), None);
+    let build = stroke_with(wash_params(PaintingMode::BuildUp), None);
+    // Wash: the overlap twice does not build past ~opacity (0.5) per pixel.
+    let mut max_wash = 0.0f32;
+    for y in 0..wash.height {
+        for x in 0..wash.width {
+            max_wash = max_wash.max(wash.get(x, y).a);
+        }
+    }
+    assert!(
+        max_wash <= 0.55 + 1e-3,
+        "Wash não estoura a opacidade do traço: {max_wash}"
+    );
+    // Wash and BuildUp produce different pixels (indirect vs direct path),
+    // even when both cap their peak alpha at the stroke opacity.
+    assert!(
+        wash.data != build.data,
+        "Wash (indireto) != BuildUp (direto)"
+    );
+}
+
+#[test]
+fn wash_preserves_preexisting_background_outside_stroke() {
+    use crita_brush_engine::PaintingMode;
+    let bg = Rgba::rgb(0.9, 0.1, 0.1);
+    let img = stroke_with(wash_params(PaintingMode::Wash), Some(bg));
+    // A far corner never touched by the stroke keeps the background exactly.
+    let c = img.get(2, 2);
+    assert!(
+        (c.r - bg.r).abs() < 1e-6 && (c.a - 1.0).abs() < 1e-6,
+        "fundo preservado: {c:?}"
+    );
+}
+
+#[test]
+fn krita_masked_subtract_and_multiply_do_not_destroy_prior_art() {
+    use crita_brush_engine::{MaskingBehavior, PaintingMode};
+    // Prior red art; then a Krita Masked Brush stroke (forces Wash). The prior
+    // art must never be corrupted by the new stroke's mask, outside its path.
+    for op in [MaskingCompositeOp::Subtract, MaskingCompositeOp::Multiply] {
+        let mut p = masked_params(op, 1.0, 1.0);
+        p.masked_brush.behavior = MaskingBehavior::Krita;
+        p.color_dynamics.painting_mode = PaintingMode::Wash;
+        p.color = Rgba::rgb(0.1, 0.3, 0.8);
+        let bg = Rgba::rgb(0.9, 0.1, 0.1);
+        let mut img = Image::new(160, 60, Rgba::TRANSPARENT);
+        for y in 0..60 {
+            for x in 0..160 {
+                img.set_pixel(x, y, bg);
+            }
+        }
+        let mut b = PixelBrush::new(p);
+        b.reset_stroke();
+        for i in 0..=40 {
+            b.line_to(&mut img, &PenSample::mouse(40.0 + i as f32 * 2.0, 30.0));
+        }
+        // Far-left/right untouched by the stroke keeps the exact background.
+        let l = img.get(2, 30);
+        let r = img.get(157, 30);
+        assert!(
+            (l.r - bg.r).abs() < 1e-3 && (l.g - bg.g).abs() < 1e-3,
+            "{op:?} esquerda intacta: {l:?}"
+        );
+        assert!((r.r - bg.r).abs() < 1e-3, "{op:?} direita intacta: {r:?}");
+    }
+}
+
+#[test]
+fn csp_behavior_runs_in_buildup_without_forcing_wash() {
+    use crita_brush_engine::{MaskingBehavior, PaintingMode};
+    // CSP/Photoshop: BuildUp is allowed (no Wash forcing) and differs from Krita.
+    let mut csp = masked_params(MaskingCompositeOp::Multiply, 1.0, 1.0);
+    csp.masked_brush.behavior = MaskingBehavior::CspPhotoshop;
+    csp.color_dynamics.painting_mode = PaintingMode::BuildUp;
+    let a = paint_stroke(csp.clone());
+    let mut krita = csp.clone();
+    krita.masked_brush.behavior = MaskingBehavior::Krita;
+    let b = paint_stroke(krita);
+    assert!(
+        a.data != b.data,
+        "CSP (BuildUp) != Krita (Wash) para o mesmo Multiply"
+    );
+}

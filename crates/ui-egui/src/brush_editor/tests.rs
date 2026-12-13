@@ -431,4 +431,52 @@ mod color_tree_tests {
         assert_eq!(ed.opts.spacing, primary_spacing, "spacing primário intacto");
         assert_eq!(ed.opts.masked_brush.spacing, 0.77);
     }
+    #[test]
+    fn krita_masked_brush_locks_wash_and_restores_on_disable() {
+        use super::super::BrushEditor;
+        use crita_brush_engine::{MaskingBehavior, PaintingMode};
+
+        let mut ed = BrushEditor::default();
+        ed.opts.color_dynamics.painting_mode = PaintingMode::BuildUp;
+        ed.opts.masked_brush.enabled = false;
+        ed.opts.masked_brush.behavior = MaskingBehavior::Krita;
+        ed.sync_painting_mode_lock();
+        assert_eq!(
+            ed.opts.color_dynamics.painting_mode,
+            PaintingMode::BuildUp,
+            "livre"
+        );
+
+        // Enable Krita masked brush → forced Wash, previous saved.
+        ed.opts.masked_brush.enabled = true;
+        ed.sync_painting_mode_lock();
+        assert_eq!(
+            ed.opts.color_dynamics.painting_mode,
+            PaintingMode::Wash,
+            "trava em Wash"
+        );
+        assert_eq!(
+            ed.saved_painting_mode,
+            Some(PaintingMode::BuildUp),
+            "guardou BuildUp"
+        );
+
+        // Switch to CSP/Photoshop → restored BuildUp.
+        ed.opts.masked_brush.behavior = MaskingBehavior::CspPhotoshop;
+        ed.sync_painting_mode_lock();
+        assert_eq!(
+            ed.opts.color_dynamics.painting_mode,
+            PaintingMode::BuildUp,
+            "restaurou"
+        );
+        assert!(ed.saved_painting_mode.is_none());
+
+        // Enable again (Krita), then disable → restored.
+        ed.opts.masked_brush.behavior = MaskingBehavior::Krita;
+        ed.sync_painting_mode_lock();
+        assert_eq!(ed.opts.color_dynamics.painting_mode, PaintingMode::Wash);
+        ed.opts.masked_brush.enabled = false;
+        ed.sync_painting_mode_lock();
+        assert_eq!(ed.opts.color_dynamics.painting_mode, PaintingMode::BuildUp);
+    }
 }

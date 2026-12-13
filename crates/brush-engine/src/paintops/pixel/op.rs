@@ -71,6 +71,9 @@ pub struct PixelBrush {
     mask_buffer: super::masked::MaskingBuffer,
     /// Masked Brush: estado de spacing próprio da segunda ponta.
     mask_state: super::masked::MaskedStroke,
+    /// Wash: buffer indireto por traço (baseline + stroke tiles), vazio quando
+    /// o modo efetivo não é Wash.
+    wash: super::wash::WashBuffer,
 }
 
 impl PixelBrush {
@@ -93,6 +96,7 @@ impl PixelBrush {
             loaded_dist: 0.0,
             mask_buffer: super::masked::MaskingBuffer::default(),
             mask_state: super::masked::MaskedStroke::default(),
+            wash: super::wash::WashBuffer::default(),
         }
     }
 
@@ -255,6 +259,7 @@ impl PixelBrush {
             average_opacity,
             None,
             1.0,
+            None,
         )
     }
 
@@ -280,6 +285,7 @@ impl PixelBrush {
         average_opacity: &mut f32,
         mask_buffer: Option<&super::masked::MaskingBuffer>,
         mask_opacity_hint: f32,
+        mut wash: Option<&mut super::wash::WashBuffer>,
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
@@ -500,7 +506,15 @@ impl PixelBrush {
                 } else {
                     (r, g, b)
                 };
-                surface.set_pixel(px as usize, py as usize, Rgba { r, g, b, a });
+                // Wash: indirect painting — accumulate into the stroke layer and
+                // recompose the visible pixel over the untouched baseline.
+                if let Some(w) = wash.as_deref_mut() {
+                    let baseline = w.baseline_at(px, py, dst);
+                    w.accumulate(px, py, baseline, Rgba { r, g, b, a: 1.0 }, a);
+                    surface.set_pixel(px as usize, py as usize, w.compose(px, py, baseline));
+                } else {
+                    surface.set_pixel(px as usize, py as usize, Rgba { r, g, b, a });
+                }
             }
         }
     }
@@ -607,6 +621,10 @@ impl PixelBrush {
                 None
             };
             let mut avg = self.average_opacity;
+            let wash_active = matches!(
+                super::dynamics::effective_painting_mode(&self.params),
+                crate::paintops::PaintingMode::Wash
+            );
             Self::dab_with_prev(
                 &self.params,
                 surface,
@@ -623,6 +641,11 @@ impl PixelBrush {
                 &mut avg,
                 mask_ref,
                 self.mask_state.last_eff_opacity,
+                if wash_active {
+                    Some(&mut self.wash)
+                } else {
+                    None
+                },
             );
             self.average_opacity = avg;
             let (min, max) = dab_bbox(&self.params, &dyn_, sample.pos, size);
@@ -670,6 +693,7 @@ impl PaintOp for PixelBrush {
         self.loaded = None;
         self.loaded_dist = 0.0;
         self.mask_buffer.reset();
+        self.wash.reset();
     }
 
     /// Continua o traço até `sample.pos`, posicionando dabs com o spacing
@@ -725,6 +749,11 @@ impl PaintOp for PixelBrush {
         let loaded_dist = &mut self.loaded_dist;
         let mask_buffer = &mut self.mask_buffer;
         let mask_state = &mut self.mask_state;
+        let wash = &mut self.wash;
+        let wash_active = matches!(
+            crate::paintops::pixel::dynamics::effective_painting_mode(&params),
+            crate::paintops::PaintingMode::Wash
+        );
         let fan_step = fan_corners_step(&params);
         let mut last_step = (step_x, step_y);
         self.state
@@ -907,6 +936,7 @@ impl PaintOp for PixelBrush {
                     average_opacity,
                     mask_ref,
                     mask_state.last_eff_opacity,
+                    if wash_active { Some(&mut *wash) } else { None },
                 );
                 *last_dab_color = Some(color);
                 *last_dab_pos = Some((dx, dy));
