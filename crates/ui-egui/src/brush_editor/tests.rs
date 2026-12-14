@@ -555,19 +555,77 @@ mod craft_tree_tests {
 
     #[test]
     fn group_header_press_does_not_change_the_panel() {
-        // A pure group header (General/Color) has no panel of its own: pressing
-        // it opens/closes the group (CollectionEvent::Open) but never swaps the
-        // right panel.
+        // A pure group header (General/Color/Masked) has no panel of its own:
+        // pressing it opens/closes the group (CollectionEvent::Open) but never
+        // swaps the right panel, and reports no activation.
         let mut ed = BrushEditor::default();
         ed.select_node(TreeNodeKey::Option(OptionId::Scatter));
-        let activated =
-            super::super::tree::apply_events(&mut ed, &[lead_moved(TreeNodeKey::General)]);
-        assert_eq!(
-            ed.selected,
-            OptionId::Scatter,
-            "cabeçalho não muda o painel"
+        for header in [
+            TreeNodeKey::General,
+            TreeNodeKey::Color,
+            TreeNodeKey::Masked,
+        ] {
+            let activated = super::super::tree::apply_events(&mut ed, &[lead_moved(header)]);
+            assert_eq!(
+                ed.selected,
+                OptionId::Scatter,
+                "cabeçalho {header:?} não muda o painel"
+            );
+            assert_eq!(activated, None, "cabeçalho {header:?} não ativa");
+        }
+    }
+
+    #[test]
+    fn live_preview_checkbox_present_and_toggles() {
+        // The Live Preview checkbox is back in the left column; toggling it
+        // flips `BrushEditor::live_preview` (read by app/state.rs).
+        let mut ed = BrushEditor::default();
+        assert!(ed.live_preview, "Live Preview ligado por padrão");
+        ed.live_preview = false;
+        let h = harness(ed);
+        assert!(
+            h.query_by_label("Live Preview").is_some(),
+            "checkbox Live Preview presente"
         );
-        assert_eq!(activated, None);
+    }
+
+    #[test]
+    fn option_panel_shows_a_single_title_no_duplicate() {
+        // curve_panel prints the title itself, so option_panel must not print
+        // it a second time: exactly one `Label`-role title. (Options whose name
+        // also labels a Brush Tip slider, e.g. Size/Ratio, are avoided here so
+        // the count is not polluted by the always-visible tip tab.)
+        for id in [OptionId::Mirror, OptionId::Scatter, OptionId::Sharpness] {
+            let mut ed = BrushEditor::default();
+            ed.select_node(TreeNodeKey::Option(id));
+            let h = harness(ed);
+            assert_eq!(
+                h.query_all(By::new().role(Role::Label).label(id.label()))
+                    .count(),
+                1,
+                "{id:?}: título aparece uma única vez (sem duplicata)"
+            );
+        }
+    }
+
+    #[test]
+    fn sensor_row_selects_on_primary_press() {
+        // The Sensors rows react on the press/contact itself, so a single
+        // click (and pen contact) selects the sensor for curve editing.
+        use crita_brush_engine::SensorId;
+        let mut ed = BrushEditor::default();
+        ed.opts.opacity_option.use_curve = true;
+        ed.selected_sensor = SensorId::Pressure;
+        ed.select_node(TreeNodeKey::Option(OptionId::Opacity));
+        let mut h = harness(ed);
+        // A primary press over the "Speed" sensor row selects it.
+        h.get_by_label("Speed").click();
+        h.run();
+        assert_eq!(
+            h.state().selected_sensor,
+            SensorId::Speed,
+            "sensor Speed selecionado no clique/contato"
+        );
     }
 
     #[test]

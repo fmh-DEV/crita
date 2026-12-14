@@ -299,6 +299,9 @@ impl BrushEditor {
                     ui.vertical(|ui| {
                         ui.set_width(nav_w);
                         activated = tree::show(self, ui);
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut self.live_preview, t("Live Preview"))
+                            .on_hover_text(t("Apply brush edits to the last stroke on the canvas"));
                     });
                     ui.separator();
                     ui.vertical(|ui| {

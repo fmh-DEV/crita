@@ -149,8 +149,9 @@ impl BrushEditor {
                 }
             }
             MaskedItem::Opacity => {
-                // Single "Opacity %" slider editing mb.opacity; no Strength,
-                // no separate "enabled" (the tree checkbox drives curve use).
+                // Parity with General -> Opacity: the title, then one clean
+                // percent slider, then the shared sensors/curve tail.
+                ui.label(t("Opacity"));
                 let mut pct = self.opts.masked_brush.opacity * 100.0;
                 if ui
                     .add(
@@ -167,6 +168,9 @@ impl BrushEditor {
                 self.opts.masked_brush.opacity_option = opt;
             }
             MaskedItem::Flow => {
+                // Parity with General -> Flow: the title, then one clean
+                // percent slider, then the shared sensors/curve tail.
+                ui.label(t("Flow"));
                 let mut pct = self.opts.masked_brush.flow * 100.0;
                 if ui
                     .add(

@@ -325,9 +325,10 @@ fn select_editable(
     key: &TreeNodeKey,
     activated: &mut Option<TreeNodeKey>,
 ) {
-    if key.is_group() && matches!(key, TreeNodeKey::General | TreeNodeKey::Color) {
-        // Opening/closing is handled by Open; a press on the header does not
-        // change the right panel.
+    if key.is_group() {
+        // Pure group headers (General, Color, Masked) have no right panel of
+        // their own: opening/closing is handled by Open, and a press on the
+        // header must not route the right panel.
         return;
     }
     editor.select_node(*key);

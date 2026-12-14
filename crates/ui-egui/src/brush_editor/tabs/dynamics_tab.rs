@@ -62,7 +62,14 @@ impl BrushEditor {
                     set_sensor(opt, sid, active);
                 }
                 let selected = selected_sensor == sid;
-                if ui.selectable_label(selected, t(name)).clicked() {
+                let resp = ui.selectable_label(selected, t(name));
+                // React on the press/contact itself (pen touching the row), not
+                // only on release, so a 1–2 px tremor before the pen lifts does
+                // not cancel the selection. `.clicked()` stays for accesskit /
+                // egui_kittest; hover alone never selects.
+                let pressed =
+                    resp.clicked() || (resp.hovered() && ui.input(|i| i.pointer.primary_pressed()));
+                if pressed {
                     selected_sensor = sid;
                     ensure_sensor(opt, sid);
                 }
@@ -330,14 +337,11 @@ impl BrushEditor {
             self.opts.scatter_y,
             self.opts.sharpness_softness,
         );
-        ui.label(id.label());
-        // Opacity/Flow: ONE clean percent slider (base value), then exactly the
-        // same sensors/curve tail as the Masked Brush Opacity/Flow panels
-        // (`curve_sensors_panel`). The tree checkbox toggles curve modulation;
-        // there is no "enabled" checkbox and no second Strength slider here.
-        // Every other option keeps its own Strength slider (`curve_panel`).
+        // No generic title here: Opacity/Flow print their own label, and every
+        // other option's title is printed once inside `curve_panel`.
         match id {
             OptionId::Opacity => {
+                ui.label(t(id.label()));
                 let mut pct = self.opts.opacity * 100.0;
                 if ui
                     .add(
@@ -354,6 +358,7 @@ impl BrushEditor {
                 self.opts.opacity_option = opt;
             }
             OptionId::Flow => {
+                ui.label(t(id.label()));
                 let mut pct = (self.opts.flow_option.strength * 100.0) as f32;
                 if ui
                     .add(
