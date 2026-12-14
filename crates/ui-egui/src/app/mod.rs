@@ -1,6 +1,8 @@
 //! The Crita app shell: state (`state`), the brush tool (`tool`), the dock
-//! wiring (`dock`), diagnostic dumps (`diagnostics`) and tests.
+//! wiring (`dock`), diagnostic dumps (`diagnostics`), the command catalog
+//! (`commands`, ADR-0026) and tests.
 
+mod commands;
 mod diagnostics;
 mod dock;
 mod state;

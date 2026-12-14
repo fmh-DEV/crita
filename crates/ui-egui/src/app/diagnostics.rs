@@ -86,12 +86,22 @@ pub(crate) fn write_png(
     }
 }
 
+/// File stem of the canvas dump. Tests use their own stem so they never
+/// overwrite or delete the dump of a running app (or of each other).
+pub(crate) fn canvas_dump_stem() -> &'static str {
+    if cfg!(test) {
+        "crita-canvas-test"
+    } else {
+        "crita-canvas"
+    }
+}
+
 pub(crate) fn dump_canvas(image: &Image) {
     let rgb = image.data.iter().map(|p| {
         let c = |v: f32| ((v * p.a + (1.0 - p.a)).clamp(0.0, 1.0) * 255.0) as u8;
         [c(p.r), c(p.g), c(p.b)]
     });
-    write_dumps("crita-canvas", image.width, image.height, rgb);
+    write_dumps(canvas_dump_stem(), image.width, image.height, rgb);
 }
 
 pub(crate) fn request_window_dump(ctx: &egui::Context) {

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use craft::behavior::dock::{Action, Workspace};
+use craft::behavior::dock::Workspace;
 use craft::behavior::kurbo::{Point, Size};
 use craft::behavior::CanvasView;
 use craft::host::target::{Backend, ShellInfo};
@@ -33,6 +33,7 @@ use crate::panels::{self, Specs, CANVAS};
 use craft::theme::Srgba;
 use craft::ui::runtime::env::Label;
 
+use super::commands::AppCommand;
 use super::diagnostics::{dump_canvas, request_window_dump};
 use super::tool::BrushTool;
 
@@ -96,7 +97,7 @@ impl DocPreset {
 
 /// Tools in the left toolbar. The comic production set grows over time
 /// (pen, pencil, decoration rulers, panel tools).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tool {
     Brush,
     Eyedropper,
@@ -501,7 +502,7 @@ impl CritaApp {
         };
     }
 
-    fn snapshot(&mut self) {
+    pub(crate) fn snapshot(&mut self) {
         self.undo_stack.push(Rc::new(self.canvas.data.clone()));
         if self.undo_stack.len() > 8 {
             self.undo_stack.remove(0);
@@ -566,14 +567,7 @@ impl CritaApp {
                         }
                         let shown = self.dock.layout().contains(&id.to_string());
                         if ui.selectable_label(shown, crate::i18n::t(label)).clicked() {
-                            let action = if shown {
-                                Action::close(id.to_string())
-                            } else {
-                                Action::open(id.to_string(), None)
-                            };
-                            if let Err(e) = panels::apply(&mut self.dock, vec![action]) {
-                                eprintln!("dock: {e}");
-                            }
+                            self.dispatch(AppCommand::TogglePanel(id.to_string()));
                             ui.close();
                         }
                     }
@@ -648,7 +642,7 @@ impl CritaApp {
             ui.add_space(8.0);
             for (tool, label) in Tool::ALL {
                 if ui.selectable_label(self.tool == tool, label).clicked() {
-                    self.tool = tool;
+                    self.dispatch(AppCommand::SelectTool(tool));
                 }
             }
         });
@@ -1250,21 +1244,10 @@ impl CritaApp {
             }
             ui.horizontal(|ui| {
                 if ui.button(crate::i18n::t("Undo")).clicked() {
-                    if let Some(snap) = self.undo_stack.pop() {
-                        self.canvas.data.clone_from(&snap);
-                        // The live stroke's baseline may be the snapshot we just
-                        // consumed or an older one; either way it is no longer valid.
-                        self.live_stroke = None;
-                        self.canvas_damage.mark_all(self.physical_size());
-                    }
+                    self.dispatch(AppCommand::Undo);
                 }
                 if ui.button(crate::i18n::t("Clear")).clicked() {
-                    self.snapshot();
-                    let (w, h) = self.doc.size();
-                    self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
-                    self.stroke = None;
-                    self.live_stroke = None;
-                    self.canvas_damage.mark_all(self.physical_size());
+                    self.dispatch(AppCommand::ClearCanvas);
                 }
             });
         });
@@ -1281,8 +1264,7 @@ impl CritaApp {
                     ))
                     .clicked()
                 {
-                    dump_canvas(&self.canvas);
-                    request_window_dump(ui.ctx());
+                    self.dispatch(AppCommand::SaveDiagnosticDump);
                 }
             });
     }

@@ -172,6 +172,14 @@ questions live in docs/decisions/ (ADRs).
   supplies pressure/tilt/rotation/eraser beside winit. Tilt normalized
   -1..1 (GIMP convention). See ADR-0003.
 
+## Architecture rules
+
+- UI (`crates/ui-egui`) is **Pen/Touch-first & command-driven** (ADR-0026):
+  select on press/contact (`HoverLead::Off` + `ActivateOn::Click`, never a
+  mandatory hover/double click/right-click-only), craft `ui` tokens that
+  scale with density, and every user action through `AppCommand` /
+  `CritaApp::dispatch` — never application logic inside one widget.
+
 ## Conventions
 
 - Rust edition 2021, rustfmt default, clippy clean.

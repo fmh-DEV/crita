@@ -3,7 +3,7 @@
 // Shared imports for the test submodules.
 mod prelude {
     pub(crate) use super::verify_ppm_header;
-    pub(crate) use crate::app::diagnostics::{dump_dir, write_dumps};
+    pub(crate) use crate::app::diagnostics::{canvas_dump_stem, dump_dir, write_dumps};
     pub(crate) use crate::app::state::{CritaApp, DocPreset, Tool};
     pub(crate) use craft::theme::Srgba;
     pub(crate) use crita_brush_engine::Surface as _;
@@ -494,5 +494,107 @@ mod airbrush_app_tests {
             app.canvas.get(cx as usize, cy as usize).a > 0.5,
             "cor normal volta a pintar"
         );
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    //! ADR-0026 rule 3: every user action goes through `AppCommand` /
+    //! `CritaApp::dispatch` (widgets only build the command).
+
+    use super::prelude::*;
+    use crate::app::commands::AppCommand;
+    use crate::panels;
+
+    fn make() -> CritaApp {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        CritaApp::with_decision(&cc, crate::window::decide())
+    }
+
+    #[test]
+    fn undo_restores_the_previous_canvas() {
+        let mut app = make();
+        let original = app.canvas.data.clone();
+        app.snapshot();
+        app.canvas = Image::new(
+            app.canvas.width,
+            app.canvas.height,
+            Rgba::rgb(1.0, 0.0, 0.0),
+        );
+        assert_ne!(app.canvas.data, original);
+        app.dispatch(AppCommand::Undo);
+        assert_eq!(app.canvas.data, original, "Undo volta ao snapshot");
+        assert!(app.undo_stack.is_empty(), "snapshot consumido");
+        // An empty stack is a no-op, never a panic.
+        app.dispatch(AppCommand::Undo);
+        assert_eq!(app.canvas.data, original);
+    }
+
+    #[test]
+    fn clear_canvas_empties_the_doc_and_is_undoable() {
+        let mut app = make();
+        app.canvas = Image::new(
+            app.canvas.width,
+            app.canvas.height,
+            Rgba::rgb(0.0, 0.5, 0.0),
+        );
+        let painted = app.canvas.data.clone();
+        app.dispatch(AppCommand::ClearCanvas);
+        let (w, h) = app.doc.size();
+        assert_eq!((app.canvas.width, app.canvas.height), (w, h));
+        assert!(
+            app.canvas.data.iter().all(|p| p.a == 0.0),
+            "Clear deixa o canvas transparente"
+        );
+        assert_eq!(app.undo_stack.len(), 1, "um snapshot para desfazer");
+        // The cleared state is undoable through the same dispatcher.
+        app.dispatch(AppCommand::Undo);
+        assert_eq!(app.canvas.data, painted, "Undo recupera o traço");
+    }
+
+    #[test]
+    fn select_tool_sets_the_active_tool() {
+        let mut app = make();
+        assert_eq!(app.tool, Tool::Brush);
+        for tool in [
+            Tool::Eyedropper,
+            Tool::Eraser,
+            Tool::Fill,
+            Tool::Select,
+            Tool::Brush,
+        ] {
+            app.dispatch(AppCommand::SelectTool(tool));
+            assert_eq!(app.tool, tool, "{tool:?} selecionada");
+        }
+    }
+
+    #[test]
+    fn toggle_panel_opens_closes_and_never_touches_the_canvas() {
+        let mut app = make();
+        let has = |app: &CritaApp, id: &str| app.dock.layout().contains(&id.to_string());
+        // The brush editor is part of the default layout: one toggle closes it.
+        assert!(has(&app, panels::BRUSH_EDITOR));
+        app.dispatch(AppCommand::TogglePanel(panels::BRUSH_EDITOR.to_string()));
+        assert!(!has(&app, panels::BRUSH_EDITOR), "fecha ao alternar");
+        app.dispatch(AppCommand::TogglePanel(panels::BRUSH_EDITOR.to_string()));
+        assert!(has(&app, panels::BRUSH_EDITOR), "abre ao alternar de novo");
+        // The canvas is protected: a toggle is a no-op.
+        assert!(has(&app, panels::CANVAS));
+        app.dispatch(AppCommand::TogglePanel(panels::CANVAS.to_string()));
+        assert!(has(&app, panels::CANVAS), "canvas nunca fecha");
+    }
+
+    #[test]
+    fn save_diagnostic_dump_writes_the_canvas_file() {
+        let mut app = make();
+        let stem = canvas_dump_stem();
+        let path = dump_dir().join(format!("{stem}.ppm"));
+        let _ = std::fs::remove_file(&path);
+        app.dispatch(AppCommand::SaveDiagnosticDump);
+        let bytes = std::fs::read(&path).expect("dump do canvas escrito");
+        verify_ppm_header(&bytes, app.canvas.width, app.canvas.height).expect("PPM válido");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(dump_dir().join(format!("{stem}.png")));
     }
 }

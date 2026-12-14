@@ -490,7 +490,7 @@ mod craft_tree_tests {
     use craft::ui::list::RowEvent;
     use crita_brush_engine::PixelBrushParams;
     use eframe::egui::accesskit::Role;
-    use egui_kittest::kittest::{By, Queryable};
+    use egui_kittest::kittest::{By, NodeT as _, Queryable};
 
     fn lead_moved(key: TreeNodeKey) -> CollectionEvent<TreeNodeKey, RowEvent> {
         CollectionEvent::LeadMoved {
@@ -852,5 +852,117 @@ mod craft_tree_tests {
                 "{id:?}: checkbox grava is_checked"
             );
         }
+    }
+
+    #[test]
+    fn live_preview_checkbox_toggles_through_the_harness() {
+        // Clicking the "Live Preview" checkbox flips `BrushEditor::live_preview`
+        // (the flag app/state.rs reads to re-render the last stroke).
+        let mut h = harness(BrushEditor::default());
+        assert!(h.state().live_preview, "ligado por padrão");
+        h.get_by_label("Live Preview").click();
+        h.run();
+        assert!(!h.state().live_preview, "desliga no clique");
+        h.get_by_label("Live Preview").click();
+        h.run();
+        assert!(h.state().live_preview, "religa no clique");
+    }
+
+    #[test]
+    fn option_panel_size_has_a_single_title_non_text_node() {
+        // The option panel must not print `id.label()` again ahead of the
+        // `curve_panel` title. The tree row is a TREE_ITEM named "Size" (with
+        // its cells/toggles), so exactly one non-tree node carries the title:
+        // either the slider's Label text or the Slider's own name, depending
+        // on the egui version. Two would mean a duplicated title.
+        let tree = |role: Role| {
+            matches!(
+                role,
+                Role::TreeItem | Role::Cell | Role::CheckBox | Role::Switch
+            )
+        };
+        let title = |role: Role| matches!(role, Role::Label | Role::Slider);
+        let mut ed = BrushEditor::default();
+        ed.select_node(TreeNodeKey::Option(OptionId::Size));
+        let h = harness(ed);
+        let of = |keep: fn(Role) -> bool| {
+            h.query_all(By::new().label("Size"))
+                .filter(|n| keep(n.accesskit_node().role()))
+                .count()
+        };
+        // The tree row's exact node shape is a craft/egui internal detail, so
+        // only presence is pinned; `title == 1` is what proves no duplication.
+        assert!(of(tree) >= 1, "linha Size presente na árvore");
+        assert_eq!(of(title), 1, "Size: título único (sem duplicata)");
+    }
+
+    #[test]
+    fn sensor_click_and_clearing_the_pen_contamination_works() {
+        // A full click (press + release) selects the sensor, like egui_kittest
+        // does; after selecting a sensor that is not active yet, the row must
+        // have ensured its curve entry so the curve editor can edit it.
+        use crita_brush_engine::SensorId;
+        let mut ed = BrushEditor::default();
+        ed.opts.opacity_option.use_curve = true;
+        ed.select_node(TreeNodeKey::Option(OptionId::Opacity));
+        let mut h = harness(ed);
+        // The sensor row's selectable label is the only Button named "Fade"
+        // (other widgets use the word in their own labels).
+        h.query_all(By::new().role(Role::Button).label("Fade"))
+            .next()
+            .expect("linha Fade em Sensors")
+            .click();
+        h.run();
+        assert_eq!(h.state().selected_sensor, SensorId::Fade);
+        assert!(
+            h.state()
+                .opts
+                .opacity_option
+                .sensors
+                .iter()
+                .any(|s| s.id == SensorId::Fade),
+            "sensor escolhido ganha entrada de curva"
+        );
+        // The previous sensor choice does not leak: a second pick wins.
+        h.query_all(By::new().role(Role::Button).label("Rotation"))
+            .next()
+            .expect("linha Rotation em Sensors")
+            .click();
+        h.run();
+        assert_eq!(h.state().selected_sensor, SensorId::Rotation);
+    }
+
+    #[test]
+    fn group_headers_never_activate_even_from_a_selection_event() {
+        // Closing/opening "Masked Brush" must not route the panel to the masked
+        // branch: every event that carries a group key (Lead, Selection,
+        // Activate) leaves the editor untouched and reports no activation.
+        let mut ed = BrushEditor::default();
+        ed.select_node(TreeNodeKey::Option(OptionId::Sharpness));
+        let events = [
+            lead_moved(TreeNodeKey::Masked),
+            CollectionEvent::Selection {
+                change: SelectionChange::Set(vec![TreeNodeKey::Masked]),
+                by: LeadSource::Pointer,
+                mods: craft::keymap::Mods::NONE,
+            },
+            CollectionEvent::Activate(TreeNodeKey::Masked),
+        ];
+        // An Open (the disclosure toggle) plus the press that opened it.
+        super::super::tree::apply_events(
+            &mut ed,
+            &[CollectionEvent::Open(craft::ui::contract::OpenChange::new(
+                TreeNodeKey::Masked,
+                true,
+            ))],
+        );
+        assert!(ed.tree_open.is_open(&TreeNodeKey::Masked));
+        let activated = super::super::tree::apply_events(&mut ed, &events);
+        assert_eq!(activated, None, "Masked não ativa");
+        assert_eq!(
+            ed.selected_node(),
+            TreeNodeKey::Option(OptionId::Sharpness),
+            "abrir/fechar Masked Brush não troca o painel"
+        );
     }
 }
