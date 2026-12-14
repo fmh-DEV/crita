@@ -8,15 +8,7 @@ impl BrushEditor {
     pub(crate) fn texture_ui(&mut self, ui: &mut egui::Ui) {
         use crita_brush_engine::TexturePattern;
         let tex = &mut self.opts.texture;
-        ui.horizontal(|ui| {
-            crate::brush_editor::tree_row::eye_for(
-                ui,
-                &mut self.exposed,
-                crate::brush_editor::ToolSettingId::Texture,
-                "Texture",
-            );
-            ui.checkbox(&mut tex.enabled, t("Enabled"));
-        });
+        ui.label(t("Texture"));
         ui.add_enabled_ui(tex.enabled, |ui| {
             egui::ComboBox::from_id_salt("texture_pattern")
                 .selected_text(match tex.pattern {
@@ -51,68 +43,6 @@ impl BrushEditor {
                     .fixed_decimals(0),
             );
         });
-    }
-
-    /// Masked Brush section: `Enabled` toggle + the sub-item tree in Krita's
-    /// order. Selecting a row drives the right panel (`masked_item_panel`).
-    pub(crate) fn masked_ui(&mut self, ui: &mut egui::Ui) {
-        use crate::brush_editor::tree_row::tree_row;
-        use crate::brush_editor::MaskedItem;
-
-        let enabled = self.opts.masked_brush.enabled;
-        let ink = ui.visuals().text_color();
-        // Enabled row: eye (masked_enabled_exposed) + on/off + label.
-        let mut enabled_resp = None;
-        ui.horizontal(|ui| {
-            // Same vector eye icon as the rest of the tree.
-            crate::brush_editor::tree_row::eye_for(
-                ui,
-                &mut self.exposed,
-                crate::brush_editor::ToolSettingId::MaskedEnabled,
-                "Masked Brush Enabled",
-            );
-            let resp = ui.checkbox(
-                &mut self.opts.masked_brush.enabled,
-                egui::RichText::new(t("Enabled")).color(ink),
-            );
-            resp.clone()
-                .on_hover_text(t("Second tip composed into the dab coverage"));
-            enabled_resp = Some(resp);
-        });
-        if let Some(resp) = enabled_resp {
-            if resp.changed() && self.opts.masked_brush.enabled && self.selected_masked.is_none() {
-                self.selected_masked = Some(MaskedItem::BrushTip);
-                self.selected_color = None;
-            }
-        }
-        for item in MaskedItem::ALL {
-            let checked = masked_item_checked(&self.opts.masked_brush, item);
-            let checkable = masked_item_checkable(item);
-            let mut on = if checkable { Some(checked) } else { None };
-            // The eye stays clickable even when the masked brush is off; only
-            // the on/off toggle is gated by `enabled` (tree_row's toggle_enabled).
-            let out = tree_row(
-                ui,
-                &mut self.exposed,
-                crate::brush_editor::ToolSettingId::Masked(item),
-                on.as_mut(),
-                checked,
-                &t(item.label()),
-                self.selected_masked == Some(item),
-                item.label(),
-                enabled,
-            );
-            if let Some(v) = on {
-                if out.toggle_changed && v != checked {
-                    masked_item_set_checked(&mut self.opts.masked_brush, item, v);
-                }
-            }
-            if out.clicked {
-                self.selected_masked = Some(item);
-                self.selected_color = None;
-                self.drag_point = None;
-            }
-        }
     }
 
     /// Right-panel for the selected Masked Brush sub-item. Reuses the primary
@@ -288,7 +218,7 @@ impl BrushEditor {
 
 /// Whether a masked sub-item's option is checked (drives the tree checkbox
 /// and the muted label).
-fn masked_item_checked(
+pub(crate) fn masked_item_checked(
     mb: &crita_brush_engine::MaskedBrush,
     item: crate::brush_editor::MaskedItem,
 ) -> bool {
@@ -305,14 +235,14 @@ fn masked_item_checked(
     }
 }
 
-fn masked_item_checkable(item: crate::brush_editor::MaskedItem) -> bool {
+pub(crate) fn masked_item_checkable(item: crate::brush_editor::MaskedItem) -> bool {
     use crate::brush_editor::MaskedItem;
     // Every sub-item has an activation checkbox except BrushTip (the section's
     // own `Enabled` row is its activation).
     !matches!(item, MaskedItem::BrushTip)
 }
 
-fn masked_item_set_checked(
+pub(crate) fn masked_item_set_checked(
     mb: &mut crita_brush_engine::MaskedBrush,
     item: crate::brush_editor::MaskedItem,
     on: bool,

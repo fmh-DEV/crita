@@ -12,12 +12,12 @@ impl BrushEditor {
         // só editamos o draft, com um grupo de controles por modo.
         use crita_brush_engine::StabilizationMode;
         ui.horizontal(|ui| {
-            crate::brush_editor::tree_row::eye_for(
-                ui,
+            crate::widgets::EyeToggle::setting(
                 &mut self.exposed,
                 crate::brush_editor::ToolSettingId::Stabilization,
                 "Stabilization",
-            );
+            )
+            .show(ui);
             ui.label(
                 egui::RichText::new(t("Stroke stabilization (this brush)"))
                     .small()

@@ -7,7 +7,7 @@ use eframe::egui;
 use crate::brush_editor::curve_widget::{
     curve_editor, curve_mode_label, ensure_sensor, set_sensor,
 };
-use crate::brush_editor::options::{option_of_mut, ColorItem, OptionId};
+use crate::brush_editor::options::{option_of, option_of_mut, ColorItem, OptionId};
 use crate::brush_editor::BrushEditor;
 use crate::brush_editor::SENSORS;
 use crate::i18n::t;
@@ -97,6 +97,64 @@ impl BrushEditor {
                     .unwrap_or("sensor");
                 ui.label(format!("{} {name}", t("Curve:")));
                 curve_editor(ui, &mut opt.sensors[i].curve, &mut self.drag_point);
+            }
+        }
+        // Per-sensor options (Krita: KisDrawingAngleSensorData,
+        // KisSensorWithLengthData, KisFadeSensorData).
+        ensure_sensor(opt, selected_sensor);
+        if let Some(i) = opt.sensors.iter().position(|s| s.id == selected_sensor) {
+            let sensor = &mut opt.sensors[i];
+            match selected_sensor {
+                SensorId::DrawingAngle => {
+                    ui.checkbox(&mut sensor.locked_angle_mode, t("Lock angle"));
+                    ui.checkbox(&mut sensor.fan_corners, t("Fan corners"));
+                    // Krita shows the fan step field always, even with
+                    // Fan Corners off (it is the value it will use).
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut sensor.fan_corners_step)
+                                .range(1..=180)
+                                .speed(1.0)
+                                .suffix("°"),
+                        );
+                        ui.label(t("Fan step"));
+                    });
+                    let mut offset = sensor.angle_offset as f32;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut offset, -180.0..=180.0)
+                                .text(t("Angle offset °")),
+                        )
+                        .changed()
+                    {
+                        sensor.angle_offset = f64::from(offset);
+                    }
+                }
+                SensorId::Fade => {
+                    ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
+                    ui.add(
+                        egui::DragValue::new(&mut sensor.length)
+                            .range(1..=5000)
+                            .prefix(format!("{} ", t("Length (dabs)"))),
+                    );
+                }
+                SensorId::Distance => {
+                    ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
+                    ui.add(
+                        egui::DragValue::new(&mut sensor.length)
+                            .range(1..=9999)
+                            .prefix(format!("{} ", t("Length (px)"))),
+                    );
+                }
+                SensorId::Time => {
+                    ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
+                    ui.add(
+                        egui::DragValue::new(&mut sensor.length)
+                            .range(1..=10000)
+                            .prefix(format!("{} ", t("Duration (ms)"))),
+                    );
+                }
+                _ => {}
             }
         }
         self.selected_sensor = selected_sensor;
@@ -271,200 +329,66 @@ impl BrushEditor {
             self.opts.scatter_y,
             self.opts.sharpness_softness,
         );
-        let mut selected_sensor = self.selected_sensor;
-        {
-            ui.label(id.label());
-            // Opacity/Flow: ONE clean percent slider (base value); the tree
-            // checkbox toggles curve modulation. No "enabled" checkbox here
-            // (it lives in the tree), no second Strength slider.
-            match id {
-                OptionId::Opacity => {
-                    let mut pct = self.opts.opacity * 100.0;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut pct, 0.0..=100.0)
-                                .text(t("Opacity %"))
-                                .fixed_decimals(0),
-                        )
-                        .changed()
-                    {
-                        self.opts.opacity = (pct / 100.0).clamp(0.0, 1.0);
-                    }
+        ui.label(id.label());
+        // Opacity/Flow: ONE clean percent slider (base value), then exactly the
+        // same sensors/curve tail as the Masked Brush Opacity/Flow panels
+        // (`curve_sensors_panel`). The tree checkbox toggles curve modulation;
+        // there is no "enabled" checkbox and no second Strength slider here.
+        // Every other option keeps its own Strength slider (`curve_panel`).
+        match id {
+            OptionId::Opacity => {
+                let mut pct = self.opts.opacity * 100.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut pct, 0.0..=100.0)
+                            .text(t("Opacity %"))
+                            .fixed_decimals(0),
+                    )
+                    .changed()
+                {
+                    self.opts.opacity = (pct / 100.0).clamp(0.0, 1.0);
                 }
-                OptionId::Flow => {
-                    let mut pct = (self.opts.flow_option.strength * 100.0) as f32;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut pct, 0.0..=100.0)
-                                .text(t("Flow %"))
-                                .fixed_decimals(0),
-                        )
-                        .changed()
-                    {
-                        self.opts.flow_option.strength = f64::from(pct / 100.0);
-                    }
-                }
-                _ => {
-                    let opt = option_of_mut(&mut self.opts, id);
-                    let max = opt.strength_max.max(opt.strength);
-                    let (mut lo, mut hi, mut pct) = (
-                        (opt.strength_min * 100.0) as f32,
-                        (max * 100.0) as f32,
-                        (opt.strength * 100.0) as f32,
-                    );
-                    if hi < lo {
-                        core::mem::swap(&mut lo, &mut hi);
-                    }
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut pct, lo..=hi)
-                                .text(t("Strength"))
-                                .suffix("%"),
-                        )
-                        .changed()
-                    {
-                        opt.strength = f64::from(pct / 100.0);
-                    }
-                }
+                let mut opt = self.opts.opacity_option.clone();
+                self.curve_sensors_panel(ui, &mut opt);
+                self.opts.opacity_option = opt;
             }
-            let opt = option_of_mut(&mut self.opts, id);
-            ui.checkbox(&mut opt.use_curve, "Enable Pen Settings");
-            if opt.use_curve {
-                ui.checkbox(&mut opt.use_same_curve, "Share curve across all settings");
-                ui.add_space(4.0);
-                ui.label("sensors");
-                // Krita: each sensor row is selectable on its own; the name
-                // highlights in blue and edits THAT sensor's curve, whether or
-                // not the checkbox (activation) is ticked.
-                for (sid, name) in SENSORS {
-                    let mut active = opt.sensors.iter().any(|s| s.id == sid && s.is_active);
-                    ui.horizontal(|ui| {
-                        // Every sensor has the same enabled checkbox and styling.
-                        if ui.checkbox(&mut active, "").changed() {
-                            set_sensor(opt, sid, active);
-                        }
-                        // The row itself selects the sensor for curve editing
-                        // (blue when selected, Krita style) even if the
-                        // activation checkbox is empty.
-                        let selected = selected_sensor == sid;
-                        if ui.selectable_label(selected, t(name)).clicked() {
-                            selected_sensor = sid;
-                            ensure_sensor(opt, sid);
-                        }
-                    });
+            OptionId::Flow => {
+                let mut pct = (self.opts.flow_option.strength * 100.0) as f32;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut pct, 0.0..=100.0)
+                            .text(t("Flow %"))
+                            .fixed_decimals(0),
+                    )
+                    .changed()
+                {
+                    self.opts.flow_option.strength = f64::from(pct / 100.0);
                 }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("mode");
-                    egui::ComboBox::from_id_salt("curve-mode")
-                        .selected_text(curve_mode_label(opt.curve_mode))
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                CurveMode::Multiply,
-                                CurveMode::Add,
-                                CurveMode::Max,
-                                CurveMode::Min,
-                                CurveMode::Difference,
-                            ] {
-                                ui.selectable_value(
-                                    &mut opt.curve_mode,
-                                    mode,
-                                    curve_mode_label(mode),
-                                );
-                            }
-                        });
-                });
-                ui.add_space(4.0);
-                if opt.use_same_curve {
-                    curve_editor(ui, &mut opt.common_curve, &mut self.drag_point);
-                } else {
-                    ensure_sensor(opt, selected_sensor);
-                    if let Some(i) = opt.sensors.iter().position(|s| s.id == selected_sensor) {
-                        let name = SENSORS
-                            .iter()
-                            .find(|(sid, _)| *sid == selected_sensor)
-                            .map(|(_, n)| *n)
-                            .unwrap_or("sensor");
-                        ui.label(format!("{} {name}", t("Curve:")));
-                        curve_editor(ui, &mut opt.sensors[i].curve, &mut self.drag_point);
-                    }
-                }
-                // Per-sensor options (Krita: KisDrawingAngleSensorData,
-                // KisSensorWithLengthData).
-                ensure_sensor(opt, selected_sensor);
-                if let Some(i) = opt.sensors.iter().position(|s| s.id == selected_sensor) {
-                    let sensor = &mut opt.sensors[i];
-                    match selected_sensor {
-                        SensorId::DrawingAngle => {
-                            ui.checkbox(&mut sensor.locked_angle_mode, t("Lock angle"));
-                            ui.checkbox(&mut sensor.fan_corners, t("Fan corners"));
-                            // Krita shows the fan step field always, even with
-                            // Fan Corners off (it is the value it will use).
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut sensor.fan_corners_step)
-                                        .range(1..=180)
-                                        .speed(1.0)
-                                        .suffix("°"),
-                                );
-                                ui.label(t("Fan step"));
-                            });
-                            let mut offset = sensor.angle_offset as f32;
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut offset, -180.0..=180.0)
-                                        .text(t("Angle offset °")),
-                                )
-                                .changed()
-                            {
-                                sensor.angle_offset = f64::from(offset);
-                            }
-                        }
-                        SensorId::Fade => {
-                            ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
-                            ui.add(
-                                egui::DragValue::new(&mut sensor.length)
-                                    .range(1..=5000)
-                                    .prefix(format!("{} ", t("Length (dabs)"))),
-                            );
-                        }
-                        SensorId::Distance => {
-                            ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
-                            ui.add(
-                                egui::DragValue::new(&mut sensor.length)
-                                    .range(1..=9999)
-                                    .prefix(format!("{} ", t("Length (px)"))),
-                            );
-                        }
-                        SensorId::Time => {
-                            ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
-                            ui.add(
-                                egui::DragValue::new(&mut sensor.length)
-                                    .range(1..=10000)
-                                    .prefix(format!("{} ", t("Duration (ms)"))),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
+                let mut opt = self.opts.flow_option.clone();
+                self.curve_sensors_panel(ui, &mut opt);
+                self.opts.flow_option = opt;
             }
-            if id == OptionId::Mirror {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut mirror_h, "horizontal");
-                    ui.checkbox(&mut mirror_v, "vertical");
-                });
-            }
-            if id == OptionId::Scatter {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut scatter_x, "X");
-                    ui.checkbox(&mut scatter_y, "Y");
-                });
-            }
-            if id == OptionId::Sharpness {
-                ui.add(egui::Slider::new(&mut softness, 0..=100).text("soft edge %"));
+            _ => {
+                let mut opt = option_of(&self.opts, id).clone();
+                self.curve_panel(ui, &mut opt, id.label());
+                *option_of_mut(&mut self.opts, id) = opt;
             }
         }
-        self.selected_sensor = selected_sensor;
+        if id == OptionId::Mirror {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut mirror_h, "horizontal");
+                ui.checkbox(&mut mirror_v, "vertical");
+            });
+        }
+        if id == OptionId::Scatter {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut scatter_x, "X");
+                ui.checkbox(&mut scatter_y, "Y");
+            });
+        }
+        if id == OptionId::Sharpness {
+            ui.add(egui::Slider::new(&mut softness, 0..=100).text("soft edge %"));
+        }
         if id == OptionId::Mirror {
             self.opts.mirror_option.enable_horizontal = mirror_h;
             self.opts.mirror_option.enable_vertical = mirror_v;

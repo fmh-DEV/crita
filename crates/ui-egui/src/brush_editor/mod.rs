@@ -21,7 +21,7 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 mod tip_preview;
-mod tree_row;
+pub(crate) mod tree;
 
 pub(crate) use curve_widget::spacing_slider;
 #[cfg(test)]
@@ -96,6 +96,10 @@ pub struct BrushEditor {
     /// Single registry of which settings are mirrored into the Tool Settings
     /// panel (replaces the old loose arrays/flags). See [`ExposedSettings`].
     pub exposed: ExposedSettings,
+    /// Which tree groups are open (craft `OpenSet`); General open by default.
+    pub tree_open: craft::ui::list::OpenSet<tree::TreeNodeKey>,
+    /// Texture section shown in the right panel.
+    pub selected_texture: bool,
     /// Which Color item is selected in the tree (`None` = General option panel).
     selected_color: Option<ColorItem>,
     /// Which Masked Brush sub-item is selected (`None` = not in the masked tree).
@@ -208,6 +212,12 @@ impl Default for BrushEditor {
             fade_link: true,
             soft_drag: None,
             exposed: ExposedSettings::default(),
+            selected_texture: false,
+            tree_open: {
+                let mut o = craft::ui::list::OpenSet::new();
+                o.set(&tree::TreeNodeKey::General, true);
+                o
+            },
             selected_color: None,
             selected_masked: None,
             saved_painting_mode: None,
@@ -281,130 +291,31 @@ impl BrushEditor {
                 // the tree matches the active (light) theme with readable
                 // high-contrast labels; muted is reserved for disabled items.
                 ui.horizontal_top(|ui| {
-                    // A largura da árvore cede espaço ao editor da direita:
-                    // fixar 170 + um editor de 150..210 estourava o painel e
-                    // empurrava a curva PARA BAIXO da barra de rolagem (ela
-                    // ficava coberta). Reservamos ~150 px para o editor.
+                    // craft-first tree: one `List::tree` with [eye|check|name]
+                    // columns (sweepable), replacing the old CollapsingHeaders.
                     let total = ui.available_width();
-                    let nav_w = (total - 150.0).clamp(110.0, 170.0);
+                    let nav_w = (total - 170.0).clamp(120.0, 200.0);
+                    let mut activated = None;
                     ui.vertical(|ui| {
-                        // Fixed width: with_right_to_left rows below would
-                        // otherwise expand the column to the whole panel and
-                        // squeeze the curve/sensor editor (right column) to
-                        // zero width ("editor disappeared").
                         ui.set_width(nav_w);
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new(t("General")).color(ui.visuals().text_color()),
-                        )
-                        .id_salt("general_section")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            for id in OptionId::ALL {
-                                let checked = option_of(&self.opts, id).is_checked;
-                                let selected = self.selected == id
-                                    && self.selected_color.is_none()
-                                    && self.selected_masked.is_none();
-                                let checkable = if id.is_checkable() {
-                                    Some(checked)
-                                } else {
-                                    None
-                                };
-                                let mut on = checkable;
-                                let out = tree_row::tree_row(
-                                    ui,
-                                    &mut self.exposed,
-                                    ToolSettingId::General(id),
-                                    on.as_mut(),
-                                    checked,
-                                    &t(id.label()),
-                                    selected,
-                                    id.label(),
-                                    true,
-                                );
-                                if let Some(v) = on {
-                                    if out.toggle_changed && v != checked {
-                                        option_of_mut(&mut self.opts, id).is_checked = v;
-                                    }
-                                }
-                                if out.clicked {
-                                    self.selected = id;
-                                    self.selected_color = None;
-                                    self.selected_masked = None;
-                                    self.drag_point = None;
-                                }
-                            }
-                        });
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new(t("Color")).color(ui.visuals().text_color()),
-                        )
-                        .id_salt("color_section")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            for item in ColorItem::ALL {
-                                let enabled = item.is_enabled(&self.opts);
-                                let selected = self.selected_color == Some(item)
-                                    && self.selected_masked.is_none();
-                                let mut on = if item.is_checkable() {
-                                    Some(enabled)
-                                } else {
-                                    None
-                                };
-                                let out = tree_row::tree_row(
-                                    ui,
-                                    &mut self.exposed,
-                                    ToolSettingId::Color(item),
-                                    on.as_mut(),
-                                    enabled,
-                                    &t(item.label()),
-                                    selected,
-                                    item.label(),
-                                    true,
-                                );
-                                if let Some(v) = on {
-                                    if out.toggle_changed && v != enabled {
-                                        item.set_enabled(&mut self.opts, v);
-                                    }
-                                }
-                                if out.clicked {
-                                    self.selected_color = Some(item);
-                                    self.selected_masked = None;
-                                    self.drag_point = None;
-                                }
-                            }
-                        });
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new(t("Texture")).color(ui.visuals().text_color()),
-                        )
-                        .id_salt("texture_section")
-                        .default_open(false)
-                        .show(ui, |ui| self.texture_ui(ui));
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new(t("Masked Brush")).color(ui.visuals().text_color()),
-                        )
-                        .id_salt("masked_section")
-                        .default_open(false)
-                        .show(ui, |ui| self.masked_ui(ui));
-                        ui.add_space(4.0);
-                        // Live preview toggle: when on, editing a brush parameter
-                        // re-renders the last finished stroke on the canvas in
-                        // place. When off, edits only change the current brush
-                        // and leave the canvas untouched (the app reads this).
-                        ui.checkbox(&mut self.live_preview, t("Live Preview"))
-                            .on_hover_text(t("Apply brush edits to the last stroke on the canvas"));
+                        activated = tree::show(self, ui);
                     });
                     ui.separator();
-                    // O editor da direita ocupa só a largura restante (nunca
-                    // transborda para o lado, sob a barra de rolagem); o
-                    // gráfico da curva encolhe até caber.
                     ui.vertical(|ui| {
                         ui.set_min_width(0.0);
                         ui.set_max_width(ui.available_width());
-                        if let Some(mi) = self.selected_masked {
-                            self.masked_item_panel(ui, mi);
-                        } else if let Some(item) = self.selected_color {
-                            self.color_item_panel(ui, item);
-                        } else {
-                            self.option_panel(ui);
+                        if let Some(node) = activated {
+                            self.select_node(node);
+                        }
+                        match self.selected_node() {
+                            tree::TreeNodeKey::MaskedItem(mi) => self.masked_item_panel(ui, mi),
+                            tree::TreeNodeKey::ColorItem(item) => self.color_item_panel(ui, item),
+                            tree::TreeNodeKey::Texture => self.texture_ui(ui),
+                            tree::TreeNodeKey::Option(id) => {
+                                self.selected = id;
+                                self.option_panel(ui);
+                            }
+                            _ => self.option_panel(ui),
                         }
                     });
                 });
@@ -486,6 +397,48 @@ impl BrushEditor {
         }
     }
 
+    /// The tree node currently shown in the right panel.
+    pub(crate) fn selected_node(&self) -> tree::TreeNodeKey {
+        if self.selected_texture {
+            tree::TreeNodeKey::Texture
+        } else if let Some(mi) = self.selected_masked {
+            tree::TreeNodeKey::MaskedItem(mi)
+        } else if let Some(ci) = self.selected_color {
+            tree::TreeNodeKey::ColorItem(ci)
+        } else {
+            tree::TreeNodeKey::Option(self.selected)
+        }
+    }
+
+    /// Route the right panel from a tree selection.
+    pub(crate) fn select_node(&mut self, node: tree::TreeNodeKey) {
+        self.drag_point = None;
+        match node {
+            tree::TreeNodeKey::Option(id) => {
+                self.selected = id;
+                self.selected_texture = false;
+                self.selected_color = None;
+                self.selected_masked = None;
+            }
+            tree::TreeNodeKey::ColorItem(ci) => {
+                self.selected_color = Some(ci);
+                self.selected_texture = false;
+                self.selected_masked = None;
+            }
+            tree::TreeNodeKey::MaskedItem(mi) => {
+                self.selected_masked = Some(mi);
+                self.selected_texture = false;
+                self.selected_color = None;
+            }
+            tree::TreeNodeKey::Texture => {
+                self.selected_texture = true;
+                self.selected_color = None;
+                self.selected_masked = None;
+            }
+            _ => {}
+        }
+    }
+
     fn write_precision(&mut self) {
         let mode = self.precision_ui.to_mode();
         self.opts.precision = mode;
@@ -536,5 +489,18 @@ impl BrushEditor {
         if let Some(tex) = &self.preview {
             ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(300.0, 84.0)));
         }
+    }
+}
+
+/// Set a masked sub-item's activation.
+pub(crate) fn masked_set_checked(
+    mb: &mut crita_brush_engine::MaskedBrush,
+    node: tree::TreeNodeKey,
+    on: bool,
+) {
+    match node {
+        tree::TreeNodeKey::Masked => mb.enabled = on,
+        tree::TreeNodeKey::MaskedItem(item) => tabs::masked_item_set_checked(mb, item, on),
+        _ => {}
     }
 }

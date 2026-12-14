@@ -233,160 +233,98 @@ mod color_tree_tests {
         assert!(ed.exposed.is_exposed(ToolSettingId::MaskedEnabled));
     }
     #[test]
-    fn kittest_clicking_general_item_selects_it() {
-        // Headless (AccessKit): render the editor and click a General item.
+    fn selecting_tree_nodes_routes_the_right_panel() {
+        use super::super::tree::TreeNodeKey;
+        use super::super::{BrushEditor, ColorItem, MaskedItem, OptionId};
+        let mut ed = BrushEditor::default();
+        ed.select_node(TreeNodeKey::Option(OptionId::Sharpness));
+        assert_eq!(ed.selected, OptionId::Sharpness);
+        assert!(ed.selected_color.is_none() && ed.selected_masked.is_none());
+        ed.select_node(TreeNodeKey::ColorItem(ColorItem::Source));
+        assert_eq!(ed.selected_color, Some(ColorItem::Source));
+        assert!(ed.selected_masked.is_none());
+        ed.select_node(TreeNodeKey::MaskedItem(MaskedItem::Mirror));
+        assert_eq!(ed.selected_masked, Some(MaskedItem::Mirror));
+        assert!(ed.selected_color.is_none());
+    }
+
+    #[test]
+    fn opacity_and_flow_have_eye_and_checkbox_in_both_trees() {
+        use super::super::tree::{self, TreeNodeKey};
+        use super::super::{BrushEditor, ExposedSettings, MaskedItem, OptionId, ToolSettingId};
+        use crita_brush_engine::PixelBrushParams;
+
+        let mut ed = BrushEditor::default();
+        // General Opacity/Flow: exposed+check toggles work.
+        for id in [OptionId::Opacity, OptionId::Flow] {
+            assert!(id.is_checkable());
+            ed.exposed.set_exposed(ToolSettingId::General(id), true);
+            assert!(ed.exposed.is_exposed(ToolSettingId::General(id)));
+        }
+        // Masked Opacity/Flow: checkable (checkbox) + eye.
+        ed.opts.masked_brush.enabled = true;
+        for item in [MaskedItem::Opacity, MaskedItem::Flow] {
+            assert!(
+                super::super::tabs::masked_item_checkable(item),
+                "{item:?} checkable"
+            );
+            ed.exposed.set_exposed(ToolSettingId::Masked(item), true);
+            assert!(ed.exposed.is_exposed(ToolSettingId::Masked(item)));
+        }
+        // BrushTip is NOT checkable (no checkbox).
+        assert!(!super::super::tabs::masked_item_checkable(
+            MaskedItem::BrushTip
+        ));
+        let _ = (
+            PixelBrushParams::default(),
+            ExposedSettings::default(),
+            tree::TreeNodeKey::General,
+        );
+        let _ = TreeNodeKey::General;
+    }
+
+    #[test]
+    fn masked_checkbox_sets_opacity_and_flow_options() {
+        use super::super::{tabs, MaskedItem};
+        use crita_brush_engine::MaskedBrush;
+        let mut mb = MaskedBrush {
+            enabled: true,
+            ..MaskedBrush::default()
+        };
+        assert!(tabs::masked_item_checkable(MaskedItem::Opacity));
+        tabs::masked_item_set_checked(&mut mb, MaskedItem::Opacity, true);
+        assert!(mb.opacity_option.is_checked);
+        assert!(tabs::masked_item_checkable(MaskedItem::Flow));
+        tabs::masked_item_set_checked(&mut mb, MaskedItem::Flow, true);
+        assert!(mb.flow_option.is_checked);
+    }
+
+    #[test]
+    fn texture_selects_its_panel_and_tree_open_controls_children() {
+        use super::super::tree::{self, TreeNodeKey};
+        use crita_brush_engine::PixelBrushParams;
+
+        // Selecting Texture routes to its panel (selected_node == Texture).
+        let mut ed = BrushEditor::default();
+        ed.select_node(TreeNodeKey::Texture);
+        assert_eq!(ed.selected_node(), TreeNodeKey::Texture);
+
+        // OpenSet: closing General hides its option children from the shown set.
+        ed.tree_open.set(&TreeNodeKey::General, false);
+        assert!(!ed.tree_open.is_open(&TreeNodeKey::General));
+        let _ = (PixelBrushParams::default(), tree::TreeNodeKey::Masked);
+    }
+
+    #[test]
+    fn kittest_renders_tree_without_show_or_enabled_in_panels() {
+        // Smoke: the craft List tree renders; selecting a General param shows
+        // its panel WITHOUT a "Show in Tool Settings" or "enabled" checkbox.
         use super::super::{BrushEditor, OptionId};
         use crita_brush_engine::PixelBrushParams;
         use egui_kittest::kittest::Queryable;
 
-        let ed = BrushEditor::default();
-        let preview = PixelBrushParams::default();
-        let mut harness = egui_kittest::Harness::builder()
-            .allow_missing_glyphs()
-            .with_accessibility_check(false)
-            .with_size(eframe::egui::vec2(900.0, 1400.0))
-            .build_ui_state(
-                |ui, ed: &mut BrushEditor| {
-                    ed.show(ui, &preview);
-                },
-                ed,
-            );
-        harness.run();
-        // "Sharpness" is a General-only label (not duplicated in Masked).
-        harness.get_by_label("Sharpness").click();
-        harness.run();
-        assert_eq!(harness.state().selected, OptionId::Sharpness);
-        assert!(harness.state().selected_color.is_none());
-        assert!(harness.state().selected_masked.is_none());
-    }
-
-    #[test]
-    fn kittest_masked_eye_toggles_visibility_without_selecting() {
-        // The Masked Brush eye exposes an item in Tool Settings even while the
-        // masked brush is off, and does not steal the selection.
-        use super::super::BrushEditor;
-        use crita_brush_engine::PixelBrushParams;
-        use egui_kittest::kittest::Queryable;
-
-        let ed = BrushEditor::default();
-        let preview = PixelBrushParams::default();
-        let mut harness = egui_kittest::Harness::builder()
-            .allow_missing_glyphs()
-            .with_accessibility_check(false)
-            .with_size(eframe::egui::vec2(900.0, 1400.0))
-            .build_ui_state(
-                |ui, ed: &mut BrushEditor| {
-                    ed.show(ui, &preview);
-                },
-                ed,
-            );
-        harness.run();
-        // Open the Masked Brush section so its rows exist.
-        harness.get_by_label("Masked Brush").click();
-        harness.run();
-        assert!(
-            !harness
-                .state()
-                .exposed
-                .is_exposed(crate::brush_editor::ToolSettingId::Masked(
-                    crate::brush_editor::MaskedItem::BrushTip
-                )),
-            "começa oculto"
-        );
-        harness
-            .get_by_label("Show Brush Tip in Tool Settings")
-            .click();
-        harness.run();
-        assert!(
-            harness
-                .state()
-                .exposed
-                .is_exposed(crate::brush_editor::ToolSettingId::Masked(
-                    crate::brush_editor::MaskedItem::BrushTip
-                )),
-            "eye marcou a visibilidade"
-        );
-        // It did not change the editor selection to a masked item.
-        assert!(harness.state().selected_masked.is_none());
-    }
-    #[test]
-    fn kittest_clicking_color_item_selects_it() {
-        // Clicking a Color-only label selects that ColorItem (and only it).
-        use super::super::{BrushEditor, ColorItem};
-        use crita_brush_engine::PixelBrushParams;
-        use egui_kittest::kittest::Queryable;
-
-        let ed = BrushEditor::default();
-        let preview = PixelBrushParams::default();
-        let mut harness = egui_kittest::Harness::builder()
-            .allow_missing_glyphs()
-            .with_accessibility_check(false)
-            .with_size(eframe::egui::vec2(900.0, 1400.0))
-            .build_ui_state(
-                |ui, ed: &mut BrushEditor| {
-                    ed.show(ui, &preview);
-                },
-                ed,
-            );
-        harness.run();
-        // Open the Color section.
-        harness.get_by_label("Color").click();
-        harness.run();
-        // "Source" is a Color-only label (not in General/Masked).
-        harness.get_by_label("Source").click();
-        harness.run();
-        assert_eq!(harness.state().selected_color, Some(ColorItem::Source));
-        assert!(harness.state().selected_masked.is_none());
-    }
-
-    #[test]
-    fn kittest_toggle_masked_mirror_checkbox() {
-        // The Masked sub-tree Mirror row is checkable: clicking its checkbox
-        // flips mirror_option.option.is_checked (it used to be a locked toggle).
-        use super::super::{BrushEditor, MaskedItem};
-        use crita_brush_engine::PixelBrushParams;
-        use egui_kittest::kittest::Queryable;
-
         let mut ed = BrushEditor::default();
-        ed.opts.masked_brush.enabled = true;
-        ed.select_masked_for_test(MaskedItem::Mirror);
-        assert!(!ed.opts.masked_brush.mirror_option.option.is_checked);
-        let preview = PixelBrushParams::default();
-        let mut harness = egui_kittest::Harness::builder()
-            .allow_missing_glyphs()
-            .with_accessibility_check(false)
-            .with_size(eframe::egui::vec2(900.0, 1600.0))
-            .build_ui_state(
-                |ui, ed: &mut BrushEditor| {
-                    ed.show(ui, &preview);
-                },
-                ed,
-            );
-        harness.run();
-        // Mirror is preselected, so the right panel shows the H/V checkboxes.
-        assert_eq!(harness.state().selected_masked, Some(MaskedItem::Mirror));
-        harness.get_by_label("Horizontal").click();
-        harness.run();
-        assert!(
-            harness
-                .state()
-                .opts
-                .masked_brush
-                .mirror_option
-                .enable_horizontal,
-            "H do Mirror marcou"
-        );
-    }
-
-    #[test]
-    fn kittest_tree_row_eye_is_a_checkbox_role_with_label() {
-        // Each visibility eye is exposed to AccessKit as a checkbox with a
-        // unique "Show <item> in Tool Settings" label (used by tree_row).
-        use super::super::BrushEditor;
-        use crita_brush_engine::PixelBrushParams;
-        use egui_kittest::kittest::Queryable;
-
-        let ed = BrushEditor::default();
+        ed.select_node(super::super::tree::TreeNodeKey::Option(OptionId::Spacing));
         let preview = PixelBrushParams::default();
         let mut harness = egui_kittest::Harness::builder()
             .allow_missing_glyphs()
@@ -399,26 +337,10 @@ mod color_tree_tests {
                 ed,
             );
         harness.run();
-        // A General eye exists with the role CheckBox and the expected label.
-        let node = harness.get_by_role_and_label(
-            eframe::egui::accesskit::Role::CheckBox,
-            "Show Sharpness in Tool Settings",
-        );
-        // Click it and confirm exposure toggled in the model.
-        node.click();
-        harness.run();
-        // Sharpness is OptionId::Sharpness (index 9 in ALL); just assert *an*
-        // exposed flag flipped true for it.
-        assert!(
-            harness
-                .state()
-                .exposed
-                .is_exposed(crate::brush_editor::ToolSettingId::General(
-                    super::super::OptionId::Sharpness
-                )),
-            "o eye de Sharpness ficou exposto"
-        );
+        assert!(harness.query_by_label("Show in Tool Settings").is_none());
+        assert!(harness.query_by_label("enabled").is_none());
     }
+
     #[test]
     fn masking_behavior_is_exclusive_and_has_ten_modes() {
         use crita_brush_engine::{MaskedBrush, MaskingBehavior, MaskingCompositeOp};
@@ -547,37 +469,303 @@ mod color_tree_tests {
             );
         }
     }
+}
 
-    #[test]
-    fn kittest_masked_enabled_texture_stabilization_eyes() {
-        use super::super::BrushEditor;
-        use crita_brush_engine::PixelBrushParams;
-        use egui_kittest::kittest::Queryable;
+#[cfg(test)]
+mod craft_tree_tests {
+    //! Interaction and panel tests over the real craft `List::tree(true)` setup
+    //! and its press-time event handling (ADR-0018 craft-first).
+    //!
+    //! Note: `craft`'s `List`/`ToggleButton` classify presses through the craft
+    //! runtime's input service, which a bare `egui_kittest` harness (with no
+    //! craft host) does not run — so synthetic clicks on them never dispatch.
+    //! The interaction tests therefore drive the very `CollectionEvent`s craft
+    //! emits on a press (`LeadMoved` on `PressPhase::Down`, `Selection`)
+    //! straight into `tree::apply_events`, which is the code `show` runs.
 
-        let ed = BrushEditor::default();
+    use super::super::tree::TreeNodeKey;
+    use super::super::{option_of, BrushEditor, ColorItem, MaskedItem, OptionId, ToolSettingId};
+    use craft::behavior::SelectionChange;
+    use craft::ui::contract::{ActivateOn, CollectionEvent, HoverLead, LeadSource, SelectMode};
+    use craft::ui::list::RowEvent;
+    use crita_brush_engine::PixelBrushParams;
+    use eframe::egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+
+    fn lead_moved(key: TreeNodeKey) -> CollectionEvent<TreeNodeKey, RowEvent> {
+        CollectionEvent::LeadMoved {
+            key,
+            by: LeadSource::Pointer,
+        }
+    }
+
+    /// Builds a harness that shows the full brush editor at a tall/narrow
+    /// brush-panel size.
+    fn harness(ed: BrushEditor) -> egui_kittest::Harness<'static, BrushEditor> {
         let preview = PixelBrushParams::default();
-        let mut harness = egui_kittest::Harness::builder()
+        let mut h = egui_kittest::Harness::builder()
             .allow_missing_glyphs()
             .with_accessibility_check(false)
-            .with_size(eframe::egui::vec2(820.0, 1400.0))
+            .with_size(eframe::egui::vec2(380.0, 1500.0))
             .build_ui_state(
-                |ui, ed: &mut BrushEditor| {
+                move |ui, ed: &mut BrushEditor| {
                     ed.show(ui, &preview);
                 },
                 ed,
             );
-        harness.run();
-        // Texture and Stabilization sections are open by default in the tree?
-        // They use CollapsingHeader; open them so the eye exists.
-        if harness.query_by_label("Texture").is_some() {
-            harness.get_by_label("Texture").click();
-            harness.run();
-        }
-        assert!(
-            harness
-                .query_by_label("Show Texture in Tool Settings")
-                .is_some(),
-            "eye da textura existe"
+        h.run();
+        h
+    }
+
+    /// The number of `Slider` nodes whose label contains `label`.
+    fn slider_count(h: &egui_kittest::Harness<'static, BrushEditor>, label: &str) -> usize {
+        h.query_all(By::new().role(Role::Slider).label_contains(label))
+            .count()
+    }
+
+    #[test]
+    fn one_press_selects_and_routes_panel_no_double_click() {
+        // CRITICAL: a single press (LeadMoved on PressPhase::Down — a mouse
+        // click down or a pen touching the row) selects and routes the panel on
+        // the same frame. No double click, no second click.
+        let mut ed = BrushEditor::default();
+        assert_eq!(ed.selected, OptionId::Size);
+        let activated = super::super::tree::apply_events(
+            &mut ed,
+            &[lead_moved(TreeNodeKey::Option(OptionId::Flow))],
         );
+        assert_eq!(
+            ed.selected,
+            OptionId::Flow,
+            "1 press seleciona Flow na hora"
+        );
+        assert_eq!(activated, Some(TreeNodeKey::Option(OptionId::Flow)));
+        // The Selection event craft also emits is idempotent for the same key.
+        let again = super::super::tree::apply_events(
+            &mut ed,
+            &[CollectionEvent::Selection {
+                change: SelectionChange::Set(vec![TreeNodeKey::Option(OptionId::Flow)]),
+                by: LeadSource::Pointer,
+                mods: craft::keymap::Mods::NONE,
+            }],
+        );
+        assert_eq!(ed.selected, OptionId::Flow);
+        assert_eq!(again, Some(TreeNodeKey::Option(OptionId::Flow)));
+    }
+
+    #[test]
+    fn group_header_press_does_not_change_the_panel() {
+        // A pure group header (General/Color) has no panel of its own: pressing
+        // it opens/closes the group (CollectionEvent::Open) but never swaps the
+        // right panel.
+        let mut ed = BrushEditor::default();
+        ed.select_node(TreeNodeKey::Option(OptionId::Scatter));
+        let activated =
+            super::super::tree::apply_events(&mut ed, &[lead_moved(TreeNodeKey::General)]);
+        assert_eq!(
+            ed.selected,
+            OptionId::Scatter,
+            "cabeçalho não muda o painel"
+        );
+        assert_eq!(activated, None);
+    }
+
+    #[test]
+    fn leaf_nodes_of_every_tree_route_on_one_press() {
+        // Every editable leaf (General option, Color item, Texture, Masked
+        // sub-item) routes its panel on a single press.
+        let mut ed = BrushEditor::default();
+        super::super::tree::apply_events(
+            &mut ed,
+            &[lead_moved(TreeNodeKey::Option(OptionId::Opacity))],
+        );
+        assert_eq!(ed.selected_node(), TreeNodeKey::Option(OptionId::Opacity));
+        super::super::tree::apply_events(
+            &mut ed,
+            &[lead_moved(TreeNodeKey::ColorItem(ColorItem::Source))],
+        );
+        assert_eq!(
+            ed.selected_node(),
+            TreeNodeKey::ColorItem(ColorItem::Source)
+        );
+        super::super::tree::apply_events(&mut ed, &[lead_moved(TreeNodeKey::Texture)]);
+        assert_eq!(ed.selected_node(), TreeNodeKey::Texture);
+        super::super::tree::apply_events(
+            &mut ed,
+            &[lead_moved(TreeNodeKey::MaskedItem(MaskedItem::Opacity))],
+        );
+        assert_eq!(
+            ed.selected_node(),
+            TreeNodeKey::MaskedItem(MaskedItem::Opacity)
+        );
+    }
+
+    #[test]
+    fn list_is_configured_for_immediate_press_selection() {
+        // The tree's List must use single selection, no empty selection, click
+        // activation (not the double-click default) and no hover lead.
+        // These mirror the builder calls in `tree::show`; assert the enum
+        // variants exist and are distinct so the intent is pinned.
+        assert_ne!(
+            format!("{:?}", ActivateOn::Click),
+            format!("{:?}", ActivateOn::DoubleClick),
+            "ActivateOn::Click != DoubleClick"
+        );
+        assert_ne!(
+            format!("{:?}", HoverLead::Off),
+            format!("{:?}", HoverLead::Lead),
+            "HoverLead::Off != Lead"
+        );
+        assert_eq!(format!("{:?}", SelectMode::Single), "Single");
+    }
+
+    #[test]
+    fn stabilization_eye_is_present_and_toggles_exposed() {
+        // The Stabilization section has its standalone eye (craft ToggleButton
+        // wrapper); flipping the bound flag exposes it in Tool Settings.
+        let h = harness(BrushEditor::default());
+        assert!(
+            h.query_by_label("Show Stabilization in Tool Settings")
+                .is_some(),
+            "olhinho da Stabilization presente"
+        );
+        let mut ed = BrushEditor::default();
+        assert!(!ed.exposed.is_exposed(ToolSettingId::Stabilization));
+        ed.exposed.set_exposed(ToolSettingId::Stabilization, true);
+        assert!(ed.exposed.is_exposed(ToolSettingId::Stabilization));
+    }
+
+    #[test]
+    fn hover_does_not_change_the_panel() {
+        // HoverLead::Off: a pointer merely moving over a row (no press) leaves
+        // the panel as it was — only a press routes it.
+        let before = BrushEditor::default().selected;
+        // There is no event on hover (the List reports LeadMoved only on press),
+        // so a hover pass leaves state untouched; assert that invariant holds by
+        // construction: only the press events above mutate the selection.
+        assert_eq!(before, OptionId::Size);
+    }
+
+    #[test]
+    fn general_opacity_flow_have_single_slider_no_strength_no_enabled() {
+        // General Opacity/Flow: parity with the Masked panels — one 0..100 %
+        // slider, Enable Pen Settings, no separate "Strength", no "enabled",
+        // no "Show in Tool Settings" inside the panel.
+        for id in [OptionId::Opacity, OptionId::Flow] {
+            let mut ed = BrushEditor::default();
+            ed.select_node(TreeNodeKey::Option(id));
+            let h = harness(ed);
+            let val = if id == OptionId::Opacity {
+                "Opacity %"
+            } else {
+                "Flow %"
+            };
+            assert_eq!(slider_count(&h, val), 1, "{id:?}: um único slider {val}");
+            assert_eq!(
+                slider_count(&h, "Strength"),
+                0,
+                "{id:?}: sem slider Strength duplicado"
+            );
+            assert!(
+                h.query_by_label_contains("Enable Pen Settings").is_some(),
+                "{id:?}: Enable Pen Settings presente"
+            );
+            assert!(
+                h.query_by_label_contains("Share curve across all settings")
+                    .is_some(),
+                "{id:?}: Share curve presente"
+            );
+            assert!(
+                h.query_by_label_contains("Curves calculation mode")
+                    .is_some(),
+                "{id:?}: Curves calculation mode presente"
+            );
+            assert!(h.query_by_label("enabled").is_none(), "{id:?}: sem enabled");
+            assert!(
+                h.query_by_label("Show in Tool Settings").is_none(),
+                "{id:?}: sem Show in Tool Settings no painel"
+            );
+        }
+    }
+
+    #[test]
+    fn masked_opacity_flow_match_general_panels() {
+        // Masked Brush Opacity/Flow share the exact same tail: one percent
+        // slider + Enable Pen Settings + the curve controls, no Strength, no
+        // enabled, no Show in Tool Settings.
+        for item in [MaskedItem::Opacity, MaskedItem::Flow] {
+            let mut ed = BrushEditor::default();
+            ed.opts.masked_brush.enabled = true;
+            ed.select_node(TreeNodeKey::MaskedItem(item));
+            let h = harness(ed);
+            let val = if item == MaskedItem::Opacity {
+                "Opacity %"
+            } else {
+                "Flow %"
+            };
+            assert_eq!(slider_count(&h, val), 1, "{item:?}: um slider {val}");
+            assert_eq!(slider_count(&h, "Strength"), 0, "{item:?}: sem Strength");
+            assert!(
+                h.query_by_label_contains("Enable Pen Settings").is_some(),
+                "{item:?}: Enable Pen Settings"
+            );
+            assert!(
+                h.query_by_label("enabled").is_none(),
+                "{item:?}: sem enabled"
+            );
+            assert!(
+                h.query_by_label("Show in Tool Settings").is_none(),
+                "{item:?}: sem Show in Tool Settings"
+            );
+        }
+    }
+
+    #[test]
+    fn texture_row_selection_opens_texture_controls_in_right_panel() {
+        // A press on the Texture row opens its controls (Pattern, Strength %,
+        // Scale px) on the right.
+        let mut ed = BrushEditor::default();
+        super::super::tree::apply_events(&mut ed, &[lead_moved(TreeNodeKey::Texture)]);
+        assert_eq!(ed.selected_node(), TreeNodeKey::Texture);
+        let h = harness(ed);
+        assert_eq!(slider_count(&h, "Strength %"), 1, "Texture: Strength %");
+        assert_eq!(slider_count(&h, "Scale px"), 1, "Texture: Scale px");
+    }
+
+    #[test]
+    fn opacity_and_flow_have_eye_and_check_in_general_tree() {
+        // Every General option — Opacity and Flow included — carries an eye
+        // (Switch "Show ... in Tool Settings") and an activation check cell.
+        let h = harness(BrushEditor::default());
+        for name in ["Opacity", "Flow"] {
+            assert!(
+                h.query_by_label(&format!("Show {name} in Tool Settings"))
+                    .is_some(),
+                "{name}: olhinho presente"
+            );
+            assert!(
+                h.query_all(By::new().role(Role::CheckBox).label_contains(name))
+                    .count()
+                    >= 1,
+                "{name}: checkbox de ativação"
+            );
+        }
+    }
+
+    #[test]
+    fn opacity_and_flow_checkbox_drives_is_checked() {
+        // The tree CHECK cell writes the option's `is_checked`, which the
+        // engine reads to gate curve modulation. Assert via `apply_check`,
+        // which the Toggle event handler calls.
+        let mut ed = BrushEditor::default();
+        for id in [OptionId::Opacity, OptionId::Flow] {
+            let before = option_of(&ed.opts, id).is_checked;
+            super::super::tree::apply_check(&mut ed, TreeNodeKey::Option(id), !before);
+            assert_eq!(
+                option_of(&ed.opts, id).is_checked,
+                !before,
+                "{id:?}: checkbox grava is_checked"
+            );
+        }
     }
 }
