@@ -689,6 +689,33 @@ mod craft_tree_tests {
     }
 
     #[test]
+    fn masked_opacity_flow_have_eye_and_check_in_masked_tree() {
+        // In the Masked Brush branches, Opacity and Flow each carry an eye
+        // (Switch "Show ... in Tool Settings") and an activation check cell
+        // (CheckBox). With Masked open, that is on top of the General rows, so
+        // each of eye and check appears at least twice.
+        let mut ed = BrushEditor::default();
+        ed.opts.masked_brush.enabled = true;
+        ed.tree_open
+            .set(&super::super::tree::TreeNodeKey::Masked, true);
+        let h = harness(ed);
+        for name in ["Opacity", "Flow"] {
+            assert!(
+                h.query_all(By::new().label(&format!("Show {name} in Tool Settings")))
+                    .count()
+                    >= 2,
+                "{name}: olhinho em General e Masked"
+            );
+            assert!(
+                h.query_all(By::new().role(Role::CheckBox).label_contains(name))
+                    .count()
+                    >= 2,
+                "{name}: checkbox em General e Masked"
+            );
+        }
+    }
+
+    #[test]
     fn masked_opacity_flow_match_general_panels() {
         // Masked Brush Opacity/Flow share the exact same tail: one percent
         // slider + Enable Pen Settings + the curve controls, no Strength, no

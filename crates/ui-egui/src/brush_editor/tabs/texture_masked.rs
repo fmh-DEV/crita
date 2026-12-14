@@ -32,7 +32,11 @@ impl BrushEditor {
                 });
             let mut strength = tex.strength * 100.0;
             if ui
-                .add(egui::Slider::new(&mut strength, 0.0..=100.0).text(t("Strength %")))
+                .add(
+                    egui::Slider::new(&mut strength, 0.0..=100.0)
+                        .text(t("Strength %"))
+                        .fixed_decimals(0),
+                )
                 .changed()
             {
                 tex.strength = strength / 100.0;

@@ -285,11 +285,11 @@ impl BrushEditor {
                 .show(ui, |ui| self.stabilization_ui(ui));
                 ui.add_space(4.0);
                 // Krita order in the brush settings tree: General, Color,
-                // Texture, Masked Brush. Every section is a CollapsingHeader
-                // (same triangle); General starts open. All text uses the
-                // craft/egui theme colours — no hardcoded dark background, so
-                // the tree matches the active (light) theme with readable
-                // high-contrast labels; muted is reserved for disabled items.
+                // Texture, Masked Brush. All four live in one craft
+                // `List::tree(true)` (left) with [eye | check | name] columns;
+                // the selected node routes the right panel. General starts
+                // open. Colours come from the craft/egui theme (no hardcoded
+                // background), so the tree reads on the active theme.
                 ui.horizontal_top(|ui| {
                     // craft-first tree: one `List::tree` with [eye|check|name]
                     // columns (sweepable), replacing the old CollapsingHeaders.

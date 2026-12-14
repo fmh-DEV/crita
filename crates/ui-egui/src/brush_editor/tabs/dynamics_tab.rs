@@ -30,7 +30,8 @@ impl BrushEditor {
             .add(
                 egui::Slider::new(&mut pct, lo..=hi)
                     .text(t("Strength"))
-                    .suffix("%"),
+                    .suffix("%")
+                    .fixed_decimals(0),
             )
             .changed()
         {
