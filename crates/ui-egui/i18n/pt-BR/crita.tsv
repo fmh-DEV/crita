@@ -173,3 +173,11 @@
 	Diagnostics	Diagnósticos
 	Krita: Opacity/Flow paint the mask (AlphaDarken); the mode combines dst and src directly	Krita: Opacidade/Fluxo pintam a máscara (AlphaDarken); o modo combina dst e src diretamente
 	Dual brush: Flow builds coverage; Opacity is the mix strength over the primary	Pincel duplo: Fluxo acumula cobertura; Opacidade é a força da mistura sobre o primário
+	Show in Tool Settings	Mostrar nas configurações da ferramenta
+	Masked Spacing	Espaçamento da máscara
+	Plain	Simples
+	Uniform Random	Aleatório uniforme
+	Total Random	Aleatório total
+	Locked Pattern	Padrão travado
+	Texture	Textura
+	Masked Brush Enabled	Pincel mascarado ativado

@@ -681,7 +681,11 @@ impl CritaApp {
         use crate::brush_editor::OptionId;
         let mut opt_changed = false;
         for id in OptionId::ALL {
-            if !self.brush_editor.exposed[id.index()] {
+            if !self
+                .brush_editor
+                .exposed
+                .is_exposed(crate::brush_editor::ToolSettingId::General(id))
+            {
                 continue;
             }
             match id {
@@ -692,21 +696,24 @@ impl CritaApp {
                     );
                 }
                 OptionId::Opacity => {
-                    let mut v = self.brush_editor.opts.opacity * 100.0;
+                    // Krita: General -> Opacity is a curve-option Strength
+                    // (0..100%), not a fixed opacity. The fixed `opts.opacity`
+                    // lives nowhere in Tool Settings.
+                    let mut v = (self.brush_editor.opts.opacity_option.strength * 100.0) as f32;
                     if ui
                         .add(
-                            egui::Slider::new(&mut v, 1.0..=100.0)
+                            egui::Slider::new(&mut v, 0.0..=100.0)
                                 .text(crate::i18n::t("Opacity %")),
                         )
                         .changed()
                     {
-                        self.brush_editor.opts.opacity = f64::from(v / 100.0) as f32;
+                        self.brush_editor.opts.opacity_option.strength = f64::from(v / 100.0);
                     }
                 }
                 OptionId::Flow => {
                     let mut v = (self.brush_editor.opts.flow_option.strength * 100.0) as f32;
                     if ui
-                        .add(egui::Slider::new(&mut v, 1.0..=100.0).text(crate::i18n::t("Flow %")))
+                        .add(egui::Slider::new(&mut v, 0.0..=100.0).text(crate::i18n::t("Flow %")))
                         .changed()
                     {
                         self.brush_editor.opts.flow_option.strength = f64::from(v / 100.0);
@@ -802,7 +809,11 @@ impl CritaApp {
         use crate::brush_editor::ColorItem;
         let mut color_changed = false;
         for item in ColorItem::ALL {
-            if !self.brush_editor.color_exposed[item.index()] {
+            if !self
+                .brush_editor
+                .exposed
+                .is_exposed(crate::brush_editor::ToolSettingId::Color(item))
+            {
                 continue;
             }
             ui.horizontal(|ui| {
@@ -814,7 +825,102 @@ impl CritaApp {
                         color_changed = true;
                     }
                 } else {
-                    ui.small(crate::i18n::t("(mode)"));
+                    // Mode-only items: real compact selectors (not just text).
+                    use crate::brush_editor::ColorItem as CI;
+                    use crita_brush_engine::{ColorMixMode, PaintingMode, SourceMode};
+                    let cd = &mut self.brush_editor.opts.color_dynamics;
+                    match item {
+                        CI::PaintingMode => {
+                            let locked = self.brush_editor.opts.masked_brush.enabled
+                                && self.brush_editor.opts.masked_brush.behavior
+                                    == crita_brush_engine::MaskingBehavior::Krita;
+                            let mut mode = cd.painting_mode;
+                            ui.add_enabled_ui(!locked, |ui| {
+                                egui::ComboBox::from_id_salt("ts_painting_mode")
+                                    .selected_text(match mode {
+                                        PaintingMode::BuildUp => crate::i18n::t("Build up"),
+                                        PaintingMode::Wash => crate::i18n::t("Wash"),
+                                        PaintingMode::Erase => crate::i18n::t("Erase"),
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut mode,
+                                            PaintingMode::BuildUp,
+                                            crate::i18n::t("Build up"),
+                                        );
+                                        ui.selectable_value(
+                                            &mut mode,
+                                            PaintingMode::Wash,
+                                            crate::i18n::t("Wash"),
+                                        );
+                                    });
+                            });
+                            if mode != cd.painting_mode {
+                                cd.painting_mode = mode;
+                                color_changed = true;
+                            }
+                        }
+                        CI::Source => {
+                            let mut sm = cd.source_mode;
+                            let src_label = |m: SourceMode| match m {
+                                SourceMode::PlainColor => crate::i18n::t("Plain"),
+                                SourceMode::Gradient => crate::i18n::t("Gradient"),
+                                SourceMode::UniformRandom => crate::i18n::t("Uniform Random"),
+                                SourceMode::TotalRandom => crate::i18n::t("Total Random"),
+                                SourceMode::Pattern => crate::i18n::t("Pattern"),
+                                SourceMode::LockedPattern => crate::i18n::t("Locked Pattern"),
+                            };
+                            egui::ComboBox::from_id_salt("ts_source_mode")
+                                .selected_text(src_label(sm))
+                                .show_ui(ui, |ui| {
+                                    for m in [
+                                        SourceMode::PlainColor,
+                                        SourceMode::Gradient,
+                                        SourceMode::UniformRandom,
+                                        SourceMode::TotalRandom,
+                                        SourceMode::Pattern,
+                                        SourceMode::LockedPattern,
+                                    ] {
+                                        ui.selectable_value(&mut sm, m, src_label(m));
+                                    }
+                                });
+                            if sm != cd.source_mode {
+                                cd.source_mode = sm;
+                                color_changed = true;
+                            }
+                        }
+                        CI::ColorMixing => {
+                            let mut cm = self.brush_editor.opts.color_mix_mode;
+                            egui::ComboBox::from_id_salt("ts_color_mix")
+                                .selected_text(match cm {
+                                    ColorMixMode::None => crate::i18n::t("None"),
+                                    ColorMixMode::Spectral => crate::i18n::t("Spectral (K-M)"),
+                                    ColorMixMode::Pbm => crate::i18n::t("Pigment-Based Mixing"),
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut cm,
+                                        ColorMixMode::None,
+                                        crate::i18n::t("None"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut cm,
+                                        ColorMixMode::Spectral,
+                                        crate::i18n::t("Spectral (K-M)"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut cm,
+                                        ColorMixMode::Pbm,
+                                        crate::i18n::t("Pigment-Based Mixing"),
+                                    );
+                                });
+                            self.brush_editor.opts.color_mix_mode = cm;
+                            color_changed = true;
+                        }
+                        _ => {
+                            ui.small(crate::i18n::t("(mode)"));
+                        }
+                    }
                 }
             });
         }
@@ -829,7 +935,11 @@ impl CritaApp {
             use crate::brush_editor::MaskedItem;
             use crita_brush_engine::MaskingCompositeOp;
             let mut masked_changed = false;
-            if self.brush_editor.masked_enabled_exposed {
+            if self
+                .brush_editor
+                .exposed
+                .is_exposed(crate::brush_editor::ToolSettingId::MaskedEnabled)
+            {
                 ui.horizontal(|ui| {
                     if ui
                         .checkbox(
@@ -843,12 +953,56 @@ impl CritaApp {
                 });
             }
             for item in MaskedItem::ALL {
-                if !self.brush_editor.masked_exposed[item.index()] {
+                if !self
+                    .brush_editor
+                    .exposed
+                    .is_exposed(crate::brush_editor::ToolSettingId::Masked(item))
+                {
                     continue;
                 }
                 let mb = &mut self.brush_editor.opts.masked_brush;
                 match item {
                     MaskedItem::BrushTip => {
+                        // Behavior (Krita vs CSP/Photoshop) — compact.
+                        ui.horizontal(|ui| {
+                            ui.label(crate::i18n::t("Behavior"));
+                            let mut beh = mb.behavior;
+                            egui::ComboBox::from_id_salt("ts_masked_behavior")
+                                .selected_text(match beh {
+                                    crita_brush_engine::MaskingBehavior::Krita => {
+                                        crate::i18n::t("Krita (Mask)")
+                                    }
+                                    crita_brush_engine::MaskingBehavior::CspPhotoshop => {
+                                        crate::i18n::t("CSP / Photoshop (Dual)")
+                                    }
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut beh,
+                                        crita_brush_engine::MaskingBehavior::Krita,
+                                        crate::i18n::t("Krita (Mask)"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut beh,
+                                        crita_brush_engine::MaskingBehavior::CspPhotoshop,
+                                        crate::i18n::t("CSP / Photoshop (Dual)"),
+                                    );
+                                });
+                            if beh != mb.behavior {
+                                mb.behavior = beh;
+                                masked_changed = true;
+                            }
+                        });
+                        // Masked spacing.
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut mb.spacing, 0.02..=10.0)
+                                    .text(crate::i18n::t("Masked Spacing")),
+                            )
+                            .changed()
+                        {
+                            masked_changed = true;
+                        }
                         ui.horizontal(|ui| {
                             ui.label(crate::i18n::t("Masked Blending"));
                             let mut op = mb.composite_op;
@@ -866,11 +1020,14 @@ impl CritaApp {
                         });
                     }
                     MaskedItem::Opacity => {
+                        // Single control = the option Strength (the same value
+                        // the editor edits). No separate base opacity field.
                         let mut pct = mb.opacity * 100.0;
                         if ui
                             .add(
                                 egui::Slider::new(&mut pct, 0.0..=100.0)
-                                    .text(crate::i18n::t("Masked Opacity %")),
+                                    .text(crate::i18n::t("Masked Opacity %"))
+                                    .fixed_decimals(0),
                             )
                             .changed()
                         {
@@ -883,7 +1040,8 @@ impl CritaApp {
                         if ui
                             .add(
                                 egui::Slider::new(&mut pct, 0.0..=100.0)
-                                    .text(crate::i18n::t("Masked Flow %")),
+                                    .text(crate::i18n::t("Masked Flow %"))
+                                    .fixed_decimals(0),
                             )
                             .changed()
                         {
@@ -972,6 +1130,96 @@ impl CritaApp {
                 }
             }
             if masked_changed {
+                // Behavior/Enabled edits from Tool Settings must re-evaluate the
+                // Painting Mode lock (Krita → Wash).
+                self.brush_editor.sync_painting_mode_lock();
+                opt_changed = true;
+            }
+        }
+        // Texture mirror (eye in the Texture section).
+        if self
+            .brush_editor
+            .exposed
+            .is_exposed(crate::brush_editor::ToolSettingId::Texture)
+        {
+            use crita_brush_engine::TexturePattern;
+            let tex = &mut self.brush_editor.opts.texture;
+            let mut tex_changed = false;
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut tex.enabled, crate::i18n::t("Texture"))
+                    .changed()
+                {
+                    tex_changed = true;
+                }
+            });
+            ui.add_enabled_ui(tex.enabled, |ui| {
+                let mut pat = tex.pattern;
+                let p_label = |m: TexturePattern| match m {
+                    TexturePattern::Checker => crate::i18n::t("Checker"),
+                    TexturePattern::Dots => crate::i18n::t("Dots"),
+                    TexturePattern::Noise => crate::i18n::t("Noise"),
+                };
+                egui::ComboBox::from_id_salt("ts_texture_pattern")
+                    .selected_text(p_label(pat))
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            TexturePattern::Checker,
+                            TexturePattern::Dots,
+                            TexturePattern::Noise,
+                        ] {
+                            ui.selectable_value(&mut pat, m, p_label(m));
+                        }
+                    });
+                if pat != tex.pattern {
+                    tex.pattern = pat;
+                    tex_changed = true;
+                }
+                let mut strength = tex.strength * 100.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut strength, 0.0..=100.0)
+                            .text(crate::i18n::t("Strength %")),
+                    )
+                    .changed()
+                {
+                    tex.strength = strength / 100.0;
+                    tex_changed = true;
+                }
+            });
+            if tex_changed {
+                opt_changed = true;
+            }
+        }
+        // Stabilization mirror (eye in the Stabilization section).
+        if self
+            .brush_editor
+            .exposed
+            .is_exposed(crate::brush_editor::ToolSettingId::Stabilization)
+        {
+            use crita_brush_engine::StabilizationMode;
+            let st = &mut self.brush_editor.opts.stabilization;
+            let mut st_changed = false;
+            let current = st.mode.name();
+            egui::ComboBox::from_id_salt("ts_stabilization_mode")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        StabilizationMode::None,
+                        StabilizationMode::Basic,
+                        StabilizationMode::Weighted,
+                        StabilizationMode::Stabilizer,
+                        StabilizationMode::Pixel,
+                    ] {
+                        if ui
+                            .selectable_value(&mut st.mode, mode, mode.name())
+                            .changed()
+                        {
+                            st_changed = true;
+                        }
+                    }
+                });
+            if st_changed {
                 opt_changed = true;
             }
         }

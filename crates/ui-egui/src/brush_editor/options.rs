@@ -6,7 +6,7 @@
 use crita_brush_engine::{CurveOption, PixelBrushParams};
 
 /// Options the Pixel Engine implements today.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OptionId {
     Size,
     Ratio,
@@ -51,8 +51,8 @@ impl OptionId {
     }
 
     pub(crate) fn is_checkable(self) -> bool {
-        // Krita: Flow is not checkable (always applied).
-        self != OptionId::Flow
+        // Every General option has an activation checkbox next to the eye.
+        true
     }
 
     /// Index into the `exposed` table.
@@ -109,7 +109,7 @@ pub fn option_of_mut(brush: &mut PixelBrushParams, id: OptionId) -> &mut CurveOp
 /// Items listed under the `Color` section in the tree (Krita order). Each
 /// opens a specific right-panel editor; `None` selection means the General
 /// option panel is shown instead.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorItem {
     Source,
     Darken,
@@ -192,5 +192,68 @@ impl ColorItem {
             ColorItem::Rate => b.airbrush.option.is_checked = on,
             ColorItem::PaintingMode | ColorItem::ColorMixing => {}
         }
+    }
+}
+
+/// A single setting whose "show in Tool Settings" state can be toggled. One id
+/// per row across every brush-editor section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolSettingId {
+    General(OptionId),
+    Color(ColorItem),
+    Texture,
+    Stabilization,
+    MaskedEnabled,
+    Masked(crate::brush_editor::MaskedItem),
+}
+
+/// The single registry of which settings are mirrored into the Tool Settings
+/// panel. Replaces the old loose `exposed`/`color_exposed`/
+/// `masked_enabled_exposed`/`masked_exposed`/`texture_exposed`/
+/// `stabilization_exposed` fields. Defaults: only `General(Size)` and
+/// `General(Opacity)` start exposed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExposedSettings {
+    set: std::collections::HashSet<ToolSettingId>,
+}
+
+impl Default for ExposedSettings {
+    fn default() -> Self {
+        let mut set = std::collections::HashSet::new();
+        set.insert(ToolSettingId::General(OptionId::Size));
+        set.insert(ToolSettingId::General(OptionId::Opacity));
+        ExposedSettings { set }
+    }
+}
+
+impl ExposedSettings {
+    pub fn is_exposed(&self, id: ToolSettingId) -> bool {
+        self.set.contains(&id)
+    }
+
+    pub fn set_exposed(&mut self, id: ToolSettingId, on: bool) {
+        if on {
+            self.set.insert(id);
+        } else {
+            self.set.remove(&id);
+        }
+    }
+
+    pub fn toggle(&mut self, id: ToolSettingId) {
+        let on = !self.is_exposed(id);
+        self.set_exposed(id, on);
+    }
+
+    /// Mutable access to the flag for a widget: inserts a default-false entry
+    /// lazily so `EyeToggle::new(&mut exposed.flag_mut(id), ..)` works. The
+    /// borrow ends when the caller drops it; the value is written in place.
+    /// (Returns a new `&mut bool` view via `is_exposed`/`set_exposed` helpers —
+    /// see `eye` below for the ergonomic entry point.)
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
     }
 }

@@ -11,11 +11,19 @@ impl BrushEditor {
         // O modelo vive no engine (`crita_brush_engine::Stabilization`); aqui
         // só editamos o draft, com um grupo de controles por modo.
         use crita_brush_engine::StabilizationMode;
-        ui.label(
-            egui::RichText::new(t("Stroke stabilization (this brush)"))
-                .small()
-                .weak(),
-        );
+        ui.horizontal(|ui| {
+            crate::brush_editor::tree_row::eye_for(
+                ui,
+                &mut self.exposed,
+                crate::brush_editor::ToolSettingId::Stabilization,
+                "Stabilization",
+            );
+            ui.label(
+                egui::RichText::new(t("Stroke stabilization (this brush)"))
+                    .small()
+                    .weak(),
+            );
+        });
         let current = self.opts.stabilization.mode.name();
         egui::ComboBox::from_id_salt("stabilization_mode")
             .selected_text(current)

@@ -27,7 +27,13 @@ pub(crate) fn flow_scale(
     input: &SensorInput,
     metrics: &StrokeMetrics,
 ) -> f32 {
-    option.size_like_value(input, metrics, true) as f32
+    // Flow is checkable: unchecked = the base Flow % (the option's strength)
+    // with no curve/sensors; checked = strength × curve.
+    if option.is_checked {
+        option.size_like_value(input, metrics, true) as f32
+    } else {
+        option.strength as f32
+    }
 }
 
 /// `KisPaintOpUtils::calcAutoSpacing`: `coeff·(d<1 ? d : √d)`.
@@ -792,5 +798,27 @@ pub(crate) fn effective_painting_mode(params: &PixelBrushParams) -> crate::paint
         PaintingMode::Wash
     } else {
         params.color_dynamics.painting_mode
+    }
+}
+
+#[cfg(test)]
+mod flow_gate_tests {
+    use super::flow_scale;
+    use crate::pen::PenSample;
+    use crate::sensors::{CurveOption, StrokeMetrics};
+
+    #[test]
+    fn unchecked_flow_uses_base_strength_checked_uses_curve() {
+        let mut f = CurveOption::new("Flow");
+        f.strength = 0.4;
+        f.is_checked = false;
+        f.use_curve = true; // irrelevant while unchecked
+        let mut metrics = StrokeMetrics::new(1);
+        let input = metrics.register_dab(&PenSample::mouse(10.0, 10.0));
+        assert!((flow_scale(&f, &input, &metrics) - 0.4).abs() < 1e-4);
+        f.is_checked = true;
+        // No active sensors / identity curve → strength (0.4) still.
+        let v = flow_scale(&f, &input, &metrics);
+        assert!(v <= 0.4001, "checked não excede a strength: {v}");
     }
 }

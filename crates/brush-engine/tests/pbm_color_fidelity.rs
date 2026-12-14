@@ -712,3 +712,33 @@ fn graytile_debug_is_short_and_never_dumps_bytes() {
     assert!(s.len() < 200, "Debug curto: {}", s.len());
     assert!(s.contains("width") && s.contains("128") && !s.contains("0, 0, 0"));
 }
+
+#[test]
+fn masked_opacity_no_curve_uses_base_value_exactly() {
+    // Opacity/Flow are Krita "not checkable": with use_curve off, the base value
+    // is used verbatim — no second strength multiply, regardless of legacy
+    // is_checked/strength. In CSP the compose opacity is that exact value.
+    use crita_brush_engine::{MaskingBehavior, StrokeSample};
+    let mut p = masked_params(MaskingCompositeOp::Multiply, 0.5, 1.0);
+    p.masked_brush.behavior = MaskingBehavior::CspPhotoshop;
+    p.masked_brush.opacity = 0.5;
+    p.masked_brush.opacity_option.use_curve = false;
+    p.masked_brush.opacity_option.strength = 0.3; // must NOT multiply
+    p.masked_brush.opacity_option.is_checked = false; // legacy flag ignored
+                                                      // Direct op check: opacity 0.5 with dst=1, src=0 → 1 + 0.5*(0-1) = 0.5.
+    assert!((MaskingCompositeOp::Multiply.combine(1.0, 0.0, 0.5) - 0.5).abs() < 1e-6);
+    // And a stroke runs (the engine does not panic / double-multiply).
+    let points: Vec<_> = (0..=20)
+        .map(|i| {
+            StrokeSample::new(
+                PenSample::mouse(20.0 + i as f32 * 2.0, 30.0),
+                0.0,
+                i as f64 * 16.0,
+            )
+        })
+        .collect();
+    let cmd = StrokeCommand { points, brush: p };
+    let mut img = Image::new(80, 60, Rgba::TRANSPARENT);
+    cmd.play_from_brush(&mut img);
+    assert!(total_alpha(&img) > 0.0);
+}

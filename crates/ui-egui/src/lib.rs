@@ -12,6 +12,7 @@ pub mod canvas;
 pub mod color_panel;
 pub mod i18n;
 pub mod panels;
+pub mod widgets;
 pub mod window;
 
 pub use app::CritaApp;

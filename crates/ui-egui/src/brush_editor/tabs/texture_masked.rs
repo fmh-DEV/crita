@@ -8,7 +8,15 @@ impl BrushEditor {
     pub(crate) fn texture_ui(&mut self, ui: &mut egui::Ui) {
         use crita_brush_engine::TexturePattern;
         let tex = &mut self.opts.texture;
-        ui.checkbox(&mut tex.enabled, t("Enabled"));
+        ui.horizontal(|ui| {
+            crate::brush_editor::tree_row::eye_for(
+                ui,
+                &mut self.exposed,
+                crate::brush_editor::ToolSettingId::Texture,
+                "Texture",
+            );
+            ui.checkbox(&mut tex.enabled, t("Enabled"));
+        });
         ui.add_enabled_ui(tex.enabled, |ui| {
             egui::ComboBox::from_id_salt("texture_pattern")
                 .selected_text(match tex.pattern {
@@ -56,8 +64,13 @@ impl BrushEditor {
         // Enabled row: eye (masked_enabled_exposed) + on/off + label.
         let mut enabled_resp = None;
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.masked_enabled_exposed, "")
-                .on_hover_text(t("show this setting in Tool Settings"));
+            // Same vector eye icon as the rest of the tree.
+            crate::brush_editor::tree_row::eye_for(
+                ui,
+                &mut self.exposed,
+                crate::brush_editor::ToolSettingId::MaskedEnabled,
+                "Masked Brush Enabled",
+            );
             let resp = ui.checkbox(
                 &mut self.opts.masked_brush.enabled,
                 egui::RichText::new(t("Enabled")).color(ink),
@@ -80,7 +93,8 @@ impl BrushEditor {
             // the on/off toggle is gated by `enabled` (tree_row's toggle_enabled).
             let out = tree_row(
                 ui,
-                &mut self.masked_exposed[item.index()],
+                &mut self.exposed,
+                crate::brush_editor::ToolSettingId::Masked(item),
                 on.as_mut(),
                 checked,
                 &t(item.label()),
@@ -201,27 +215,37 @@ impl BrushEditor {
                 }
             }
             MaskedItem::Opacity => {
+                // Single "Opacity %" slider editing mb.opacity; no Strength,
+                // no separate "enabled" (the tree checkbox drives curve use).
                 let mut pct = self.opts.masked_brush.opacity * 100.0;
                 if ui
-                    .add(egui::Slider::new(&mut pct, 0.0..=100.0).text(t("Opacity %")))
+                    .add(
+                        egui::Slider::new(&mut pct, 0.0..=100.0)
+                            .text(t("Opacity %"))
+                            .fixed_decimals(0),
+                    )
                     .changed()
                 {
                     self.opts.masked_brush.opacity = pct / 100.0;
                 }
                 let mut opt = self.opts.masked_brush.opacity_option.clone();
-                self.curve_panel(ui, &mut opt, "Opacity");
+                self.curve_sensors_panel(ui, &mut opt);
                 self.opts.masked_brush.opacity_option = opt;
             }
             MaskedItem::Flow => {
                 let mut pct = self.opts.masked_brush.flow * 100.0;
                 if ui
-                    .add(egui::Slider::new(&mut pct, 0.0..=100.0).text(t("Flow %")))
+                    .add(
+                        egui::Slider::new(&mut pct, 0.0..=100.0)
+                            .text(t("Flow %"))
+                            .fixed_decimals(0),
+                    )
                     .changed()
                 {
                     self.opts.masked_brush.flow = pct / 100.0;
                 }
                 let mut opt = self.opts.masked_brush.flow_option.clone();
-                self.curve_panel(ui, &mut opt, "Flow");
+                self.curve_sensors_panel(ui, &mut opt);
                 self.opts.masked_brush.flow_option = opt;
             }
             MaskedItem::Size => {
@@ -283,14 +307,9 @@ fn masked_item_checked(
 
 fn masked_item_checkable(item: crate::brush_editor::MaskedItem) -> bool {
     use crate::brush_editor::MaskedItem;
-    matches!(
-        item,
-        MaskedItem::Size
-            | MaskedItem::Ratio
-            | MaskedItem::Rotation
-            | MaskedItem::Mirror
-            | MaskedItem::Scatter
-    )
+    // Every sub-item has an activation checkbox except BrushTip (the section's
+    // own `Enabled` row is its activation).
+    !matches!(item, MaskedItem::BrushTip)
 }
 
 fn masked_item_set_checked(
@@ -300,6 +319,8 @@ fn masked_item_set_checked(
 ) {
     use crate::brush_editor::MaskedItem;
     match item {
+        MaskedItem::Opacity => mb.opacity_option.is_checked = on,
+        MaskedItem::Flow => mb.flow_option.is_checked = on,
         MaskedItem::Size => mb.size_option.is_checked = on,
         MaskedItem::Ratio => mb.ratio_option.is_checked = on,
         MaskedItem::Rotation => mb.rotation_option.is_checked = on,

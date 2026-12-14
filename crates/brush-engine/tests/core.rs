@@ -153,10 +153,10 @@ fn opacity_option_escala_alfa_com_pressao() {
 
 #[test]
 fn flow_option_escala_alfa_com_pressao() {
-    // Flow é NotCheckable no Krita (KisFlowOption): sempre aplicada —
-    // is_checked é ignorado
+    // Flow is checkable: with the checkbox on, the curve modulates the base
+    // Flow % (strength × curve). Here pressure drives it.
     let mut flow_option = CurveOption::new("Flow").with_pressure_default();
-    flow_option.is_checked = false;
+    flow_option.is_checked = true;
     let mut img = Image::new(64, 64, Rgba::TRANSPARENT);
     let mut brush = PixelBrush::new(PixelBrushParams {
         tip: BrushTip {

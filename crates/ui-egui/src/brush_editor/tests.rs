@@ -68,19 +68,22 @@ mod color_tree_tests {
     }
 
     #[test]
-    fn flow_row_has_a_visible_second_toggle_and_is_not_checkable() {
-        // Flow keeps Krita's "not checkable" semantics (engine ignores the
-        // flag), so the tree must render a fixed/always-on second toggle — not
-        // an empty gap that looks like the checkbox vanished.
-        assert!(
-            !OptionId::Flow.is_checkable(),
-            "Flow deve ser não-switchable"
-        );
-        // And the default brush editor exposes a 10-slot table (one per General
-        // option) plus a Color table sized to the Color tree.
+    fn general_rows_are_all_checkable_and_default_exposure() {
+        // Every General option (including Opacity and Flow) has an activation
+        // checkbox next to the eye in the tree.
+        for id in OptionId::ALL {
+            assert!(id.is_checkable(), "{id:?} deve ser checkable");
+        }
+        // The default brush editor exposes exactly Size + Opacity in General.
         let ed = BrushEditor::default();
-        assert_eq!(ed.exposed.len(), OptionId::ALL.len());
-        assert_eq!(ed.color_exposed.len(), ColorItem::ALL.len());
+        assert!(ed
+            .exposed
+            .is_exposed(crate::brush_editor::ToolSettingId::General(OptionId::Size)));
+        assert!(ed
+            .exposed
+            .is_exposed(crate::brush_editor::ToolSettingId::General(
+                OptionId::Opacity
+            )));
     }
 
     #[test]
@@ -214,21 +217,20 @@ mod color_tree_tests {
         assert_eq!(p.size, primary_size);
     }
     #[test]
-    fn masked_exposed_table_matches_items_and_defaults_false() {
-        use super::super::{BrushEditor, MaskedItem};
-        let ed = BrushEditor::default();
-        assert_eq!(ed.masked_exposed.len(), MaskedItem::ALL.len());
-        assert!(!ed.masked_enabled_exposed, "Enabled eye começa desmarcado");
-        assert!(ed.masked_exposed.iter().all(|&b| !b), "todos começam false");
-        // index() maps 0..len with no collision.
-        let mut seen = vec![false; MaskedItem::ALL.len()];
+    fn masked_exposed_defaults_false_and_toggles() {
+        use super::super::{BrushEditor, MaskedItem, ToolSettingId};
+        let mut ed = BrushEditor::default();
+        assert!(!ed.exposed.is_exposed(ToolSettingId::MaskedEnabled));
         for item in MaskedItem::ALL {
-            let i = item.index();
-            assert!(i < MaskedItem::ALL.len());
-            assert!(!seen[i], "índice colidiu para {item:?}");
-            seen[i] = true;
+            assert!(!ed.exposed.is_exposed(ToolSettingId::Masked(item)));
         }
-        assert!(seen.iter().all(|&b| b), "todos os índices 0..len usados");
+        ed.exposed
+            .set_exposed(ToolSettingId::Masked(MaskedItem::Mirror), true);
+        assert!(ed
+            .exposed
+            .is_exposed(ToolSettingId::Masked(MaskedItem::Mirror)));
+        ed.exposed.toggle(ToolSettingId::MaskedEnabled);
+        assert!(ed.exposed.is_exposed(ToolSettingId::MaskedEnabled));
     }
     #[test]
     fn kittest_clicking_general_item_selects_it() {
@@ -282,13 +284,26 @@ mod color_tree_tests {
         // Open the Masked Brush section so its rows exist.
         harness.get_by_label("Masked Brush").click();
         harness.run();
-        assert!(!harness.state().masked_exposed[0], "começa oculto");
+        assert!(
+            !harness
+                .state()
+                .exposed
+                .is_exposed(crate::brush_editor::ToolSettingId::Masked(
+                    crate::brush_editor::MaskedItem::BrushTip
+                )),
+            "começa oculto"
+        );
         harness
             .get_by_label("Show Brush Tip in Tool Settings")
             .click();
         harness.run();
         assert!(
-            harness.state().masked_exposed[0],
+            harness
+                .state()
+                .exposed
+                .is_exposed(crate::brush_editor::ToolSettingId::Masked(
+                    crate::brush_editor::MaskedItem::BrushTip
+                )),
             "eye marcou a visibilidade"
         );
         // It did not change the editor selection to a masked item.
@@ -395,8 +410,13 @@ mod color_tree_tests {
         // Sharpness is OptionId::Sharpness (index 9 in ALL); just assert *an*
         // exposed flag flipped true for it.
         assert!(
-            harness.state().exposed.iter().any(|&b| b),
-            "algum eye de General ficou exposto após o clique"
+            harness
+                .state()
+                .exposed
+                .is_exposed(crate::brush_editor::ToolSettingId::General(
+                    super::super::OptionId::Sharpness
+                )),
+            "o eye de Sharpness ficou exposto"
         );
     }
     #[test]
@@ -478,5 +498,86 @@ mod color_tree_tests {
         ed.opts.masked_brush.enabled = false;
         ed.sync_painting_mode_lock();
         assert_eq!(ed.opts.color_dynamics.painting_mode, PaintingMode::BuildUp);
+    }
+    #[test]
+    fn kittest_masked_opacity_flow_have_value_and_sensors_no_enabled() {
+        use super::super::{BrushEditor, MaskedItem};
+        use crita_brush_engine::PixelBrushParams;
+        use egui_kittest::kittest::Queryable;
+
+        for item in [MaskedItem::Opacity, MaskedItem::Flow] {
+            let mut ed = BrushEditor::default();
+            ed.opts.masked_brush.enabled = true;
+            ed.select_masked_for_test(item);
+            let preview = PixelBrushParams::default();
+            let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .with_accessibility_check(false)
+                .with_size(eframe::egui::vec2(820.0, 900.0))
+                .build_ui_state(
+                    |ui, ed: &mut BrushEditor| {
+                        ed.show(ui, &preview);
+                    },
+                    ed,
+                );
+            harness.run();
+            // Present: the value slider + Enable Pen Settings (the eye/checkbox
+            // live in the tree, not the panel).
+            assert!(harness
+                .query_by_label_contains("Enable Pen Settings")
+                .is_some());
+            // Krita masked Opacity/Flow show a single "Opacity %"/"Flow %"
+            // control (the option's Strength) — NOT a separate "Strength" and
+            // no hidden 'enabled' checkbox.
+            let val_label = match item {
+                super::super::MaskedItem::Opacity => "Opacity %",
+                _ => "Flow %",
+            };
+            assert!(
+                harness.query_all_by_label_contains(val_label).count() >= 1,
+                "{item:?} tem {val_label}"
+            );
+            assert!(
+                harness.query_by_label_contains("Strength").is_none(),
+                "{item:?} sem Strength separado"
+            );
+            assert!(
+                harness.query_by_label("enabled").is_none(),
+                "{item:?} sem enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn kittest_masked_enabled_texture_stabilization_eyes() {
+        use super::super::BrushEditor;
+        use crita_brush_engine::PixelBrushParams;
+        use egui_kittest::kittest::Queryable;
+
+        let ed = BrushEditor::default();
+        let preview = PixelBrushParams::default();
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(eframe::egui::vec2(820.0, 1400.0))
+            .build_ui_state(
+                |ui, ed: &mut BrushEditor| {
+                    ed.show(ui, &preview);
+                },
+                ed,
+            );
+        harness.run();
+        // Texture and Stabilization sections are open by default in the tree?
+        // They use CollapsingHeader; open them so the eye exists.
+        if harness.query_by_label("Texture").is_some() {
+            harness.get_by_label("Texture").click();
+            harness.run();
+        }
+        assert!(
+            harness
+                .query_by_label("Show Texture in Tool Settings")
+                .is_some(),
+            "eye da textura existe"
+        );
     }
 }

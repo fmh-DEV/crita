@@ -15,7 +15,7 @@
 //! - `tabs/`        — `tip_tab`, `texture_masked`, `dynamics_tab`.
 //! - `tests`        — unit tests.
 mod curve_widget;
-mod options;
+pub(crate) mod options;
 pub mod stabilization;
 mod tabs;
 #[cfg(test)]
@@ -26,7 +26,7 @@ mod tree_row;
 pub(crate) use curve_widget::spacing_slider;
 #[cfg(test)]
 pub(crate) use curve_widget::{spacing_curve_frac, spacing_from_frac};
-pub use options::{option_of, option_of_mut, ColorItem, OptionId};
+pub use options::{option_of, option_of_mut, ColorItem, ExposedSettings, OptionId, ToolSettingId};
 
 use crita_brush_engine::{
     Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, PrecisionMode, Rgba, SensorId,
@@ -39,8 +39,8 @@ use crate::i18n::t;
 /// Editor state that is not part of the preset: selection, drag and the
 /// cached preview.
 /// Sub-items of the Masked Brush tree (Krita order under "Masked Brush").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MaskedItem {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaskedItem {
     BrushTip,
     Opacity,
     Flow,
@@ -52,7 +52,7 @@ pub(crate) enum MaskedItem {
 }
 
 impl MaskedItem {
-    pub(crate) const ALL: [MaskedItem; 8] = [
+    pub const ALL: [MaskedItem; 8] = [
         MaskedItem::BrushTip,
         MaskedItem::Opacity,
         MaskedItem::Flow,
@@ -63,10 +63,10 @@ impl MaskedItem {
         MaskedItem::Scatter,
     ];
     /// Index into the `masked_exposed` visibility table.
-    pub(crate) fn index(self) -> usize {
+    pub fn index(self) -> usize {
         MaskedItem::ALL.iter().position(|&x| x == self).unwrap_or(0)
     }
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             MaskedItem::BrushTip => "Brush Tip",
             MaskedItem::Opacity => "Opacity",
@@ -93,21 +93,13 @@ pub struct BrushEditor {
     preview_params: Option<PixelBrushParams>,
     fade_link: bool,
     soft_drag: Option<usize>,
-    /// CSP "eye": whether the option is mirrored in the Tool Settings window.
-    pub exposed: [bool; 10],
-    /// CSP "eye" per `Color` item: whether the item is mirrored in Tool
-    /// Settings. Same role as `exposed` for the General options. Indexed by
-    /// position in `ColorItem::ALL`.
-    pub color_exposed: [bool; ColorItem::ALL.len()],
+    /// Single registry of which settings are mirrored into the Tool Settings
+    /// panel (replaces the old loose arrays/flags). See [`ExposedSettings`].
+    pub exposed: ExposedSettings,
     /// Which Color item is selected in the tree (`None` = General option panel).
     selected_color: Option<ColorItem>,
     /// Which Masked Brush sub-item is selected (`None` = not in the masked tree).
     selected_masked: Option<MaskedItem>,
-    /// CSP "eye" for the Masked Brush `Enabled` toggle (show it in Tool
-    /// Settings). Same role as `exposed`/`color_exposed`.
-    pub masked_enabled_exposed: bool,
-    /// CSP "eye" per Masked Brush sub-item (indexed by `MaskedItem::index`).
-    pub masked_exposed: [bool; MaskedItem::ALL.len()],
     /// Saved Painting Mode before the Krita Masked Brush forced Wash (restored
     /// when the mask is disabled or switched to CSP/Photoshop).
     saved_painting_mode: Option<crita_brush_engine::PaintingMode>,
@@ -215,17 +207,9 @@ impl Default for BrushEditor {
             preview_params: None,
             fade_link: true,
             soft_drag: None,
-            exposed: {
-                let mut e = [false; 10];
-                e[OptionId::Size.index()] = true;
-                e[OptionId::Opacity.index()] = true;
-                e
-            },
-            color_exposed: [false; ColorItem::ALL.len()],
+            exposed: ExposedSettings::default(),
             selected_color: None,
             selected_masked: None,
-            masked_enabled_exposed: false,
-            masked_exposed: [false; MaskedItem::ALL.len()],
             saved_painting_mode: None,
             live_preview: true,
             precision_ui: PrecisionUi::default(),
@@ -328,7 +312,8 @@ impl BrushEditor {
                                 let mut on = checkable;
                                 let out = tree_row::tree_row(
                                     ui,
-                                    &mut self.exposed[id.index()],
+                                    &mut self.exposed,
+                                    ToolSettingId::General(id),
                                     on.as_mut(),
                                     checked,
                                     &t(id.label()),
@@ -366,7 +351,8 @@ impl BrushEditor {
                                 };
                                 let out = tree_row::tree_row(
                                     ui,
-                                    &mut self.color_exposed[item.index()],
+                                    &mut self.exposed,
+                                    ToolSettingId::Color(item),
                                     on.as_mut(),
                                     enabled,
                                     &t(item.label()),

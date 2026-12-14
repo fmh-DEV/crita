@@ -242,21 +242,26 @@ pub(crate) fn rasterize_secondary_segment(
                 [0.0, 0.0],
             ),
         };
-        // Evaluate opacity/flow dynamics for this secondary dab.
-        let eff_opacity = if mb.opacity_option.is_checked {
-            (mb.opacity
-                * mb.opacity_option
-                    .size_like_value(&input, &state.metrics, true) as f32)
-                .clamp(0.0, 1.0)
-        } else {
-            mb.opacity.clamp(0.0, 1.0)
+        // Opacity/Flow are Krita "not checkable" options: they are ALWAYS
+        // applied. The base value is modulated by the curve factor only when
+        // `use_curve` is on, WITHOUT a second `strength` multiply (that would
+        // double-apply) and without the hidden `is_checked` flag.
+        // Krita: Opacity/Flow are curve options WITH a Strength (0..100%). The
+        // effective value = base * strength-modulated curve when `use_curve`,
+        // else the base. `size_like_value(use_strength=true)` folds the strength
+        // in exactly once (KisCurveOption::computeSizeLikeValue).
+        // Masked Opacity/Flow: the set value (mb.opacity / mb.flow) is the
+        // base; the tree checkbox toggles the curve modulation. Strength stays
+        // 1.0 (never a second multiply).
+        let curve_factor = |opt: &crate::sensors::CurveOption| -> f32 {
+            if opt.is_checked {
+                opt.size_like_value(&input, &state.metrics, true) as f32
+            } else {
+                1.0
+            }
         };
-        let eff_flow = if mb.flow_option.is_checked {
-            (mb.flow * mb.flow_option.size_like_value(&input, &state.metrics, true) as f32)
-                .clamp(0.0, 1.0)
-        } else {
-            mb.flow.clamp(0.0, 1.0)
-        };
+        let eff_opacity = (mb.opacity * curve_factor(&mb.opacity_option)).clamp(0.0, 1.0);
+        let eff_flow = (mb.flow * curve_factor(&mb.flow_option)).clamp(0.0, 1.0);
         state.last_eff_opacity = eff_opacity;
         let avg = update_average_opacity(&mut state.average_opacity, eff_opacity);
         let cx = x + sx;

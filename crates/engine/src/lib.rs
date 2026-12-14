@@ -56,6 +56,9 @@ impl ToolState {
         brush.tip.fade_h = brush.tip.fade_h.clamp(0.0, 1.0);
         brush.tip.fade_v = brush.tip.fade_v.clamp(0.0, 1.0);
         brush.tip.auto_spacing_coeff = brush.tip.auto_spacing_coeff.clamp(0.05, 5.0);
+        // General Opacity: strength fixed at 1.0 (the slider is brush.opacity);
+        // the tree checkbox toggles the curve.
+        brush.opacity_option.strength = 1.0;
         // Estabilização por brush (estilo CSP): clamp dos campos do preset.
         let st = &mut brush.stabilization;
         st.smoothness_distance_min = st.smoothness_distance_min.clamp(0.0, 500.0);
@@ -80,6 +83,11 @@ impl ToolState {
         mb.spacing = mb.spacing.clamp(0.02, 10.0);
         mb.opacity = mb.opacity.clamp(0.0, 1.0);
         mb.flow = mb.flow.clamp(0.0, 1.0);
+        // Opacity/Flow are Krita "not checkable": always applied, strength 1.0.
+        // Masked Opacity/Flow: strength stays 1.0 (the slider is mb.opacity /
+        // mb.flow); the checkbox toggles the curve.
+        mb.opacity_option.strength = 1.0;
+        mb.flow_option.strength = 1.0;
         mb.tip.ratio = mb.tip.ratio.clamp(0.0, 1.0);
         mb.tip.auto_spacing_coeff = mb.tip.auto_spacing_coeff.clamp(0.05, 5.0);
         // Krita Masked Brush forces Wash (unless the art is erased) — normalize

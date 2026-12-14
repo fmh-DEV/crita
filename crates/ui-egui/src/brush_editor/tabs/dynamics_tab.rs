@@ -16,9 +16,33 @@ use crita_brush_engine::{CurveMode, SensorId, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_M
 impl BrushEditor {
     pub(crate) fn curve_panel(&mut self, ui: &mut egui::Ui, opt: &mut CurveOption, title: &str) {
         ui.label(title);
-        ui.checkbox(&mut opt.is_checked, "enabled");
+        // Krita shows Strength as a percentage (0..100%).
         let max = opt.strength_max.max(opt.strength);
-        ui.add(egui::Slider::new(&mut opt.strength, opt.strength_min..=max).text(t("Strength")));
+        let (mut lo, mut hi, mut pct) = (
+            (opt.strength_min * 100.0) as f32,
+            (max * 100.0) as f32,
+            (opt.strength * 100.0) as f32,
+        );
+        if hi < lo {
+            core::mem::swap(&mut lo, &mut hi);
+        }
+        if ui
+            .add(
+                egui::Slider::new(&mut pct, lo..=hi)
+                    .text(t("Strength"))
+                    .suffix("%"),
+            )
+            .changed()
+        {
+            opt.strength = f64::from(pct / 100.0);
+        }
+        self.curve_sensors_panel(ui, opt);
+    }
+
+    /// The sensors + curve editor WITHOUT the title / `enabled` / `Strength`
+    /// header — used by the Masked Brush Opacity/Flow (Krita: not checkable,
+    /// no strength) and shared by [`curve_panel`] for the checkable options.
+    pub(crate) fn curve_sensors_panel(&mut self, ui: &mut egui::Ui, opt: &mut CurveOption) {
         ui.checkbox(&mut opt.use_curve, t("Enable Pen Settings"));
         if !opt.use_curve {
             return;
@@ -249,13 +273,61 @@ impl BrushEditor {
         );
         let mut selected_sensor = self.selected_sensor;
         {
-            let opt = option_of_mut(&mut self.opts, id);
             ui.label(id.label());
-            if id.is_checkable() {
-                ui.checkbox(&mut opt.is_checked, "enabled");
+            // Opacity/Flow: ONE clean percent slider (base value); the tree
+            // checkbox toggles curve modulation. No "enabled" checkbox here
+            // (it lives in the tree), no second Strength slider.
+            match id {
+                OptionId::Opacity => {
+                    let mut pct = self.opts.opacity * 100.0;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut pct, 0.0..=100.0)
+                                .text(t("Opacity %"))
+                                .fixed_decimals(0),
+                        )
+                        .changed()
+                    {
+                        self.opts.opacity = (pct / 100.0).clamp(0.0, 1.0);
+                    }
+                }
+                OptionId::Flow => {
+                    let mut pct = (self.opts.flow_option.strength * 100.0) as f32;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut pct, 0.0..=100.0)
+                                .text(t("Flow %"))
+                                .fixed_decimals(0),
+                        )
+                        .changed()
+                    {
+                        self.opts.flow_option.strength = f64::from(pct / 100.0);
+                    }
+                }
+                _ => {
+                    let opt = option_of_mut(&mut self.opts, id);
+                    let max = opt.strength_max.max(opt.strength);
+                    let (mut lo, mut hi, mut pct) = (
+                        (opt.strength_min * 100.0) as f32,
+                        (max * 100.0) as f32,
+                        (opt.strength * 100.0) as f32,
+                    );
+                    if hi < lo {
+                        core::mem::swap(&mut lo, &mut hi);
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut pct, lo..=hi)
+                                .text(t("Strength"))
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        opt.strength = f64::from(pct / 100.0);
+                    }
+                }
             }
-            let max = opt.strength_max.max(opt.strength);
-            ui.add(egui::Slider::new(&mut opt.strength, opt.strength_min..=max).text("strength"));
+            let opt = option_of_mut(&mut self.opts, id);
             ui.checkbox(&mut opt.use_curve, "Enable Pen Settings");
             if opt.use_curve {
                 ui.checkbox(&mut opt.use_same_curve, "Share curve across all settings");

@@ -475,9 +475,9 @@ impl Default for MaskedBrush {
             master_size_ratio: 1.0,
             spacing: 0.10,
             opacity: 1.0,
-            opacity_option: CurveOption::new("maskopacity"),
+            opacity_option: mask_not_checkable("maskopacity"),
             flow: 1.0,
-            flow_option: CurveOption::new("maskflow"),
+            flow_option: mask_not_checkable("maskflow"),
             size_option: CurveOption::new("masksize").with_pressure_default(),
             ratio_option: CurveOption::new("maskratio"),
             rotation_option: CurveOption::new("maskrotation"),
@@ -487,6 +487,18 @@ impl Default for MaskedBrush {
             scatter_y: false,
         }
     }
+}
+
+/// A Masked Brush Opacity/Flow option: Krita "not checkable" — always applied,
+/// `strength` fixed at 1.0 (the value is modulated by the curve only, never by a
+/// second strength multiply).
+fn mask_not_checkable(id: &str) -> CurveOption {
+    let mut o = CurveOption::new(id);
+    o.is_checked = true;
+    o.strength = 1.0;
+    o.strength_min = 1.0;
+    o.strength_max = 1.0;
+    o
 }
 
 impl MaskedBrush {
@@ -631,6 +643,8 @@ impl Default for PixelBrushParams {
         // strength = max do range
         let mut opacity_option = CurveOption::new("Opacity").with_pressure_default();
         opacity_option.is_checked = false;
+        // Opacity: the slider is params.opacity; strength stays 1.0 (no double).
+        opacity_option.strength = 1.0;
         let mut ratio_option = CurveOption::new("Ratio");
         ratio_option.is_checked = false;
         let mut softness_option = CurveOption::new("Softness");
@@ -656,7 +670,14 @@ impl Default for PixelBrushParams {
             background: Rgba::WHITE,
             size_option: CurveOption::new("Size").with_pressure_default(),
             opacity_option,
-            flow_option: CurveOption::new("Flow"),
+            // Flow: the slider is flow_option.strength; unchecked by default
+            // (base Flow %, no curve); strength = 100 %.
+            flow_option: {
+                let mut f = CurveOption::new("Flow");
+                f.is_checked = false;
+                f.strength = 1.0;
+                f
+            },
             spacing_option,
             ratio_option,
             softness_option,
