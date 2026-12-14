@@ -11,7 +11,7 @@ use craft::ui::runtime::env::RootEnv;
 use craft::ui::runtime::frame::FrameInput;
 use craft::ui::shell::embed::{self, CloseDecision};
 
-use crate::app::diagnostics::{dump_canvas, request_window_dump};
+use crate::app::diagnostics::request_window_dump;
 use crate::app::CritaApp;
 use crate::panels::{self, BRUSH_EDITOR, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS};
 
@@ -58,11 +58,14 @@ impl eframe::App for CritaApp {
             self.shot_done = true;
             request_window_dump(ui.ctx());
         }
-        // F12 dumps the window pixels (diagnostics: canvas vs display).
+        // F12 dumps the canvas + window pixels, through the same command as the
+        // "Save diagnostic dump" button (ADR-0026: one path for every surface).
         if ui.ctx().input(|i| i.key_pressed(egui::Key::F12)) {
-            dump_canvas(&self.canvas);
-            request_window_dump(ui.ctx());
+            self.dispatch(crate::app::commands::AppCommand::SaveDiagnosticDump);
         }
+        // Flush a pending window screenshot: the dump command cannot request it
+        // (no `egui::Context` at dispatch time), so `App::ui` does, once.
+        self.flush_pending_window_dump(ui.ctx());
         // Interface language: resolve the preference, apply it (no restart) and
         // rebuild the framework host so its widgets follow.
         let lang = crate::i18n::lang_from_pref(&self.language);

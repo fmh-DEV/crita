@@ -10,4 +10,5 @@ mod state;
 mod tests;
 mod tool;
 
+pub(crate) use state::Tool;
 pub use state::{CritaApp, DocPreset};

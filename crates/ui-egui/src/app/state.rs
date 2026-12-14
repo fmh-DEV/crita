@@ -107,13 +107,48 @@ pub(crate) enum Tool {
 }
 
 impl Tool {
-    const ALL: [(Tool, &'static str); 5] = [
-        (Tool::Brush, "B"),
-        (Tool::Eyedropper, "I"),
-        (Tool::Eraser, "E"),
-        (Tool::Fill, "G"),
-        (Tool::Select, "S"),
+    /// Every tool with its `craft` SVG icon id (ADR-0026): the icon the
+    /// responsive toolbar draws. All are in craft's built-in catalog.
+    pub(crate) const ICONS: [(Tool, &'static str); 5] = [
+        (Tool::Brush, "brush"),
+        (Tool::Eyedropper, "eyedropper"),
+        (Tool::Eraser, "eraser"),
+        (Tool::Fill, "paint_bucket"),
+        (Tool::Select, "lasso_select"),
     ];
+
+    /// The tool's accessible name and tooltip, as a lookup key for `i18n::t`
+    /// ("Brush", "Eyedropper", "Eraser", "Fill", "Select").
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Tool::Brush => "Brush",
+            Tool::Eyedropper => "Eyedropper",
+            Tool::Eraser => "Eraser",
+            Tool::Fill => "Fill",
+            Tool::Select => "Select",
+        }
+    }
+
+    /// A stable, ASCII name for ids and salts.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Tool::Brush => "brush",
+            Tool::Eyedropper => "eyedropper",
+            Tool::Eraser => "eraser",
+            Tool::Fill => "fill",
+            Tool::Select => "select",
+        }
+    }
+
+    /// The `craft` SVG icon of the tool.
+    pub(crate) fn icon_id(self) -> craft::behavior::IconId {
+        let name = Self::ICONS
+            .iter()
+            .find(|(tool, _)| *tool == self)
+            .map(|(_, icon)| *icon)
+            .unwrap_or("brush");
+        craft::behavior::IconId::new(name)
+    }
 }
 
 /// The last finished stroke kept editable on the canvas (live preview).
@@ -169,6 +204,9 @@ pub struct CritaApp {
     /// (pen lift, proximity hiccup) so a dab never jumps to full pressure.
     pub(crate) stroke_sample: Option<PenSample>,
     pub(crate) shot_done: bool,
+    /// Set by `AppCommand::SaveDiagnosticDump`; `App::ui` flushes it with the
+    /// window screenshot the command cannot take without the egui context.
+    pub(crate) pending_window_dump: bool,
     /// Undo snapshots. Shared via `Rc` so the live-preview baseline (the same
     /// pre-stroke buffer) is not duplicated in memory.
     pub(crate) undo_stack: Vec<Rc<Vec<Rgba>>>,
@@ -291,6 +329,7 @@ impl CritaApp {
             last_pos: None,
             stroke_sample: None,
             shot_done: false,
+            pending_window_dump: false,
             undo_stack: Vec::new(),
             live_stroke: None,
             live_render_for_color: None,
@@ -637,15 +676,17 @@ impl CritaApp {
         self.brush_editor.show(ui, &preview);
     }
 
+    /// The left tool bar (ADR-0026): a frame-responsive palette of `craft` SVG
+    /// icons that selects on the primary press, inside the panel's live room.
     pub(crate) fn tools_panel(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(8.0);
-            for (tool, label) in Tool::ALL {
-                if ui.selectable_label(self.tool == tool, label).clicked() {
-                    self.dispatch(AppCommand::SelectTool(tool));
-                }
-            }
-        });
+        let items: Vec<_> = Tool::ICONS
+            .iter()
+            .map(|(tool, _)| (tool.icon_id(), *tool))
+            .collect();
+        let mut palette = crate::widgets::ToolPalette::new(&items, self.tool);
+        if let Some(tool) = palette.show(ui) {
+            self.dispatch(AppCommand::SelectTool(tool));
+        }
     }
 
     pub(crate) fn tool_group_panel(&mut self, ui: &mut egui::Ui) {

@@ -22,7 +22,7 @@ If the UI is written as one-off widgets with action logic baked into each
 button, each of these futures forces a rewrite of every panel. This ADR fixes
 the base so those features are added on top, not underneath.
 
-## Decision — four mandatory rules for every UI in `crates/ui-egui`
+## Decision — five mandatory rules for every UI in `crates/ui-egui`
 
 1. **Pen/Touch-first (press-time, no mandatory hover or double click).**
    List/tree selection and every selectable item react on the primary
@@ -46,6 +46,22 @@ the base so those features are added on top, not underneath.
    Opacity, Flow, Stabilization, …) live in `ToolState` + `ExposedSettings`
    (ADR-0019), ready to be mirrored both in Tool Settings and in future
    on-canvas edge controls — one source of truth, many views.
+5. **Frame-responsive icon bars.** Icon toolbars (the docked `tools_panel`
+   now, floating bars later) adapt **both** button/icon size **and** the
+   layout arrangement to the panel's live `available_size()`: a single
+   vertical column when narrow, a horizontal strip when wide and short, and a
+   multi-column grid when resized wider. Icons scale vectorially/proportionally
+   to the frame (`craft` SVG, theme-aware) within ergonomic pen/touch bounds —
+   a minimum comfortable hit target around `>= 32`–`36` px and a reasonable
+   cap so a very wide panel wraps into a grid instead of inflating one giant
+   icon. Never fixed mouse-only 1-letter labels; the accessible name stays via
+   `i18n::t`.
+
+The first implementation of rules 1 and 5 is the tool bar:
+`crates/ui-egui/src/widgets/tool_palette.rs` (`ToolPalette` + `layout`), which
+drives `CritaApp::tools_panel` — craft SVG icons (`IconSpec::svg` +
+`paint_icon`), craft tokens for the tile surface/ink/focus, and press-time
+selection that only emits `AppCommand::SelectTool`.
 
 These rules stay inside the GUI crate: `crita-brush-engine` and
 `crita-engine` keep zero `egui`/`craft` dependency (golden rule 1), and no new

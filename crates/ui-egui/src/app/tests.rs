@@ -505,6 +505,11 @@ mod command_tests {
     use super::prelude::*;
     use crate::app::commands::AppCommand;
     use crate::panels;
+    use std::sync::Mutex;
+
+    /// The two dump tests write/read/remove the same canvas dump file; serialize
+    /// them so a parallel run never deletes the file another is reading.
+    static DUMP_LOCK: Mutex<()> = Mutex::new(());
 
     fn make() -> CritaApp {
         let ctx = egui::Context::default();
@@ -587,6 +592,7 @@ mod command_tests {
 
     #[test]
     fn save_diagnostic_dump_writes_the_canvas_file() {
+        let _guard = DUMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = make();
         let stem = canvas_dump_stem();
         let path = dump_dir().join(format!("{stem}.ppm"));
@@ -596,5 +602,173 @@ mod command_tests {
         verify_ppm_header(&bytes, app.canvas.width, app.canvas.height).expect("PPM válido");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(dump_dir().join(format!("{stem}.png")));
+    }
+
+    #[test]
+    fn save_diagnostic_dump_flags_the_window_screenshot_and_flushes_once() {
+        // The command writes the canvas at once and flags the window screenshot,
+        // which only `App::ui` can take (it needs the egui context). The flag is
+        // set by `dispatch` (no context) and cleared when the frame flushes it.
+        let _guard = DUMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = make();
+        assert!(!app.pending_window_dump);
+        app.dispatch(AppCommand::SaveDiagnosticDump);
+        assert!(
+            app.pending_window_dump,
+            "o comando marca o screenshot da janela"
+        );
+        // Flushing clears it (the screenshot request goes to the context).
+        let ctx = egui::Context::default();
+        app.flush_pending_window_dump(&ctx);
+        assert!(!app.pending_window_dump, "processado no frame e limpo");
+        // A second flush is a no-op.
+        app.flush_pending_window_dump(&ctx);
+        assert!(!app.pending_window_dump);
+        let stem = canvas_dump_stem();
+        let _ = std::fs::remove_file(dump_dir().join(format!("{stem}.ppm")));
+        let _ = std::fs::remove_file(dump_dir().join(format!("{stem}.png")));
+    }
+}
+
+#[cfg(test)]
+mod tool_palette_tests {
+    //! `tools_panel` (ADR-0026 rule 1 press-time + rule 5 frame-responsive):
+    //! named craft-icon tool controls, press-time tool switching through
+    //! `AppCommand::SelectTool`, and tile geometry across panel shapes.
+
+    use super::prelude::*;
+    use crate::app::commands::AppCommand;
+    use crate::app::Tool;
+    use crate::widgets::tool_palette::{layout, Arrangement, MAX_TILE, MIN_TILE};
+    use eframe::egui::{self, Vec2};
+    use egui_kittest::kittest::{By, NodeT as _, Queryable};
+    use egui_kittest::Harness;
+
+    /// The harness renders the tools panel inside a `ui` of a fixed panel rect.
+    fn harness(size: Vec2, app: CritaApp) -> Harness<'static, CritaApp> {
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(size)
+            .build_ui_state(
+                move |ui, app: &mut CritaApp| {
+                    app.tools_panel(ui);
+                },
+                app,
+            );
+        h.run();
+        h
+    }
+
+    const NAMES: [&str; 5] = ["Brush", "Eyedropper", "Eraser", "Fill", "Select"];
+
+    #[test]
+    fn tools_panel_exposes_a_named_control_per_tool() {
+        let app = CritaApp::with_decision(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()),
+            crate::window::decide(),
+        );
+        let h = harness(Vec2::new(56.0, 600.0), app);
+        for name in NAMES {
+            let count = h.query_all(By::new().label(name)).count();
+            assert!(count >= 1, "{name}: controle acessível presente");
+        }
+        // The tile is a radio button (one active tool at a time).
+        let brush = h
+            .query_all(By::new().label("Brush"))
+            .next()
+            .expect("tile Brush");
+        assert_eq!(
+            brush.accesskit_node().role(),
+            egui::accesskit::Role::RadioButton
+        );
+    }
+
+    #[test]
+    fn pressing_a_tool_tile_switches_the_tool_through_the_command() {
+        let app = CritaApp::with_decision(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()),
+            crate::window::decide(),
+        );
+        let mut h = harness(Vec2::new(56.0, 600.0), app);
+        assert_eq!(h.state().tool, Tool::Brush);
+        // A plain click (press + release) on the "Eraser" tile selects it.
+        h.query_all(By::new().label("Eraser"))
+            .next()
+            .expect("tile Eraser")
+            .click();
+        h.run();
+        assert_eq!(
+            h.state().tool,
+            Tool::Eraser,
+            "clique seleciona a ferramenta"
+        );
+        // Clicking the already-active tile is a no-op (no drift).
+        h.query_all(By::new().label("Eraser"))
+            .next()
+            .expect("tile Eraser")
+            .click();
+        h.run();
+        assert_eq!(h.state().tool, Tool::Eraser);
+        // And the command path is the only mutation: dispatch keeps it in sync.
+        h.state_mut().dispatch(AppCommand::SelectTool(Tool::Fill));
+        assert_eq!(h.state().tool, Tool::Fill);
+    }
+
+    #[test]
+    fn a_press_without_release_already_selects_the_tool() {
+        // ADR-0026 rule 1: a pen/touch contact must switch the tool on press,
+        // not on release. Send only the primary press (no release): a 1-2 px
+        // tremor before the lift must never cancel the selection.
+        let app = CritaApp::with_decision(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()),
+            crate::window::decide(),
+        );
+        let mut h = harness(Vec2::new(56.0, 600.0), app);
+        assert_eq!(h.state().tool, Tool::Brush);
+        let fade = h
+            .query_all(By::new().label("Eyedropper"))
+            .next()
+            .expect("tile Eyedropper");
+        let center = fade.rect().center();
+        // Hover, then press the primary button and stop (no release).
+        h.event(egui::Event::PointerMoved(center));
+        h.run();
+        h.event(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        h.run();
+        // The press pass itself dispatches: the tool changes with no release.
+        assert_eq!(
+            h.state().tool,
+            Tool::Eyedropper,
+            "a ferramenta muda no contato, sem esperar soltar"
+        );
+    }
+
+    #[test]
+    fn layout_adapts_to_narrow_grid_and_wide_short_panels() {
+        // Narrow vertical rail (the default 56 px tools panel): one column.
+        let narrow = layout(Vec2::new(56.0, 600.0), 5);
+        assert_eq!(narrow.arrangement, Arrangement::Column);
+        assert_eq!(narrow.columns, 1);
+
+        // Wider panel: wraps into columns, never a tile past the cap.
+        let wide = layout(Vec2::new(160.0, 600.0), 5);
+        assert!(wide.columns >= 2, "grade em 160 px: {}", wide.columns);
+        assert_eq!(wide.arrangement, Arrangement::Grid);
+        assert!(wide.tile <= MAX_TILE);
+
+        // Wide and short: a single horizontal row that fits the height.
+        let bar = layout(Vec2::new(320.0, 56.0), 5);
+        assert_eq!(bar.arrangement, Arrangement::Row);
+        assert_eq!(bar.columns, 5);
+        assert!(bar.size.y <= 56.0, "altura {}", bar.size.y);
+
+        // Unrealistically small: the hit target never drops below the minimum.
+        assert!(layout(Vec2::new(20.0, 20.0), 5).tile >= MIN_TILE);
     }
 }

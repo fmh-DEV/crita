@@ -177,8 +177,10 @@ questions live in docs/decisions/ (ADRs).
 - UI (`crates/ui-egui`) is **Pen/Touch-first & command-driven** (ADR-0026):
   select on press/contact (`HoverLead::Off` + `ActivateOn::Click`, never a
   mandatory hover/double click/right-click-only), craft `ui` tokens that
-  scale with density, and every user action through `AppCommand` /
-  `CritaApp::dispatch` — never application logic inside one widget.
+  scale with density, frame-responsive icon bars (column/row/grid + proportional
+  SVG icons within `~32–56 px` targets, e.g. `widgets/tool_palette.rs`), and
+  every user action through `AppCommand` / `CritaApp::dispatch` — never
+  application logic inside one widget.
 
 ## Conventions
 

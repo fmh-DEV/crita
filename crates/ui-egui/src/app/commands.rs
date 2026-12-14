@@ -8,7 +8,7 @@
 
 use craft::behavior::dock::Action;
 
-use super::diagnostics::dump_canvas;
+use super::diagnostics::{dump_canvas, request_window_dump};
 use super::state::{CritaApp, Tool};
 use crate::panels;
 
@@ -37,7 +37,22 @@ impl CritaApp {
             AppCommand::ClearCanvas => self.clear_canvas(),
             AppCommand::SelectTool(tool) => self.tool = tool,
             AppCommand::TogglePanel(id) => self.toggle_panel(&id),
-            AppCommand::SaveDiagnosticDump => dump_canvas(&self.canvas),
+            AppCommand::SaveDiagnosticDump => {
+                // The canvas dump is immediate; the window screenshot needs the
+                // egui context, so `dispatch` only flags it and `App::ui` flushes
+                // it (keeping `dispatch` callable from unit tests, ADR-0026).
+                dump_canvas(&self.canvas);
+                self.pending_window_dump = true;
+            }
+        }
+    }
+
+    /// Flushes a window screenshot requested by `AppCommand::SaveDiagnosticDump`.
+    /// Called once per frame from `App::ui`, where the egui context exists.
+    pub(crate) fn flush_pending_window_dump(&mut self, ctx: &eframe::egui::Context) {
+        if self.pending_window_dump {
+            self.pending_window_dump = false;
+            request_window_dump(ctx);
         }
     }
 
