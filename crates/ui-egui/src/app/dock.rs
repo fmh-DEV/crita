@@ -36,7 +36,13 @@ impl DockPanels<String> for Bodies<'_> {
 }
 
 impl eframe::App for CritaApp {
-    fn raw_input_hook(&mut self, ctx: &egui::Context, _raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Pen tablet first (ADR-0003): craft-tablet adds the pen to this frame's
+        // input — native Wayland pointer events, WinTab polling and Windows touch
+        // filtering all run here before the dock sees the input.
+        if let Some(tablet) = self.tablet_driver.as_mut() {
+            tablet.raw_input_hook(ctx, raw_input);
+        }
         let host = Arc::clone(&self.host);
         embed::before_input(ctx, move |_| FrameInput::new(RootEnv::new()).host(host));
     }

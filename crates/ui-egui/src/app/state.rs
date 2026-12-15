@@ -1,9 +1,8 @@
 //! Application state: `CritaApp` and its document/history/tool management,
 //! plus the document presets, tool enum and the live-stroke state.
 
-use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use craft::behavior::dock::Workspace;
@@ -220,12 +219,15 @@ pub struct CritaApp {
     /// detect a colour change (from the colour wheel) and re-render, since the
     /// colour is not part of `tools.brush`.
     pub(crate) live_render_for_color: Option<Srgba>,
-    /// Latest tablet feed sample (Some = pen in use, None = mouse).
-    pub(crate) tablet: Rc<RefCell<Option<TabletSample>>>,
-    /// Keeps the AppKit monitor installed (macOS; None on failure — the
-    /// pen paints as a mouse).
-    #[cfg(target_os = "macos")]
-    pub(crate) _tablet_monitor: Option<crita_input::macos::Monitor>,
+    /// Latest tablet feed sample (Some = pen in use, None = mouse). An `Arc` +
+    /// `Mutex` because craft-tablet's X11 reader calls the sink from a
+    /// background thread (the sink must be `Send + Sync`); reads take the lock
+    /// only briefly and never across rendering/painting.
+    pub(crate) tablet: Arc<Mutex<Option<TabletSample>>>,
+    /// The `craft::tablet::egui::Tablet` driver: owns the per-platform pen
+    /// readers (AppKit, XInput2, Wayland tablet-v2, Windows Ink/WinTab) and
+    /// adds the pen to each frame's input from `raw_input_hook` (ADR-0003).
+    pub(crate) tablet_driver: Option<craft::tablet::egui::Tablet>,
     /// Working color (foreground) and the craft Color panel's settings
     /// (ADR-0009; craft-color-ui).
     pub(crate) brush_color: Srgba,
@@ -291,19 +293,42 @@ impl CritaApp {
             // size on screen (it divides by `pixels_per_point`).
             CanvasView::points_per_unit(1.0, pixels_per_point),
         );
-        // Tablet monitor beside winit (ADR-0003): position comes from
-        // egui; pressure/tilt/rotation/eraser come from this feed.
-        let tablet = Rc::new(RefCell::new(None));
-        #[cfg(target_os = "macos")]
-        let monitor = {
+        // Pen tablet input beside winit (ADR-0003): craft-tablet reads the pen
+        // on every desktop platform (AppKit, XInput2/Xwayland, native Wayland
+        // tablet-v2, Windows Ink/WinTab). Position still comes from egui; the
+        // sink converts each `craft::tablet::Sample` into the workspace's
+        // normalized `TabletSample`, which the stroke path reads.
+        let tablet = Arc::new(Mutex::new(None));
+        let tablet_driver = {
             let feed = tablet.clone();
-            match crita_input::macos::Monitor::install(move |s| *feed.borrow_mut() = s) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    eprintln!("tablet: {e} (pen paints as mouse)");
-                    None
+            let sink = move |sample: Option<craft::tablet::Sample>| {
+                let mapped = sample.map(|s| {
+                    crita_input::TabletSample::from_radians(
+                        s.pressure, s.tilt, s.rotation, s.eraser,
+                    )
+                });
+                if let Ok(mut slot) = feed.lock() {
+                    *slot = mapped;
                 }
+            };
+            let options = craft::tablet::egui::Options::new("crita")
+                // Windows Ink (the default on Windows) is filtered by
+                // `frame_force`; `CRITA_WINTAB=1` opts into WinTab for drivers
+                // with Windows Ink off.
+                .wintab(std::env::var_os("CRITA_WINTAB").is_some())
+                .sink(sink);
+            let driver = craft::tablet::egui::Tablet::start(
+                &cc.egui_ctx,
+                cc.winit_window().cloned(),
+                options,
+            );
+            // Native Wayland: the compositor stops moving the pointer with the
+            // pen outside the surface the reader owns, so embed viewports to
+            // keep the pen reaching the app's floating windows.
+            if driver.wayland_reader_started() {
+                cc.egui_ctx.set_embed_viewports(true);
             }
+            Some(driver)
         };
         let tools = ToolState::default();
         let mut brush_editor = BrushEditor::default();
@@ -334,8 +359,7 @@ impl CritaApp {
             live_stroke: None,
             live_render_for_color: None,
             tablet,
-            #[cfg(target_os = "macos")]
-            _tablet_monitor: monitor,
+            tablet_driver,
             brush_color: Srgba::rgb(0.078, 0.078, 0.102),
             color_ctx: ColorPanelCtx::default(),
             palette: PALETTE
@@ -483,7 +507,11 @@ impl CritaApp {
     pub(crate) fn sample(&self, cx: f32, cy: f32) -> PenSample {
         // A tablet reading is the pen, even at pressure 0 (proximity); the
         // fallback to the simulated pressure is only for a mouse (feed None).
-        let (mut s, fallback) = match *self.tablet.borrow() {
+        let current = *self
+            .tablet
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut s, fallback) = match current {
             Some(t) => (
                 PenSample {
                     pos: (cx, cy),
@@ -1327,7 +1355,11 @@ impl CritaApp {
             ui.horizontal(|ui| {
                 ui.label(&self.stats);
                 ui.separator();
-                let tablet_info = match *self.tablet.borrow() {
+                let tablet_current = *self
+                    .tablet
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let tablet_info = match tablet_current {
                     Some(t) => format!(
                         "pen: p={:.4} tilt=({:.2}, {:.2}) rot={:.0}°{}",
                         t.pressure,
@@ -1487,7 +1519,11 @@ impl CritaApp {
         if self.stroke.is_none() {
             return;
         }
-        if let Some(t) = *self.tablet.borrow() {
+        let tablet_current = *self
+            .tablet
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(t) = tablet_current {
             if t.pressure <= 0.0 {
                 return;
             }

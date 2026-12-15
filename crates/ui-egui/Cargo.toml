@@ -13,7 +13,11 @@ crita-engine = { path = "../engine" }
 crita-assets = { path = "../assets" }
 # ADR-0007: dock manager and app runtime come from craft (pinned rev in the
 # workspace). "ui" = DockArea + runtime; "window" = native floating windows.
-craft = { workspace = true, features = ["ui", "window", "menu", "color-ui", "cms"] }
+# ADR-0003: "tablet-egui" wires craft-tablet's per-platform pen readers
+# (AppKit, XInput2, Wayland tablet-v2, Windows Ink) into each frame's input;
+# "tablet-wayland" enables the native Wayland reader; "tablet-wintab" enables
+# the WinTab fallback for drivers with Windows Ink off.
+craft = { workspace = true, features = ["ui", "window", "menu", "color-ui", "cms", "tablet-egui", "tablet-wayland", "tablet-wintab"] }
 # Interface translations: lookup/fallback/plurals over the catalogs that
 # build.rs embeds from CRAFT_I18N_DIR and the local `i18n/` dir (ADR-0012).
 craft-i18n = { workspace = true }

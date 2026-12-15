@@ -4,6 +4,15 @@
   (precedentes fora do domínio de desenho). Nenhuma decisão alterada.
 - Rev. 2026-11-27 (2): item 2 ALTERADO — mobile deixa de ser "adiado" e vira
   alvo de arquitetura no mesmo shell egui/eframe (ver item 2).
+- Rev. 2026-12-15: backends de caneta desktop agora vêm de `craft::tablet`
+  (`craft-tablet`, rev PhotoCraft 0.24): macOS AppKit, Linux X11/Xwayland
+  (XInput2) + Wayland nativo (`zwp_tablet_v2`), Windows Ink + WinTab opcional
+  (`CRITA_WINTAB=1`). O app deixa de instalar o monitor AppKit próprio do
+  `crita-input`; esse crate mantém o `TabletSample` normalizado (`pressure`
+  0..=1, `tilt` -1..=1 GIMP, `rotation` 0..2π, `eraser: bool`) e ganha um
+  helper puro `TabletSample::from_radians` que converte `craft::tablet::Sample`
+  para essas convenções — sem depender de `craft`/`egui` (golden rule 1).
+  Android/iPadOS permanecem backends futuros (item 2).
 
 ## Context
 Verificado no código do Slint 1.19.1: `PointerEvent` não tem pressão e o
