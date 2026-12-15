@@ -56,6 +56,6 @@ impl<'a> EyeToggle<'a> {
         if out.response.changed() {
             self.exposed.set_exposed(self.id, on);
         }
-        out.response
+        out.response.clone()
     }
 }
