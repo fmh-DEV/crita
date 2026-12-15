@@ -80,6 +80,12 @@ latency, allocation or premature coupling into the drawing core.
    - **Extras aligned with Grafeo:** embedded vector search (HNSW) for
      semantic search over notes/references, and future exposure via MCP/agents
      for script continuity — always **outside the paint loop**.
+   - **UX reference for the writer ↔ artist flow:** the
+     [`docs/references/script-thumbnail-workflow.png`](../references/script-thumbnail-workflow.png)
+     image and its notes in
+     [`docs/references/script-workflow-notes.md`](../references/script-workflow-notes.md)
+     (photo of a printed script with margin thumbnails bound to `Page`/`Panel`/
+     `ScriptSpan` and stable numbering linking `ScriptSpan` ↔ `DialogueBalloon`).
 2. **Optional evolution of the asset catalog (`crates/assets`).**
    If a flat in-memory index is not enough later, a graph naturally models
    resource dependencies (`Preset → uses → BrushTip + Texture + Gradient`,
