@@ -783,7 +783,7 @@ mod craft_choice_tests {
     use crate::app::Tool;
     use crate::brush_editor::ToolSettingId;
     use eframe::egui::{self, Vec2};
-    use egui_kittest::kittest::{By, Queryable};
+    use egui_kittest::kittest::{By, NodeT as _, Queryable};
     use egui_kittest::Harness;
 
     fn install_runtime(ctx: &egui::Context) {
@@ -865,5 +865,114 @@ mod craft_choice_tests {
             h.state().brush_editor.opts.texture.enabled,
             "o mirror alterna a textura"
         );
+    }
+
+    /// Tool Settings -> Opacity % and Advanced Tool Settings -> General ->
+    /// Opacity must edit the SAME `opts.opacity` (not `opacity_option.strength`,
+    /// which stays 1.0 to avoid double attenuation). Both panels share one
+    /// `CritaApp`, so a value written through one is read by the other.
+    #[test]
+    fn opacity_mirror_and_general_panel_round_trip_through_opts_opacity() {
+        // One app: Tool Settings on the left, the General -> Opacity panel on
+        // the right, both mutating the same `app.brush_editor.opts`.
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.tool = Tool::Brush;
+        app.brush_editor.exposed.set_exposed(
+            ToolSettingId::General(crate::brush_editor::OptionId::Opacity),
+            true,
+        );
+        // Show the General -> Opacity panel too (its sliders only render when selected).
+        app.brush_editor.selected = crate::brush_editor::OptionId::Opacity;
+        // Sentinel: strength must stay 1.0 the whole time (never attenuated here).
+        assert_eq!(app.brush_editor.opts.opacity_option.strength, 1.0);
+
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(Vec2::new(700.0, 1600.0))
+            .with_context_setup(install_runtime)
+            .build_ui_state(
+                move |ui, app: &mut CritaApp| {
+                    // Stacked (not side-by-side) so both panels get the full
+                    // width and lay out all their sliders.
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.label("Tool Settings");
+                        app.tool_settings_panel(ui);
+                        ui.separator();
+                        ui.label("General -> Opacity");
+                        app.brush_editor.option_panel(ui);
+                    });
+                },
+                app,
+            );
+        h.run();
+
+        let opacity_sliders = |h: &Harness<'static, CritaApp>| -> Vec<f64> {
+            h.query_all(
+                By::new()
+                    .role(egui::accesskit::Role::Slider)
+                    .label_contains("Opacity %"),
+            )
+            .map(|n| {
+                n.accesskit_node()
+                    .numeric_value()
+                    .expect("Opacity % tem valor")
+            })
+            .collect()
+        };
+        // Two "Opacity %" sliders: Tool Settings and the General panel.
+        let vals = opacity_sliders(&h);
+        assert_eq!(vals.len(), 2, "Tool Settings + General -> Opacity");
+
+        // 1) Drive the Tool Settings slider (the first in render order) to 35%:
+        //    opts.opacity follows and the General panel shows the same.
+        h.query_all(
+            By::new()
+                .role(egui::accesskit::Role::Slider)
+                .label_contains("Opacity %"),
+        )
+        .next()
+        .unwrap()
+        .set_value_accesskit(35.0);
+        h.run();
+        assert!(
+            (h.state().brush_editor.opts.opacity - 0.35).abs() < 1e-6,
+            "Tool Settings escreve opts.opacity: {}",
+            h.state().brush_editor.opts.opacity
+        );
+        assert_eq!(
+            h.state().brush_editor.opts.opacity_option.strength,
+            1.0,
+            "strength permanece 1.0 (sem atenuação dupla)"
+        );
+        for v in opacity_sliders(&h) {
+            assert!((v - 35.0).abs() < 0.5, "ambos mostram 35%: {v}");
+        }
+
+        // 2) Drive the General panel slider (the second) to 70%: Tool Settings'
+        //    Opacity % reflects it immediately through opts.opacity.
+        h.query_all(
+            By::new()
+                .role(egui::accesskit::Role::Slider)
+                .label_contains("Opacity %"),
+        )
+        .nth(1)
+        .unwrap()
+        .set_value_accesskit(70.0);
+        h.run();
+        assert!(
+            (h.state().brush_editor.opts.opacity - 0.70).abs() < 1e-6,
+            "General escreve opts.opacity: {}",
+            h.state().brush_editor.opts.opacity
+        );
+        assert_eq!(
+            h.state().brush_editor.opts.opacity_option.strength,
+            1.0,
+            "strength permanece 1.0 após edição no General"
+        );
+        for v in opacity_sliders(&h) {
+            assert!((v - 70.0).abs() < 0.5, "ambos mostram 70%: {v}");
+        }
     }
 }

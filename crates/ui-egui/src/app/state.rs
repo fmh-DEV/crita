@@ -767,10 +767,12 @@ impl CritaApp {
                     );
                 }
                 OptionId::Opacity => {
-                    // Krita: General -> Opacity is a curve-option Strength
-                    // (0..100%), not a fixed opacity. The fixed `opts.opacity`
-                    // lives nowhere in Tool Settings.
-                    let mut v = (self.brush_editor.opts.opacity_option.strength * 100.0) as f32;
+                    // Both Tool Settings and Advanced Tool Settings -> General ->
+                    // Opacity mirror the same `opts.opacity` (0..=1, shown as a
+                    // 0..100 % control), exactly like the General panel in
+                    // dynamics_tab. `opacity_option.strength` stays at 1.0 (see
+                    // params.rs) so the curve never attenuates opacity twice.
+                    let mut v = self.brush_editor.opts.opacity * 100.0;
                     if crate::widgets::slider_f32_unit(
                         ui,
                         &mut v,
@@ -781,7 +783,7 @@ impl CritaApp {
                         false,
                         true,
                     ) {
-                        self.brush_editor.opts.opacity_option.strength = f64::from(v / 100.0);
+                        self.brush_editor.opts.opacity = (v / 100.0).clamp(0.0, 1.0);
                     }
                 }
                 OptionId::Flow => {
