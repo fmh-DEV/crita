@@ -56,7 +56,7 @@ impl BrushEditor {
     /// Basic: só o "Snap to Assistants" (Krita). O Bézier usa a distância
     /// interna padrão; não expomos distância neste modo, como no Krita.
     pub(crate) fn stabilization_basic_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
-        ui.checkbox(&mut st.snap_to_assistants, t("Snap to Assistants"));
+        crate::widgets::checkbox_sm(ui, &mut st.snap_to_assistants, t("Snap to Assistants"));
     }
 
     /// Weighted: distância em velocidade máx/mín (com link), cauda, suavizar
@@ -115,8 +115,8 @@ impl BrushEditor {
         {
             st.tail_aggressiveness = tail / 100.0;
         }
-        ui.checkbox(&mut st.smooth_pressure, t("Smooth pressure"));
-        ui.checkbox(&mut st.scalable_distance, t("Scalable distance"));
+        crate::widgets::checkbox_sm(ui, &mut st.smooth_pressure, t("Smooth pressure"));
+        crate::widgets::checkbox_sm(ui, &mut st.scalable_distance, t("Scalable distance"));
     }
 
     /// Stabilizer: contagem de amostras (velocidade máx/mín, com link),
@@ -160,20 +160,20 @@ impl BrushEditor {
             st.stabilizer_samples_min = min.min(st.stabilizer_samples_max);
             st.stabilizer_use_samples = true;
         }
-        ui.checkbox(&mut st.use_delay_distance, t("Delay"));
+        crate::widgets::checkbox_sm(ui, &mut st.use_delay_distance, t("Delay"));
         ui.add_enabled(
             st.use_delay_distance,
             egui::Slider::new(&mut st.delay_distance, 0.0..=200.0)
                 .text(t("Delay distance"))
                 .suffix(" px"),
         );
-        ui.checkbox(&mut st.finish_stabilized_curve, t("Finish line"));
-        ui.checkbox(&mut st.stabilize_sensors, t("Stabilize sensors"));
+        crate::widgets::checkbox_sm(ui, &mut st.finish_stabilized_curve, t("Finish line"));
+        crate::widgets::checkbox_sm(ui, &mut st.stabilize_sensors, t("Stabilize sensors"));
     }
 
     /// Pixel: só o "Snap to Assistants" (Krita).
     pub(crate) fn stabilization_pixel_ui(ui: &mut egui::Ui, st: &mut Stabilization) {
-        ui.checkbox(&mut st.snap_to_assistants, t("Snap to Assistants"));
+        crate::widgets::checkbox_sm(ui, &mut st.snap_to_assistants, t("Snap to Assistants"));
     }
 
     /// A compact chain/link toggle (icon + tooltip) for a min/max pair, on its

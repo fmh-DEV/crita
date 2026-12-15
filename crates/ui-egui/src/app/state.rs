@@ -820,18 +820,20 @@ impl CritaApp {
                 OptionId::Mirror => {
                     ui.horizontal(|ui| {
                         ui.label(crate::i18n::t("Mirror"));
-                        opt_changed |= ui
-                            .checkbox(
-                                &mut self.brush_editor.opts.mirror_option.enable_horizontal,
-                                "H",
-                            )
-                            .changed();
-                        opt_changed |= ui
-                            .checkbox(
-                                &mut self.brush_editor.opts.mirror_option.enable_vertical,
-                                "V",
-                            )
-                            .changed();
+                        opt_changed |= crate::widgets::checkbox_salted(
+                            ui,
+                            &mut self.brush_editor.opts.mirror_option.enable_horizontal,
+                            "H",
+                            Some(craft::theme::ControlSize::Sm),
+                            Some("ts-mirror-h"),
+                        );
+                        opt_changed |= crate::widgets::checkbox_salted(
+                            ui,
+                            &mut self.brush_editor.opts.mirror_option.enable_vertical,
+                            "V",
+                            Some(craft::theme::ControlSize::Sm),
+                            Some("ts-mirror-v"),
+                        );
                     });
                 }
             }
@@ -855,7 +857,13 @@ impl CritaApp {
                 ui.label(crate::i18n::t(item.label()));
                 if item.is_checkable() {
                     let mut on = item.is_enabled(&self.brush_editor.opts);
-                    if ui.checkbox(&mut on, "").changed() {
+                    if crate::widgets::checkbox_salted(
+                        ui,
+                        &mut on,
+                        "",
+                        Some(craft::theme::ControlSize::Sm),
+                        Some(&format!("ts-color-{}", item.label())),
+                    ) {
                         item.set_enabled(&mut self.brush_editor.opts, on);
                         color_changed = true;
                     }
@@ -976,13 +984,11 @@ impl CritaApp {
                 .is_exposed(crate::brush_editor::ToolSettingId::MaskedEnabled)
             {
                 ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.brush_editor.opts.masked_brush.enabled,
-                            crate::i18n::t("Masked Brush"),
-                        )
-                        .changed()
-                    {
+                    if crate::widgets::checkbox_sm(
+                        ui,
+                        &mut self.brush_editor.opts.masked_brush.enabled,
+                        crate::i18n::t("Masked Brush"),
+                    ) {
                         masked_changed = true;
                     }
                 });
@@ -1086,13 +1092,11 @@ impl CritaApp {
                     }
                     MaskedItem::Size => {
                         ui.horizontal(|ui| {
-                            if ui
-                                .checkbox(
-                                    &mut mb.use_master_size,
-                                    crate::i18n::t("Use master size"),
-                                )
-                                .changed()
-                            {
+                            if crate::widgets::checkbox_sm(
+                                ui,
+                                &mut mb.use_master_size,
+                                crate::i18n::t("Use master size"),
+                            ) {
                                 masked_changed = true;
                             }
                             ui.add_enabled_ui(!mb.use_master_size, |ui| {
@@ -1135,16 +1139,22 @@ impl CritaApp {
                     MaskedItem::Mirror => {
                         ui.horizontal(|ui| {
                             ui.label(crate::i18n::t("Masked Mirror"));
-                            if ui
-                                .checkbox(&mut mb.mirror_option.enable_horizontal, "H")
-                                .changed()
-                            {
+                            if crate::widgets::checkbox_salted(
+                                ui,
+                                &mut mb.mirror_option.enable_horizontal,
+                                "H",
+                                Some(craft::theme::ControlSize::Sm),
+                                Some("ts-masked-mirror-h"),
+                            ) {
                                 masked_changed = true;
                             }
-                            if ui
-                                .checkbox(&mut mb.mirror_option.enable_vertical, "V")
-                                .changed()
-                            {
+                            if crate::widgets::checkbox_salted(
+                                ui,
+                                &mut mb.mirror_option.enable_vertical,
+                                "V",
+                                Some(craft::theme::ControlSize::Sm),
+                                Some("ts-masked-mirror-v"),
+                            ) {
                                 masked_changed = true;
                             }
                         });
@@ -1181,10 +1191,7 @@ impl CritaApp {
             let tex = &mut self.brush_editor.opts.texture;
             let mut tex_changed = false;
             ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut tex.enabled, crate::i18n::t("Texture"))
-                    .changed()
-                {
+                if crate::widgets::checkbox_sm(ui, &mut tex.enabled, crate::i18n::t("Texture")) {
                     tex_changed = true;
                 }
             });

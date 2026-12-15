@@ -131,7 +131,7 @@ impl BrushEditor {
                             );
                         });
                 });
-                ui.checkbox(&mut tip.antialias, t("Antialias edges"));
+                crate::widgets::checkbox_sm(ui, &mut tip.antialias, t("Antialias edges"));
 
                 let mut ratio = tip.ratio;
                 if ui
@@ -150,7 +150,7 @@ impl BrushEditor {
                     curve_editor(ui, &mut tip.softness_curve, &mut self.soft_drag);
                 } else {
                     ui.label(t("Fade"));
-                    ui.checkbox(&mut self.fade_link, t("Link fade H/V"));
+                    crate::widgets::checkbox_sm(ui, &mut self.fade_link, t("Link fade H/V"));
                     let mut fade_h = tip.fade_h * 100.0;
                     let mut fade_v = tip.fade_v * 100.0;
                     if self.fade_link {
@@ -200,8 +200,7 @@ impl BrushEditor {
                     tip.density = density / 100.0;
                 }
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut tip.auto_spacing, t("Auto"))
-                        .on_hover_text(t("Automatic spacing: coeff·√diameter"));
+                    crate::widgets::checkbox_sm(ui, &mut tip.auto_spacing, t("Auto"));
                     // Krita: Spacing stays editable with Auto on (it is not
                     // greyed out). The engine ignores `params.spacing` while
                     // auto drives the step, so with Auto we edit the *effective
@@ -376,7 +375,7 @@ impl BrushEditor {
         ui.add_enabled_ui(adj_enabled, |ui| {
             let mut auto_mid = self.opts.sampled.auto_midpoint;
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut auto_mid, t("Auto")).changed() {
+                if crate::widgets::checkbox_sm(ui, &mut auto_mid, t("Auto")) {
                     self.opts.sampled.auto_midpoint = auto_mid;
                 }
                 // Krita keeps the Neutral point slider enabled even with Auto on:
@@ -451,11 +450,7 @@ impl BrushEditor {
             self.rebuild_text_tip();
         }
         let mut pipe = self.text.pipe_mode;
-        if ui
-            .checkbox(&mut pipe, t("Pipe mode"))
-            .on_hover_text(t("Use only one character at a time"))
-            .changed()
-        {
+        if crate::widgets::checkbox_sm(ui, &mut pipe, t("Pipe mode")) {
             self.text.pipe_mode = pipe;
             self.rebuild_text_tip();
         }
@@ -489,8 +484,7 @@ impl BrushEditor {
     pub(crate) fn spacing_row(&mut self, ui: &mut egui::Ui) {
         let tip = &mut self.opts.tip;
         ui.horizontal(|ui| {
-            ui.checkbox(&mut tip.auto_spacing, t("Auto"))
-                .on_hover_text(t("Automatic spacing"));
+            crate::widgets::checkbox_sm(ui, &mut tip.auto_spacing, t("Auto"));
             let d = self.opts.size.max(1.0);
             let sqrt_d = d.sqrt();
             let mut spacing = if tip.auto_spacing {

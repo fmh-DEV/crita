@@ -1,6 +1,17 @@
 //! General/Color dynamics panels: the per-option curve/sensor editor and the
 //! Color tree entry panels.
 
+use std::borrow::Cow;
+
+use craft::behavior::{
+    ColumnKey, ColumnWidth, DisplayOrder, ItemSource, Selection, SelectionChange,
+};
+use craft::ui::contract::{
+    ActivateOn, Bind, CollectionEvent, ColumnSpec, HoverLead, SelectMode, ShowCollection as _,
+    ToggleColumn,
+};
+use craft::ui::list::{List, ListRow, RowEvent, ToggleCell, ToggleState};
+use craft::ui::runtime::env::Label;
 use crita_brush_engine::CurveOption;
 use eframe::egui;
 
@@ -44,37 +55,23 @@ impl BrushEditor {
     /// header — used by the Masked Brush Opacity/Flow (Krita: not checkable,
     /// no strength) and shared by [`curve_panel`] for the checkable options.
     pub(crate) fn curve_sensors_panel(&mut self, ui: &mut egui::Ui, opt: &mut CurveOption) {
-        ui.checkbox(&mut opt.use_curve, t("Enable Pen Settings"));
+        crate::widgets::checkbox_sm(ui, &mut opt.use_curve, t("Enable Pen Settings"));
         if !opt.use_curve {
             return;
         }
-        ui.checkbox(
+        crate::widgets::checkbox_sm(
+            ui,
             &mut opt.use_same_curve,
             t("Share curve across all settings"),
         );
         ui.add_space(4.0);
         ui.label(t("Sensors"));
+        // craft `List` with the left tree's conventions (ADR-0026 rule 1):
+        // two columns [check | name], single selection, `HoverLead::Off`,
+        // press-time selection on `LeadMoved`/`Selection`/`Activate`, and
+        // `Toggle` landing on the check column.
         let mut selected_sensor = self.selected_sensor;
-        for (sid, name) in SENSORS {
-            let mut active = opt.sensors.iter().any(|s| s.id == sid && s.is_active);
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut active, "").changed() {
-                    set_sensor(opt, sid, active);
-                }
-                let selected = selected_sensor == sid;
-                let resp = ui.selectable_label(selected, t(name));
-                // React on the press/contact itself (pen touching the row), not
-                // only on release, so a 1–2 px tremor before the pen lifts does
-                // not cancel the selection. `.clicked()` stays for accesskit /
-                // egui_kittest; hover alone never selects.
-                let pressed =
-                    resp.clicked() || (resp.hovered() && ui.input(|i| i.pointer.primary_pressed()));
-                if pressed {
-                    selected_sensor = sid;
-                    ensure_sensor(opt, sid);
-                }
-            });
-        }
+        sensors_list(ui, opt, selected_sensor, &mut selected_sensor);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(t("Curves calculation mode"));
@@ -114,8 +111,8 @@ impl BrushEditor {
             let sensor = &mut opt.sensors[i];
             match selected_sensor {
                 SensorId::DrawingAngle => {
-                    ui.checkbox(&mut sensor.locked_angle_mode, t("Lock angle"));
-                    ui.checkbox(&mut sensor.fan_corners, t("Fan corners"));
+                    crate::widgets::checkbox_sm(ui, &mut sensor.locked_angle_mode, t("Lock angle"));
+                    crate::widgets::checkbox_sm(ui, &mut sensor.fan_corners, t("Fan corners"));
                     // Krita shows the fan step field always, even with
                     // Fan Corners off (it is the value it will use).
                     ui.horizontal(|ui| {
@@ -139,7 +136,7 @@ impl BrushEditor {
                     }
                 }
                 SensorId::Fade => {
-                    ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
+                    crate::widgets::checkbox_sm(ui, &mut sensor.is_periodic, t("Repeat"));
                     ui.add(
                         egui::DragValue::new(&mut sensor.length)
                             .range(1..=5000)
@@ -147,7 +144,7 @@ impl BrushEditor {
                     );
                 }
                 SensorId::Distance => {
-                    ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
+                    crate::widgets::checkbox_sm(ui, &mut sensor.is_periodic, t("Repeat"));
                     ui.add(
                         egui::DragValue::new(&mut sensor.length)
                             .range(1..=9999)
@@ -155,7 +152,7 @@ impl BrushEditor {
                     );
                 }
                 SensorId::Time => {
-                    ui.checkbox(&mut sensor.is_periodic, t("Repeat"));
+                    crate::widgets::checkbox_sm(ui, &mut sensor.is_periodic, t("Repeat"));
                     ui.add(
                         egui::DragValue::new(&mut sensor.length)
                             .range(1..=10000)
@@ -174,16 +171,25 @@ impl BrushEditor {
             ColorItem::Source => {
                 let cd = &mut self.opts.color_dynamics;
                 ui.label(t("Source"));
-                for m in [
+                let source_options: Vec<(SourceMode, String)> = [
                     SourceMode::PlainColor,
                     SourceMode::Gradient,
                     SourceMode::UniformRandom,
                     SourceMode::TotalRandom,
                     SourceMode::Pattern,
                     SourceMode::LockedPattern,
-                ] {
-                    ui.radio_value(&mut cd.source_mode, m, t(m.label()));
-                }
+                ]
+                .into_iter()
+                .map(|m| (m, t(m.label())))
+                .collect();
+                crate::widgets::radio_group(
+                    ui,
+                    t("Source"),
+                    &mut cd.source_mode,
+                    &source_options,
+                    true,
+                    "source-mode",
+                );
                 // Descrição curta da opção escolhida (Krita mostra o tooltip).
                 let desc = match cd.source_mode {
                     SourceMode::PlainColor => "Foreground colour.",
@@ -256,8 +262,7 @@ impl BrushEditor {
             }
             ColorItem::Airbrush => {
                 let air = &mut self.opts.airbrush;
-                ui.checkbox(&mut air.enabled, t("Airbrush"))
-                    .on_hover_text(t("Emit dabs by time while the cursor is still"));
+                crate::widgets::checkbox_sm(ui, &mut air.enabled, t("Airbrush"));
                 ui.add_enabled_ui(air.enabled, |ui| {
                     // Krita range: 1.00..1000.00 dabs/s (Hz). Log bar so both
                     // the slow (1-10) and fast (100-1000) ends stay usable.
@@ -267,7 +272,11 @@ impl BrushEditor {
                             .logarithmic(true)
                             .fixed_decimals(2),
                     );
-                    ui.checkbox(&mut air.override_spacing, t("Override Spacing"));
+                    crate::widgets::checkbox_sm(
+                        ui,
+                        &mut air.override_spacing,
+                        t("Override Spacing"),
+                    );
                 });
             }
             ColorItem::PaintingMode => {
@@ -278,10 +287,21 @@ impl BrushEditor {
                 ui.label(t("Painting Mode"));
                 ui.add_enabled_ui(!locked, |ui| {
                     let cd = &mut self.opts.color_dynamics;
-                    ui.radio_value(&mut cd.painting_mode, PaintingMode::BuildUp, t("Build up"));
-                    ui.small(t("Accumulate dabs (creamy build-up)."));
-                    ui.radio_value(&mut cd.painting_mode, PaintingMode::Wash, t("Wash"));
-                    ui.small(t("Uniform coverage without build-up."));
+                    let painting_options = vec![
+                        (PaintingMode::BuildUp, t("Build up")),
+                        (PaintingMode::Wash, t("Wash")),
+                    ];
+                    crate::widgets::radio_group(
+                        ui,
+                        t("Painting Mode"),
+                        &mut cd.painting_mode,
+                        &painting_options,
+                        !locked,
+                        "painting-mode",
+                    );
+                    ui.small(t(
+                        "Accumulate dabs (creamy build-up) or uniform coverage without build-up.",
+                    ));
                 });
                 if locked {
                     ui.small(t("Locked to Wash while Krita Masked Brush is active"));
@@ -292,19 +312,26 @@ impl BrushEditor {
                 use crita_brush_engine::ColorMixMode;
                 let mode = &mut self.opts.color_mix_mode;
                 ui.label(t("Pigment mixing model"));
-                ui.radio_value(mode, ColorMixMode::None, t("None"));
-                ui.small(t("Paint the brush colour as-is (no pickup)."));
-                ui.radio_value(mode, ColorMixMode::Spectral, t("Spectral (K-M)"));
-                ui.small(t("Physical 38-band Kubelka-Munk (accurate, heavier)."));
-                ui.radio_value(mode, ColorMixMode::Pbm, t("Pigment-Based Mixing"));
-                ui.small(t("O(1) analytic Kubelka-Munk, no LUT (fast)."));
+                let mix_options = vec![
+                    (ColorMixMode::None, t("None")),
+                    (ColorMixMode::Spectral, t("Spectral (K-M)")),
+                    (ColorMixMode::Pbm, t("Pigment-Based Mixing")),
+                ];
+                crate::widgets::radio_group(
+                    ui,
+                    t("Pigment mixing model"),
+                    mode,
+                    &mix_options,
+                    true,
+                    "color-mix-mode",
+                );
+                ui.small(t("None paints as-is; Spectral is accurate 38-band K-M; PBM is fast analytic K-M."));
                 ui.separator();
                 // Mistura por dab: cada dab coleta a cor do canvas sob ele (do
                 // tamanho do dab) e mistura com a cor do pincel — pincel sujo
                 // real. No vazio pinta a cor do pincel.
                 ui.add_enabled_ui(self.opts.color_mix_mode.is_active(), |ui| {
-                    ui.checkbox(&mut self.opts.mix_per_dab, t("Mix per dab"))
-                        .on_hover_text(t("Each dab picks up the canvas colour under it and mixes. Empty areas keep the brush colour."));
+                    crate::widgets::checkbox_sm(ui, &mut self.opts.mix_per_dab, t("Mix per dab"));
                     ui.add_enabled_ui(self.opts.mix_per_dab, |ui| {
                         let mut amt = self.opts.color_mix_amount * 100.0;
                         if ui
@@ -317,7 +344,9 @@ impl BrushEditor {
                             egui::Slider::new(&mut self.opts.mix_sample_scale, 0.5..=4.0)
                                 .text(t("Sample radius (× dab)")),
                         )
-                        .on_hover_text(t("How much of the canvas around each dab is sampled for the mix."));
+                        .on_hover_text(t(
+                            "How much of the canvas around each dab is sampled for the mix.",
+                        ));
                     });
                 });
             }
@@ -382,14 +411,14 @@ impl BrushEditor {
         }
         if id == OptionId::Mirror {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut mirror_h, "horizontal");
-                ui.checkbox(&mut mirror_v, "vertical");
+                crate::widgets::checkbox_sm(ui, &mut mirror_h, t("horizontal"));
+                crate::widgets::checkbox_sm(ui, &mut mirror_v, t("vertical"));
             });
         }
         if id == OptionId::Scatter {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut scatter_x, "X");
-                ui.checkbox(&mut scatter_y, "Y");
+                crate::widgets::checkbox_sm(ui, &mut scatter_x, "X");
+                crate::widgets::checkbox_sm(ui, &mut scatter_y, "Y");
             });
         }
         if id == OptionId::Sharpness {
@@ -407,4 +436,116 @@ impl BrushEditor {
             self.opts.sharpness_softness = softness;
         }
     }
+}
+
+const SENSOR_CHECK: ColumnKey = ColumnKey::new("check");
+const SENSOR_NAME: ColumnKey = ColumnKey::new("name");
+
+/// Shows the `Sensors` list and applies its events to `opt`; updates
+/// `selected` immediately on a press/contact (ADR-0026 rule 1).
+fn sensors_list(
+    ui: &mut egui::Ui,
+    opt: &mut CurveOption,
+    current: SensorId,
+    selected: &mut SensorId,
+) {
+    // Snapshot the active flags so the row closure needs no borrow of `opt`
+    // (the item source borrows it immutably, events apply after).
+    let active: Vec<bool> = SENSORS
+        .iter()
+        .map(|(sid, _)| opt.sensors.iter().any(|s| s.id == *sid && s.is_active))
+        .collect();
+    let rows = SensorSource { active: &active };
+    let mut selection = Selection::single(current);
+    let columns = vec![
+        ColumnSpec::toggle(SENSOR_CHECK, Label::Empty, ToggleColumn::sweepable()),
+        ColumnSpec::new(SENSOR_NAME, Label::Empty, ColumnWidth::fill(1.0)),
+    ];
+    let out = List::<SensorId>::new("Sensors")
+        .header(false)
+        .natural_height(true)
+        .select(SelectMode::Single)
+        .allow_empty(false)
+        .activate(ActivateOn::Click)
+        .hover_lead(HoverLead::Off)
+        .columns(columns)
+        .selection(Bind::bound(&mut selection))
+        .show_items(ui, &rows, &mut |sid, icx| {
+            let i = SENSORS.iter().position(|(id, _)| id == sid).unwrap_or(0);
+            let is_active = active.get(i).copied().unwrap_or(false);
+            let name = SENSORS
+                .iter()
+                .find(|(id, _)| id == sid)
+                .map(|(_, n)| t(n))
+                .unwrap_or_default();
+            ListRow::new(name.clone())
+                .cells(icx.cells())
+                .state(icx.row.clone())
+                .toggle(ToggleCell::check(
+                    SENSOR_CHECK,
+                    ToggleState::of(is_active),
+                    name,
+                ))
+        });
+    apply_sensor_events(opt, selected, &out.events);
+}
+
+/// The item source over `SENSORS`, with each sensor's active flag.
+struct SensorSource<'a> {
+    active: &'a [bool],
+}
+
+impl DisplayOrder<SensorId> for SensorSource<'_> {
+    fn len(&self) -> usize {
+        SENSORS.len()
+    }
+    fn key(&self, at: usize) -> SensorId {
+        SENSORS[at].0
+    }
+    fn index_of(&self, key: &SensorId) -> Option<usize> {
+        SENSORS.iter().position(|(sid, _)| sid == key)
+    }
+    fn text(&self, at: usize) -> Option<Cow<'_, str>> {
+        Some(Cow::Owned(t(SENSORS[at].1)))
+    }
+}
+
+impl ItemSource<SensorId> for SensorSource<'_> {
+    fn toggled(&self, at: usize, column: &ColumnKey) -> bool {
+        column == &SENSOR_CHECK && self.active.get(at).copied().unwrap_or(false)
+    }
+}
+
+fn apply_sensor_events(
+    opt: &mut CurveOption,
+    selected: &mut SensorId,
+    events: &[CollectionEvent<SensorId, RowEvent>],
+) {
+    for event in events {
+        match event {
+            CollectionEvent::Toggle(edit) => {
+                if let Some(cell) = edit.landed() {
+                    if cell.column == SENSOR_CHECK {
+                        set_sensor(opt, cell.key, cell.on);
+                    }
+                }
+            }
+            CollectionEvent::LeadMoved { key, .. } => select_sensor(opt, key, selected),
+            CollectionEvent::Selection {
+                change: SelectionChange::Set(keys),
+                ..
+            } => {
+                if let Some(key) = keys.first() {
+                    select_sensor(opt, key, selected);
+                }
+            }
+            CollectionEvent::Activate(key) => select_sensor(opt, key, selected),
+            _ => {}
+        }
+    }
+}
+
+fn select_sensor(opt: &mut CurveOption, key: &SensorId, selected: &mut SensorId) {
+    *selected = *key;
+    ensure_sensor(opt, *key);
 }

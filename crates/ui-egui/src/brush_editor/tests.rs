@@ -499,14 +499,35 @@ mod craft_tree_tests {
         }
     }
 
+    /// Installs the craft runtime on a test context, so craft components
+    /// (`Checkbox`, `Radio`, `List`) classify the synthetic presses the harness
+    /// sends — exactly as the app runs (ADR-0018 craft-first).
+    pub(crate) fn install_runtime(ctx: &eframe::egui::Context) {
+        use craft::host::target::{Backend, ShellInfo};
+        use craft::ui::fonts::{I18nScripts, UiFonts};
+        use craft::ui::runtime::{InstallError, InstallSpec};
+        use craft::window::system::SystemWindows;
+        use std::sync::Arc;
+        let spec = InstallSpec::new(
+            ShellInfo::default().backend(Backend::from_env()),
+            Arc::new(SystemWindows),
+        );
+        match craft::ui::shell::embed::install(ctx, spec, &UiFonts::new(&I18nScripts)) {
+            Ok(_) | Err(InstallError::AlreadyInstalled) => {}
+            Err(e) => panic!("craft runtime: {e}"),
+        }
+    }
+
     /// Builds a harness that shows the full brush editor at a tall/narrow
-    /// brush-panel size.
+    /// brush-panel size, with the craft runtime installed so its components
+    /// react to real presses.
     fn harness(ed: BrushEditor) -> egui_kittest::Harness<'static, BrushEditor> {
         let preview = PixelBrushParams::default();
         let mut h = egui_kittest::Harness::builder()
             .allow_missing_glyphs()
             .with_accessibility_check(false)
             .with_size(eframe::egui::vec2(380.0, 1500.0))
+            .with_context_setup(install_runtime)
             .build_ui_state(
                 move |ui, ed: &mut BrushEditor| {
                     ed.show(ui, &preview);
@@ -618,8 +639,12 @@ mod craft_tree_tests {
         ed.selected_sensor = SensorId::Pressure;
         ed.select_node(TreeNodeKey::Option(OptionId::Opacity));
         let mut h = harness(ed);
-        // A primary press over the "Speed" sensor row selects it.
-        h.get_by_label("Speed").click();
+        // The row is a craft list item (the name cell), not a Button: click it
+        // to move the lead, which selects the sensor on contact.
+        h.query_all(By::new().role(Role::ListItem).label("Speed"))
+            .next()
+            .expect("linha Speed em Sensors")
+            .click();
         h.run();
         assert_eq!(
             h.state().selected_sensor,
@@ -906,9 +931,7 @@ mod craft_tree_tests {
         ed.opts.opacity_option.use_curve = true;
         ed.select_node(TreeNodeKey::Option(OptionId::Opacity));
         let mut h = harness(ed);
-        // The sensor row's selectable label is the only Button named "Fade"
-        // (other widgets use the word in their own labels).
-        h.query_all(By::new().role(Role::Button).label("Fade"))
+        h.query_all(By::new().role(Role::ListItem).label("Fade"))
             .next()
             .expect("linha Fade em Sensors")
             .click();
@@ -924,12 +947,86 @@ mod craft_tree_tests {
             "sensor escolhido ganha entrada de curva"
         );
         // The previous sensor choice does not leak: a second pick wins.
-        h.query_all(By::new().role(Role::Button).label("Rotation"))
+        h.query_all(By::new().role(Role::ListItem).label("Rotation"))
             .next()
             .expect("linha Rotation em Sensors")
             .click();
         h.run();
         assert_eq!(h.state().selected_sensor, SensorId::Rotation);
+    }
+
+    #[test]
+    fn pen_settings_and_share_curve_are_craft_checkboxes_that_toggle() {
+        // "Enable Pen Settings" and "Share curve across all settings" are craft
+        // check boxes now (ADR-0018): a press toggles each on the model.
+        let mut ed = BrushEditor::default();
+        ed.opts.opacity_option.use_curve = true;
+        ed.opts.opacity_option.use_same_curve = false;
+        ed.select_node(TreeNodeKey::Option(OptionId::Opacity));
+        let mut h = harness(ed);
+        h.query_all(By::new().label("Enable Pen Settings"))
+            .next()
+            .expect("checkbox Enable Pen Settings")
+            .click();
+        h.run();
+        assert!(
+            !h.state().opts.opacity_option.use_curve,
+            "Enable Pen Settings desliga a curva"
+        );
+        assert_eq!(
+            h.state().selected_node(),
+            TreeNodeKey::Option(OptionId::Opacity)
+        );
+        // Re-enable, then toggle "Share curve across all settings".
+        h.query_all(By::new().label("Enable Pen Settings"))
+            .next()
+            .expect("checkbox Enable Pen Settings")
+            .click();
+        h.run();
+        assert!(h.state().opts.opacity_option.use_curve);
+        h.query_all(By::new().label("Share curve across all settings"))
+            .next()
+            .expect("checkbox Share curve")
+            .click();
+        h.run();
+        assert!(
+            h.state().opts.opacity_option.use_same_curve,
+            "Share curve across all settings liga a curva única"
+        );
+    }
+
+    #[test]
+    fn sensor_check_box_toggles_the_sensor_active_flag() {
+        // The Sensors list's check column is a craft check box: pressing it
+        // toggles `is_active` on the option without changing the selection.
+        use crita_brush_engine::SensorId;
+        let mut ed = BrushEditor::default();
+        ed.opts.opacity_option.use_curve = true;
+        ed.select_node(TreeNodeKey::Option(OptionId::Opacity));
+        let mut h = harness(ed);
+        assert!(
+            !h.state()
+                .opts
+                .opacity_option
+                .sensors
+                .iter()
+                .any(|s| s.id == SensorId::Speed && s.is_active),
+            "Speed começa inativo"
+        );
+        h.query_all(By::new().role(Role::CheckBox).label("Speed"))
+            .next()
+            .expect("checkbox Speed em Sensors")
+            .click();
+        h.run();
+        assert!(
+            h.state()
+                .opts
+                .opacity_option
+                .sensors
+                .iter()
+                .any(|s| s.id == SensorId::Speed && s.is_active),
+            "o checkbox liga o sensor Speed"
+        );
     }
 
     #[test]

@@ -772,3 +772,98 @@ mod tool_palette_tests {
         assert!(layout(Vec2::new(20.0, 20.0), 5).tile >= MIN_TILE);
     }
 }
+
+#[cfg(test)]
+mod craft_choice_tests {
+    //! `tool_settings_panel` mirrors switched to `craft::ui::choice` (ADR-0018
+    //! craft-first): the check boxes are craft components, so the harness
+    //! installs the craft runtime and the real presses drive them.
+
+    use super::prelude::*;
+    use crate::app::Tool;
+    use crate::brush_editor::ToolSettingId;
+    use eframe::egui::{self, Vec2};
+    use egui_kittest::kittest::{By, Queryable};
+    use egui_kittest::Harness;
+
+    fn install_runtime(ctx: &egui::Context) {
+        use craft::host::target::{Backend, ShellInfo};
+        use craft::ui::fonts::{I18nScripts, UiFonts};
+        use craft::ui::runtime::{InstallError, InstallSpec};
+        use craft::window::system::SystemWindows;
+        use std::sync::Arc;
+        let spec = InstallSpec::new(
+            ShellInfo::default().backend(Backend::from_env()),
+            Arc::new(SystemWindows),
+        );
+        match craft::ui::shell::embed::install(ctx, spec, &UiFonts::new(&I18nScripts)) {
+            Ok(_) | Err(InstallError::AlreadyInstalled) => {}
+            Err(e) => panic!("craft runtime: {e}"),
+        }
+    }
+
+    /// The app with the mirrored settings the test needs exposed.
+    fn app_with(expose: &[ToolSettingId]) -> CritaApp {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.tool = Tool::Brush;
+        for id in expose {
+            app.brush_editor.exposed.set_exposed(*id, true);
+        }
+        app
+    }
+
+    fn harness(app: CritaApp) -> Harness<'static, CritaApp> {
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(Vec2::new(360.0, 1600.0))
+            .with_context_setup(install_runtime)
+            .build_ui_state(
+                move |ui, app: &mut CritaApp| {
+                    app.tool_settings_panel(ui);
+                },
+                app,
+            );
+        h.run();
+        h
+    }
+
+    fn checkbox_named<'a>(
+        h: &'a Harness<'static, CritaApp>,
+        name: &'a str,
+    ) -> impl Iterator<Item = egui_kittest::Node<'a>> + 'a {
+        h.query_all(By::new().role(egui::accesskit::Role::CheckBox).label(name))
+    }
+
+    #[test]
+    fn masked_brush_mirror_is_a_craft_checkbox_that_toggles_the_option() {
+        let h = harness(app_with(&[ToolSettingId::MaskedEnabled]));
+        assert!(!h.state().brush_editor.opts.masked_brush.enabled);
+        let mut h = h;
+        checkbox_named(&h, "Masked Brush")
+            .next()
+            .expect("checkbox Masked Brush no Tool Settings")
+            .click();
+        h.run();
+        assert!(
+            h.state().brush_editor.opts.masked_brush.enabled,
+            "o mirror alterna o Masked Brush"
+        );
+    }
+
+    #[test]
+    fn texture_mirror_is_a_craft_checkbox_that_toggles_the_texture() {
+        let mut h = harness(app_with(&[ToolSettingId::Texture]));
+        assert!(!h.state().brush_editor.opts.texture.enabled);
+        checkbox_named(&h, "Texture")
+            .next()
+            .expect("checkbox Texture no Tool Settings")
+            .click();
+        h.run();
+        assert!(
+            h.state().brush_editor.opts.texture.enabled,
+            "o mirror alterna a textura"
+        );
+    }
+}

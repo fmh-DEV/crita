@@ -106,7 +106,8 @@ impl BrushEditor {
                     self.opts.masked_brush.composite_op = op;
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(
+                    crate::widgets::checkbox_sm(
+                        ui,
                         &mut self.opts.masked_brush.use_master_size,
                         t("Use master size"),
                     );
@@ -206,8 +207,8 @@ impl BrushEditor {
                 let mut mo = mo.clone();
                 self.curve_panel(ui, &mut mo.option, "Mirror");
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut mo.enable_horizontal, t("Horizontal"));
-                    ui.checkbox(&mut mo.enable_vertical, t("Vertical"));
+                    crate::widgets::checkbox_sm(ui, &mut mo.enable_horizontal, t("Horizontal"));
+                    crate::widgets::checkbox_sm(ui, &mut mo.enable_vertical, t("Vertical"));
                 });
                 self.opts.masked_brush.mirror_option = mo;
             }
@@ -216,8 +217,16 @@ impl BrushEditor {
                 self.curve_panel(ui, &mut opt, "Scatter");
                 self.opts.masked_brush.scatter_option = opt;
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.opts.masked_brush.scatter_x, t("Horizontal"));
-                    ui.checkbox(&mut self.opts.masked_brush.scatter_y, t("Vertical"));
+                    crate::widgets::checkbox_sm(
+                        ui,
+                        &mut self.opts.masked_brush.scatter_x,
+                        t("Horizontal"),
+                    );
+                    crate::widgets::checkbox_sm(
+                        ui,
+                        &mut self.opts.masked_brush.scatter_y,
+                        t("Vertical"),
+                    );
                 });
             }
         }

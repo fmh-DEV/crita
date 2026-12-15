@@ -28,6 +28,7 @@ pub(crate) use curve_widget::spacing_slider;
 pub(crate) use curve_widget::{spacing_curve_frac, spacing_from_frac};
 pub use options::{option_of, option_of_mut, ColorItem, ExposedSettings, OptionId, ToolSettingId};
 
+use craft::ui::contract::{Props as _, Show as _};
 use crita_brush_engine::{
     Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, PrecisionMode, Rgba, SensorId,
 };
@@ -300,8 +301,13 @@ impl BrushEditor {
                         ui.set_width(nav_w);
                         activated = tree::show(self, ui);
                         ui.add_space(4.0);
-                        ui.checkbox(&mut self.live_preview, t("Live Preview"))
-                            .on_hover_text(t("Apply brush edits to the last stroke on the canvas"));
+                        let cb = craft::ui::choice::Checkbox::new(
+                            craft::ui::contract::Bind::bound(&mut self.live_preview),
+                        )
+                        .label(t("Live Preview"))
+                        .tooltip(t("Apply brush edits to the last stroke on the canvas"))
+                        .size(craft::theme::ControlSize::Sm);
+                        cb.show(ui);
                     });
                     ui.separator();
                     ui.vertical(|ui| {
@@ -340,13 +346,14 @@ impl BrushEditor {
         // dab size), exactly like Krita's `setDisabled` on the slider + label.
         ui.horizontal(|ui| {
             let mut auto = self.precision_ui.auto;
-            if ui
-                .checkbox(&mut auto, t("Auto"))
-                .on_hover_text(t(
+            let out = craft::ui::choice::Checkbox::new(craft::ui::contract::Bind::bound(&mut auto))
+                .label(t("Auto"))
+                .tooltip(t(
                     "Pick the precision level automatically from the brush size",
                 ))
-                .changed()
-            {
+                .size(craft::theme::ControlSize::Sm)
+                .show(ui);
+            if out.value().is_some() {
                 self.precision_ui.auto = auto;
                 self.write_precision();
             }
