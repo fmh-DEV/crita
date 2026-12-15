@@ -37,7 +37,16 @@ impl BrushEditor {
         if hi < lo {
             core::mem::swap(&mut lo, &mut hi);
         }
-        if crate::widgets::slider_f32(ui, &mut pct, lo..=hi, t("Strength"), false, true) {
+        if crate::widgets::slider_f32_unit(
+            ui,
+            &mut pct,
+            lo..=hi,
+            t("Strength"),
+            crate::widgets::Unit::Percent,
+            0,
+            false,
+            true,
+        ) {
             opt.strength = f64::from(pct / 100.0);
         }
         self.curve_sensors_panel(ui, opt);
@@ -117,11 +126,13 @@ impl BrushEditor {
                         ui.label(t("Fan step"));
                     });
                     let mut offset = sensor.angle_offset as f32;
-                    if crate::widgets::slider_f32(
+                    if crate::widgets::slider_f32_unit(
                         ui,
                         &mut offset,
                         -180.0..=180.0,
                         t("Angle offset °"),
+                        crate::widgets::Unit::Degrees,
+                        0,
                         false,
                         true,
                     ) {
@@ -329,11 +340,13 @@ impl BrushEditor {
                     crate::widgets::checkbox_sm(ui, &mut self.opts.mix_per_dab, t("Mix per dab"));
                     ui.add_enabled_ui(self.opts.mix_per_dab, |ui| {
                         let mut amt = self.opts.color_mix_amount * 100.0;
-                        if crate::widgets::slider_f32(
+                        if crate::widgets::slider_f32_unit(
                             ui,
                             &mut amt,
                             0.0..=100.0,
                             t("Mix amount %"),
+                            crate::widgets::Unit::Percent,
+                            0,
                             false,
                             true,
                         ) {
@@ -372,11 +385,13 @@ impl BrushEditor {
             OptionId::Opacity => {
                 ui.label(t(id.label()));
                 let mut pct = self.opts.opacity * 100.0;
-                if crate::widgets::slider_f32(
+                if crate::widgets::slider_f32_unit(
                     ui,
                     &mut pct,
                     0.0..=100.0,
                     t("Opacity %"),
+                    crate::widgets::Unit::Percent,
+                    0,
                     false,
                     true,
                 ) {
@@ -389,7 +404,16 @@ impl BrushEditor {
             OptionId::Flow => {
                 ui.label(t(id.label()));
                 let mut pct = (self.opts.flow_option.strength * 100.0) as f32;
-                if crate::widgets::slider_f32(ui, &mut pct, 0.0..=100.0, t("Flow %"), false, true) {
+                if crate::widgets::slider_f32_unit(
+                    ui,
+                    &mut pct,
+                    0.0..=100.0,
+                    t("Flow %"),
+                    crate::widgets::Unit::Percent,
+                    0,
+                    false,
+                    true,
+                ) {
                     self.opts.flow_option.strength = f64::from(pct / 100.0);
                 }
                 let mut opt = self.opts.flow_option.clone();

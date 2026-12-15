@@ -92,19 +92,35 @@ impl BrushEditor {
         } else {
             st.smoothness_distance_min
         };
-        let changed = crate::widgets::slider_f32(
+        // Disabled while linked: a tooltip carries the reason on the slider
+        // itself (the field shows it enabled and disabled alike).
+        let tip = linked
+            .then(|| craft::ui::contract::Tooltip::from(t("Linked to Distance at Max Speed")));
+        let changed = crate::widgets::slider_f32_tip(
             ui,
             &mut min,
             0.0..=200.0,
             t("Distance at Min Speed"),
+            crate::widgets::Unit::None,
+            2,
             false,
             !linked,
+            tip,
         );
         if changed && !linked {
             st.smoothness_distance_min = min;
         }
         let mut tail = st.tail_aggressiveness * 100.0;
-        if crate::widgets::slider_f32(ui, &mut tail, 0.0..=100.0, t("Stroke Ending"), false, true) {
+        if crate::widgets::slider_f32_unit(
+            ui,
+            &mut tail,
+            0.0..=100.0,
+            t("Stroke Ending"),
+            crate::widgets::Unit::Percent,
+            0,
+            false,
+            true,
+        ) {
             st.tail_aggressiveness = tail / 100.0;
         }
         crate::widgets::checkbox_sm(ui, &mut st.smooth_pressure, t("Smooth pressure"));
@@ -138,23 +154,28 @@ impl BrushEditor {
         } else {
             st.stabilizer_samples_min as i32
         };
-        let changed = crate::widgets::slider_i32(
+        let tip = linked
+            .then(|| craft::ui::contract::Tooltip::from(t("Linked to Sample Count at Max Speed")));
+        let changed = crate::widgets::slider_i32_tip(
             ui,
             &mut min,
             1..=200,
             t("Sample Count at Min Speed"),
             !linked,
+            tip,
         );
         if changed && !linked {
             st.stabilizer_samples_min = (min as u32).min(st.stabilizer_samples_max);
             st.stabilizer_use_samples = true;
         }
         crate::widgets::checkbox_sm(ui, &mut st.use_delay_distance, t("Delay"));
-        let _ = crate::widgets::slider_f32(
+        let _ = crate::widgets::slider_f32_unit(
             ui,
             &mut st.delay_distance,
             0.0..=200.0,
             t("Delay distance"),
+            crate::widgets::Unit::Px,
+            0,
             false,
             st.use_delay_distance,
         );

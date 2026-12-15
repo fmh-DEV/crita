@@ -191,30 +191,35 @@ pub(crate) fn spacing_from_frac(frac: f64) -> f64 {
 }
 
 /// Non-linear Spacing slider. Maps the value over the bar fraction through the
-/// same `spacing_curve_frac` curve (a `craft` slider with a `Custom` scale),
-/// showing the real value. Draws its `label` inline before the bar (the bare
-/// `craft` slider does not paint it). Returns `true` when the value changed.
+/// same `spacing_curve_frac` curve (a `SliderField` with a `Custom` scale), so
+/// `Spacing` shows and accepts a typed value beside the `Auto` checkbox and
+/// drags live. Reads the live value (`out.value().is_some()`), not
+/// `response.changed()`, so a drag updates every frame. Returns `true` when the
+/// value changed this pass.
 pub(crate) fn spacing_slider(ui: &mut egui::Ui, value: &mut f32, label: &str) -> bool {
-    use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
-    use craft::ui::value_drag::{Slider, SliderScale};
+    use craft::ui::contract::{Bind, Show as _};
+    use craft::ui::form::SliderField;
+    use craft::ui::value_drag::SliderScale;
     // Track position (0..1) <-> spacing value, through the shared curve.
     let position = |v: f64, _min: f64, _max: f64| spacing_curve_frac(v);
     let value_at = |t: f64, _min: f64, _max: f64| spacing_from_frac(t);
     let mut v = f64::from(*value);
-    let changed = ui
-        .horizontal(|ui| {
-            ui.label(egui::RichText::new(label).small());
-            Slider::new(Bind::bound(&mut v), SPACING_MIN..=SPACING_MAX)
-                .scale(SliderScale::custom(position, value_at))
-                .label(label.to_owned())
-                .sizing(Sizing::FillWidth)
-                .show(ui)
-                .response
-                .changed()
+    let live = ui
+        .vertical(|ui| {
+            SliderField::new(
+                label.to_owned(),
+                Bind::bound(&mut v),
+                SPACING_MIN..=SPACING_MAX,
+            )
+            .scale(SliderScale::custom(position, value_at))
+            .typed_decimals(2)
+            .show(ui)
+            .value()
+            .copied()
         })
         .inner;
-    if changed {
+    if live.is_some() {
         *value = v as f32;
     }
-    changed
+    live.is_some()
 }

@@ -1,69 +1,80 @@
-//! Thin helpers over `craft::ui::value_drag` (ADR-0018 craft-first).
+//! Thin helpers over `craft::ui::form::SliderField` (ADR-0018 craft-first).
 //!
-//! They keep numeric controls on the same `craft` slider the rest of the app
-//! draws (keyboard/wheel stepping, the `Role::Slider` accessibility node with
-//! a numeric value and SetValue) while the call sites stay terse and keep
-//! working on the domain `f32`/`i32` fields (the `craft` slider binds an
-//! `f64`). A logarithmic track is used where the range spans orders of
-//! magnitude (`Diameter`/`Brush size`, `1..=1000 px`).
+//! `SliderField` is PhotoCraft's composite numeric row: the label, an editable
+//! `NumberField` with a unit, and the slider track underneath. These helpers
+//! bind it to the app's domain fields (`f32`/`i32`, where `SliderField` binds an
+//! `f64`) and keep the call sites terse.
 //!
-//! The bare `craft` slider names its accessibility node with the label but does
-//! not paint it; these helpers draw a caption row (the label at the start, the
-//! current value at the end) above the track, matching the previous look.
+//! The live value is read from `out.value().is_some()`, not `response.changed()`:
+//! during a drag the field emits `EditEvent::Update` (a proposal) and
+//! `response.changed()` is only true on the `Commit`/`Set`, so reading
+//! `changed()` would drop every in-drag move and only react to a track click.
 
 use std::ops::RangeInclusive;
 
-use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
-use craft::ui::runtime::env::Label;
-use craft::ui::value_drag::{Slider, SliderScale};
+use craft::ui::contract::{Bind, Props as _, Show as _, Tooltip};
+use craft::ui::form::SliderField;
+use craft::ui::runtime::env::{Label, UnitKind};
+use craft::ui::value_drag::SliderScale;
 use eframe::egui;
 
-/// One `craft` slider row: the caption `label` + value text over a full-width
-/// track over `range`, bound to `value`. `log` selects a logarithmic track
-/// (`SliderScale::Log`); `enabled` false disables it (the node reads
-/// `is_disabled` and takes no edit). Returns whether the value changed.
-fn slider_row(
+/// The unit a numeric field shows beside its number.
+#[derive(Clone, Copy)]
+pub(crate) enum Unit {
+    None,
+    Px,
+    Percent,
+    Degrees,
+}
+
+impl Unit {
+    fn kind(self) -> Option<UnitKind> {
+        match self {
+            Unit::None => None,
+            Unit::Px => Some(UnitKind::Pixels),
+            Unit::Percent => Some(UnitKind::Percent),
+            Unit::Degrees => Some(UnitKind::Degrees),
+        }
+    }
+}
+
+/// Builds and shows one `SliderField` (bound to the `f64` `value`) in a vertical
+/// container so a caller can place it beside a checkbox in a `ui.horizontal`
+/// without squeezing either. Returns the output's live value, if any.
+#[allow(clippy::too_many_arguments)]
+fn show_field(
     ui: &mut egui::Ui,
     value: &mut f64,
     range: RangeInclusive<f64>,
     label: &Label,
+    unit: Unit,
     decimals: usize,
     log: bool,
+    step: Option<f64>,
     enabled: bool,
-) -> bool {
-    ui.add_enabled_ui(enabled, |ui| {
-        let text = format_value(*value, decimals);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(label.as_str()).small());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(text).small());
-            });
-        });
-        let mut slider = Slider::new(Bind::bound(value), range)
-            .label(label.clone())
-            .enabled(enabled)
-            .sizing(Sizing::FillWidth);
-        if log {
-            slider = slider.scale(SliderScale::Log);
-        }
-        slider.show(ui).response.changed()
-    })
-    .inner
-}
-
-/// The value as the caption shows it: `decimals` places, trailing zeros
-/// dropped so a whole number reads "40" and a fine one "8.01".
-fn format_value(value: f64, decimals: usize) -> String {
-    let mut s = format!("{value:.decimals$}");
-    if s.contains('.') {
-        s = s.trim_end_matches('0').trim_end_matches('.').to_owned();
+    tip: Option<Tooltip>,
+) -> Option<f64> {
+    let mut field = SliderField::new(label.clone(), Bind::bound(value), range)
+        .enabled(enabled)
+        .typed_decimals(decimals);
+    if let Some(kind) = unit.kind() {
+        field = field.unit_kind(kind);
     }
-    s
+    if log {
+        field = field.scale(SliderScale::Log);
+    }
+    if let Some(step) = step {
+        field = field.step(step);
+    }
+    if let Some(tip) = tip {
+        field = field.tooltip(tip);
+    }
+    ui.vertical(|ui| field.show(ui)).inner.value().copied()
 }
 
-/// A `craft` slider bound to the `f32` `value`, labelled `label`, over
-/// `range`. `log` selects a logarithmic track (`SliderScale::Log`); `enabled`
-/// false disables it. Returns whether the value changed this pass.
+/// A `SliderField` bound to the `f32` `value`, labelled `label`, over `range`.
+/// `log` selects a logarithmic track; `enabled` false disables it. Returns
+/// whether the value changed this pass (a drag's live proposal counts).
 pub(crate) fn slider_f32(
     ui: &mut egui::Ui,
     value: &mut f32,
@@ -72,18 +83,59 @@ pub(crate) fn slider_f32(
     log: bool,
     enabled: bool,
 ) -> bool {
-    let mut v = f64::from(*value);
-    let (lo, hi) = (f64::from(*range.start()), f64::from(*range.end()));
-    // Two decimals show fine values (8.01 px) without a noisy integer.
-    let changed = slider_row(ui, &mut v, lo..=hi, &label.into(), 2, log, enabled);
-    if changed {
-        *value = v as f32;
-    }
-    changed
+    slider_f32_unit(ui, value, range, label, Unit::None, 2, log, enabled)
 }
 
-/// [`slider_f32`] for a whole-number field (`Spikes`, sample counts): the value
-/// is rounded to the nearest integer on write-back and shown without decimals.
+/// [`slider_f32`] with an explicit `unit` and display `decimals`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slider_f32_unit(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    label: impl Into<Label>,
+    unit: Unit,
+    decimals: usize,
+    log: bool,
+    enabled: bool,
+) -> bool {
+    slider_f32_tip(ui, value, range, label, unit, decimals, log, enabled, None)
+}
+
+/// [`slider_f32_unit`] with a tooltip (shown while enabled or disabled).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slider_f32_tip(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    label: impl Into<Label>,
+    unit: Unit,
+    decimals: usize,
+    log: bool,
+    enabled: bool,
+    tip: Option<Tooltip>,
+) -> bool {
+    let mut v = f64::from(*value);
+    let (lo, hi) = (f64::from(*range.start()), f64::from(*range.end()));
+    let live = show_field(
+        ui,
+        &mut v,
+        lo..=hi,
+        &label.into(),
+        unit,
+        decimals,
+        log,
+        None,
+        enabled,
+        tip,
+    );
+    if live.is_some() {
+        *value = v as f32;
+    }
+    live.is_some()
+}
+
+/// A whole-number `SliderField` (`Spikes`, sample counts, neutral point): the
+/// value is rounded on write-back, steps by one and shows no decimals.
 pub(crate) fn slider_i32(
     ui: &mut egui::Ui,
     value: &mut i32,
@@ -91,11 +143,34 @@ pub(crate) fn slider_i32(
     label: impl Into<Label>,
     enabled: bool,
 ) -> bool {
+    slider_i32_tip(ui, value, range, label, enabled, None)
+}
+
+/// [`slider_i32`] with a tooltip (shown while enabled or disabled).
+pub(crate) fn slider_i32_tip(
+    ui: &mut egui::Ui,
+    value: &mut i32,
+    range: RangeInclusive<i32>,
+    label: impl Into<Label>,
+    enabled: bool,
+    tip: Option<Tooltip>,
+) -> bool {
     let mut v = f64::from(*value);
     let (lo, hi) = (f64::from(*range.start()), f64::from(*range.end()));
-    let changed = slider_row(ui, &mut v, lo..=hi, &label.into(), 0, false, enabled);
-    if changed {
+    let live = show_field(
+        ui,
+        &mut v,
+        lo..=hi,
+        &label.into(),
+        Unit::None,
+        0,
+        false,
+        Some(1.0),
+        enabled,
+        tip,
+    );
+    if live.is_some() {
         *value = v.round() as i32;
     }
-    changed
+    live.is_some()
 }

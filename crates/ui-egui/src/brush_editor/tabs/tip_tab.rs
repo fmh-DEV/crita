@@ -14,7 +14,6 @@ use crate::brush_editor::tip_preview::{
 };
 use crate::brush_editor::BrushEditor;
 use crate::i18n::t;
-use crate::widgets::slider_f32;
 
 /// The Diameter slider bound directly to the brush's base size, so it can be
 /// called while `opts.tip` is mutably borrowed. Logarithmic (`1..=1000 px`)
@@ -22,7 +21,16 @@ use crate::widgets::slider_f32;
 /// disabled when the tip is locked to the primary (Masked Brush `Use master
 /// size`).
 pub(crate) fn diameter_slider(ui: &mut egui::Ui, size: &mut f32, enabled: bool, label: &str) {
-    slider_f32(ui, size, 1.0..=1000.0, label.to_owned(), true, enabled);
+    crate::widgets::slider_f32_unit(
+        ui,
+        size,
+        1.0..=1000.0,
+        label.to_owned(),
+        crate::widgets::Unit::Px,
+        2,
+        true,
+        enabled,
+    );
 }
 
 impl BrushEditor {
@@ -172,11 +180,13 @@ impl BrushEditor {
                     let mut fade_h = tip.fade_h * 100.0;
                     let mut fade_v = tip.fade_v * 100.0;
                     if self.fade_link {
-                        if crate::widgets::slider_f32(
+                        if crate::widgets::slider_f32_unit(
                             ui,
                             &mut fade_h,
                             0.0..=100.0,
                             t("Fade %"),
+                            crate::widgets::Unit::Percent,
+                            0,
                             false,
                             true,
                         ) {
@@ -184,21 +194,25 @@ impl BrushEditor {
                             tip.fade_v = fade_h / 100.0;
                         }
                     } else {
-                        if crate::widgets::slider_f32(
+                        if crate::widgets::slider_f32_unit(
                             ui,
                             &mut fade_h,
                             0.0..=100.0,
                             t("Fade H %"),
+                            crate::widgets::Unit::Percent,
+                            0,
                             false,
                             true,
                         ) {
                             tip.fade_h = fade_h / 100.0;
                         }
-                        if crate::widgets::slider_f32(
+                        if crate::widgets::slider_f32_unit(
                             ui,
                             &mut fade_v,
                             0.0..=100.0,
                             t("Fade V %"),
+                            crate::widgets::Unit::Percent,
+                            0,
                             false,
                             true,
                         ) {
@@ -208,11 +222,13 @@ impl BrushEditor {
                 }
 
                 let mut angle = tip.angle.to_degrees();
-                if crate::widgets::slider_f32(
+                if crate::widgets::slider_f32_unit(
                     ui,
                     &mut angle,
                     -180.0..=180.0,
                     t("Angle °"),
+                    crate::widgets::Unit::Degrees,
+                    0,
                     false,
                     true,
                 ) {
@@ -223,22 +239,26 @@ impl BrushEditor {
                     tip.spikes = spikes.clamp(2, 20) as u32;
                 }
                 let mut randomness = tip.randomness * 100.0;
-                if crate::widgets::slider_f32(
+                if crate::widgets::slider_f32_unit(
                     ui,
                     &mut randomness,
                     0.0..=100.0,
                     t("Randomness %"),
+                    crate::widgets::Unit::Percent,
+                    0,
                     false,
                     true,
                 ) {
                     tip.randomness = randomness / 100.0;
                 }
                 let mut density = tip.density * 100.0;
-                if crate::widgets::slider_f32(
+                if crate::widgets::slider_f32_unit(
                     ui,
                     &mut density,
                     0.0..=100.0,
                     t("Density %"),
+                    crate::widgets::Unit::Percent,
+                    0,
                     false,
                     true,
                 ) {
@@ -387,8 +407,16 @@ impl BrushEditor {
         diameter_slider(ui, &mut self.opts.size, !self.tip_size_locked, &t("Size"));
         // Rotation.
         let mut angle = self.opts.tip.angle.to_degrees();
-        if crate::widgets::slider_f32(ui, &mut angle, -180.0..=180.0, t("Rotation °"), false, true)
-        {
+        if crate::widgets::slider_f32_unit(
+            ui,
+            &mut angle,
+            -180.0..=180.0,
+            t("Rotation °"),
+            crate::widgets::Unit::Degrees,
+            0,
+            false,
+            true,
+        ) {
             self.opts.tip.angle = angle.to_radians();
         }
         // Spacing (Auto + value), same semantics as the Auto tab.
@@ -430,6 +458,9 @@ impl BrushEditor {
                 } else {
                     self.opts.sampled.midpoint as i32
                 };
+                // The slider field is its own vertical block (label + number +
+                // track), so the checkbox gets its own line start and is never
+                // squeezed.
                 let changed =
                     crate::widgets::slider_i32(ui, &mut mid, 0..=255, t("Neutral point"), true);
                 if changed && !auto_mid {
@@ -438,22 +469,26 @@ impl BrushEditor {
                 }
             });
             let mut bright = self.opts.sampled.brightness * 100.0;
-            if crate::widgets::slider_f32(
+            if crate::widgets::slider_f32_unit(
                 ui,
                 &mut bright,
                 -100.0..=100.0,
                 t("Brightness %"),
+                crate::widgets::Unit::Percent,
+                0,
                 false,
                 true,
             ) {
                 self.opts.sampled.brightness = (bright / 100.0).clamp(-1.0, 1.0);
             }
             let mut contrast = self.opts.sampled.contrast * 100.0;
-            if crate::widgets::slider_f32(
+            if crate::widgets::slider_f32_unit(
                 ui,
                 &mut contrast,
                 -100.0..=100.0,
                 t("Contrast %"),
+                crate::widgets::Unit::Percent,
+                0,
                 false,
                 true,
             ) {
@@ -490,7 +525,16 @@ impl BrushEditor {
             self.rebuild_text_tip();
         }
         let mut size = self.text.font_size;
-        if crate::widgets::slider_f32(ui, &mut size, 8.0..=512.0, t("Font size"), false, true) {
+        if crate::widgets::slider_f32_unit(
+            ui,
+            &mut size,
+            8.0..=512.0,
+            t("Font size"),
+            crate::widgets::Unit::Px,
+            0,
+            false,
+            true,
+        ) {
             self.text.font_size = size;
             self.rebuild_text_tip();
         }
@@ -516,8 +560,16 @@ impl BrushEditor {
     /// (Krita: `CommonData` angle/spacing live here, not per tab).
     pub(crate) fn rotation_and_spacing(&mut self, ui: &mut egui::Ui) {
         let mut angle = self.opts.tip.angle.to_degrees();
-        if crate::widgets::slider_f32(ui, &mut angle, -180.0..=180.0, t("Rotation °"), false, true)
-        {
+        if crate::widgets::slider_f32_unit(
+            ui,
+            &mut angle,
+            -180.0..=180.0,
+            t("Rotation °"),
+            crate::widgets::Unit::Degrees,
+            0,
+            false,
+            true,
+        ) {
             self.opts.tip.angle = angle.to_radians();
         }
         self.spacing_row(ui);

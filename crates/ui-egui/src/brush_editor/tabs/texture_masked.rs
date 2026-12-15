@@ -31,21 +31,25 @@ impl BrushEditor {
                     }
                 });
             let mut strength = tex.strength * 100.0;
-            if crate::widgets::slider_f32(
+            if crate::widgets::slider_f32_unit(
                 ui,
                 &mut strength,
                 0.0..=100.0,
                 t("Strength %"),
+                crate::widgets::Unit::Percent,
+                0,
                 false,
                 true,
             ) {
                 tex.strength = strength / 100.0;
             }
-            let _ = crate::widgets::slider_f32(
+            let _ = crate::widgets::slider_f32_unit(
                 ui,
                 &mut tex.scale,
                 2.0..=64.0,
                 t("Scale px"),
+                crate::widgets::Unit::Px,
+                0,
                 false,
                 true,
             );
@@ -108,21 +112,23 @@ impl BrushEditor {
                         });
                     self.opts.masked_brush.composite_op = op;
                 });
-                ui.horizontal(|ui| {
-                    crate::widgets::checkbox_sm(
-                        ui,
-                        &mut self.opts.masked_brush.use_master_size,
-                        t("Use master size"),
-                    );
-                    let _ = crate::widgets::slider_f32(
-                        ui,
-                        &mut self.opts.masked_brush.size,
-                        1.0..=500.0,
-                        t("Size"),
-                        false,
-                        !self.opts.masked_brush.use_master_size,
-                    );
-                });
+                crate::widgets::checkbox_sm(
+                    ui,
+                    &mut self.opts.masked_brush.use_master_size,
+                    t("Use master size"),
+                );
+                // Its own vertical block (label + number + track), disabled with
+                // `Use master size`; never squeezed beside the checkbox.
+                let _ = crate::widgets::slider_f32_unit(
+                    ui,
+                    &mut self.opts.masked_brush.size,
+                    1.0..=500.0,
+                    t("Size"),
+                    crate::widgets::Unit::Px,
+                    2,
+                    false,
+                    !self.opts.masked_brush.use_master_size,
+                );
                 ui.separator();
                 // Reuse the full Brush Tip editor on the secondary tip by
                 // temporarily swapping it into `opts`.
@@ -170,11 +176,13 @@ impl BrushEditor {
                 // percent slider, then the shared sensors/curve tail.
                 ui.label(t("Opacity"));
                 let mut pct = self.opts.masked_brush.opacity * 100.0;
-                if crate::widgets::slider_f32(
+                if crate::widgets::slider_f32_unit(
                     ui,
                     &mut pct,
                     0.0..=100.0,
                     t("Opacity %"),
+                    crate::widgets::Unit::Percent,
+                    0,
                     false,
                     true,
                 ) {
@@ -189,7 +197,16 @@ impl BrushEditor {
                 // percent slider, then the shared sensors/curve tail.
                 ui.label(t("Flow"));
                 let mut pct = self.opts.masked_brush.flow * 100.0;
-                if crate::widgets::slider_f32(ui, &mut pct, 0.0..=100.0, t("Flow %"), false, true) {
+                if crate::widgets::slider_f32_unit(
+                    ui,
+                    &mut pct,
+                    0.0..=100.0,
+                    t("Flow %"),
+                    crate::widgets::Unit::Percent,
+                    0,
+                    false,
+                    true,
+                ) {
                     self.opts.masked_brush.flow = pct / 100.0;
                 }
                 let mut opt = self.opts.masked_brush.flow_option.clone();

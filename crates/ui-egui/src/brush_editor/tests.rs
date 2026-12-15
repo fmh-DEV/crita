@@ -593,6 +593,49 @@ mod craft_tree_tests {
     }
 
     #[test]
+    fn dragging_the_diameter_thumb_updates_opts_size_before_release() {
+        // Regression for the `Propose` vs `response.changed()` bug: dragging the
+        // thumb emits `EditEvent::Update` (a live proposal), which
+        // `response.changed()` ignores, so the old wrappers dropped every
+        // in-drag move and only reacted on release (or a track click). A real
+        // pointer press + move must change `opts.size` BEFORE the button comes up.
+        let mut ed = BrushEditor::default();
+        ed.opts.size = 40.0;
+        let mut h = harness(ed);
+        let node = slider_node(&h, "Diameter");
+        let rect = node.rect();
+        let before = h.state().opts.size;
+        assert!((before - 40.0).abs() < 1e-3, "começa em 40");
+
+        // Press near the start of the track, then move to the far end.
+        let start = eframe::egui::pos2(rect.left() + rect.width() * 0.15, rect.center().y);
+        let far = eframe::egui::pos2(rect.right() - rect.width() * 0.1, rect.center().y);
+        h.hover_at(start);
+        h.run();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(far);
+        // A couple of frames so the absolute-drag origin is latched (the press
+        // frame carries no position) and the move is applied.
+        h.run();
+        h.run();
+        let during = h.state().opts.size;
+        assert!(
+            (during - before).abs() > 1.0,
+            "Diameter muda durante o arraste, antes de soltar: {before} -> {during}"
+        );
+
+        // Release: the committed value stays where the drag left it.
+        h.drop_at(far);
+        h.run();
+        let after = h.state().opts.size;
+        assert!(
+            (after - during).abs() < 1e-3,
+            "soltar mantém o valor do arraste: {during} -> {after}"
+        );
+    }
+
+    #[test]
     fn brush_tip_auto_has_a_diameter_slider_distinct_from_general_size() {
         // Krita's `General -> Brush Tip -> Auto` order has a Diameter between
         // Antialias edges and Ratio, bound to `opts.size` (the base diameter,

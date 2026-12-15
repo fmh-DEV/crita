@@ -755,11 +755,13 @@ impl CritaApp {
                 OptionId::Size => {
                     // Same range/scale as Brush Tip -> Diameter (both edit
                     // `opts.size`) so the two never disagree above 120 px.
-                    crate::widgets::slider_f32(
+                    crate::widgets::slider_f32_unit(
                         ui,
                         &mut self.brush_editor.opts.size,
                         1.0..=1000.0,
                         crate::i18n::t("Brush size"),
+                        crate::widgets::Unit::Px,
+                        2,
                         true,
                         true,
                     );
@@ -769,11 +771,13 @@ impl CritaApp {
                     // (0..100%), not a fixed opacity. The fixed `opts.opacity`
                     // lives nowhere in Tool Settings.
                     let mut v = (self.brush_editor.opts.opacity_option.strength * 100.0) as f32;
-                    if crate::widgets::slider_f32(
+                    if crate::widgets::slider_f32_unit(
                         ui,
                         &mut v,
                         0.0..=100.0,
                         crate::i18n::t("Opacity %"),
+                        crate::widgets::Unit::Percent,
+                        0,
                         false,
                         true,
                     ) {
@@ -782,11 +786,13 @@ impl CritaApp {
                 }
                 OptionId::Flow => {
                     let mut v = (self.brush_editor.opts.flow_option.strength * 100.0) as f32;
-                    if crate::widgets::slider_f32(
+                    if crate::widgets::slider_f32_unit(
                         ui,
                         &mut v,
                         0.0..=100.0,
                         crate::i18n::t("Flow %"),
+                        crate::widgets::Unit::Percent,
+                        0,
                         false,
                         true,
                     ) {
@@ -805,11 +811,13 @@ impl CritaApp {
                 }
                 OptionId::Rotation => {
                     let mut deg = self.brush_editor.opts.tip.angle.to_degrees();
-                    if crate::widgets::slider_f32(
+                    if crate::widgets::slider_f32_unit(
                         ui,
                         &mut deg,
                         -180.0..=180.0,
                         crate::i18n::t("Angle °"),
+                        crate::widgets::Unit::Degrees,
+                        0,
                         false,
                         true,
                     ) {
@@ -1121,11 +1129,13 @@ impl CritaApp {
                         // Single control = the option Strength (the same value
                         // the editor edits). No separate base opacity field.
                         let mut pct = mb.opacity * 100.0;
-                        if crate::widgets::slider_f32(
+                        if crate::widgets::slider_f32_unit(
                             ui,
                             &mut pct,
                             0.0..=100.0,
                             crate::i18n::t("Masked Opacity %"),
+                            crate::widgets::Unit::Percent,
+                            0,
                             false,
                             true,
                         ) {
@@ -1135,11 +1145,13 @@ impl CritaApp {
                     }
                     MaskedItem::Flow => {
                         let mut pct = mb.flow * 100.0;
-                        if crate::widgets::slider_f32(
+                        if crate::widgets::slider_f32_unit(
                             ui,
                             &mut pct,
                             0.0..=100.0,
                             crate::i18n::t("Masked Flow %"),
+                            crate::widgets::Unit::Percent,
+                            0,
                             false,
                             true,
                         ) {
@@ -1148,25 +1160,26 @@ impl CritaApp {
                         }
                     }
                     MaskedItem::Size => {
-                        ui.horizontal(|ui| {
-                            if crate::widgets::checkbox_sm(
-                                ui,
-                                &mut mb.use_master_size,
-                                crate::i18n::t("Use master size"),
-                            ) {
-                                masked_changed = true;
-                            }
-                            if crate::widgets::slider_f32(
-                                ui,
-                                &mut mb.size,
-                                1.0..=500.0,
-                                crate::i18n::t("Masked Size"),
-                                false,
-                                !mb.use_master_size,
-                            ) {
-                                masked_changed = true;
-                            }
-                        });
+                        if crate::widgets::checkbox_sm(
+                            ui,
+                            &mut mb.use_master_size,
+                            crate::i18n::t("Use master size"),
+                        ) {
+                            masked_changed = true;
+                        }
+                        // Own vertical block, disabled while the master size wins.
+                        if crate::widgets::slider_f32_unit(
+                            ui,
+                            &mut mb.size,
+                            1.0..=500.0,
+                            crate::i18n::t("Masked Size"),
+                            crate::widgets::Unit::Px,
+                            2,
+                            false,
+                            !mb.use_master_size,
+                        ) {
+                            masked_changed = true;
+                        }
                     }
                     MaskedItem::Ratio => {
                         if crate::widgets::slider_f32(
@@ -1182,11 +1195,13 @@ impl CritaApp {
                     }
                     MaskedItem::Rotation => {
                         let mut deg = mb.tip.angle.to_degrees();
-                        if crate::widgets::slider_f32(
+                        if crate::widgets::slider_f32_unit(
                             ui,
                             &mut deg,
                             -180.0..=180.0,
                             crate::i18n::t("Masked Angle °"),
+                            crate::widgets::Unit::Degrees,
+                            0,
                             false,
                             true,
                         ) {
@@ -1277,11 +1292,13 @@ impl CritaApp {
                     tex_changed = true;
                 }
                 let mut strength = tex.strength * 100.0;
-                if crate::widgets::slider_f32(
+                if crate::widgets::slider_f32_unit(
                     ui,
                     &mut strength,
                     0.0..=100.0,
                     crate::i18n::t("Strength %"),
+                    crate::widgets::Unit::Percent,
+                    0,
                     false,
                     true,
                 ) {

@@ -271,6 +271,9 @@ impl BrushEditor {
         // the app footer — matching the reference layout.
         egui::Panel::bottom("brush_editor_footer")
             .resizable(false)
+            // No frame of its own: the footer inherits the panel's light
+            // background instead of painting a default dark strip.
+            .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 self.precision_bar(ui);
             });
@@ -346,7 +349,7 @@ impl BrushEditor {
         // Adopt the preset's value when it changed elsewhere (preset load, undo).
         self.precision_ui.sync_from(self.opts.precision);
         ui.add_space(2.0);
-        // Krita layout (wdgbrushchooser.ui): [Auto] ..... [Precision:] [slider 1..5].
+        // Krita layout (wdgbrushchooser.ui): [Auto] ..... [Precision: 1..5].
         // The slider is disabled while Auto is on (auto picks the level from the
         // dab size), exactly like Krita's `setDisabled` on the slider + label.
         ui.horizontal(|ui| {
@@ -362,21 +365,25 @@ impl BrushEditor {
                 self.precision_ui.auto = auto;
                 self.write_precision();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                use craft::ui::contract::{Bind, Props as _, Show as _};
-                let mut level = f64::from(self.precision_ui.level.clamp(1, 5));
-                let out = craft::ui::value_drag::Slider::new(Bind::bound(&mut level), 1.0..=5.0)
-                    .step(1.0)
-                    .enabled(!self.precision_ui.auto)
-                    .show(ui);
-                if out.response.changed() {
-                    self.precision_ui.level = (level.round() as u8).clamp(1, 5);
-                    self.write_precision();
-                }
-                out.response
-                    .on_hover_text(precision_tooltip(self.precision_ui.level));
-                ui.label(t("Precision:"));
-            });
+            // The level field takes the room left, so `Auto` keeps its own width
+            // and the label + track never spill. The live value comes from
+            // `out.value()` so dragging the thumb updates every frame.
+            ui.add_space(6.0);
+            ui.label(t("Precision:"));
+            let tip =
+                craft::ui::contract::Tooltip::from(precision_tooltip(self.precision_ui.level));
+            let mut level = self.precision_ui.level.clamp(1, 5) as i32;
+            if crate::widgets::slider_i32_tip(
+                ui,
+                &mut level,
+                1..=5,
+                "",
+                !self.precision_ui.auto,
+                Some(tip),
+            ) {
+                self.precision_ui.level = level.clamp(1, 5) as u8;
+                self.write_precision();
+            }
         });
         ui.add_space(2.0);
         ui.separator();
