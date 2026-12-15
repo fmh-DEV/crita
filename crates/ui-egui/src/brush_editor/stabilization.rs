@@ -72,14 +72,14 @@ impl BrushEditor {
         });
         let linked = st.keep_aspect_ratio;
         let mut max = st.smoothness_distance_max;
-        if ui
-            .add(
-                egui::Slider::new(&mut max, 0.0..=200.0)
-                    .text(t("Distance at Max Speed"))
-                    .step_by(1.0),
-            )
-            .changed()
-        {
+        if crate::widgets::slider_f32(
+            ui,
+            &mut max,
+            0.0..=200.0,
+            t("Distance at Max Speed"),
+            false,
+            true,
+        ) {
             st.smoothness_distance_max = max;
             if linked {
                 st.smoothness_distance_min = max;
@@ -92,27 +92,19 @@ impl BrushEditor {
         } else {
             st.smoothness_distance_min
         };
-        let mut resp = ui.add_enabled(
+        let changed = crate::widgets::slider_f32(
+            ui,
+            &mut min,
+            0.0..=200.0,
+            t("Distance at Min Speed"),
+            false,
             !linked,
-            egui::Slider::new(&mut min, 0.0..=200.0)
-                .text(t("Distance at Min Speed"))
-                .step_by(1.0),
         );
-        if linked {
-            resp = resp.on_disabled_hover_text(t("Linked to Distance at Max Speed"));
-        }
-        if resp.changed() && !linked {
+        if changed && !linked {
             st.smoothness_distance_min = min;
         }
         let mut tail = st.tail_aggressiveness * 100.0;
-        if ui
-            .add(
-                egui::Slider::new(&mut tail, 0.0..=100.0)
-                    .text(t("Stroke Ending"))
-                    .suffix(" %"),
-            )
-            .changed()
-        {
+        if crate::widgets::slider_f32(ui, &mut tail, 0.0..=100.0, t("Stroke Ending"), false, true) {
             st.tail_aggressiveness = tail / 100.0;
         }
         crate::widgets::checkbox_sm(ui, &mut st.smooth_pressure, t("Smooth pressure"));
@@ -133,39 +125,38 @@ impl BrushEditor {
             });
         });
         let linked = st.keep_stabilizer_aspect;
-        let mut max = st.stabilizer_samples_max;
-        if ui
-            .add(egui::Slider::new(&mut max, 1..=200).text(t("Sample Count at Max Speed")))
-            .changed()
-        {
-            st.stabilizer_samples_max = max;
+        let mut max = st.stabilizer_samples_max as i32;
+        if crate::widgets::slider_i32(ui, &mut max, 1..=200, t("Sample Count at Max Speed"), true) {
+            st.stabilizer_samples_max = max as u32;
             st.stabilizer_use_samples = true;
             if linked {
-                st.stabilizer_samples_min = max;
+                st.stabilizer_samples_min = max as u32;
             }
         }
         let mut min = if linked {
-            st.stabilizer_samples_max
+            st.stabilizer_samples_max as i32
         } else {
-            st.stabilizer_samples_min
+            st.stabilizer_samples_min as i32
         };
-        let mut resp = ui.add_enabled(
+        let changed = crate::widgets::slider_i32(
+            ui,
+            &mut min,
+            1..=200,
+            t("Sample Count at Min Speed"),
             !linked,
-            egui::Slider::new(&mut min, 1..=200).text(t("Sample Count at Min Speed")),
         );
-        if linked {
-            resp = resp.on_disabled_hover_text(t("Linked to Sample Count at Max Speed"));
-        }
-        if resp.changed() && !linked {
-            st.stabilizer_samples_min = min.min(st.stabilizer_samples_max);
+        if changed && !linked {
+            st.stabilizer_samples_min = (min as u32).min(st.stabilizer_samples_max);
             st.stabilizer_use_samples = true;
         }
         crate::widgets::checkbox_sm(ui, &mut st.use_delay_distance, t("Delay"));
-        ui.add_enabled(
+        let _ = crate::widgets::slider_f32(
+            ui,
+            &mut st.delay_distance,
+            0.0..=200.0,
+            t("Delay distance"),
+            false,
             st.use_delay_distance,
-            egui::Slider::new(&mut st.delay_distance, 0.0..=200.0)
-                .text(t("Delay distance"))
-                .suffix(" px"),
         );
         crate::widgets::checkbox_sm(ui, &mut st.finish_stabilized_curve, t("Finish line"));
         crate::widgets::checkbox_sm(ui, &mut st.stabilize_sensors, t("Stabilize sensors"));

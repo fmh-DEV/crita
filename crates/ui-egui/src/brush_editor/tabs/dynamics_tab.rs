@@ -37,15 +37,7 @@ impl BrushEditor {
         if hi < lo {
             core::mem::swap(&mut lo, &mut hi);
         }
-        if ui
-            .add(
-                egui::Slider::new(&mut pct, lo..=hi)
-                    .text(t("Strength"))
-                    .suffix("%")
-                    .fixed_decimals(0),
-            )
-            .changed()
-        {
+        if crate::widgets::slider_f32(ui, &mut pct, lo..=hi, t("Strength"), false, true) {
             opt.strength = f64::from(pct / 100.0);
         }
         self.curve_sensors_panel(ui, opt);
@@ -125,13 +117,14 @@ impl BrushEditor {
                         ui.label(t("Fan step"));
                     });
                     let mut offset = sensor.angle_offset as f32;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut offset, -180.0..=180.0)
-                                .text(t("Angle offset °")),
-                        )
-                        .changed()
-                    {
+                    if crate::widgets::slider_f32(
+                        ui,
+                        &mut offset,
+                        -180.0..=180.0,
+                        t("Angle offset °"),
+                        false,
+                        true,
+                    ) {
                         sensor.angle_offset = f64::from(offset);
                     }
                 }
@@ -266,11 +259,13 @@ impl BrushEditor {
                 ui.add_enabled_ui(air.enabled, |ui| {
                     // Krita range: 1.00..1000.00 dabs/s (Hz). Log bar so both
                     // the slow (1-10) and fast (100-1000) ends stay usable.
-                    ui.add(
-                        egui::Slider::new(&mut air.rate, AIRBRUSH_RATE_MIN..=AIRBRUSH_RATE_MAX)
-                            .text(t("Rate /s"))
-                            .logarithmic(true)
-                            .fixed_decimals(2),
+                    let _ = crate::widgets::slider_f32(
+                        ui,
+                        &mut air.rate,
+                        AIRBRUSH_RATE_MIN..=AIRBRUSH_RATE_MAX,
+                        t("Rate /s"),
+                        true,
+                        true,
                     );
                     crate::widgets::checkbox_sm(
                         ui,
@@ -334,19 +329,24 @@ impl BrushEditor {
                     crate::widgets::checkbox_sm(ui, &mut self.opts.mix_per_dab, t("Mix per dab"));
                     ui.add_enabled_ui(self.opts.mix_per_dab, |ui| {
                         let mut amt = self.opts.color_mix_amount * 100.0;
-                        if ui
-                            .add(egui::Slider::new(&mut amt, 0.0..=100.0).text(t("Mix amount %")))
-                            .changed()
-                        {
+                        if crate::widgets::slider_f32(
+                            ui,
+                            &mut amt,
+                            0.0..=100.0,
+                            t("Mix amount %"),
+                            false,
+                            true,
+                        ) {
                             self.opts.color_mix_amount = (amt / 100.0).clamp(0.0, 1.0);
                         }
-                        ui.add(
-                            egui::Slider::new(&mut self.opts.mix_sample_scale, 0.5..=4.0)
-                                .text(t("Sample radius (× dab)")),
-                        )
-                        .on_hover_text(t(
-                            "How much of the canvas around each dab is sampled for the mix.",
-                        ));
+                        let _ = crate::widgets::slider_f32(
+                            ui,
+                            &mut self.opts.mix_sample_scale,
+                            0.5..=4.0,
+                            t("Sample radius (× dab)"),
+                            false,
+                            true,
+                        );
                     });
                 });
             }
@@ -372,14 +372,14 @@ impl BrushEditor {
             OptionId::Opacity => {
                 ui.label(t(id.label()));
                 let mut pct = self.opts.opacity * 100.0;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut pct, 0.0..=100.0)
-                            .text(t("Opacity %"))
-                            .fixed_decimals(0),
-                    )
-                    .changed()
-                {
+                if crate::widgets::slider_f32(
+                    ui,
+                    &mut pct,
+                    0.0..=100.0,
+                    t("Opacity %"),
+                    false,
+                    true,
+                ) {
                     self.opts.opacity = (pct / 100.0).clamp(0.0, 1.0);
                 }
                 let mut opt = self.opts.opacity_option.clone();
@@ -389,14 +389,7 @@ impl BrushEditor {
             OptionId::Flow => {
                 ui.label(t(id.label()));
                 let mut pct = (self.opts.flow_option.strength * 100.0) as f32;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut pct, 0.0..=100.0)
-                            .text(t("Flow %"))
-                            .fixed_decimals(0),
-                    )
-                    .changed()
-                {
+                if crate::widgets::slider_f32(ui, &mut pct, 0.0..=100.0, t("Flow %"), false, true) {
                     self.opts.flow_option.strength = f64::from(pct / 100.0);
                 }
                 let mut opt = self.opts.flow_option.clone();
@@ -422,7 +415,10 @@ impl BrushEditor {
             });
         }
         if id == OptionId::Sharpness {
-            ui.add(egui::Slider::new(&mut softness, 0..=100).text("soft edge %"));
+            let mut s = i32::from(softness);
+            if crate::widgets::slider_i32(ui, &mut s, 0..=100, "soft edge %", true) {
+                softness = s.clamp(0, 100) as u8;
+            }
         }
         if id == OptionId::Mirror {
             self.opts.mirror_option.enable_horizontal = mirror_h;

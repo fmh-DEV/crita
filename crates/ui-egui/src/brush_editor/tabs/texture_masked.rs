@@ -31,20 +31,23 @@ impl BrushEditor {
                     }
                 });
             let mut strength = tex.strength * 100.0;
-            if ui
-                .add(
-                    egui::Slider::new(&mut strength, 0.0..=100.0)
-                        .text(t("Strength %"))
-                        .fixed_decimals(0),
-                )
-                .changed()
-            {
+            if crate::widgets::slider_f32(
+                ui,
+                &mut strength,
+                0.0..=100.0,
+                t("Strength %"),
+                false,
+                true,
+            ) {
                 tex.strength = strength / 100.0;
             }
-            ui.add(
-                egui::Slider::new(&mut tex.scale, 2.0..=64.0)
-                    .text(t("Scale px"))
-                    .fixed_decimals(0),
+            let _ = crate::widgets::slider_f32(
+                ui,
+                &mut tex.scale,
+                2.0..=64.0,
+                t("Scale px"),
+                false,
+                true,
             );
         });
     }
@@ -111,12 +114,14 @@ impl BrushEditor {
                         &mut self.opts.masked_brush.use_master_size,
                         t("Use master size"),
                     );
-                    ui.add_enabled_ui(!self.opts.masked_brush.use_master_size, |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut self.opts.masked_brush.size, 1.0..=500.0)
-                                .text(t("Size")),
-                        );
-                    });
+                    let _ = crate::widgets::slider_f32(
+                        ui,
+                        &mut self.opts.masked_brush.size,
+                        1.0..=500.0,
+                        t("Size"),
+                        false,
+                        !self.opts.masked_brush.use_master_size,
+                    );
                 });
                 ui.separator();
                 // Reuse the full Brush Tip editor on the secondary tip by
@@ -165,14 +170,14 @@ impl BrushEditor {
                 // percent slider, then the shared sensors/curve tail.
                 ui.label(t("Opacity"));
                 let mut pct = self.opts.masked_brush.opacity * 100.0;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut pct, 0.0..=100.0)
-                            .text(t("Opacity %"))
-                            .fixed_decimals(0),
-                    )
-                    .changed()
-                {
+                if crate::widgets::slider_f32(
+                    ui,
+                    &mut pct,
+                    0.0..=100.0,
+                    t("Opacity %"),
+                    false,
+                    true,
+                ) {
                     self.opts.masked_brush.opacity = pct / 100.0;
                 }
                 let mut opt = self.opts.masked_brush.opacity_option.clone();
@@ -184,14 +189,7 @@ impl BrushEditor {
                 // percent slider, then the shared sensors/curve tail.
                 ui.label(t("Flow"));
                 let mut pct = self.opts.masked_brush.flow * 100.0;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut pct, 0.0..=100.0)
-                            .text(t("Flow %"))
-                            .fixed_decimals(0),
-                    )
-                    .changed()
-                {
+                if crate::widgets::slider_f32(ui, &mut pct, 0.0..=100.0, t("Flow %"), false, true) {
                     self.opts.masked_brush.flow = pct / 100.0;
                 }
                 let mut opt = self.opts.masked_brush.flow_option.clone();

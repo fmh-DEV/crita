@@ -363,19 +363,18 @@ impl BrushEditor {
                 self.write_precision();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut level = self.precision_ui.level.clamp(1, 5);
-                ui.add_enabled_ui(!self.precision_ui.auto, |ui| {
-                    let resp = ui.add(
-                        egui::Slider::new(&mut level, 1..=5)
-                            .show_value(true)
-                            .clamping(egui::SliderClamping::Always),
-                    );
-                    if resp.changed() {
-                        self.precision_ui.level = level.clamp(1, 5);
-                        self.write_precision();
-                    }
-                    resp.on_hover_text(precision_tooltip(level));
-                });
+                use craft::ui::contract::{Bind, Props as _, Show as _};
+                let mut level = f64::from(self.precision_ui.level.clamp(1, 5));
+                let out = craft::ui::value_drag::Slider::new(Bind::bound(&mut level), 1.0..=5.0)
+                    .step(1.0)
+                    .enabled(!self.precision_ui.auto)
+                    .show(ui);
+                if out.response.changed() {
+                    self.precision_ui.level = (level.round() as u8).clamp(1, 5);
+                    self.write_precision();
+                }
+                out.response
+                    .on_hover_text(precision_tooltip(self.precision_ui.level));
                 ui.label(t("Precision:"));
             });
         });

@@ -755,10 +755,13 @@ impl CritaApp {
                 OptionId::Size => {
                     // Same range/scale as Brush Tip -> Diameter (both edit
                     // `opts.size`) so the two never disagree above 120 px.
-                    ui.add(
-                        egui::Slider::new(&mut self.brush_editor.opts.size, 1.0..=1000.0)
-                            .logarithmic(true)
-                            .text(crate::i18n::t("Brush size")),
+                    crate::widgets::slider_f32(
+                        ui,
+                        &mut self.brush_editor.opts.size,
+                        1.0..=1000.0,
+                        crate::i18n::t("Brush size"),
+                        true,
+                        true,
                     );
                 }
                 OptionId::Opacity => {
@@ -766,22 +769,27 @@ impl CritaApp {
                     // (0..100%), not a fixed opacity. The fixed `opts.opacity`
                     // lives nowhere in Tool Settings.
                     let mut v = (self.brush_editor.opts.opacity_option.strength * 100.0) as f32;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut v, 0.0..=100.0)
-                                .text(crate::i18n::t("Opacity %")),
-                        )
-                        .changed()
-                    {
+                    if crate::widgets::slider_f32(
+                        ui,
+                        &mut v,
+                        0.0..=100.0,
+                        crate::i18n::t("Opacity %"),
+                        false,
+                        true,
+                    ) {
                         self.brush_editor.opts.opacity_option.strength = f64::from(v / 100.0);
                     }
                 }
                 OptionId::Flow => {
                     let mut v = (self.brush_editor.opts.flow_option.strength * 100.0) as f32;
-                    if ui
-                        .add(egui::Slider::new(&mut v, 0.0..=100.0).text(crate::i18n::t("Flow %")))
-                        .changed()
-                    {
+                    if crate::widgets::slider_f32(
+                        ui,
+                        &mut v,
+                        0.0..=100.0,
+                        crate::i18n::t("Flow %"),
+                        false,
+                        true,
+                    ) {
                         self.brush_editor.opts.flow_option.strength = f64::from(v / 100.0);
                     }
                 }
@@ -797,53 +805,70 @@ impl CritaApp {
                 }
                 OptionId::Rotation => {
                     let mut deg = self.brush_editor.opts.tip.angle.to_degrees();
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut deg, -180.0..=180.0)
-                                .text(crate::i18n::t("Angle °")),
-                        )
-                        .changed()
-                    {
+                    if crate::widgets::slider_f32(
+                        ui,
+                        &mut deg,
+                        -180.0..=180.0,
+                        crate::i18n::t("Angle °"),
+                        false,
+                        true,
+                    ) {
                         self.brush_editor.opts.tip.angle = deg.to_radians();
                         opt_changed = true;
                     }
                 }
                 OptionId::Ratio => {
                     let mut v = self.brush_editor.opts.ratio_option.strength as f32;
-                    if ui
-                        .add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Ratio")))
-                        .changed()
-                    {
+                    if crate::widgets::slider_f32(
+                        ui,
+                        &mut v,
+                        0.0..=1.0,
+                        crate::i18n::t("Ratio"),
+                        false,
+                        true,
+                    ) {
                         self.brush_editor.opts.ratio_option.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Softness => {
                     let mut v = self.brush_editor.opts.softness_option.strength as f32;
-                    if ui
-                        .add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Softness")))
-                        .changed()
-                    {
+                    if crate::widgets::slider_f32(
+                        ui,
+                        &mut v,
+                        0.0..=1.0,
+                        crate::i18n::t("Softness"),
+                        false,
+                        true,
+                    ) {
                         self.brush_editor.opts.softness_option.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Sharpness => {
                     let mut v = self.brush_editor.opts.sharpness_option.strength as f32;
-                    if ui
-                        .add(egui::Slider::new(&mut v, 0.0..=1.0).text(crate::i18n::t("Sharpness")))
-                        .changed()
-                    {
+                    if crate::widgets::slider_f32(
+                        ui,
+                        &mut v,
+                        0.0..=1.0,
+                        crate::i18n::t("Sharpness"),
+                        false,
+                        true,
+                    ) {
                         self.brush_editor.opts.sharpness_option.strength = f64::from(v);
                         opt_changed = true;
                     }
                 }
                 OptionId::Scatter => {
                     let mut v = self.brush_editor.opts.scatter_option.strength as f32;
-                    if ui
-                        .add(egui::Slider::new(&mut v, 0.0..=5.0).text(crate::i18n::t("Scatter")))
-                        .changed()
-                    {
+                    if crate::widgets::slider_f32(
+                        ui,
+                        &mut v,
+                        0.0..=5.0,
+                        crate::i18n::t("Scatter"),
+                        false,
+                        true,
+                    ) {
                         self.brush_editor.opts.scatter_option.strength = f64::from(v);
                         opt_changed = true;
                     }
@@ -1066,13 +1091,14 @@ impl CritaApp {
                             }
                         });
                         // Masked spacing.
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut mb.spacing, 0.02..=10.0)
-                                    .text(crate::i18n::t("Masked Spacing")),
-                            )
-                            .changed()
-                        {
+                        if crate::widgets::slider_f32(
+                            ui,
+                            &mut mb.spacing,
+                            0.02..=10.0,
+                            crate::i18n::t("Masked Spacing"),
+                            false,
+                            true,
+                        ) {
                             masked_changed = true;
                         }
                         ui.horizontal(|ui| {
@@ -1095,28 +1121,28 @@ impl CritaApp {
                         // Single control = the option Strength (the same value
                         // the editor edits). No separate base opacity field.
                         let mut pct = mb.opacity * 100.0;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut pct, 0.0..=100.0)
-                                    .text(crate::i18n::t("Masked Opacity %"))
-                                    .fixed_decimals(0),
-                            )
-                            .changed()
-                        {
+                        if crate::widgets::slider_f32(
+                            ui,
+                            &mut pct,
+                            0.0..=100.0,
+                            crate::i18n::t("Masked Opacity %"),
+                            false,
+                            true,
+                        ) {
                             mb.opacity = pct / 100.0;
                             masked_changed = true;
                         }
                     }
                     MaskedItem::Flow => {
                         let mut pct = mb.flow * 100.0;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut pct, 0.0..=100.0)
-                                    .text(crate::i18n::t("Masked Flow %"))
-                                    .fixed_decimals(0),
-                            )
-                            .changed()
-                        {
+                        if crate::widgets::slider_f32(
+                            ui,
+                            &mut pct,
+                            0.0..=100.0,
+                            crate::i18n::t("Masked Flow %"),
+                            false,
+                            true,
+                        ) {
                             mb.flow = pct / 100.0;
                             masked_changed = true;
                         }
@@ -1130,39 +1156,40 @@ impl CritaApp {
                             ) {
                                 masked_changed = true;
                             }
-                            ui.add_enabled_ui(!mb.use_master_size, |ui| {
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut mb.size, 1.0..=500.0)
-                                            .text(crate::i18n::t("Masked Size")),
-                                    )
-                                    .changed()
-                                {
-                                    masked_changed = true;
-                                }
-                            });
+                            if crate::widgets::slider_f32(
+                                ui,
+                                &mut mb.size,
+                                1.0..=500.0,
+                                crate::i18n::t("Masked Size"),
+                                false,
+                                !mb.use_master_size,
+                            ) {
+                                masked_changed = true;
+                            }
                         });
                     }
                     MaskedItem::Ratio => {
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut mb.tip.ratio, 0.0..=1.0)
-                                    .text(crate::i18n::t("Masked Ratio")),
-                            )
-                            .changed()
-                        {
+                        if crate::widgets::slider_f32(
+                            ui,
+                            &mut mb.tip.ratio,
+                            0.0..=1.0,
+                            crate::i18n::t("Masked Ratio"),
+                            false,
+                            true,
+                        ) {
                             masked_changed = true;
                         }
                     }
                     MaskedItem::Rotation => {
                         let mut deg = mb.tip.angle.to_degrees();
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut deg, -180.0..=180.0)
-                                    .text(crate::i18n::t("Masked Angle °")),
-                            )
-                            .changed()
-                        {
+                        if crate::widgets::slider_f32(
+                            ui,
+                            &mut deg,
+                            -180.0..=180.0,
+                            crate::i18n::t("Masked Angle °"),
+                            false,
+                            true,
+                        ) {
                             mb.tip.angle = deg.to_radians();
                             masked_changed = true;
                         }
@@ -1192,13 +1219,14 @@ impl CritaApp {
                     }
                     MaskedItem::Scatter => {
                         let mut amt = mb.scatter_option.strength as f32;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut amt, 0.0..=5.0)
-                                    .text(crate::i18n::t("Masked Scatter")),
-                            )
-                            .changed()
-                        {
+                        if crate::widgets::slider_f32(
+                            ui,
+                            &mut amt,
+                            0.0..=5.0,
+                            crate::i18n::t("Masked Scatter"),
+                            false,
+                            true,
+                        ) {
                             mb.scatter_option.strength = amt as f64;
                             masked_changed = true;
                         }
@@ -1249,13 +1277,14 @@ impl CritaApp {
                     tex_changed = true;
                 }
                 let mut strength = tex.strength * 100.0;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut strength, 0.0..=100.0)
-                            .text(crate::i18n::t("Strength %")),
-                    )
-                    .changed()
-                {
+                if crate::widgets::slider_f32(
+                    ui,
+                    &mut strength,
+                    0.0..=100.0,
+                    crate::i18n::t("Strength %"),
+                    false,
+                    true,
+                ) {
                     tex.strength = strength / 100.0;
                     tex_changed = true;
                 }

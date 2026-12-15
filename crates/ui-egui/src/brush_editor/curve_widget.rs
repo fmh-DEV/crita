@@ -190,22 +190,31 @@ pub(crate) fn spacing_from_frac(frac: f64) -> f64 {
     SPACING_MIN + frac.powf(1.0 / SPACING_POW) * (SPACING_MAX - SPACING_MIN)
 }
 
-/// Non-linear Spacing slider. Draws over the bar fraction (linear thumb travel)
-/// but shows and parses the real value: `custom_formatter` prints
-/// `spacing_from_frac`, `custom_parser` maps a typed value back to the fraction.
-/// Returns `true` when the value changed.
+/// Non-linear Spacing slider. Maps the value over the bar fraction through the
+/// same `spacing_curve_frac` curve (a `craft` slider with a `Custom` scale),
+/// showing the real value. Draws its `label` inline before the bar (the bare
+/// `craft` slider does not paint it). Returns `true` when the value changed.
 pub(crate) fn spacing_slider(ui: &mut egui::Ui, value: &mut f32, label: &str) -> bool {
-    let mut frac = spacing_curve_frac(*value as f64);
-    let response = ui.add(
-        egui::Slider::new(&mut frac, 0.0..=1.0)
-            .custom_formatter(|f, _| format!("{:.2}", spacing_from_frac(f)))
-            .custom_parser(|s| s.trim().parse::<f64>().ok().map(spacing_curve_frac))
-            .text(label),
-    );
-    if response.changed() {
-        *value = spacing_from_frac(frac) as f32;
-        true
-    } else {
-        false
+    use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
+    use craft::ui::value_drag::{Slider, SliderScale};
+    // Track position (0..1) <-> spacing value, through the shared curve.
+    let position = |v: f64, _min: f64, _max: f64| spacing_curve_frac(v);
+    let value_at = |t: f64, _min: f64, _max: f64| spacing_from_frac(t);
+    let mut v = f64::from(*value);
+    let changed = ui
+        .horizontal(|ui| {
+            ui.label(egui::RichText::new(label).small());
+            Slider::new(Bind::bound(&mut v), SPACING_MIN..=SPACING_MAX)
+                .scale(SliderScale::custom(position, value_at))
+                .label(label.to_owned())
+                .sizing(Sizing::FillWidth)
+                .show(ui)
+                .response
+                .changed()
+        })
+        .inner;
+    if changed {
+        *value = v as f32;
     }
+    changed
 }
