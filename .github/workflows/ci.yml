@@ -22,9 +22,10 @@ env:
 jobs:
   test:
     name: ${{ matrix.os }}
-    # macOS is required: crita-input has macOS-only (cfg(target_os = "macos"))
-    # AppKit code that must be compiled and its tests exercised. Linux builds
-    # the rest (winit X11/Wayland) to catch cross-platform breakage.
+    # macOS is required: craft-tablet's AppKit pen reader (and the native
+    # menu/window code) is macOS-only and must be compiled and exercised there.
+    # Linux builds the rest (winit X11/Wayland + craft-tablet's XInput2 /
+    # Wayland readers) to catch cross-platform breakage.
     strategy:
       fail-fast: false
       matrix:

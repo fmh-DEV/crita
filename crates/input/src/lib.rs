@@ -1,30 +1,23 @@
-//! Input de caneta que a camada de janelas (winit) descarta: pressão, tilt,
-//! rotação e qual ponta está em uso (caneta ou borracha) — ADR-0003, item 3.
+//! Camada de normalização do input de caneta: pressão, tilt, rotação e qual
+//! ponta está em uso (caneta ou borracha) — ADR-0003, item 4.
 //!
-//! Port de photocraft-tablet (PhotoCraft, github.com/storytold/photocraft —
-//! Apache-2.0; o projeto é GPL-3.0-or-later, reuso compatível; proveniência
-//! mantida, golden rule 5). Modelo: um monitor local do AppKit (macOS) lê os
-//! campos de tablet de cada NSEvent antes de o winit despachá-lo, então todo
-//! evento de ponteiro que a UI trata já tem sua amostra de caneta corrente.
-//! Backends Linux X11 (x11rb) e Windows (WM_POINTER/WinTab) ficam para
-//! depois (ADR-0003). unsafe isolado em `macos.rs`, comentários SAFETY.
+//! Os leitores nativos que a camada de janelas (winit) não entrega agora vêm
+//! do `craft-tablet` (`craft::tablet`): AppKit no macOS, XInput2/Xwayland no
+//! Linux, `zwp_tablet_v2` no Wayland nativo e Windows Ink/WinTab no Windows.
+//! Este crate fica 100% puro e sem dependências de plataforma: só define a
+//! amostra normalizada [`TabletSample`] e o helper puro
+//! [`TabletSample::from_radians`] que converte o `craft::tablet::Sample` cru
+//! para as convenções do workspace. Assim `crita-input` permanece livre de
+//! `egui`/GUI (golden rule 1).
 //!
-//! A cola de plataforma só lê valores crus e entrega ao mapeamento puro em
-//! [`appkit`], que normaliza, faz clamp e rastreia o estado da caneta.
+//! Proveniência: o modelo de mapeamento vem de photocraft-tablet (PhotoCraft,
+//! github.com/storytold/photocraft — Apache-2.0; o projeto é
+//! GPL-3.0-or-later, reuso compatível; golden rule 5).
 //!
 //! Convenções: as do `PenSample` do core (ADR-0003, item 4) — tilt
-//! normalizado -1..1 por eixo (GIMP; o photocraft converte para graus W3C,
-//! aqui a conversão para o domínio .kpp/Krita -60..60° acontece nos
+//! normalizado -1..1 por eixo (GIMP: +x para a direita, +y na direção do
+//! usuário; a conversão para graus W3C/-60..60° do .kpp/Krita acontece nos
 //! sensores do brush engine), rotação em radianos 0..2π, mouse = pressão 1.0.
-//!
-//! Uma amostra é reportada por callback: `Some(sample)` enquanto a caneta
-//! está em uso (hover ou tocando), `None` quando o ponteiro volta a ser
-//! mouse.
-
-pub mod appkit;
-
-#[cfg(target_os = "macos")]
-pub mod macos;
 
 /// Uma leitura da caneta (equivalente ao `Sample` do photocraft-tablet, nas
 /// convenções do `PenSample` do core).
@@ -55,8 +48,7 @@ impl Default for TabletSample {
 }
 
 impl TabletSample {
-    /// Builds the normalized sample from a platform reader's raw values, using
-    /// the W3C/craft radian conventions: `tilt_rad` is tilt toward +x/+y in
+    /// Builds the normalized sample from a platform reader's raw values, using    /// the W3C/craft radian conventions: `tilt_rad` is tilt toward +x/+y in
     /// radians (a pen reports at most ±60°), and `rotation_rad` is barrel
     /// rotation in radians in `−π..π`. Converts tilt to the GIMP/Krita `-1..=1`
     /// per-axis convention (`deg / 60`, clamped) and wraps rotation into
@@ -121,48 +113,6 @@ impl TabletSample {
     }
 }
 
-/// O que um evento cru de plataforma significa para a amostra corrente.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Update {
-    /// Nada a reportar (evento que este módulo não mapeia).
-    Keep,
-    /// A nova amostra: `Some` para caneta, `None` para mouse.
-    Set(Option<TabletSample>),
-}
-
-/// Por que o input de tablet não pôde ser iniciado.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Error {
-    /// Deve ser chamado na main thread (AppKit).
-    NotMainThread,
-    /// A plataforma ou o display server não oferece o necessário.
-    Unsupported(String),
-    /// A chamada de plataforma falhou.
-    Platform(String),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::NotMainThread => write!(f, "input de tablet deve ser iniciado na main thread"),
-            Error::Unsupported(why) => write!(f, "input de tablet não suportado: {why}"),
-            Error::Platform(why) => write!(f, "input de tablet falhou: {why}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-/// Sanitiza a amostra e roda o callback do usuário sem deixar um panic
-/// atravessar o event loop da plataforma (um unwind por um bloco
-/// Objective-C ou thread destacada abortaria ou pararia o input
-/// silenciosamente).
-pub fn deliver(callback: &dyn Fn(Option<TabletSample>), sample: Option<TabletSample>) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        callback(sample.map(TabletSample::sanitized))
-    }));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,24 +162,6 @@ mod tests {
                 .abs()
                 < 1e-5
         );
-    }
-
-    #[test]
-    fn deliver_contains_a_panicking_callback() {
-        let seen = std::cell::Cell::new(None);
-        deliver(
-            &|s| seen.set(s),
-            Some(TabletSample {
-                pressure: 3.0,
-                ..Default::default()
-            }),
-        );
-        assert_eq!(
-            seen.get().map(|s| s.pressure),
-            Some(1.0),
-            "sanitizado na saída"
-        );
-        deliver(&|_| panic!("boom"), None);
     }
 
     #[test]
