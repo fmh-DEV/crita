@@ -544,6 +544,179 @@ mod craft_tree_tests {
             .count()
     }
 
+    /// The `Slider` node whose label contains `label`.
+    fn slider_node<'a>(
+        h: &'a egui_kittest::Harness<'static, BrushEditor>,
+        label: &'a str,
+    ) -> egui_kittest::Node<'a> {
+        h.get_all(By::new().role(Role::Slider).label_contains(label))
+            .next()
+            .unwrap_or_else(|| panic!("nenhum slider contendo {label:?}"))
+    }
+
+    /// The numeric value a `Slider` node reports to accessibility.
+    fn slider_value(node: &egui_kittest::Node<'_>) -> f64 {
+        node.accesskit_node()
+            .numeric_value()
+            .unwrap_or_else(|| panic!("slider sem valor numérico"))
+    }
+
+    /// Sets a `Slider` through the accessibility SetValue action (how assistive
+    /// tech edits it), leaving the assertion to the caller.
+    fn set_slider(h: &mut egui_kittest::Harness<'static, BrushEditor>, label: &str, value: f64) {
+        slider_node(h, label).set_value_accesskit(value);
+        h.run();
+    }
+
+    /// Every `Slider` node whose label contains `label`, in render order.
+    fn diameter_nodes<'a>(
+        h: &'a egui_kittest::Harness<'static, BrushEditor>,
+        label: &'a str,
+    ) -> Vec<egui_kittest::Node<'a>> {
+        h.get_all(By::new().role(Role::Slider).label_contains(label))
+            .collect()
+    }
+
+    /// Sets the `index`-th `Slider` (render order) whose label contains `label`
+    /// through the accessibility SetValue action.
+    fn set_slider_at(
+        h: &mut egui_kittest::Harness<'static, BrushEditor>,
+        label: &str,
+        index: usize,
+        value: f64,
+    ) {
+        h.get_all(By::new().role(Role::Slider).label_contains(label))
+            .nth(index)
+            .unwrap_or_else(|| panic!("slider {index} contendo {label:?}"))
+            .set_value_accesskit(value);
+        h.run();
+    }
+
+    #[test]
+    fn brush_tip_auto_has_a_diameter_slider_distinct_from_general_size() {
+        // Krita's `General -> Brush Tip -> Auto` order has a Diameter between
+        // Antialias edges and Ratio, bound to `opts.size` (the base diameter,
+        // NOT the General -> Size dynamics curve which renders `Size` in its
+        // own panel). BrushEditor::default selects General -> Size, so the
+        // curve panel shows too: exactly one "Diameter", and it is the tip's.
+        let mut ed = BrushEditor::default();
+        assert_eq!(ed.selected, OptionId::Size, "General -> Size selecionado");
+        assert_eq!(ed.opts.brush_type, crita_brush_engine::BrushType::Auto);
+        ed.opts.tip.ratio = 0.5;
+        let mut h = harness(ed);
+        assert_eq!(slider_count(&h, "Diameter"), 1, "um Diameter no Brush Tip");
+        assert_eq!(
+            slider_count(&h, "Ratio"),
+            1,
+            "Ratio continua logo depois do Diameter"
+        );
+        assert!((slider_value(&slider_node(&h, "Diameter")) - 24.0).abs() < 1e-3);
+        set_slider(&mut h, "Diameter", 8.01);
+        assert!(
+            (h.state().opts.size - 8.01).abs() < 1e-3,
+            "Diameter edita opts.size: {}",
+            h.state().opts.size
+        );
+        // Above the old Tool Settings cap: still reachable from the tip tab.
+        set_slider(&mut h, "Diameter", 480.0);
+        assert!((h.state().opts.size - 480.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn diameter_edits_the_same_size_as_tool_settings_predefined_and_auto_spacing() {
+        // Brush Tip -> Diameter, Predefined's Size, Tool Settings' "Brush size"
+        // and Auto Spacing all read/write the single `opts.size`.
+        //
+        // 1) Auto: editing Diameter moves the field Auto Spacing reads (the
+        //    effective fraction coeff/√size drops with a bigger brush).
+        let mut ed = BrushEditor::default();
+        ed.opts.tip.auto_spacing = true;
+        ed.opts.tip.auto_spacing_coeff = 0.5;
+        let mut h = harness(ed);
+        let frac_before =
+            h.state().opts.tip.auto_spacing_coeff / h.state().opts.size.max(1.0).sqrt();
+        set_slider(&mut h, "Diameter", 96.0);
+        assert!((h.state().opts.size - 96.0).abs() < 1e-3);
+        let frac_after =
+            h.state().opts.tip.auto_spacing_coeff / h.state().opts.size.max(1.0).sqrt();
+        assert!(
+            frac_after < frac_before,
+            "Auto Spacing acompanha o novo diâmetro ({frac_before} -> {frac_after})"
+        );
+
+        // 2) Predefined shows the same value (its "Size" slider binds opts.size);
+        //    editing it there is visible to the Auto tab again.
+        let mut ed = BrushEditor::default();
+        ed.opts.brush_type = crita_brush_engine::BrushType::Predefined;
+        ed.opts.size = 48.0;
+        let mut h = harness(ed);
+        assert!((slider_value(&slider_node(&h, "Size")) - 48.0).abs() < 1e-3);
+        set_slider(&mut h, "Size", 123.0);
+        assert!(
+            (h.state().opts.size - 123.0).abs() < 1e-3,
+            "Predefined Size edita o mesmo opts.size"
+        );
+        // Tool Settings mirrors `brush_editor.opts.size` (state.rs) with the
+        // same 1..=1000 range, so above the old 120 cap both agree exactly.
+        set_slider(&mut h, "Size", 480.0);
+        assert!((h.state().opts.size - 480.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn masked_brush_tip_diameter_respects_use_master_size() {
+        // Masked Brush -> Brush Tip reuses tip_ui on the secondary tip. The
+        // primary Brush Tip header also renders a Diameter, so two are present;
+        // the secondary one is the last (rendered in the right panel after the
+        // header). With `Use master size` on, the secondary Diameter is disabled
+        // and shows the effective size (ratio × primary); edits are discarded.
+        // With it off, dragging Diameter writes `masked_brush.size` and leaves
+        // the primary alone.
+        let mut ed = BrushEditor::default();
+        ed.opts.size = 40.0;
+        ed.opts.masked_brush.enabled = true;
+        ed.opts.masked_brush.size = 30.0;
+        ed.opts.masked_brush.master_size_ratio = 0.5;
+        ed.opts.masked_brush.use_master_size = true;
+        ed.select_masked_for_test(MaskedItem::BrushTip);
+        let mut h = harness(ed);
+        let nodes = diameter_nodes(&h, "Diameter");
+        assert_eq!(nodes.len(), 2, "ponta primária + ponta secundária");
+        assert!(
+            !nodes[0].accesskit_node().is_disabled(),
+            "a ponta primária segue editável"
+        );
+        assert!(
+            nodes[1].accesskit_node().is_disabled(),
+            "a Diameter da ponta secundária fica desabilitada com Use master size"
+        );
+        assert!(
+            (slider_value(&nodes[1]) - 20.0).abs() < 1e-3,
+            "mostra o tamanho efetivo (40 × 0.5): {}",
+            slider_value(&nodes[1])
+        );
+        // A SetValue on the disabled slider is a no-op; the readback path must
+        // not touch the masked size either.
+        set_slider_at(&mut h, "Diameter", 1, 77.0);
+        assert_eq!(h.state().opts.size, 40.0, "ponta primária intacta");
+        assert_eq!(h.state().opts.masked_brush.size, 30.0, "mb.size intacto");
+
+        // Unlock: the secondary Diameter is enabled and edits masked_brush.size;
+        // the primary stays at 40.
+        h.state_mut().opts.masked_brush.use_master_size = false;
+        h.run();
+        let nodes = diameter_nodes(&h, "Diameter");
+        assert_eq!(nodes.len(), 2);
+        assert!(!nodes[1].accesskit_node().is_disabled(), "desbloqueada");
+        assert!((slider_value(&nodes[1]) - 30.0).abs() < 1e-3);
+        set_slider_at(&mut h, "Diameter", 1, 61.5);
+        assert!(
+            (h.state().opts.masked_brush.size - 61.5).abs() < 1e-3,
+            "Diameter edita masked_brush.size: {}",
+            h.state().opts.masked_brush.size
+        );
+        assert_eq!(h.state().opts.size, 40.0, "ponta primária continua 40");
+    }
+
     #[test]
     fn one_press_selects_and_routes_panel_no_double_click() {
         // CRITICAL: a single press (LeadMoved on PressPhase::Down — a mouse

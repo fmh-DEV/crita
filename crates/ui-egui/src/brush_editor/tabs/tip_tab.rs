@@ -15,6 +15,22 @@ use crate::brush_editor::tip_preview::{
 use crate::brush_editor::BrushEditor;
 use crate::i18n::t;
 
+/// The Diameter slider bound directly to the brush's base size, so it can be
+/// called while `opts.tip` is mutably borrowed. Logarithmic keeps both fine
+/// (`8.01 px`) and big (`1000 px`) brushes easy to adjust; disabled when the
+/// tip is locked to the primary (Masked Brush `Use master size`).
+pub(crate) fn diameter_slider(ui: &mut egui::Ui, size: &mut f32, enabled: bool, label: &str) {
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.add(
+            egui::Slider::new(size, 1.0..=1000.0)
+                .logarithmic(true)
+                .text(label)
+                .suffix(" px")
+                .fixed_decimals(2),
+        );
+    });
+}
+
 impl BrushEditor {
     pub(crate) fn tip_ui(&mut self, ui: &mut egui::Ui) {
         // Three exclusive tabs (Krita: Auto / Predefined / Text, each keeping
@@ -132,6 +148,17 @@ impl BrushEditor {
                         });
                 });
                 crate::widgets::checkbox_sm(ui, &mut tip.antialias, t("Antialias edges"));
+
+                // Diameter: the brush's base size in px (`opts.size`, the same
+                // field as Tool Settings' "Brush size" and the Predefined tab's
+                // "Size" — not the Size *dynamics* curve in General). Auto
+                // Spacing below reads it.
+                diameter_slider(
+                    ui,
+                    &mut self.opts.size,
+                    !self.tip_size_locked,
+                    &t("Diameter"),
+                );
 
                 let mut ratio = tip.ratio;
                 if ui
@@ -337,8 +364,9 @@ impl BrushEditor {
         ));
         ui.add_space(4.0);
         // Size (Krita shows it here; it is the same value as Tool Settings'
-        // "Brush size" — `opts.size` — not a second copy).
-        ui.add(egui::Slider::new(&mut self.opts.size, 1.0..=1000.0).text(t("Size")));
+        // "Brush size" — `opts.size` — not a second copy). Disabled when the
+        // Masked Brush locks the secondary tip to the master size.
+        diameter_slider(ui, &mut self.opts.size, !self.tip_size_locked, &t("Size"));
         // Rotation.
         let mut angle = self.opts.tip.angle.to_degrees();
         if ui

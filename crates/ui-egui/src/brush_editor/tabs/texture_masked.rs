@@ -127,8 +127,18 @@ impl BrushEditor {
                 let saved_sampled = std::mem::replace(&mut self.opts.sampled, mb.sampled.clone());
                 let saved_size = self.opts.size;
                 let saved_spacing = self.opts.spacing;
+                let saved_size_locked = self.tip_size_locked;
                 self.opts.brush_type = mb.brush_type;
-                self.opts.size = mb.size;
+                // Krita: with `Use master size` on, the secondary diameter follows
+                // the primary — show that effective size on a disabled control
+                // instead of `mb.size` (whose edits are discarded on readback).
+                if mb.use_master_size {
+                    self.opts.size = mb.effective_size(saved_size);
+                    self.tip_size_locked = true;
+                } else {
+                    self.opts.size = mb.size;
+                    self.tip_size_locked = false;
+                }
                 self.opts.spacing = mb.spacing;
                 self.tip_ui(ui);
                 // Read back what the tip editor changed.
@@ -140,6 +150,7 @@ impl BrushEditor {
                 self.opts.brush_type = saved_type;
                 self.opts.size = saved_size;
                 self.opts.spacing = saved_spacing;
+                self.tip_size_locked = saved_size_locked;
                 self.opts.masked_brush = mb;
                 self.opts.masked_brush.spacing = new_spacing;
                 self.opts.masked_brush.brush_type = new_type;

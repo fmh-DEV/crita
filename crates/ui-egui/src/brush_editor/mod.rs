@@ -94,6 +94,10 @@ pub struct BrushEditor {
     preview_params: Option<PixelBrushParams>,
     fade_link: bool,
     soft_drag: Option<usize>,
+    /// True while `tip_ui` renders the Masked Brush's secondary tip with
+    /// `Use master size` on: the tip's Diameter/Size follows the primary and is
+    /// shown disabled (edits would be discarded on readback anyway).
+    tip_size_locked: bool,
     /// Single registry of which settings are mirrored into the Tool Settings
     /// panel (replaces the old loose arrays/flags). See [`ExposedSettings`].
     pub exposed: ExposedSettings,
@@ -212,6 +216,7 @@ impl Default for BrushEditor {
             preview_params: None,
             fade_link: true,
             soft_drag: None,
+            tip_size_locked: false,
             exposed: ExposedSettings::default(),
             selected_texture: false,
             tree_open: {

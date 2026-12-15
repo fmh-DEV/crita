@@ -725,8 +725,11 @@ impl CritaApp {
             }
             match id {
                 OptionId::Size => {
+                    // Same range/scale as Brush Tip -> Diameter (both edit
+                    // `opts.size`) so the two never disagree above 120 px.
                     ui.add(
-                        egui::Slider::new(&mut self.brush_editor.opts.size, 2.0..=120.0)
+                        egui::Slider::new(&mut self.brush_editor.opts.size, 1.0..=1000.0)
+                            .logarithmic(true)
                             .text(crate::i18n::t("Brush size")),
                     );
                 }

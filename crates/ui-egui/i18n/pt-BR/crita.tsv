@@ -87,6 +87,7 @@
 	Writes the canvas and window pixels to target/tmp	Grava a imagem do canvas e os pixels da janela em target/tmp
 	Mask Type	Tipo de máscara
 	Antialias edges	Suavizar bordas
+	Diameter	Diâmetro
 	Softness curve	Curva de suavidade
 	Default	Padrão
 	Soft	Suave
