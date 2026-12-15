@@ -375,19 +375,20 @@ fn repair_layer(base: &Vec3, tint: &Vec3, a: f64, c: &Vec3) -> Vec3 {
 /// PBM: mistura `base` e `tint` (sRGB 0..1) com fração `a` de `tint`
 /// (0 → base, 1 → tint). Entrada/`a` são `f32`; o cálculo é `f64`.
 ///
-/// **Idempotência:** misturar uma cor com ela mesma devolve a própria cor. Isto
-/// não é só uma otimização: o núcleo tem uma **singularidade** para cores com
-/// `B` alto e `R≈G≈0` (azul puro `(0,0,1)` tem o canal transformado
-/// `vb0 = 0.745·r + 0.304·g − 0.0493·b = −0.049 < 0`; o `kc()` então clampa
-/// `v→0`, cai em `s=EPS`, gera K/S enorme e assimétrico, e a inversa `PBM_MI`
-/// injeta vermelho). Ciano `(0,1,1)` tem `vb0=+0.255` e por isso não dispara.
-/// No "pincel sujo" (`mix_dab_color`) a saída do PBM é realimentada dab a dab;
-/// sem o curtocircuito, esse viés acumula (`pbm(azul,azul) → R≈0.15` após
-/// algumas iterações) e o traço vira magenta/vermelho. Aqui, quando `base ≈
-/// tint` (|Δ| ≤ 1/128 por canal), devolvemos `base` — eliminando a
-/// singularidade no caso patológico **sem** mexer no resultado para pigmentos
-/// distintos (os vetores de referência continuam idênticos). Determinístico,
-/// `f32`, sem alocação.
+/// **Estabilidade em pigmentos quase-iguais:** o núcleo físico é feito para dois
+/// pigmentos *distintos*. Para cores muito próximas ele (a) é instável — o
+/// `repair_layer` empurra `+G/−B` e torce a matiz a cada chamada, o que o laço
+/// "pincel sujo" (`mix_dab_color`) realimenta por dab: ciano sobre preto vira
+/// verde-limão em vez do teal; e (b) tem uma **singularidade** para cores com
+/// `B` alto e `R≈G≈0` (azul puro `(0,0,1)`: `vb0 = 0.745·r + 0.304·g −
+/// 0.0493·b = −0.049 < 0`, o `kc()` clampa `v→0`, K/S enorme e assimétrico, e a
+/// inversa `PBM_MI` injeta vermelho; `pbm(azul,azul) → R≈0.15`). Por isso, quando
+/// as duas cores são **quase-iguais** (`|Δ| ≤ 0.05` por canal) **ou da mesma
+/// matiz** (mesmo pigmento em brilhos diferentes; matiz a ≤ 43° e ambas com
+/// croma), usamos um blend linear puro — estável, simétrico, O(1) e exatamente
+/// idempotente. Pigmentos distintos (amarelo+azul `|Δ|=1.0`, escuro+branco, …)
+/// ficam bem acima desse limiar e mantêm o caminho exato do PBM (os vetores de
+/// referência continuam idênticos). Determinístico, `f32`, sem alocação.
 pub fn pbm_mix(base: [f32; 3], tint: [f32; 3], a: f32) -> [f32; 3] {
     let a = f64::from(a.clamp(0.0, 1.0));
     let base = [f64::from(base[0]), f64::from(base[1]), f64::from(base[2])];
@@ -398,14 +399,60 @@ pub fn pbm_mix(base: [f32; 3], tint: [f32; 3], a: f32) -> [f32; 3] {
     if a >= 1.0 {
         return [tint[0] as f32, tint[1] as f32, tint[2] as f32];
     }
-    // Idempotência (base ≈ tint): a mistura de um pigmento consigo mesmo é ele
-    // mesmo. Evita a singularidade de vb0<0 (azul/preto) que injeta vermelho.
-    const SELF_EPS: f64 = 1.0 / 128.0;
-    if (base[0] - tint[0]).abs() <= SELF_EPS
-        && (base[1] - tint[1]).abs() <= SELF_EPS
-        && (base[2] - tint[2]).abs() <= SELF_EPS
-    {
-        return [base[0] as f32, base[1] as f32, base[2] as f32];
+    // Near-equal / same-hue pigments: `mix_core`+`repair_layer` are calibrated
+    // for DISTINCT pigments and are neither idempotent nor stable in the
+    // low-contrast neighbourhood. Two teals a few units apart — which the
+    // stateful "dirty brush" loop produces every dab when it re-samples the
+    // stroke's own paint — make the repair layer add +G/-B and tilt the hue
+    // greener each call, running cyan over black into lime instead of the teal
+    // the pure model gives. In that band PBM's physical model carries no useful
+    // signal, so use a plain linear blend: stable, symmetric, O(1), and exactly
+    // idempotent for a colour mixed with itself (also sidesteps the `vb0<0`
+    // singularity that used to leak red for blue/black self-mix). Distinct
+    // pigments (yellow+blue |Δ|=1.0, dark+white, etc.) sit far above `NEAR_EPS`
+    // and keep the exact PBM path.
+    const NEAR_EPS: f64 = 0.05;
+    // 0.12 (≈43°): the feedback pairs sit < 5° apart (same pigment, slightly
+    // different lightness), while genuinely distinct pigments that must keep the
+    // physical mix (yellow+blue, etc.) are far more separated in hue.
+    const HUE_EPS: f64 = 0.12;
+    let maxdiff = (base[0] - tint[0])
+        .abs()
+        .max((base[1] - tint[1]).abs())
+        .max((base[2] - tint[2]).abs());
+    // Hue angle (0..1) and chroma; two colours with the SAME hue (close in hue
+    // and each colourful) are the same pigment at different lightness — the band
+    // where the repair layer wrongly tilts G/B. A plain linear blend there is both
+    // stable and perceptually right (they differ only in brightness).
+    let hue_of = |c: &[f64; 3]| -> (f64, f64) {
+        let (r, g, b) = (c[0], c[1], c[2]);
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        let d = mx - mn;
+        let h = if d < 1e-6 {
+            0.0
+        } else if mx == r {
+            ((g - b) / d + 6.0).rem_euclid(6.0) / 6.0
+        } else if mx == g {
+            ((b - r) / d + 2.0) / 6.0
+        } else {
+            ((r - g) / d + 4.0) / 6.0
+        };
+        (h, d)
+    };
+    let (hb, cb) = hue_of(&base);
+    let (ht, ct) = hue_of(&tint);
+    let mut dh = (hb - ht).abs();
+    if dh > 0.5 {
+        dh = 1.0 - dh;
+    }
+    let same_hue = cb > 0.12 && ct > 0.12 && dh <= HUE_EPS;
+    if maxdiff <= NEAR_EPS || same_hue {
+        return [
+            (base[0] + (tint[0] - base[0]) * a) as f32,
+            (base[1] + (tint[1] - base[1]) * a) as f32,
+            (base[2] + (tint[2] - base[2]) * a) as f32,
+        ];
     }
     let c = mix_core(&base, &tint, a);
     let d = repair_layer(&base, &tint, a, &c);
@@ -669,5 +716,102 @@ mod tests {
             g[1] > g[0] && g[1] > g[2],
             "amarelo+azul deve dar verde: {g:?}"
         );
+    }
+
+    /// Hue in degrees (0..360) for a channel-tuple, for readable assertions.
+    fn hue_deg(c: [f32; 3]) -> f32 {
+        let (r, g, b) = (c[0], c[1], c[2]);
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        let d = mx - mn;
+        if d < 1e-6 {
+            return 0.0;
+        }
+        let h = if mx == r {
+            ((g - b) / d).rem_euclid(6.0)
+        } else if mx == g {
+            (b - r) / d + 2.0
+        } else {
+            (r - g) / d + 4.0
+        };
+        h * 60.0
+    }
+
+    #[test]
+    fn black_plus_cyan_darkens_to_teal_not_green() {
+        // Report: PBM turned cyan-on-black into a bright lime (G kept/raised, B
+        // crushed). Darkening black into cyan must keep the teal relationship:
+        // G≈B, both darken, R stays ~0, hue stays in the teal band (never green).
+        let black = [0.0f32, 0.0, 0.0];
+        let cyan = [0.0f32, 1.0, 1.0];
+        for &a in &[0.25f32, 0.5, 0.75] {
+            let m = pbm_mix(black, cyan, a);
+            let h = hue_deg(m);
+            assert!(
+                (165.0..=195.0).contains(&h),
+                "preto+ciano a={a}: matiz {h:.0}° fora do teal (verde?), {m:?}"
+            );
+            assert!(m[0] < 0.1, "preto+ciano a={a} R fica ~0: {m:?}");
+            assert!(
+                m[1] <= cyan[1] + 1e-6 && m[2] <= cyan[2] + 1e-6,
+                "preto+ciano a={a} só escurece: {m:?}"
+            );
+            assert!(
+                (m[1] - m[2]).abs() < 0.05,
+                "preto+ciano a={a} mantém G≈B (sem virar verde): {m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn black_plus_primaries_keep_their_hue_relationship() {
+        // Black only darkens; it must never flip which channels dominate.
+        for &a in &[0.25f32, 0.5, 0.75] {
+            // Magenta: R and B dominate G (reddish-purple, not green).
+            let m = pbm_mix([0.0, 0.0, 0.0], [1.0, 0.0, 1.0], a);
+            assert!(m[0] > m[1] && m[2] > m[1], "magenta a={a}: {m:?}");
+            // Yellow: R and G dominate B (yellow, not blue).
+            let y = pbm_mix([0.0, 0.0, 0.0], [1.0, 1.0, 0.0], a);
+            assert!(y[0] > y[2] && y[1] > y[2], "amarelo a={a}: {y:?}");
+            // Cyan: G and B dominate R.
+            let c = pbm_mix([0.0, 0.0, 0.0], [0.0, 1.0, 1.0], a);
+            assert!(c[1] > c[0] && c[2] > c[0], "ciano a={a}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn near_equal_teals_are_stable_under_feedback() {
+        // The dirty-brush loop re-feeds PBM its own output: with a near-equal
+        // pair the repair layer used to tilt +G/-B every call and run cyan over
+        // black into lime. Near-equal inputs must be (numerically) a no-op mix
+        // and never brighten G past B.
+        let mut loaded = [0.0f32, 0.409, 0.393]; // first teal dab over black+cyan
+        let cyan = [0.0f32, 1.0, 1.0];
+        for i in 0..200 {
+            // sample ≈ loaded (self-paint), refill slowly toward pure cyan.
+            let m = pbm_mix(
+                loaded,
+                [loaded[0], loaded[1] + 0.002, loaded[2] - 0.002],
+                0.5,
+            );
+            loaded = pbm_mix(m, cyan, 0.1);
+            assert!(
+                hue_deg(loaded) > 170.0,
+                "iter {i}: deriva para verde ({loaded:?} h={:.0})",
+                hue_deg(loaded)
+            );
+        }
+    }
+
+    #[test]
+    fn symmetry_holds_in_near_equal_band() {
+        // The linear fallback must be exactly exchange-symmetric.
+        let a = [0.0f32, 0.46, 0.44];
+        let b = [0.0f32, 0.50, 0.48];
+        for &t in &[0.1f32, 0.3, 0.5, 0.7] {
+            let ab = pbm_mix(a, b, t);
+            let ba = pbm_mix(b, a, 1.0 - t);
+            assert!(diff_f32(ab, ba) < 1e-6, "t={t}: {ab:?} vs {ba:?}");
+        }
     }
 }

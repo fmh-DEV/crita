@@ -952,3 +952,129 @@ fn mixing_yellow_over_blue_into_green_in_wash_and_buildup() {
         }
     }
 }
+
+/// Regression (report): with PBM + Mix per dab, cyan dabs over a black region
+/// turned lime (green) instead of darkening to teal, while Spectral stayed teal.
+///
+/// Root cause: the dirty-brush loop re-samples the stroke's own paint each dab;
+/// near-equal teals (G≈B a few units apart) fed PBM's `repair_layer`, which is
+/// built for DISTINCT pigments and adds +G/-B every call, tilting the hue
+/// greener until it ran away. Fixed in `pbm_mix` with a stable linear fallback
+/// for near-equal / same-hue inputs (see `color::pbm`).
+fn hue_deg(c: Rgba) -> f32 {
+    let (r, g, b) = (c.r, c.g, c.b);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    if d < 1e-6 {
+        return 0.0;
+    }
+    let h = if mx == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h * 60.0
+}
+
+/// Yellow dragged over blue must still turn green (the PBM signature) after the
+/// near-equal fallback — the fallback only applies to same-hue/low-contrast
+/// pairs, never to genuinely distinct pigments.
+fn stroke_over(bg: Option<Rgba>, paint: [f32; 3], size: f32, mode: PaintingMode) -> Image {
+    let mut img = Image::new(260, 80, Rgba::TRANSPARENT);
+    if let Some(c) = bg {
+        for y in 0..80 {
+            for x in 0..260 {
+                img.set_pixel(x, y, c);
+            }
+        }
+    }
+    let mut p = PixelBrushParams {
+        size,
+        opacity: 1.0,
+        spacing: 0.09,
+        ..Default::default()
+    };
+    p.tip.auto_spacing = false;
+    p.stabilization = Stabilization::off();
+    p.color = Rgba::rgb(paint[0], paint[1], paint[2]);
+    p.color_mix_mode = ColorMixMode::Pbm;
+    p.mix_per_dab = true;
+    p.color_mix_amount = 0.5;
+    p.mix_sample_scale = 1.0; // Sample radius = 1
+    p.color_dynamics.painting_mode = mode;
+    let mut b = PixelBrush::new(p);
+    b.reset_stroke();
+    let mut x = 20.0f32;
+    while x <= 230.0 {
+        b.line_to(&mut img, &PenSample::mouse(x, 40.0));
+        x += 2.0;
+    }
+    img
+}
+
+#[test]
+fn pbm_cyan_over_black_is_teal_not_green_in_wash_and_buildup() {
+    let black = Rgba::rgb(0.0, 0.0, 0.0);
+    for mode in [PaintingMode::BuildUp, PaintingMode::Wash] {
+        for size in [8.0f32, 16.0, 24.0, 48.0] {
+            let img = stroke_over(Some(black), [0.0, 1.0, 1.0], size, mode);
+            let c = img.get(220, 40);
+            assert!((c.a - 1.0).abs() < 1e-3, "{mode:?} sz{size}: {c:?}");
+            let h = hue_deg(c);
+            assert!(
+                (160.0..=195.0).contains(&h),
+                "{mode:?} sz{size}: ciano sobre preto virou h={h:.0}° ({c:?}) — esperava teal"
+            );
+            assert!(
+                (c.g - c.b).abs() < 0.08,
+                "{mode:?} sz{size}: G≈B no teal, veio G={:.2} B={:.2}",
+                c.g,
+                c.b
+            );
+            assert!(c.r < 0.12, "{mode:?} sz{size}: R deve ficar ~0: {c:?}");
+        }
+    }
+}
+
+#[test]
+fn pbm_black_plus_primaries_keep_hue_relationships_at_stroke_level() {
+    let black = Rgba::rgb(0.0, 0.0, 0.0);
+    for mode in [PaintingMode::BuildUp, PaintingMode::Wash] {
+        let cyan = stroke_over(Some(black), [0.0, 1.0, 1.0], 24.0, mode).get(220, 40);
+        assert!(
+            cyan.g > cyan.r && cyan.b > cyan.r,
+            "{mode:?} ciano: {cyan:?}"
+        );
+        let mag = stroke_over(Some(black), [1.0, 0.0, 1.0], 24.0, mode).get(220, 40);
+        assert!(mag.r > mag.g && mag.b > mag.g, "{mode:?} magenta: {mag:?}");
+        let yel = stroke_over(Some(black), [1.0, 1.0, 0.0], 24.0, mode).get(220, 40);
+        assert!(yel.r > yel.b && yel.g > yel.b, "{mode:?} amarelo: {yel:?}");
+    }
+}
+
+#[test]
+fn pbm_yellow_over_blue_still_mixes_to_green_after_near_equal_fallback() {
+    let blue = Rgba::rgb(0.0, 0.13, 0.52);
+    for mode in [PaintingMode::BuildUp, PaintingMode::Wash] {
+        let img = stroke_over(Some(blue), [0.99, 0.83, 0.0], 24.0, mode);
+        let mut best = Rgba::TRANSPARENT;
+        let mut best_g = -1.0f32;
+        for x in 0..img.width {
+            let s = img.get(x, 40);
+            if s.a > 0.9 {
+                let score = s.g - s.r.max(s.b);
+                if score > best_g {
+                    best_g = score;
+                    best = s;
+                }
+            }
+        }
+        assert!(
+            best.g > best.r && best.g > best.b && best.g > 0.2,
+            "{mode:?}: amarelo sobre azul deve dar verde: {best:?}"
+        );
+    }
+}
