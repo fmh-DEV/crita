@@ -742,3 +742,213 @@ fn masked_opacity_no_curve_uses_base_value_exactly() {
     cmd.play_from_brush(&mut img);
     assert!(total_alpha(&img) > 0.0);
 }
+
+/// Regression: Color Mixing (Spectral + PBM, `Mix per dab`) must not darken
+/// anti-aliased edges nor drift towards a darker hue while painting on an empty
+/// canvas, in either `Wash` or `BuildUp`.
+///
+/// Root cause (fixed): `WashBuffer::paint_texel` lerped `base.rgb -> stroke.rgb`
+/// by `a` ignoring `base.a`, writing premultiplied RGB into the straight-alpha
+/// `Image`. Over a transparent/semi-transparent baseline that darkened the edge
+/// pixels (~2–5%), tipping `sampled_color` past the `mix_colors_stable` identity
+/// threshold on every dab and drifting the hue. `dab_with_prev` also lerped
+/// `dst -> src` before the Wash branch, feeding accumulated alpha back in.
+///
+/// Colours and parameters come straight from the report so a real stroke length
+/// over an empty canvas exercises the feedback loop.
+fn mixing_params(color: [f32; 3], model: ColorMixMode, mode: PaintingMode) -> PixelBrushParams {
+    let mut p = PixelBrushParams {
+        size: 24.0,
+        opacity: 1.0,
+        spacing: 0.09,
+        ..Default::default()
+    };
+    p.tip.auto_spacing = false;
+    // Anti-aliased/soft tip so the stroke has pixels with `0 < a < 1`.
+    p.tip.antialias = true;
+    p.stabilization = Stabilization::off();
+    p.color = Rgba::rgb(color[0], color[1], color[2]);
+    p.color_mix_mode = model;
+    p.mix_per_dab = true;
+    p.color_mix_amount = 0.5;
+    p.mix_sample_scale = 1.33;
+    p.color_dynamics.painting_mode = mode;
+    p
+}
+
+/// Colours named in the report: blue, cyan, yellow, dark blue, teal.
+const MIXING_COLOURS: [[f32; 3]; 5] = [
+    [31.0 / 255.0, 8.0 / 255.0, 1.0],
+    [36.0 / 255.0, 1.0, 253.0 / 255.0],
+    [237.0 / 255.0, 254.0 / 255.0, 0.0],
+    [18.0 / 255.0, 68.0 / 255.0, 240.0 / 255.0],
+    [34.0 / 255.0, 238.0 / 255.0, 204.0 / 255.0],
+];
+
+fn models() -> [ColorMixMode; 2] {
+    [ColorMixMode::Spectral, ColorMixMode::Pbm]
+}
+
+fn modes() -> [PaintingMode; 2] {
+    [PaintingMode::Wash, PaintingMode::BuildUp]
+}
+
+/// A long stroke over an empty canvas (enough dabs for the per-dab mix to feed
+/// back into itself). Returns the painted image plus a full-coverage core pixel.
+fn long_stroke_on_empty(color: [f32; 3], model: ColorMixMode, mode: PaintingMode) -> (Image, Rgba) {
+    let w = 520usize;
+    let h = 60usize;
+    let mut img = Image::new(w, h, Rgba::TRANSPARENT);
+    let mut b = PixelBrush::new(mixing_params(color, model, mode));
+    b.reset_stroke();
+    // ~500 px of travel, spacing 0.09 * 24 px dia ≈ 2.16 px/dab.
+    let mut x = 20.0f32;
+    while x <= (w - 20) as f32 {
+        b.line_to(&mut img, &PenSample::mouse(x, 30.0));
+        x += 2.0;
+    }
+    // Full-coverage pixel late in the stroke (past the initial settling dabs).
+    let core = img.get(w - 40, 30);
+    (img, core)
+}
+
+#[test]
+fn mixing_on_empty_canvas_keeps_pure_colour_in_wash_and_buildup() {
+    // The reported bug: Sanitárias long colour strokes over empty canvas drift
+    // darker per dab under mixing. The core (a == 1) must stay within one mixing
+    // identity step of the pure brush colour for every colour, model and mode.
+    const TOL: f32 = 0.02; // ~5/255; a longer stroke would push a real drift past it
+    for color in MIXING_COLOURS {
+        for model in models() {
+            for mode in modes() {
+                let (_img, core) = long_stroke_on_empty(color, model, mode);
+                assert!(
+                    (core.a - 1.0).abs() < 1e-3,
+                    "{color:?} {model:?} {mode:?}: núcleo opaco: {core:?}"
+                );
+                for k in 0..3 {
+                    let got = [core.r, core.g, core.b][k];
+                    assert!(
+                        (got - color[k]).abs() < TOL,
+                        "{color:?} {model:?} {mode:?} canal {k} derivou: \
+                         esperado {:.4}, obtido {:.4} ({core:?})",
+                        color[k],
+                        got
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wash_mixing_has_no_dark_halo_on_anti_aliased_edges() {
+    // Edge pixels of a Wash stroke (0 < a < 1) on an empty canvas must hold the
+    // pure brush RGB as straight alpha, not premultiplied RGB (which reads as a
+    // dark halo against transparent black). The previous lerp wrote `rgb * a`.
+    const EDGE_TOL: f32 = 0.02;
+    for color in MIXING_COLOURS {
+        for model in models() {
+            let (img, _core) = long_stroke_on_empty(color, model, PaintingMode::Wash);
+            let mut checked = 0;
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    let c = img.get(x, y);
+                    if c.a > 0.05 && c.a < 0.95 {
+                        checked += 1;
+                        for k in 0..3 {
+                            let got = [c.r, c.g, c.b][k];
+                            assert!(
+                                (got - color[k]).abs() < EDGE_TOL,
+                                "{color:?} {model:?} borda Wash (a={}) canal {k}: \
+                                 esperado {:.4}, obtido {:.4} ({c:?})",
+                                c.a,
+                                color[k],
+                                got
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                checked > 0,
+                "{color:?} {model:?}: houve bordas AA para checar"
+            );
+        }
+    }
+}
+
+#[test]
+fn buildup_mixing_has_no_dark_halo_on_anti_aliased_edges() {
+    // Same edge check for BuildUp (the direct path): its edge pixels are also
+    // straight-alpha and must keep the pure colour, never `rgb * a`.
+    const EDGE_TOL: f32 = 0.02;
+    for color in MIXING_COLOURS {
+        for model in models() {
+            let (img, _core) = long_stroke_on_empty(color, model, PaintingMode::BuildUp);
+            let mut checked = 0;
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    let c = img.get(x, y);
+                    if c.a > 0.05 && c.a < 0.95 {
+                        checked += 1;
+                        for k in 0..3 {
+                            let got = [c.r, c.g, c.b][k];
+                            assert!(
+                                (got - color[k]).abs() < EDGE_TOL,
+                                "{color:?} {model:?} borda BuildUp (a={}) canal {k}: \
+                                 esperado {:.4}, obtido {:.4} ({c:?})",
+                                c.a,
+                                color[k],
+                                got
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                checked > 0,
+                "{color:?} {model:?}: houve bordas AA para checar"
+            );
+        }
+    }
+}
+
+#[test]
+fn mixing_yellow_over_blue_into_green_in_wash_and_buildup() {
+    // Real mixing between distinct colours must still work in both modes: yellow
+    // dragged with `Mix per dab` across a blue block turns green somewhere.
+    for model in models() {
+        for mode in modes() {
+            let mut img = Image::new(200, 60, Rgba::TRANSPARENT);
+            for y in 0..60 {
+                for x in 0..200 {
+                    img.set_pixel(x, y, Rgba::rgb(0.0, 0.13, 0.52));
+                }
+            }
+            let mut b = PixelBrush::new(mixing_params([0.99, 0.83, 0.0], model, mode));
+            b.reset_stroke();
+            let mut x = 20.0f32;
+            while x <= 180.0 {
+                b.line_to(&mut img, &PenSample::mouse(x, 30.0));
+                x += 2.0;
+            }
+            let mut best = Rgba::TRANSPARENT;
+            let mut best_g = -1.0f32;
+            for sx in 0..200 {
+                let s = img.get(sx, 30);
+                if s.a > 0.9 {
+                    let score = s.g - s.r.max(s.b);
+                    if score > best_g {
+                        best_g = score;
+                        best = s;
+                    }
+                }
+            }
+            assert!(
+                best.g > best.r && best.g > best.b && best.g > 0.2,
+                "{model:?} {mode:?}: amarelo sobre azul deveria dar verde: {best:?}"
+            );
+        }
+    }
+}

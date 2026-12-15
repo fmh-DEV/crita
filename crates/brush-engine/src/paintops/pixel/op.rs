@@ -481,6 +481,42 @@ impl PixelBrush {
                     );
                     continue;
                 }
+                // Wash: indirect painting — accumulate the pure stroke colour
+                // (`src`, no `dst` lerp) into the stroke channel and recompose
+                // the visible pixel over the untouched baseline. Mixing with
+                // `dst` here (which already holds the composite of earlier dabs
+                // + baseline) would feed the accumulated alpha back in and
+                // darken anti-aliased edges each dab; the stroke channel is the
+                // single source of truth. Only the sub-level dither, if any, is
+                // applied here, directly on `src`.
+                if let Some(w) = wash.as_deref_mut() {
+                    let (r, g, b) = if dither {
+                        const L: f32 = 1.0 / 255.0;
+                        let (ux, uy) = (px as u32, py as u32);
+                        (
+                            (src.r + dither_level(ux, uy, 0) * L).clamp(0.0, 1.0),
+                            (src.g + dither_level(ux, uy, 1) * L).clamp(0.0, 1.0),
+                            (src.b + dither_level(ux, uy, 2) * L).clamp(0.0, 1.0),
+                        )
+                    } else {
+                        (src.r, src.g, src.b)
+                    };
+                    let (iw, ih) = (surface.width(), surface.height());
+                    let out = w.paint_texel(
+                        px,
+                        py,
+                        |qx, qy| {
+                            let x = (qx.max(0) as usize).min(iw - 1);
+                            let y = (qy.max(0) as usize).min(ih - 1);
+                            surface.get(x, y)
+                        },
+                        Rgba { r, g, b, a: 1.0 },
+                        src_alpha,
+                    );
+                    surface.set_pixel(px as usize, py as usize, out);
+                    continue;
+                }
+                // BuildUp: direct composition, lerp `dst -> src` by coverage.
                 let (r, g, b) = if dst.a > f32::EPSILON {
                     (
                         dst.r + (src.r - dst.r) * src_alpha,
@@ -506,27 +542,7 @@ impl PixelBrush {
                 } else {
                     (r, g, b)
                 };
-                // Wash: indirect painting — accumulate into the stroke layer and
-                // recompose the visible pixel over the untouched baseline.
-                if let Some(w) = wash.as_deref_mut() {
-                    // Wash: accumulate into the stroke channel (isolated from
-                    // the canvas) and recompose over the untouched baseline.
-                    let (iw, ih) = (surface.width(), surface.height());
-                    let out = w.paint_texel(
-                        px,
-                        py,
-                        |qx, qy| {
-                            let x = (qx.max(0) as usize).min(iw - 1);
-                            let y = (qy.max(0) as usize).min(ih - 1);
-                            surface.get(x, y)
-                        },
-                        Rgba { r, g, b, a: 1.0 },
-                        src_alpha,
-                    );
-                    surface.set_pixel(px as usize, py as usize, out);
-                } else {
-                    surface.set_pixel(px as usize, py as usize, Rgba { r, g, b, a });
-                }
+                surface.set_pixel(px as usize, py as usize, Rgba { r, g, b, a });
             }
         }
     }

@@ -159,12 +159,23 @@ impl WashBuffer {
         self.touched = true;
         let a = st.alpha.clamp(0.0, 1.0);
         let stc = st.color;
-        Rgba {
-            r: base.r + (stc.r - base.r) * a,
-            g: base.g + (stc.g - base.g) * a,
-            b: base.b + (stc.b - base.b) * a,
-            a: (base.a + (1.0 - base.a) * a).clamp(0.0, 1.0),
-        }
+        // Compose the stroke colour over the baseline as a proper straight-alpha
+        // `src_over`. The previous manual lerp `base.rgb + (stc.rgb - base.rgb)*a`
+        // ignored `base.a`: over a transparent/semi-transparent baseline it wrote
+        // premultiplied RGB (`stc.rgb * a`) into the straight-alpha `Image`,
+        // darkening the anti-aliased edges and biasing `sampled_color` ~2–5%
+        // dark each dab — enough to break `mix_colors_stable`'s identity
+        // threshold and drift the hue/brightness on an empty canvas. `src_over`
+        // keeps pure straight alpha at every `0.0 <= base.a <= 1.0`.
+        crate::blend::src_over(
+            base,
+            Rgba {
+                r: stc.r,
+                g: stc.g,
+                b: stc.b,
+                a,
+            },
+        )
     }
 
     /// Clears the stroke (keeps the tiles/pools for reuse). Called by
