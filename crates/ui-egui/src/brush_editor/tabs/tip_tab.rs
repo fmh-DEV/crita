@@ -411,7 +411,9 @@ impl BrushEditor {
                             .add(egui::Button::new(label).min_size(egui::vec2(52.0, 26.0)))
                             .on_hover_text(format!(
                                 "{} × {} ({})",
-                                entry.width, entry.height, entry.origin
+                                entry.width,
+                                entry.height,
+                                entry.origin.as_str()
                             ))
                             .clicked()
                         {

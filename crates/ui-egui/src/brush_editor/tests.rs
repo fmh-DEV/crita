@@ -1496,3 +1496,226 @@ mod asset_integration_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod asset_manager_tests {
+    use super::craft_tree_tests::install_runtime;
+    use crate::asset_manager::{AssetApply, AssetManagerState};
+    use crate::brush_assets::BrushAssets;
+    use crita_assets::{AssetFilter, AssetKind, DataDir};
+    use eframe::egui;
+    use egui_kittest::kittest::{By, Queryable};
+
+    fn write_png(path: &std::path::Path, w: u32, h: u32, data: &[u8]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().unwrap();
+        wr.write_image_data(data).unwrap();
+    }
+
+    fn temp(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("crita_am_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// A BrushAssets over a temp data dir with two tips + a texture.
+    fn seeded(tag: &str) -> (DataDir, BrushAssets, std::path::PathBuf) {
+        let root = temp(tag);
+        let data = DataDir::at(root.clone());
+        data.ensure_layout().unwrap();
+        let tips = data.library_kind_dir(AssetKind::BrushTip);
+        write_png(&tips.join("soft_round.png"), 8, 8, &[120u8; 64]);
+        write_png(&tips.join("hard_chalk.png"), 8, 8, &[220u8; 64]);
+        let tex = data.library_kind_dir(AssetKind::Pattern);
+        write_png(&tex.join("paper.png"), 4, 4, &[90u8; 16]);
+        let assets = BrushAssets::with_data_dir(data.clone());
+        (data, assets, root)
+    }
+
+    #[test]
+    fn query_filters_by_search_tag_origin_and_enabled() {
+        let (_data, mut assets, _root) = seeded("filter");
+        let tip = assets.query(&AssetFilter {
+            kind: Some(AssetKind::BrushTip),
+            ..Default::default()
+        });
+        assert_eq!(tip.len(), 2);
+        // Search by name.
+        let soft = assets.query(&AssetFilter {
+            query: "soft",
+            ..Default::default()
+        });
+        assert_eq!(soft.len(), 1);
+        assert_eq!(soft[0].name, "soft_round");
+        // Tag from the filename token.
+        let chalk = assets.query(&AssetFilter {
+            tag: Some("chalk"),
+            ..Default::default()
+        });
+        assert_eq!(chalk.len(), 1);
+        // Origin: user library = Created.
+        let created = assets.query(&AssetFilter {
+            origin: Some(crita_assets::AssetOrigin::Created),
+            ..Default::default()
+        });
+        assert_eq!(created.len(), 3, "tips + texture");
+
+        // Disabling the user library hides its assets from active-use queries.
+        let lib = assets.libraries()[0].id.clone();
+        assets.set_library_enabled(&lib, false);
+        let active = assets.query(&AssetFilter {
+            enabled_only: true,
+            ..Default::default()
+        });
+        assert!(
+            active.is_empty(),
+            "enabled_only oculta biblioteca desabilitada"
+        );
+        // Management query (no enabled_only) still lists them.
+        let all = assets.query(&AssetFilter::default());
+        assert_eq!(all.len(), 3);
+        assets.set_library_enabled(&lib, true);
+        assert_eq!(
+            assets
+                .query(&AssetFilter {
+                    enabled_only: true,
+                    ..Default::default()
+                })
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn favorite_and_user_tags_persist_through_meta() {
+        let (data, mut assets, root) = seeded("fav");
+        let id = assets.query(&AssetFilter {
+            query: "soft",
+            ..Default::default()
+        })[0]
+            .id
+            .clone();
+        assets.set_favorite(&id, true);
+        assets.add_user_tag(&id, "mine");
+        assets.save_user_meta();
+        // A fresh BrushAssets over the same data dir reloads the opinions.
+        let assets2 = BrushAssets::with_user_meta_reloded(&data);
+        let e = assets2.entry(&id).unwrap();
+        assert!(e.favorite, "favorito persistido");
+        assert!(
+            e.tags.iter().any(|t| t == "mine"),
+            "tag persistida: {:?}",
+            e.tags
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn applying_a_tip_asset_returns_applied() {
+        let (_data, mut assets, root) = seeded("applytip");
+        let mut state = AssetManagerState::default();
+        let id = assets.query(&AssetFilter {
+            query: "soft",
+            ..Default::default()
+        })[0]
+            .id
+            .clone();
+        state.select_imported(&id);
+        // Apply through the grid path is exercised by the app; here we assert the
+        // asset resolves to a loadable SampledTip.
+        let sampled = assets.load_sampled(&id, crita_brush_engine::BrushApplication::AlphaMask);
+        assert!(sampled.is_some(), "tip carrega");
+        // The panel's grid apply for a tip yields AssetApply::Applied.
+        let mut apply = AssetApply::None;
+        crate::asset_manager::apply_for_test(&id, &mut assets, &mut state, &mut apply);
+        assert!(matches!(apply, AssetApply::Applied { .. }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn applying_a_kpp_preset_reports_unsupported_fields() {
+        let (data, mut assets, root) = seeded("kpp");
+        // Write a .kpp (PNG + 'preset' tEXt chunk) into the user preset folder.
+        let presets = data.library_kind_dir(AssetKind::BrushPreset);
+        let xml = r#"<Preset name="Ink" paintopid="paintbrush">
+            <Opacity>0.9</Opacity><Flow>0.7</Flow><Spacing>12</Spacing>
+            <MaskedBrush/><ColorSource>2</ColorSource>
+        </Preset>"#;
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 8, 8);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk("preset".to_string(), xml.to_string())
+                .unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[100u8; 64]).unwrap();
+        }
+        std::fs::write(presets.join("Ink.kpp"), &out).unwrap();
+        assets.scan_user_library();
+        let id = assets.query(&AssetFilter {
+            kind: Some(AssetKind::BrushPreset),
+            ..Default::default()
+        })[0]
+            .id
+            .clone();
+        let applied = assets.apply_kpp(&id).expect("preset lido");
+        assert!((applied.params.opacity - 0.9).abs() < 1e-6);
+        assert!(applied
+            .unsupported_fields
+            .iter()
+            .any(|f| f == "MaskedBrush"));
+        assert!(applied
+            .unsupported_fields
+            .iter()
+            .any(|f| f == "ColorSource"));
+        // Panel exposes it for the app to install.
+        let mut state = AssetManagerState::default();
+        state.select_imported(&id);
+        let mut apply = AssetApply::None;
+        crate::asset_manager::apply_for_test(&id, &mut assets, &mut state, &mut apply);
+        assert!(state.preset_to_apply.is_some(), "preset entregue ao app");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn asset_manager_uses_no_egui_window() {
+        let src = include_str!("../asset_manager.rs");
+        assert!(
+            !src.contains("egui::Window::new"),
+            "Asset Manager sem egui::Window::new"
+        );
+        let picker = include_str!("asset_picker.rs");
+        assert!(
+            !picker.contains("egui::Window::new"),
+            "AssetPicker sem egui::Window::new"
+        );
+    }
+
+    #[test]
+    fn panel_renders_and_search_field_present() {
+        let (_data, assets, root) = seeded("render");
+        let state = AssetManagerState::default();
+        let mut h = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(egui::vec2(1000.0, 700.0))
+            .with_context_setup(install_runtime)
+            .build_ui_state(
+                move |ui, (state, assets): &mut (AssetManagerState, BrushAssets)| {
+                    crate::asset_manager::show(ui, state, assets);
+                },
+                (state, assets),
+            );
+        h.run();
+        // The search field + a known category button render.
+        assert!(h.query(By::new().label_contains("Search")).is_some());
+        assert!(h.query_all(By::new().label_contains("Brush Tips")).count() >= 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

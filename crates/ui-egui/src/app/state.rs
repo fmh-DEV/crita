@@ -254,7 +254,9 @@ pub struct CritaApp {
     /// The file-picker panels, pumped once per frame with the window as parent.
     pub(crate) file_panels: crate::app::file_import::FilePanels,
     /// Live asset import picks, keyed by the ticket that asked for them.
-    pub(crate) import_picks: Vec<(craft::host::PickId, crate::brush_assets::CatalogKind)>,
+    pub(crate) import_picks: Vec<(craft::host::PickId, crate::app::file_import::ImportTarget)>,
+    /// The docked CSP-style Asset Manager panel state.
+    pub(crate) asset_manager: crate::asset_manager::AssetManagerState,
     pub(crate) line_ms_sum: f32,
     pub(crate) line_ms_worst: f32,
     pub(crate) line_n: u32,
@@ -391,6 +393,7 @@ impl CritaApp {
             file_service: file_service.clone(),
             file_panels,
             import_picks: Vec::new(),
+            asset_manager: crate::asset_manager::AssetManagerState::default(),
             line_ms_sum: 0.0,
             line_ms_worst: 0.0,
             line_n: 0,
@@ -593,11 +596,20 @@ impl CritaApp {
     /// pickers' Import buttons, the Predefined tab's Import…) through the
     /// craft::dialogs service, recording the ticket to collect later.
     pub(crate) fn service_import_requests(&mut self) {
-        let Some(req) = self.brush_editor.pending_import.take() else {
-            return;
-        };
-        let id = crate::app::file_import::queue_pick(self.file_service.as_ref(), req.kind);
-        self.import_picks.push((id, req.kind));
+        use crate::app::file_import::{queue_pick, ImportTarget};
+        // Requests raised by the brush editor's pickers (a tip/texture import).
+        if let Some(req) = self.brush_editor.pending_import.take() {
+            // Both tip (.gbr/.gih/.png) and texture (.pat/.png) imports go
+            // through the single-file picker; the target only carries the kind.
+            let _ = req.kind;
+            let id = queue_pick(self.file_service.as_ref(), ImportTarget::File);
+            self.import_picks.push((id, ImportTarget::File));
+        }
+        // Requests raised by the Asset Manager panel.
+        for target in self.asset_manager.take_import_requests() {
+            let id = queue_pick(self.file_service.as_ref(), target);
+            self.import_picks.push((id, target));
+        }
     }
 
     /// Collects answered import picks: indexes each file with the catalog and
@@ -606,34 +618,34 @@ impl CritaApp {
         if self.import_picks.is_empty() {
             return;
         }
-        let answers = crate::app::file_import::collect(
-            self.file_service.as_ref(),
-            &mut self.import_picks,
-            &mut self.brush_editor.assets,
-        );
-        for answer in answers {
-            match answer {
-                Ok((kind, id)) => {
-                    let name = self
-                        .brush_editor
-                        .assets
-                        .name_of(&id)
-                        .unwrap_or_else(|| "Imported".to_owned());
-                    match kind {
-                        crate::brush_assets::CatalogKind::Pattern => {
-                            if let Some(tile) = self.brush_editor.assets.load_texture(&id) {
-                                self.brush_editor.opts.texture.bitmap = Some(tile);
-                                self.brush_editor.opts.texture.enabled = true;
-                            }
+        use crate::app::file_import::ImportTarget;
+        let answers =
+            crate::app::file_import::collect(self.file_service.as_ref(), &mut self.import_picks);
+        for (target, result) in answers {
+            match (target, result) {
+                (ImportTarget::File, Ok(path)) => match self.brush_editor.assets.import_file(&path)
+                {
+                    Some(id) => {
+                        self.asset_manager.select_imported(&id);
+                        self.asset_manager.refresh(&self.brush_editor.assets);
+                    }
+                    None => self
+                        .asset_manager
+                        .set_status(format!("Could not read {}", path.display())),
+                },
+                (ImportTarget::Bundle, Ok(path)) => {
+                    match self.brush_editor.assets.import_bundle(&path) {
+                        Ok(slug) => {
+                            self.asset_manager
+                                .set_status(format!("Imported pack '{slug}'"));
+                            self.asset_manager.refresh(&self.brush_editor.assets);
                         }
-                        _ => {
-                            // Apply to the tip editor's current tip (primary).
-                            let spacing = self.brush_editor.assets.suggested_spacing(&id);
-                            self.brush_editor.apply_picked_tip(&id, &name, spacing);
-                        }
+                        Err(e) => self
+                            .asset_manager
+                            .set_status(format!("Bundle import failed: {e}")),
                     }
                 }
-                Err((kind, msg)) => self.brush_editor.report_import_error(kind, msg),
+                (_, Err(msg)) => self.asset_manager.set_status(msg),
             }
         }
     }
@@ -764,6 +776,50 @@ impl CritaApp {
             a: 1.0,
         };
         self.brush_editor.show(ui, &preview);
+    }
+
+    /// The CSP-style Asset Manager panel: browse/filter libraries, apply tips /
+    /// textures / presets to the active brush. Applies the selection into the
+    /// `ToolState` + `BrushEditor` (the same fields the brush editor commits).
+    pub(crate) fn asset_manager_panel(&mut self, ui: &mut egui::Ui) {
+        let apply =
+            crate::asset_manager::show(ui, &mut self.asset_manager, &mut self.brush_editor.assets);
+
+        // A `.kpp` preset mapped by the panel is installed into the active brush.
+        if let Some((params, _unsupported)) = self.asset_manager.preset_to_apply.take() {
+            // Preserve the current colour (foreground comes from the picker).
+            let color = self.brush_editor.opts.color;
+            self.brush_editor.opts = params;
+            self.brush_editor.opts.color = color;
+            // The dock's end-of-frame commit (`set_brush`) installs it.
+        }
+
+        if let crate::asset_manager::AssetApply::Applied { id } = apply {
+            self.apply_asset_to_brush(&id);
+        }
+    }
+
+    /// Applies an asset id from the Asset Manager to the active brush: a tip
+    /// becomes the sampled tip, a texture becomes the texture bitmap.
+    fn apply_asset_to_brush(&mut self, id: &crita_assets::AssetId) {
+        let Some(entry) = self.brush_editor.assets.entry(id) else {
+            return;
+        };
+        match entry.kind {
+            crita_assets::AssetKind::BrushTip => {
+                let spacing = self.brush_editor.assets.suggested_spacing(id);
+                let name = entry.name.clone();
+                self.brush_editor.apply_picked_tip(id, &name, spacing);
+                // `brush_editor.opts.sampled` is committed by the dock next frame.
+            }
+            crita_assets::AssetKind::PaperTexture | crita_assets::AssetKind::Pattern => {
+                if let Some(tile) = self.brush_editor.assets.load_texture(id) {
+                    self.brush_editor.opts.texture.bitmap = Some(tile);
+                    self.brush_editor.opts.texture.enabled = true;
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The left tool bar (ADR-0026): a frame-responsive palette of `craft` SVG

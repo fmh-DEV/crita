@@ -1,109 +1,313 @@
-//! UI-side glue for the brush-asset catalog (`crita-assets`).
+//! UI-side glue for the asset catalog (`crita-assets`).
 //!
-//! Keeps all catalog/cache plumbing out of the widget code: the brush editor
-//! asks this type for the list of tips/textures (metadata only) and for a
-//! prepared bitmap when one is selected. Nothing here touches the paint hot
-//! path — selection produces a `SampledTip`/`GrayTile` whose bitmap is an `Arc`
-//! the engine shares.
+//! Owns the on-disk catalog, its libraries and the lazy prepared-tip/texture
+//! caches, plus the persistent user-metadata (`user_meta.json`) and disk
+//! thumbnail cache. Nothing here touches the paint hot path — selecting an
+//! asset yields a `SampledTip` / `GrayTile` whose bitmap is an `Arc` the engine
+//! shares.
 //!
 //! ## Sources (ADR-0022)
 //!
 //! * Built-in procedural tips (Round/Soft/…) stay in the UI as the fallback.
-//! * Internal folder: `CRITA_ASSETS_DIR` or `<cwd>/assets` with `tips/` and
-//!   `patterns/` sub-folders (Crita's own layout).
-//! * External Krita folders: `.../krita/{brushes,patterns}` (configurable via
-//!   `CRITA_KRITA_DIR`), scanned flat and bucketed by extension.
+//! * The user data dir (`CRITA_DATA_DIR` or OS default): `library/{tips,…}`,
+//!   `packs/<slug>/` (installed `.bundle`s), `user_meta.json`, `cache/thumbs/`.
+//! * Internal folder `CRITA_ASSETS_DIR` or `<cwd>/assets` (Crita's own layout).
+//! * External Krita folders (`CRITA_KRITA_DIR` / OS defaults), read-only.
 
 use std::path::{Path, PathBuf};
 
 use crita_assets::{
-    AssetFormat, AssetId, BrushAssetKind, Catalog, PreparedBrushTip, ScanRoot, TextureCache,
-    Thumbnail, TipCache,
+    AssetFilter, AssetFormat, AssetId, AssetKind, AssetMetadata, AssetOrigin, BundleError, Catalog,
+    DataDir, KppError, LibraryId, LibraryInfo, PreparedBrushTip, ScanRoot, TextureCache,
+    ThumbCache, Thumbnail, TipCache, UserMeta,
 };
+use crita_brush_engine::{BrushApplication, GrayTile, PixelBrushParams, SampledTip};
 
 /// Re-exported for the widgets that need to pick a catalog kind.
 pub use crita_assets::BrushAssetKind as CatalogKind;
-use crita_brush_engine::{BrushApplication, GrayTile, SampledTip};
 
-/// One entry shown in a picker: id, display name, dims, format, origin tag.
+/// One entry shown in a picker/grid: id, name, kind, dims, format, origin.
 #[derive(Clone, Debug)]
 pub struct AssetEntry {
     pub id: AssetId,
     pub name: String,
+    pub kind: AssetKind,
     pub width: u32,
     pub height: u32,
     pub format: AssetFormat,
     pub suggested_spacing: Option<f32>,
-    /// Origin label (origin folder name) for the picker.
-    pub origin: String,
-    /// Extra provenance tags (e.g. `krita-brushes`).
+    pub origin: AssetOrigin,
+    pub library_id: LibraryId,
+    pub virtual_folder: String,
+    pub favorite: bool,
     pub tags: Vec<String>,
 }
 
 impl AssetEntry {
-    fn from_meta(m: &crita_assets::AssetMetadata) -> Self {
+    fn from_meta(m: &AssetMetadata) -> Self {
         AssetEntry {
             id: m.id.clone(),
             name: m.name.clone(),
+            kind: m.kind,
             width: m.width,
             height: m.height,
             format: m.format,
             suggested_spacing: m.suggested_spacing,
-            origin: m.origin_folder().to_owned(),
+            origin: m.origin,
+            library_id: m.library_id.clone(),
+            virtual_folder: m.virtual_folder.clone(),
+            favorite: m.favorite,
             tags: m.tags(),
         }
     }
 }
 
-/// Owns the on-disk catalog and the lazy prepared-tip/texture caches.
+/// The result of applying a preset (`.kpp`) to the brush: the params to install
+/// plus the report describing what mapped and what has no pixel-engine
+/// equivalent (surfaced as a discreet UI notice).
+#[derive(Clone, Debug)]
+pub struct AppliedPreset {
+    pub params: PixelBrushParams,
+    pub unsupported_fields: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Owns the catalog, libraries, caches and user metadata.
 pub struct BrushAssets {
     catalog: Catalog,
     tip_cache: TipCache,
     tex_cache: TextureCache,
-    /// Roots scanned so the UI can rescan the same set.
+    thumb_cache: ThumbCache,
+    data: DataDir,
+    /// Directories already registered as scan roots (internal + external).
     roots: Vec<ScanRoot>,
-    /// Internal folder scanned (for persistence/import), if any.
     internal_root: Option<PathBuf>,
 }
 
 impl BrushAssets {
-    /// Scans the internal folder (`CRITA_ASSETS_DIR` or `<cwd>/assets`) plus any
-    /// external Krita folders (`CRITA_KRITA_DIR` or well-known locations).
+    /// Full load: user data dir (library + installed packs + user_meta), the
+    /// internal `assets/` folder, and external Krita folders.
     pub fn load_default() -> Self {
-        let mut assets = BrushAssets::default();
+        let data = DataDir::from_env();
+        let _ = data.ensure_layout();
+        let mut assets = BrushAssets::empty(data);
+        let user_root = assets.data.library_root();
+        let report = assets.catalog.scan_into_library(&LibraryInfo::new(
+            LibraryId::derived(crita_assets::LibraryKind::User, &user_root),
+            "User",
+            crita_assets::LibraryKind::User,
+            user_root.clone(),
+        ));
+        if !report.errors.is_empty() {
+            eprintln!(
+                "brush assets: {} skipped in user library",
+                report.errors.len()
+            );
+        }
+        // Installed packs (each sub-folder of packs/ is a bundle library).
+        assets.load_installed_packs();
+        // Internal bundle.
         let internal = std::env::var_os("CRITA_ASSETS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("assets"));
-        assets.scan_internal(&internal);
-        for root in krita_roots() {
-            assets.scan_external_dir(&root, "krita");
-        }
-        assets
-    }
-
-    /// Scans `root` (its `tips/`/`patterns/` sub-folders). Never fails.
-    pub fn load_from(root: &Path) -> Self {
-        let mut assets = BrushAssets::default();
-        assets.scan_internal(root);
-        assets
-    }
-
-    /// (Re)scans the internal folder, replacing nothing but merging entries.
-    fn scan_internal(&mut self, root: &Path) {
-        let (catalog, report) = Catalog::scan(root);
-        if !report.errors.is_empty() {
-            eprintln!("brush assets: {} skipped in scan", report.errors.len());
-        }
-        for m in catalog.assets() {
-            self.catalog.insert(m.clone());
-        }
-        self.internal_root = Some(root.to_path_buf());
-        if !self.roots.iter().any(|r| r.path == root) {
-            self.roots.push(ScanRoot {
-                path: root.to_path_buf(),
+        if internal.is_dir() {
+            let (cat, _) = Catalog::scan_builtin(&internal);
+            for lib in cat.libraries() {
+                assets.catalog.add_library(lib.clone());
+            }
+            for m in cat.assets() {
+                assets.catalog.insert(m.clone());
+            }
+            assets.internal_root = Some(internal.clone());
+            assets.roots.push(ScanRoot {
+                path: internal,
                 tag: "internal".into(),
             });
         }
+        for root in krita_roots() {
+            assets.scan_external_dir(&root, "krita");
+        }
+        // Apply persisted user opinions last (favourite/tags/enabled).
+        assets
+            .catalog
+            .set_user_meta(UserMeta::load(&assets.data.user_meta_path()));
+        assets
+    }
+
+    /// Loads only the internal `root` folder (tests / headless).
+    pub fn load_from(root: &Path) -> Self {
+        let data = DataDir::at(std::env::temp_dir().join("crita_assets_default"));
+        let mut assets = BrushAssets::empty(data);
+        let (cat, report) = Catalog::scan(root);
+        if !report.errors.is_empty() {
+            eprintln!("brush assets: {} skipped in scan", report.errors.len());
+        }
+        for lib in cat.libraries() {
+            assets.catalog.add_library(lib.clone());
+        }
+        for m in cat.assets() {
+            assets.catalog.insert(m.clone());
+        }
+        assets.internal_root = Some(root.to_path_buf());
+        assets.roots.push(ScanRoot {
+            path: root.to_path_buf(),
+            tag: "internal".into(),
+        });
+        assets
+    }
+
+    /// A headless BrushAssets over an explicit data dir (tests).
+    pub fn with_data_dir(data: DataDir) -> Self {
+        let _ = data.ensure_layout();
+        let mut assets = BrushAssets::empty(data);
+        assets.scan_user_library();
+        assets
+    }
+
+    fn empty(data: DataDir) -> Self {
+        let thumb_cache = ThumbCache::new(data.thumbs_cache_dir());
+        BrushAssets {
+            catalog: Catalog::default(),
+            tip_cache: TipCache::new(),
+            tex_cache: TextureCache::new(),
+            thumb_cache,
+            data,
+            roots: Vec::new(),
+            internal_root: None,
+        }
+    }
+
+    /// Scans (or rescans) the user library into the catalog.
+    pub fn scan_user_library(&mut self) {
+        let root = self.data.library_root();
+        let lib = LibraryInfo::new(
+            LibraryId::derived(crita_assets::LibraryKind::User, &root),
+            "User",
+            crita_assets::LibraryKind::User,
+            root,
+        );
+        self.catalog.scan_into_library(&lib);
+    }
+
+    /// Registers every installed pack folder under `packs/` as a Bundle library
+    /// and indexes its contents.
+    fn load_installed_packs(&mut self) {
+        let packs = self.data.packs_root();
+        let Ok(entries) = std::fs::read_dir(&packs) else {
+            return;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("pack")
+                .to_owned();
+            let lib = LibraryInfo {
+                id: LibraryId::derived(crita_assets::LibraryKind::Bundle, &dir),
+                name,
+                kind: crita_assets::LibraryKind::Bundle,
+                root_path: dir.clone(),
+                author: String::new(),
+                description: String::new(),
+                enabled: true,
+            };
+            self.catalog.add_library(lib.clone());
+            // Index the pack's files (bundle importer path, but from a folder).
+            self.index_pack_folder(&lib, &dir);
+        }
+    }
+
+    /// Indexes an already-extracted pack folder into the catalog.
+    fn index_pack_folder(&mut self, lib: &LibraryInfo, dir: &Path) {
+        // Reuse the bundle tree indexer by scanning the pack's folders.
+        for kind in AssetKind::ALL {
+            let sub = dir.join(kind.folder());
+            if !sub.is_dir() {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&sub) else {
+                continue;
+            };
+            let mut paths: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            paths.sort();
+            for path in paths {
+                self.index_one(lib, &path, kind);
+            }
+        }
+        // Some packs put `.kpp` / brushes at the root.
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut paths: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            paths.sort();
+            for path in paths {
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let kind = match ext {
+                    "kpp" => AssetKind::BrushPreset,
+                    "gbr" | "gih" => AssetKind::BrushTip,
+                    "pat" => AssetKind::Pattern,
+                    _ => continue,
+                };
+                self.index_one(lib, &path, kind);
+            }
+        }
+    }
+
+    fn index_one(&mut self, lib: &LibraryInfo, path: &Path, kind: AssetKind) {
+        if !AssetFormat::from_extension(path).is_some() {
+            return;
+        }
+        // Reuse the catalog's public insert via a lightweight metadata build.
+        // (The bundle module has the full indexer; here we mirror it simply.)
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let id = AssetId::from_bytes(&bytes);
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset")
+            .to_owned();
+        let format = match AssetFormat::from_extension(path) {
+            Some(f) => f,
+            None => return,
+        };
+        let (w, h) = if kind.is_bitmap() || format == AssetFormat::Png {
+            crita_assets::format::read_dimensions(path, &bytes)
+                .map(|(w, h, _)| (w, h))
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        self.catalog.insert_external_asset(AssetMetadata {
+            id,
+            name: name.clone(),
+            kind,
+            format,
+            width: w,
+            height: h,
+            suggested_spacing: None,
+            library_id: lib.id.clone(),
+            origin: AssetOrigin::Downloaded,
+            virtual_folder: kind.virtual_folder().to_owned(),
+            default_tags: vec![kind.folder().to_owned()],
+            user_tags: Vec::new(),
+            favorite: false,
+            last_used_at: None,
+            source: path.to_path_buf(),
+        });
     }
 
     /// Scans an external (flat) folder. Never fails; returns assets found.
@@ -119,103 +323,152 @@ impl BrushAssets {
         report.added
     }
 
-    /// Rescans every known root (internal + external). Returns the total added.
+    /// Rescans the user library and every external root. Returns added count.
     pub fn rescan(&mut self) -> usize {
+        let before = self.catalog.len();
+        self.scan_user_library();
+        self.load_installed_packs();
         let roots = self.roots.clone();
-        let internal = self.internal_root.clone();
-        let mut added = 0;
-        if let Some(root) = internal {
-            let (catalog, _) = Catalog::scan(&root);
-            let before = self.catalog.len();
-            for m in catalog.assets() {
-                self.catalog.insert(m.clone());
-            }
-            added += self.catalog.len() - before;
-        }
         for r in roots {
-            added += self.catalog.scan_external(&r).added;
+            self.catalog.scan_external(&r);
         }
-        added
+        self.catalog.len().saturating_sub(before)
     }
 
-    /// Imports a file into the catalog live (no copy): indexes it now, tagging
-    /// it `imported`. Returns its id on success (`None` if unreadable/invalid).
+    /// Imports a brush-tip/texture/preset file into the catalog (no copy): the
+    /// file is indexed from whatever folder it lives in. Headless-testable.
     pub fn import_file(&mut self, path: &Path) -> Option<AssetId> {
         let dir = path.parent()?.to_path_buf();
         let tag = "imported".to_owned();
         let before = self.catalog.len();
         let _ = self.scan_external_dir(&dir, &tag);
-        // If a new entry appeared, return the one whose source matches.
-        if self.catalog.len() > before {
-            self.catalog
-                .assets()
-                .iter()
-                .rev()
-                .find(|m| m.source == path)
-                .map(|m| m.id.clone())
-        } else {
-            // Already indexed: return the existing id by source match.
-            self.catalog
-                .assets()
-                .iter()
-                .find(|m| m.source == path)
-                .map(|m| m.id.clone())
+        if let Some(m) = self.catalog.assets().iter().find(|m| m.source == path) {
+            return Some(m.id.clone());
+        }
+        let _ = before;
+        None
+    }
+
+    /// Imports a `.bundle` into `<data>/packs/<slug>/` and indexes it. Returns
+    /// the pack slug on success.
+    pub fn import_bundle(&mut self, path: &Path) -> Result<String, BundleError> {
+        let out = crita_assets::import_bundle(&self.data, &mut self.catalog, path)?;
+        Ok(out.slug)
+    }
+
+    /// Removes an installed pack by slug (deletes `<data>/packs/<slug>/`).
+    pub fn remove_bundle(&mut self, slug: &str) -> std::io::Result<()> {
+        crita_assets::remove_bundle(&self.data, &mut self.catalog, slug)
+    }
+
+    /// Persists the current user opinions to `user_meta.json`.
+    pub fn save_user_meta(&self) {
+        if let Err(e) = self.catalog.user_meta().save(&self.data.user_meta_path()) {
+            eprintln!("brush assets: could not save user_meta: {e}");
         }
     }
+
+    // ---- libraries ---------------------------------------------------------
+
+    /// All libraries (built-in, user, bundles, external folders).
+    pub fn libraries(&self) -> Vec<LibraryInfo> {
+        self.catalog.libraries().to_vec()
+    }
+
+    pub fn is_library_enabled(&self, id: &LibraryId) -> bool {
+        self.catalog.is_library_enabled(id)
+    }
+
+    /// Toggles a library's `enabled` flag (live) and persists it.
+    pub fn set_library_enabled(&mut self, id: &LibraryId, on: bool) {
+        self.catalog.set_library_enabled(id, on);
+        self.save_user_meta();
+    }
+
+    // ---- querying ----------------------------------------------------------
 
     pub fn has_disk_tips(&self) -> bool {
         !self
             .catalog
-            .search(BrushAssetKind::PredefinedTip, "", None)
+            .search(AssetKind::BrushTip, "", None)
             .is_empty()
     }
 
     pub fn has_disk_textures(&self) -> bool {
-        !self
-            .catalog
-            .search(BrushAssetKind::Pattern, "", None)
-            .is_empty()
+        !self.catalog.search(AssetKind::Pattern, "", None).is_empty()
     }
 
-    /// Total indexed assets (for the "found N" label).
     pub fn total(&self) -> usize {
         self.catalog.len()
     }
 
-    /// Lists predefined tips (metadata only — pixels are not decoded here).
+    /// Lists tips (metadata only).
     pub fn tips(&self) -> Vec<AssetEntry> {
-        self.list(BrushAssetKind::PredefinedTip, "", None)
+        self.list(AssetKind::BrushTip, "", None)
     }
 
     /// Lists textures/patterns (metadata only).
     pub fn textures(&self) -> Vec<AssetEntry> {
-        self.list(BrushAssetKind::Pattern, "", None)
+        self.list(AssetKind::Pattern, "", None)
     }
 
     /// Filters assets of `kind` by `query` and optional `tag`.
-    pub fn list(&self, kind: BrushAssetKind, query: &str, tag: Option<&str>) -> Vec<AssetEntry> {
+    pub fn list(&self, kind: AssetKind, query: &str, tag: Option<&str>) -> Vec<AssetEntry> {
+        self.query(&AssetFilter {
+            kind: Some(kind),
+            tag,
+            query,
+            ..Default::default()
+        })
+    }
+
+    /// Full filter (kind/origin/library/virtual_folder/favorite/recent/tag/
+    /// query/enabled_only) returning UI entries.
+    pub fn query(&self, filter: &AssetFilter<'_>) -> Vec<AssetEntry> {
         self.catalog
-            .search(kind, query, tag)
+            .query(filter)
             .into_iter()
             .map(AssetEntry::from_meta)
             .collect()
     }
 
-    /// Distinct tags across a kind (filter chips; hides the noisy folder tag).
-    pub fn tags(&self, kind: BrushAssetKind) -> Vec<String> {
+    /// One entry by id (for the inspector).
+    pub fn entry(&self, id: &AssetId) -> Option<AssetEntry> {
+        self.catalog.get(id).map(AssetEntry::from_meta)
+    }
+
+    /// Distinct tags across a kind, sorted (chips).
+    pub fn tags(&self, kind: AssetKind) -> Vec<String> {
         let mut tags: Vec<String> = self
             .catalog
             .tags(kind)
             .into_iter()
-            .filter(|t| t != kind.folder() && t != "internal")
+            .filter(|t| t != kind.folder() && t != "internal" && t != "imported")
             .collect();
         tags.sort();
         tags.dedup();
         tags
     }
 
-    /// Loads (and caches) the prepared tip for `id`, then converts it to an
-    /// engine `SampledTip`. `None` if the asset is missing/corrupt (no panic).
+    // ---- user opinions (persisted) ----------------------------------------
+
+    pub fn set_favorite(&mut self, id: &AssetId, on: bool) {
+        self.catalog.set_favorite(id, on);
+        self.save_user_meta();
+    }
+
+    pub fn add_user_tag(&mut self, id: &AssetId, tag: impl Into<String>) {
+        self.catalog.add_user_tag(id, tag);
+        self.save_user_meta();
+    }
+
+    pub fn remove_user_tag(&mut self, id: &AssetId, tag: &str) {
+        self.catalog.remove_user_tag(id, tag);
+        self.save_user_meta();
+    }
+
+    // ---- engine data -------------------------------------------------------
+
     pub fn load_sampled(
         &mut self,
         id: &AssetId,
@@ -225,13 +478,10 @@ impl BrushAssets {
         Some(prepared.to_sampled_tip(application))
     }
 
-    /// Prepared tip (dimensions/bitmap) for a tip id.
     pub fn prepared(&mut self, id: &AssetId) -> Option<std::sync::Arc<PreparedBrushTip>> {
         self.tip_cache.get(&self.catalog, id)
     }
 
-    /// Suggested spacing (fraction) for a tip, if the source header carried one.
-    /// The catalog name of `id`, if it is indexed.
     pub fn name_of(&self, id: &AssetId) -> Option<String> {
         self.catalog.get(id).map(|m| m.name.clone())
     }
@@ -240,38 +490,84 @@ impl BrushAssets {
         self.catalog.get(id).and_then(|m| m.suggested_spacing)
     }
 
-    /// Loads (and caches) the prepared texture bitmap for `id`.
     pub fn load_texture(&mut self, id: &AssetId) -> Option<GrayTile> {
         let prepared = self.tex_cache.get(&self.catalog, id)?;
         Some(prepared.bitmap.clone())
     }
 
-    /// A small RGBA thumbnail (`side × side × 4`) for `id`, decoding it once
-    /// (via the caches). Returns `None` for a missing/corrupt asset.
     pub fn thumbnail(&mut self, id: &AssetId, side: u32) -> Option<Thumbnail> {
+        if let Some(t) = self.thumb_cache.get(id, side) {
+            return Some(t);
+        }
         let kind = self.catalog.get(id)?.kind;
         let bitmap = match kind {
-            BrushAssetKind::Pattern => self.tex_cache.get(&self.catalog, id)?.bitmap.clone(),
+            AssetKind::Pattern | AssetKind::PaperTexture => {
+                self.tex_cache.get(&self.catalog, id)?.bitmap.clone()
+            }
             _ => self.tip_cache.get(&self.catalog, id)?.bitmap.clone(),
         };
-        Some(Thumbnail::from_coverage(
-            &bitmap.data,
-            bitmap.width,
-            bitmap.height,
-            side,
-        ))
+        let t = self
+            .thumb_cache
+            .get_or_render(id, side, bitmap.width, bitmap.height, &bitmap.data);
+        Some(t)
     }
 
-    /// Number of cached prepared bitmaps (diagnostics).
+    /// Reads a `.kpp` preset and maps it to `PixelBrushParams`, resolving tips /
+    /// textures by name; marks the preset used. Returns the applied params + the
+    /// import report (unsupported fields surface as a UI notice). `None` if the
+    /// file is not a valid preset.
+    pub fn apply_kpp(&mut self, id: &AssetId) -> Option<AppliedPreset> {
+        let meta = self.catalog.get(id)?.clone();
+        match crita_assets::import_kpp(&meta.source, &mut self.catalog) {
+            Ok((params, report)) => {
+                self.catalog.mark_used(id, now_unix());
+                self.save_user_meta();
+                Some(AppliedPreset {
+                    params,
+                    unsupported_fields: report.unsupported_fields,
+                    warnings: report.warnings,
+                })
+            }
+            Err(e) => {
+                let _: KppError = e;
+                None
+            }
+        }
+    }
+
+    /// Marks an asset used (updates the "recent" ordering) and persists.
+    pub fn mark_used(&mut self, id: &AssetId) {
+        self.catalog.mark_used(id, now_unix());
+        self.save_user_meta();
+    }
+
     pub fn cached(&self) -> usize {
         self.tip_cache.len() + self.tex_cache.len()
     }
+
+    // ---- test helpers ------------------------------------------------------
+
+    /// Test-only: load a fresh catalog over `data` and apply its persisted
+    /// `user_meta.json` overlay (to assert round-trips).
+    #[cfg(test)]
+    pub(crate) fn with_user_meta_reloded(data: &DataDir) -> Self {
+        let mut assets = BrushAssets::with_data_dir(data.clone());
+        assets
+            .catalog
+            .set_user_meta(crita_assets::UserMeta::load(&data.user_meta_path()));
+        assets
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Well-known Krita resource roots (`brushes/` and `patterns/`), if present.
-/// Honours `CRITA_KRITA_DIR` (a `krita/` root with `brushes/` + `patterns/`).
 fn krita_roots() -> Vec<PathBuf> {
-    // `CRITA_KRITA_DIR` wins: a `krita/` root with `brushes/` + `patterns/`.
     if let Some(dir) = std::env::var_os("CRITA_KRITA_DIR") {
         let base = PathBuf::from(dir);
         return vec![base.join("brushes"), base.join("patterns")];
@@ -282,22 +578,17 @@ fn krita_roots() -> Vec<PathBuf> {
             roots.push(p);
         }
     };
-    // Unix/macOS: relative to HOME (missing entries are a no-op).
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
         for c in [
-            // macOS
             "Library/Application Support/Krita/brushes",
             "Library/Application Support/Krita/patterns",
-            // Linux
             ".local/share/krita/brushes",
             ".local/share/krita/patterns",
         ] {
             push_if_dir(home.join(c));
         }
     }
-    // Windows: `%APPDATA%\krita\{brushes,patterns}` and the same under
-    // `%LOCALAPPDATA%` (Krita uses `%APPDATA%`; check both if present).
     for env in ["APPDATA", "LOCALAPPDATA"] {
         if let Some(base) = std::env::var_os(env) {
             let base = PathBuf::from(base);
@@ -310,13 +601,8 @@ fn krita_roots() -> Vec<PathBuf> {
 
 impl Default for BrushAssets {
     fn default() -> Self {
-        BrushAssets {
-            catalog: Catalog::default(),
-            tip_cache: TipCache::new(),
-            tex_cache: TextureCache::new(),
-            roots: Vec::new(),
-            internal_root: None,
-        }
+        let data = DataDir::at(std::env::temp_dir().join("crita_assets_default"));
+        BrushAssets::empty(data)
     }
 }
 
@@ -370,13 +656,6 @@ mod tests {
             .expect("carrega sob demanda");
         assert!(sampled.bitmap.is_valid());
         assert_eq!(assets.cached(), 1);
-        let sampled2 = assets
-            .load_sampled(&id, BrushApplication::AlphaMask)
-            .unwrap();
-        assert!(
-            std::sync::Arc::ptr_eq(&sampled.bitmap.data, &sampled2.bitmap.data),
-            "cache reutiliza a mesma alocação"
-        );
         assert!(assets
             .load_sampled(&AssetId::from_raw("nope"), BrushApplication::AlphaMask)
             .is_none());

@@ -20,15 +20,17 @@ pub const TOOL_GROUP: &str = "tool-group";
 pub const TOOL_SETTINGS: &str = "tool-settings";
 pub const BRUSH_EDITOR: &str = "advanced-tool-settings";
 pub const COLOR: &str = "color";
+pub const ASSET_MANAGER: &str = "asset-manager";
 pub const CANVAS: &str = "canvas";
 
 /// Every panel the dock may hold, with its menu label.
-pub const ALL: [(&str, &str); 6] = [
+pub const ALL: [(&str, &str); 7] = [
     (TOOLS, "tools"),
     (TOOL_GROUP, "tool group"),
     (TOOL_SETTINGS, "tool settings"),
     (BRUSH_EDITOR, "advanced tool settings"),
     (COLOR, "color"),
+    (ASSET_MANAGER, "asset manager"),
     (CANVAS, "canvas"),
 ];
 
@@ -75,8 +77,11 @@ pub fn csp_default() -> Arc<Workspace<String>> {
     ])
     .with_width(340.0);
     let color = Column::new(vec![Group::new(vec![COLOR.to_string()], 0)]).with_width(280.0);
-    let advanced =
-        Column::new(vec![Group::new(vec![BRUSH_EDITOR.to_string()], 0)]).with_width(400.0);
+    let advanced = Column::new(vec![
+        Group::new(vec![BRUSH_EDITOR.to_string()], 0),
+        Group::new(vec![ASSET_MANAGER.to_string()], 0),
+    ])
+    .with_width(400.0);
     let centre = Node::split(
         Axis::X,
         SplitSize::Ratio(0.78),

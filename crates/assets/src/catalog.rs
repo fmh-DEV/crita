@@ -204,9 +204,21 @@ impl Catalog {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let id = AssetId::from_bytes(&bytes);
         let name = stem(path);
-        let format =
-            AssetFormat::from_extension(path).ok_or_else(|| "unknown format".to_string())?;
-        let kind = kind_hint.unwrap_or_else(|| AssetKind::for_format(format));
+        // A `.kpp` is a PNG container, so it indexes via the PNG header reader
+        // (only the dims are read here; the preset XML is parsed on apply).
+        let is_kpp = ext_lower(path).as_deref() == Some("kpp");
+        let format = if is_kpp {
+            AssetFormat::Png
+        } else {
+            AssetFormat::from_extension(path).ok_or_else(|| "unknown format".to_string())?
+        };
+        let kind = kind_hint.unwrap_or_else(|| {
+            if is_kpp {
+                AssetKind::BrushPreset
+            } else {
+                AssetKind::for_format(format)
+            }
+        });
         let (width, height, spacing_raw) = if kind.is_bitmap() {
             format::read_dimensions(path, &bytes).map_err(|e| e.to_string())?
         } else if format == AssetFormat::Png {

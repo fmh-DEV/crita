@@ -1,0 +1,652 @@
+//! CSP-style `Asset Manager` dock panel.
+//!
+//! A full asset browser on the `crita-assets` catalog + libraries, using only
+//! `craft` components (`TextField::search`, `Button`, `Tile`, `ThumbnailSlider`,
+//! `Popover`) — no raw `egui::Window`, no manual file-path field. Its layout:
+//!
+//! ```text
+//! [ search ............ ] [Import File…] [Import .bundle…] [Rescan]
+//! +-----------------+----------------------------------------------+
+//! | categories      | tile grid (zoomable)                         |
+//! | libraries(+tog) |                                              |
+//! | origins / tags  +----------------------------------------------+
+//! |                 | inspector: thumb, name, kind, origin, tags…  |
+//! +-----------------+----------------------------------------------+
+//! ```
+//!
+//! Apply (double-click / button) maps the selected asset to the active brush:
+//! `BrushTip` → `set_predefined_tip`, `PaperTexture`/`Pattern` →
+//! `set_texture_bitmap`, `BrushPreset` (`.kpp`) → `PixelBrushParams` + a notice
+//! listing unsupported fields. The catalog/libraries live in [`BrushAssets`];
+//! this module only owns ephemeral UI state and raises import requests.
+
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::list::ThumbAspect;
+use craft::ui::popover::Popover;
+use craft::ui::text::TextField;
+use craft::ui::tile_grid::{ThumbnailSlider, Tile, TileZoom};
+use crita_assets::{AssetFilter, AssetKind, AssetOrigin, LibraryId};
+use eframe::egui;
+
+use crate::app::file_import::ImportTarget;
+use crate::brush_assets::BrushAssets;
+use crate::i18n::t;
+
+/// The category rows in the left tree (CSP-style virtual folders).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Category {
+    All,
+    Presets,
+    Tips,
+    TexturesAndPaper,
+    Patterns,
+    Tones,
+    Gradients,
+    Comic,
+    Favorites,
+    Recent,
+}
+
+impl Category {
+    const ALL: [Category; 10] = [
+        Category::All,
+        Category::Presets,
+        Category::Tips,
+        Category::TexturesAndPaper,
+        Category::Patterns,
+        Category::Tones,
+        Category::Gradients,
+        Category::Comic,
+        Category::Favorites,
+        Category::Recent,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Category::All => "All",
+            Category::Presets => "Brush Presets",
+            Category::Tips => "Brush Tips",
+            Category::TexturesAndPaper => "Textures & Paper",
+            Category::Patterns => "Patterns",
+            Category::Tones => "Tones",
+            Category::Gradients => "Gradients",
+            Category::Comic => "Comic",
+            Category::Favorites => "Favorites",
+            Category::Recent => "Recent",
+        }
+    }
+
+    /// Whether an asset belongs in this category.
+    fn accepts(self, kind: AssetKind, favorite: bool) -> bool {
+        match self {
+            Category::All => true,
+            Category::Presets => kind == AssetKind::BrushPreset,
+            Category::Tips => kind == AssetKind::BrushTip,
+            Category::TexturesAndPaper => {
+                matches!(kind, AssetKind::PaperTexture | AssetKind::Pattern)
+            }
+            Category::Patterns => kind == AssetKind::Pattern,
+            Category::Tones => kind == AssetKind::Tone,
+            Category::Gradients => kind == AssetKind::Gradient,
+            Category::Comic => {
+                matches!(kind, AssetKind::FramingTemplate | AssetKind::Balloon)
+            }
+            Category::Favorites => favorite,
+            Category::Recent => true, // filtered separately by `recent`.
+        }
+    }
+}
+
+/// Ephemeral Asset Manager UI state (owned by `CritaApp`, persisted catalog in
+/// [`BrushAssets`]).
+#[derive(Default)]
+pub(crate) struct AssetManagerState {
+    query: String,
+    category: Option<Category>,
+    origin: Option<AssetOrigin>,
+    tag: Option<String>,
+    library: Option<LibraryId>,
+    selected: Option<crita_assets::AssetId>,
+    zoom: f64,
+    /// Import requests raised this frame (consumed by the app to run the OS
+    /// picker). `None` when nothing was asked.
+    import_requests: Vec<ImportTarget>,
+    /// A discreet status line (import result, unsupported fields, …).
+    status: Option<String>,
+    /// The bundle pending removal confirmation (`slug`), shown in an inline
+    /// craft popover — never `egui::Window`.
+    confirm_remove: Option<String>,
+    /// A newly imported asset to auto-select on the next refresh.
+    pending_select: Option<crita_assets::AssetId>,
+    /// A `.kpp` preset mapped this pass, for the app to install into the brush.
+    pub(crate) preset_to_apply: Option<(crita_brush_engine::PixelBrushParams, Vec<String>)>,
+}
+
+impl AssetManagerState {
+    /// Drains the import requests raised this frame.
+    pub(crate) fn take_import_requests(&mut self) -> Vec<ImportTarget> {
+        std::mem::take(&mut self.import_requests)
+    }
+
+    pub(crate) fn set_status(&mut self, msg: impl Into<String>) {
+        self.status = Some(msg.into());
+    }
+
+    /// Marks `id` to be selected after the next refresh (post-import).
+    pub(crate) fn select_imported(&mut self, id: &crita_assets::AssetId) {
+        self.pending_select = Some(id.clone());
+        self.category = Some(Category::All);
+        self.query.clear();
+        self.origin = None;
+        self.tag = None;
+        self.library = None;
+    }
+
+    /// Applies the pending selection once the catalog has the asset (after an
+    /// import) and prunes a stale selection.
+    pub(crate) fn refresh(&mut self, assets: &BrushAssets) {
+        if let Some(id) = self.pending_select.take() {
+            self.selected = Some(id);
+        }
+        if let Some(id) = &self.selected {
+            if assets.entry(id).is_none() {
+                self.selected = None;
+            }
+        }
+    }
+
+    /// The current filter for the grid.
+    fn filter(&self) -> AssetFilter<'_> {
+        let cat = self.category.unwrap_or(Category::All);
+        // A single-kind category narrows the kind; the composite ones
+        // (Textures & Paper, Comic, All, …) are matched per-entry after the query.
+        let kind = single_kind(cat);
+        AssetFilter {
+            kind,
+            origin: self.origin,
+            library_id: self.library.as_ref(),
+            virtual_folder: None,
+            favorite: if cat == Category::Favorites {
+                Some(true)
+            } else {
+                None
+            },
+            recent: if cat == Category::Recent {
+                Some(50)
+            } else {
+                None
+            },
+            tag: self.tag.as_deref(),
+            query: &self.query,
+            // Active-use lists hide disabled libraries.
+            enabled_only: true,
+        }
+    }
+}
+
+/// The single asset kind a category narrows to, if any (composite categories
+/// like Textures & Paper / Comic / All map to `None` and are matched per-entry).
+fn single_kind(cat: Category) -> Option<AssetKind> {
+    match cat {
+        Category::Tips => Some(AssetKind::BrushTip),
+        Category::Presets => Some(AssetKind::BrushPreset),
+        Category::Patterns => Some(AssetKind::Pattern),
+        Category::Tones => Some(AssetKind::Tone),
+        Category::Gradients => Some(AssetKind::Gradient),
+        _ => None,
+    }
+}
+
+/// What the panel asks the app to do to the active brush when an asset is
+/// applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AssetApply {
+    None,
+    /// A tip / texture / preset was applied (the asset id for `mark_used`).
+    Applied {
+        id: crita_assets::AssetId,
+    },
+}
+
+/// Draws the Asset Manager into `ui`. Returns the apply request (the app applies
+/// it to `ToolState`/`BrushEditor` and shows the notice).
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    state: &mut AssetManagerState,
+    assets: &mut BrushAssets,
+) -> AssetApply {
+    state.refresh(assets);
+    let mut apply = AssetApply::None;
+
+    // ---- top bar -----------------------------------------------------------
+    ui.horizontal(|ui| {
+        let mut q = std::mem::take(&mut state.query);
+        TextField::search(t("Search"), Bind::bound(&mut q))
+            .sizing(Sizing::FillWidth)
+            .show(ui);
+        state.query = q;
+        if Button::new(t("Import File…")).show(ui).clicked() {
+            state.import_requests.push(ImportTarget::File);
+        }
+        if Button::new(t("Import .bundle…")).show(ui).clicked() {
+            state.import_requests.push(ImportTarget::Bundle);
+        }
+        if Button::new(t("Rescan")).show(ui).clicked() {
+            let added = assets.rescan();
+            state.set_status(format!("{added} {}", t("new assets")));
+            state.refresh(assets);
+        }
+    });
+    if let Some(status) = &state.status {
+        ui.label(egui::RichText::new(status).small().weak());
+    }
+    ui.separator();
+
+    // ---- body: left column + centre grid + inspector ----------------------
+    let avail = ui.available_height();
+    ui.horizontal_top(|ui| {
+        // Left column (~220 px): categories, libraries, origins, tags.
+        ui.allocate_ui_with_layout(
+            egui::vec2(230.0, avail),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("am_left")
+                    .show(ui, |ui| {
+                        left_column(ui, state, assets);
+                    });
+            },
+        );
+        ui.separator();
+        // Centre + inspector, stacked.
+        ui.vertical(|ui| {
+            // Grid toolbar (zoom) + grid.
+            ui.horizontal(|ui| {
+                ui.label(t("Assets"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ThumbnailSlider::new(
+                        t("Card size"),
+                        Bind::bound(&mut state.zoom),
+                        TileZoom::Ladder,
+                    )
+                    .show(ui);
+                });
+            });
+            let grid_h = (avail - 240.0).max(120.0);
+            egui::ScrollArea::vertical()
+                .id_salt("am_grid")
+                .max_height(grid_h)
+                .show(ui, |ui| {
+                    if let Some(id) = grid(ui, state, assets) {
+                        apply_asset(&id, assets, state, &mut apply);
+                    }
+                });
+            ui.separator();
+            inspector(ui, state, assets, &mut apply);
+        });
+    });
+    apply
+}
+
+/// The left column: category tree, libraries (with enable/remove), origins, tags.
+fn left_column(ui: &mut egui::Ui, state: &mut AssetManagerState, assets: &mut BrushAssets) {
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new(t("Categories")).strong());
+    for cat in Category::ALL {
+        let selected = state.category == Some(cat);
+        if Button::new(cat.label())
+            .selected(selected)
+            .show(ui)
+            .clicked()
+        {
+            state.category = if selected { None } else { Some(cat) };
+            state.library = None;
+            state.origin = None;
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(t("Libraries")).strong());
+    let libraries = assets.libraries();
+    for lib in &libraries {
+        ui.horizontal(|ui| {
+            let mut enabled = assets.is_library_enabled(&lib.id);
+            let mut toggle = enabled;
+            if ui.checkbox(&mut toggle, "").changed() {
+                enabled = toggle;
+                assets.set_library_enabled(&lib.id, enabled);
+            }
+            let is_selected = state.library.as_ref() == Some(&lib.id);
+            let label = format!("{} ({})", lib.name, lib.kind.as_str());
+            if Button::new(label).selected(is_selected).show(ui).clicked() {
+                state.library = if is_selected {
+                    None
+                } else {
+                    Some(lib.id.clone())
+                };
+            }
+        });
+        // A bundle can be removed (with an inline craft popover confirm).
+        if lib.kind == crita_assets::LibraryKind::Bundle {
+            bundle_remove_row(ui, state, assets, lib);
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(t("Origin")).strong());
+    ui.horizontal_wrapped(|ui| {
+        if Button::new(t("Any"))
+            .selected(state.origin.is_none())
+            .show(ui)
+            .clicked()
+        {
+            state.origin = None;
+        }
+        for origin in [
+            AssetOrigin::Created,
+            AssetOrigin::Downloaded,
+            AssetOrigin::BuiltIn,
+            AssetOrigin::External,
+        ] {
+            let active = state.origin == Some(origin);
+            if Button::new(origin_label(origin))
+                .selected(active)
+                .show(ui)
+                .clicked()
+            {
+                state.origin = if active { None } else { Some(origin) };
+            }
+        }
+    });
+
+    // Tags for the active kind (or the union across kinds).
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(t("Tags")).strong());
+    let kind = match state.category {
+        Some(Category::Tips) => Some(AssetKind::BrushTip),
+        Some(Category::Patterns) => Some(AssetKind::Pattern),
+        Some(Category::Presets) => Some(AssetKind::BrushPreset),
+        _ => None,
+    };
+    let tags = match kind {
+        Some(k) => assets.tags(k),
+        None => assets.tags(AssetKind::BrushTip),
+    };
+    let mut new_tag: Option<Option<String>> = None;
+    ui.horizontal_wrapped(|ui| {
+        for tag in tags.iter().take(16) {
+            let active = state.tag.as_deref() == Some(tag.as_str());
+            if Button::new(tag.clone()).selected(active).show(ui).clicked() {
+                new_tag = Some(if active { None } else { Some(tag.clone()) });
+            }
+        }
+    });
+    if let Some(t) = new_tag {
+        state.tag = t;
+    }
+}
+
+/// A bundle row's Remove action with an inline craft popover confirmation.
+fn bundle_remove_row(
+    ui: &mut egui::Ui,
+    state: &mut AssetManagerState,
+    assets: &mut BrushAssets,
+    lib: &crita_assets::LibraryInfo,
+) {
+    let slug = lib
+        .root_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_owned();
+    ui.horizontal(|ui| {
+        ui.add_space(24.0);
+        let remove = Button::new(t("Remove…")).show(ui);
+        if remove.response.clicked() {
+            state.confirm_remove = Some(slug.clone());
+        }
+        let mut open = state.confirm_remove.as_deref() == Some(slug.as_str());
+        let mut confirmed = false;
+        let mut cancel = false;
+        Popover::new(t("Remove pack?"), Bind::bound(&mut open))
+            .opened_by(&remove.response)
+            .show(ui, |ui, _| {
+                ui.label(format!("Remove '{slug}' and delete its files?"));
+                ui.horizontal(|ui| {
+                    if Button::new(t("Remove")).show(ui).clicked() {
+                        confirmed = true;
+                    }
+                    if Button::new(t("Cancel")).show(ui).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            open = false;
+        }
+        if confirmed {
+            match assets.remove_bundle(&slug) {
+                Ok(()) => state.set_status(format!("Removed pack '{slug}'")),
+                Err(e) => state.set_status(format!("Could not remove '{slug}': {e}")),
+            }
+            open = false;
+            state.refresh(assets);
+        }
+        if !open {
+            state.confirm_remove = None;
+        }
+    });
+}
+
+/// The tile grid; returns the double-clicked asset id.
+fn grid(
+    ui: &mut egui::Ui,
+    state: &mut AssetManagerState,
+    assets: &mut BrushAssets,
+) -> Option<crita_assets::AssetId> {
+    let cat = state.category.unwrap_or(Category::All);
+    let mut entries = assets.query(&state.filter());
+    // Composite categories (Textures & Paper, Comic, Favorites, All) keep only
+    // assets their `accepts` rule admits.
+    entries.retain(|e| cat.accepts(e.kind, e.favorite));
+    if entries.is_empty() {
+        ui.label(t("No assets. Adjust filters or import a file."));
+        return None;
+    }
+    let side = (48.0 * state.zoom.max(0.5)) as u32;
+    let mut double_clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        for entry in &entries {
+            let tex = thumb(ui.ctx(), assets, &entry.id, side);
+            let selected = state.selected.as_ref() == Some(&entry.id);
+            let label = entry.name.clone();
+            let detail = format!("{} · {}", entry.kind.folder(), entry.origin.as_str());
+            let mut tile = Tile::new(label.clone())
+                .thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                    if let Some(h) = &tex {
+                        cx.picture(
+                            h.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            0.0,
+                        );
+                    }
+                })
+                .detail(detail);
+            if selected {
+                tile = tile.selected(true);
+            }
+            let out = tile.show(ui);
+            let clicked = out.response.clicked();
+            let dbl = out.response.double_clicked();
+            if clicked {
+                state.selected = Some(entry.id.clone());
+            }
+            if dbl {
+                state.selected = Some(entry.id.clone());
+                double_clicked = Some(entry.id.clone());
+            }
+        }
+    });
+    // Enter also applies the selected asset.
+    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        if let Some(id) = &state.selected {
+            double_clicked = Some(id.clone());
+        }
+    }
+    double_clicked
+}
+
+/// The inspector for the selected asset (footer).
+fn inspector(
+    ui: &mut egui::Ui,
+    state: &mut AssetManagerState,
+    assets: &mut BrushAssets,
+    apply: &mut AssetApply,
+) {
+    let Some(id) = state.selected.clone() else {
+        ui.label(t("Select an asset to inspect."));
+        return;
+    };
+    let Some(entry) = assets.entry(&id) else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        if let Some(h) = thumb(ui.ctx(), assets, &id, 72) {
+            ui.add(egui::Image::new(&h).fit_to_exact_size(egui::vec2(72.0, 72.0)));
+        }
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(&entry.name).strong());
+            ui.label(format!(
+                "{} · {} · {}",
+                entry.kind.folder(),
+                entry.origin.as_str(),
+                entry.format.extension()
+            ));
+            ui.label(format!("{}: {}", t("Library"), entry.library_id.as_str()));
+            ui.label(format!("{}: {}", t("Folder"), entry.virtual_folder));
+        });
+    });
+    // Quick tag editing + favourite + apply.
+    ui.horizontal(|ui| {
+        let mut fav = entry.favorite;
+        if ui.checkbox(&mut fav, t("Favorite")).changed() {
+            assets.set_favorite(&id, fav);
+            state.refresh(assets);
+        }
+        let mut new_tag = String::new();
+        ui.label(t("Add tag:"));
+        if ui
+            .add(egui::TextEdit::singleline(&mut new_tag).desired_width(120.0))
+            .lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && !new_tag.trim().is_empty()
+        {
+            assets.add_user_tag(&id, new_tag.trim());
+            state.refresh(assets);
+        }
+    });
+    if !entry.tags.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for tag in &entry.tags {
+                ui.label(format!("#{tag}"));
+            }
+        });
+    }
+    if Button::new(t("Apply")).show(ui).clicked() {
+        apply_asset(&id, assets, state, apply);
+    }
+}
+
+/// Resolves and applies the asset into the active brush, choosing the action by
+/// kind; requests the app to install it. The app then shows the unsupported
+/// fields notice (for `.kpp`) and marks the asset used.
+fn apply_asset(
+    id: &crita_assets::AssetId,
+    assets: &mut BrushAssets,
+    state: &mut AssetManagerState,
+    apply: &mut AssetApply,
+) {
+    let Some(entry) = assets.entry(id) else {
+        return;
+    };
+    match entry.kind {
+        AssetKind::BrushPreset => {
+            if let Some(applied) = assets.apply_kpp(id) {
+                // The app reads this from `state` to install the preset.
+                state.preset_to_apply =
+                    Some((applied.params.clone(), applied.unsupported_fields.clone()));
+                if !applied.unsupported_fields.is_empty() {
+                    state.set_status(format!(
+                        "Preset applied; not yet supported in the pixel engine: {}",
+                        applied.unsupported_fields.join(", ")
+                    ));
+                } else {
+                    state.set_status("Preset applied".to_owned());
+                }
+            } else {
+                state.set_status("Could not read the preset (.kpp)".to_owned());
+            }
+        }
+        AssetKind::BrushTip => {
+            assets.mark_used(id);
+            *apply = AssetApply::Applied { id: id.clone() };
+        }
+        AssetKind::PaperTexture | AssetKind::Pattern => {
+            assets.mark_used(id);
+            *apply = AssetApply::Applied { id: id.clone() };
+        }
+        _ => {
+            state.set_status(format!(
+                "{} {} {}",
+                t("Apply not supported for"),
+                entry.kind.folder(),
+                ""
+            ));
+        }
+    }
+}
+
+/// Cached (by egui texture) thumbnail for `id`.
+fn thumb(
+    ctx: &egui::Context,
+    assets: &mut BrushAssets,
+    id: &crita_assets::AssetId,
+    side: u32,
+) -> Option<egui::TextureHandle> {
+    let side = side.max(8);
+    let th = assets.thumbnail(id, side)?;
+    let mut pixels = Vec::with_capacity(th.rgba.len() / 4);
+    for p in th.rgba.as_chunks::<4>().0 {
+        pixels.push(egui::Color32::from_rgba_unmultiplied(
+            p[0], p[1], p[2], p[3],
+        ));
+    }
+    let img = egui::ColorImage::new([side as usize, side as usize], pixels);
+    Some(ctx.load_texture(
+        format!("am-thumb-{}-{side}", id.as_str()),
+        img,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+fn origin_label(origin: AssetOrigin) -> &'static str {
+    match origin {
+        AssetOrigin::Created => "Created",
+        AssetOrigin::Downloaded => "Downloaded",
+        AssetOrigin::BuiltIn => "Built-in",
+        AssetOrigin::External => "External",
+    }
+}
+
+/// Test-only: exercise the apply path for `id` from outside the panel.
+#[cfg(test)]
+pub(crate) fn apply_for_test(
+    id: &crita_assets::AssetId,
+    assets: &mut BrushAssets,
+    state: &mut AssetManagerState,
+    apply: &mut AssetApply,
+) {
+    apply_asset(id, assets, state, apply);
+}

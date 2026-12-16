@@ -473,19 +473,6 @@ impl BrushEditor {
         }
     }
 
-    /// Surfaces a failed import inline on the relevant picker (or the tip tab),
-    /// so the app never pops a blocking dialog for a bad file.
-    pub(crate) fn report_import_error(
-        &mut self,
-        kind: crate::brush_assets::CatalogKind,
-        msg: String,
-    ) {
-        match kind {
-            crate::brush_assets::CatalogKind::Pattern => self.texture_picker.set_error(msg),
-            _ => self.tip_picker.set_error(msg),
-        }
-    }
-
     /// Test-only: preselect a Masked sub-item without going through the tree.
     #[cfg(test)]
     pub(crate) fn select_masked_for_test(&mut self, item: crate::brush_editor::MaskedItem) {

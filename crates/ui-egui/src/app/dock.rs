@@ -13,7 +13,9 @@ use craft::ui::shell::embed::{self, CloseDecision};
 
 use crate::app::diagnostics::request_window_dump;
 use crate::app::CritaApp;
-use crate::panels::{self, BRUSH_EDITOR, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS};
+use crate::panels::{
+    self, ASSET_MANAGER, BRUSH_EDITOR, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS,
+};
 
 /// Draws each panel's body inside the dock (the dock itself is a pure
 /// view; it never touches `CritaApp` state directly).
@@ -29,6 +31,7 @@ impl DockPanels<String> for Bodies<'_> {
             TOOL_SETTINGS => self.app.tool_settings_panel(ui),
             BRUSH_EDITOR => self.app.brush_editor_panel(ui),
             COLOR => self.app.color_panel(ui),
+            ASSET_MANAGER => self.app.asset_manager_panel(ui),
             CANVAS => self.app.canvas_body(ui),
             _ => {}
         }

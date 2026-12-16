@@ -90,6 +90,7 @@ impl AssetPicker {
 
     /// Surfaces an import failure inline (set by the app when the native picker
     /// answers with an invalid file).
+    #[allow(dead_code)]
     pub(crate) fn set_error(&mut self, msg: impl Into<String>) {
         self.error = Some(msg.into());
     }
@@ -252,7 +253,7 @@ impl AssetPicker {
                                 );
                             }
                         })
-                        .detail(format!("{origin} [{}]", format.extension()));
+                        .detail(format!("{} [{}]", origin.as_str(), format.extension()));
                     if selected {
                         tile = tile.selected(true);
                     }

@@ -5,7 +5,7 @@
 mod commands;
 mod diagnostics;
 mod dock;
-mod file_import;
+pub(crate) mod file_import;
 mod state;
 #[cfg(test)]
 mod tests;
