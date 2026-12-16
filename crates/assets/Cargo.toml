@@ -2,10 +2,17 @@
 name = "crita-assets"
 version = "0.1.0"
 edition = "2021"
-description = "Crita brush asset catalog: disk scan, metadata index and lazy prepared-tip cache (Krita-style resource folders). Core crate: no GUI deps."
+description = "Crita asset catalog: disk scan, metadata index, user-metadata, bundle/.kpp importers and lazy prepared-tip cache (CSP/Krita-style libraries). Core crate: no GUI deps."
 license = "GPL-3.0-or-later"
 
 [dependencies]
 crita-brush-engine = { path = "../brush-engine" }
-# PNG decode for imported brush tips (pure Rust; no GUI dependency).
+# PNG decode for imported brush tips / .kpp text chunks (pure Rust; no GUI).
 png = "0.17"
+# ZIP reading for Krita .bundle packs (deflate only: no extra native deps).
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+# XML parsing for bundle meta/manifest and the .kpp "preset" chunk (pure Rust).
+roxmltree = "0.20"
+# user_meta.json persistence (pure Rust).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

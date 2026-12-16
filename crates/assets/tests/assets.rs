@@ -36,6 +36,27 @@ impl Drop for TempDir {
     }
 }
 
+/// Builds an `AssetMetadata` for tests with the extended fields at defaults.
+fn meta(id: &str, name: &str, kind: BrushAssetKind, tags: &[&str], source: &str) -> AssetMetadata {
+    AssetMetadata {
+        id: AssetId::from_raw(id),
+        name: name.into(),
+        kind,
+        format: crita_assets::AssetFormat::Png,
+        width: 4,
+        height: 4,
+        suggested_spacing: None,
+        library_id: crita_assets::LibraryId::from_raw("test"),
+        origin: crita_assets::AssetOrigin::BuiltIn,
+        virtual_folder: kind.virtual_folder().to_owned(),
+        default_tags: tags.iter().map(|s| s.to_string()).collect(),
+        user_tags: Vec::new(),
+        favorite: false,
+        last_used_at: None,
+        source: PathBuf::from(source),
+    }
+}
+
 #[test]
 fn scan_discovers_assets_with_dimensions_tags_and_stable_ids() {
     let dir = TempDir::new("scan");
@@ -56,8 +77,8 @@ fn scan_discovers_assets_with_dimensions_tags_and_stable_ids() {
         .expect("soft_round presente");
     assert_eq!((soft.width, soft.height), (8, 8));
     assert_eq!(soft.kind, BrushAssetKind::PredefinedTip);
-    assert!(soft.has_tag("soft"), "tag do nome: {:?}", soft.tags);
-    assert!(soft.has_tag("tips"), "tag da pasta: {:?}", soft.tags);
+    assert!(soft.has_tag("soft"), "tag do nome: {:?}", soft.tags());
+    assert!(soft.has_tag("tips"), "tag da pasta: {:?}", soft.tags());
 
     // Stable id: rescanning gives the same id for the same bytes.
     let id_before = soft.id.clone();
@@ -82,31 +103,19 @@ fn asset_id_is_content_derived_not_positional() {
 #[test]
 fn search_filters_by_name_tag_and_kind() {
     let mut cat = Catalog::default();
-    let mk = |id: &str, name: &str, tags: &[&str]| AssetMetadata {
-        id: AssetId::from_raw(id),
-        name: name.into(),
-        kind: BrushAssetKind::PredefinedTip,
-        format: crita_assets::AssetFormat::Png,
-        width: 4,
-        height: 4,
-        suggested_spacing: None,
-        tags: tags.iter().map(|s| s.to_string()).collect(),
-        source: PathBuf::from("/x.png"),
+    let mk = |id: &str, name: &str, tags: &[&str]| {
+        meta(id, name, BrushAssetKind::PredefinedTip, tags, "/x.png")
     };
     cat.insert(mk("1", "Soft Round", &["soft", "round"]));
     cat.insert(mk("2", "Hard Chalk", &["hard", "chalk"]));
     // A different kind must not appear in a PredefinedTip search.
-    cat.insert(AssetMetadata {
-        id: AssetId::from_raw("3"),
-        name: "Soft Pattern".to_string(),
-        kind: BrushAssetKind::Pattern,
-        format: crita_assets::AssetFormat::Png,
-        width: 4,
-        height: 4,
-        suggested_spacing: None,
-        tags: vec!["soft".into()],
-        source: PathBuf::from("/p.png"),
-    });
+    cat.insert(meta(
+        "3",
+        "Soft Pattern",
+        BrushAssetKind::Pattern,
+        &["soft"],
+        "/p.png",
+    ));
 
     assert_eq!(
         cat.search(BrushAssetKind::PredefinedTip, "soft", None)
@@ -453,4 +462,138 @@ fn scan_indexes_real_gih_image_hose() {
     let mut cache = crita_assets::TipCache::new();
     let tip = cache.get(&catalog, &hose.id).unwrap();
     assert_eq!((tip.width(), tip.height()), (4, 4));
+}
+
+// ---- Libraries, user_meta persistence, filters, thumb cache ----------------
+
+use crita_assets::{AssetFilter, AssetKind, AssetOrigin, DataDir, LibraryId, ThumbCache};
+
+#[test]
+fn user_meta_persists_favorites_tags_recent_and_library_enabled() {
+    let dir = TempDir::new("meta");
+    let data = DataDir::at(dir.path().to_path_buf());
+    data.ensure_layout().unwrap();
+    let tips = data.library_kind_dir(AssetKind::BrushTip);
+    write_png(&tips.join("a.png"), 8, 8, &[100u8; 64]);
+    write_png(&tips.join("b.png"), 8, 8, &[150u8; 64]);
+
+    let (mut catalog, _) = Catalog::scan(&data.library_root());
+    assert_eq!(catalog.len(), 2);
+    let lib = catalog.libraries()[0].id.clone();
+
+    let a = catalog
+        .assets()
+        .iter()
+        .find(|m| m.name == "a")
+        .unwrap()
+        .id
+        .clone();
+    catalog.set_favorite(&a, true);
+    catalog.add_user_tag(&a, "ink");
+    catalog.mark_used(&a, 1000);
+    catalog.set_library_enabled(&lib, false);
+    catalog
+        .user_meta()
+        .clone()
+        .save(&data.user_meta_path())
+        .unwrap();
+
+    // Reload from disk into a fresh catalog and re-apply the overlay.
+    let (mut cat2, _) = Catalog::scan(&data.library_root());
+    let meta = crita_assets::UserMeta::load(&data.user_meta_path());
+    cat2.set_user_meta(meta);
+
+    let a2 = cat2.assets().iter().find(|m| m.name == "a").unwrap();
+    assert!(a2.favorite, "favorito persistido");
+    assert!(a2.has_tag("ink"), "tag do usuário persistida");
+    assert_eq!(a2.last_used_at, Some(1000), "recente persistido");
+    assert!(
+        !cat2.is_library_enabled(&lib),
+        "biblioteca desabilitada persistida"
+    );
+
+    // With the library disabled, active-use listing hides its assets.
+    let active = cat2.query(&AssetFilter {
+        enabled_only: true,
+        ..Default::default()
+    });
+    assert!(
+        active.is_empty(),
+        "ativos ocultam a biblioteca desabilitada"
+    );
+    // Management listing (no enabled_only) still shows them.
+    let all = cat2.query(&AssetFilter::default());
+    assert_eq!(all.len(), 2);
+}
+
+#[test]
+fn filters_by_origin_library_virtual_folder_favorite_and_recent() {
+    let mut cat = Catalog::default();
+    let lib = LibraryId::from_raw("lib-1");
+    let mut push = |id: &str, name: &str, origin: AssetOrigin, vf: &str| {
+        let mut m = meta(id, name, AssetKind::BrushTip, &["t"], "/x.png");
+        m.library_id = lib.clone();
+        m.origin = origin;
+        m.virtual_folder = vf.to_owned();
+        cat.insert(m);
+    };
+    push("1", "a", AssetOrigin::Created, "Brush/Tips");
+    push("2", "b", AssetOrigin::External, "Brush/Tips");
+    push("3", "c", AssetOrigin::Created, "Custom/Other");
+    cat.set_favorite(&AssetId::from_raw("1"), true);
+    cat.mark_used(&AssetId::from_raw("2"), 10);
+    cat.mark_used(&AssetId::from_raw("3"), 20);
+
+    assert_eq!(
+        cat.query(&AssetFilter {
+            origin: Some(AssetOrigin::Created),
+            ..Default::default()
+        })
+        .len(),
+        2
+    );
+    assert_eq!(
+        cat.query(&AssetFilter {
+            virtual_folder: Some("Brush/Tips"),
+            ..Default::default()
+        })
+        .len(),
+        2
+    );
+    assert_eq!(
+        cat.query(&AssetFilter {
+            favorite: Some(true),
+            ..Default::default()
+        })
+        .len(),
+        1
+    );
+    let recent = cat.query(&AssetFilter {
+        recent: Some(1),
+        ..Default::default()
+    });
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].name, "c", "mais recente primeiro");
+    assert_eq!(
+        cat.query(&AssetFilter {
+            library_id: Some(&lib),
+            ..Default::default()
+        })
+        .len(),
+        3
+    );
+}
+
+#[test]
+fn thumb_cache_persists_and_reloads() {
+    let dir = TempDir::new("thumb");
+    let data = DataDir::at(dir.path().to_path_buf());
+    data.ensure_layout().unwrap();
+    let cache = ThumbCache::new(data.thumbs_cache_dir());
+    let id = AssetId::from_raw("abc");
+    let cov = vec![180u8; 16];
+    let t = cache.get_or_render(&id, 8, 4, 4, &cov);
+    // A fresh cache over the same dir finds the persisted thumbnail.
+    let cache2 = ThumbCache::new(data.thumbs_cache_dir());
+    assert_eq!(cache2.get(&id, 8).unwrap(), t);
 }

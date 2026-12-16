@@ -49,8 +49,8 @@ impl AssetEntry {
             height: m.height,
             format: m.format,
             suggested_spacing: m.suggested_spacing,
-            origin: m.origin().to_owned(),
-            tags: m.tags.clone(),
+            origin: m.origin_folder().to_owned(),
+            tags: m.tags(),
         }
     }
 }

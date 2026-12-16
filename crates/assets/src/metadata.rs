@@ -2,18 +2,19 @@
 
 use std::path::PathBuf;
 
-use crate::{format::AssetFormat, AssetId, BrushAssetKind};
+use crate::{format::AssetFormat, kind::AssetOrigin, AssetId, AssetKind, LibraryId};
 
-/// Metadata about a brush asset: enough to list, search and filter in the UI
-/// grid without loading the full bitmap (Krita: the `resourcecache` index).
+/// Metadata about an asset: enough to list, search and filter in the Asset
+/// Manager without loading the full bitmap (Krita: the `resourcecache` index).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssetMetadata {
     /// Stable id (content hash), independent of list position.
     pub id: AssetId,
-    /// Human-readable name (file stem, or a JSON `name` later).
+    /// Human-readable name (file stem, or a parsed `.kpp` / bundle name).
     pub name: String,
-    pub kind: BrushAssetKind,
-    /// The bitmap container (`.gbr`/`.gih`/`.pat`/`.png`).
+    pub kind: AssetKind,
+    /// The bitmap container (`.gbr`/`.gih`/`.pat`/`.png`); `Png` for `.kpp`
+    /// (a `.kpp` is a PNG carrying the preset XML).
     pub format: AssetFormat,
     /// Pixel width/height for bitmap kinds (0 for metadata-only kinds).
     pub width: u32,
@@ -21,13 +22,37 @@ pub struct AssetMetadata {
     /// Suggested spacing (fraction of the diameter) for the source header, if
     /// any (`Some` for GIMP brushes, `None` for PNG/patterns).
     pub suggested_spacing: Option<f32>,
-    /// Free-form tags (folder name, filename tokens, JSON `tags` later).
-    pub tags: Vec<String>,
+    /// The library this asset belongs to.
+    pub library_id: LibraryId,
+    /// Where it came from (built-in / created / downloaded / external).
+    pub origin: AssetOrigin,
+    /// The CSP-style virtual folder it is shown under (defaults to
+    /// `kind.virtual_folder()`, overridable per asset).
+    pub virtual_folder: String,
+    /// Tags the asset ships with (filename tokens, bundle manifest tags).
+    pub default_tags: Vec<String>,
+    /// Tags the user added.
+    pub user_tags: Vec<String>,
+    /// Whether the user starred it.
+    pub favorite: bool,
+    /// Last time it was used (unix seconds), for a "recent" view.
+    pub last_used_at: Option<u64>,
     /// Where the asset lives on disk (for lazy loading / diagnostics).
     pub source: PathBuf,
 }
 
 impl AssetMetadata {
+    /// The union of default + user tags (for display / filtering).
+    pub fn tags(&self) -> Vec<String> {
+        let mut all = self.default_tags.clone();
+        for t in &self.user_tags {
+            if !all.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                all.push(t.clone());
+            }
+        }
+        all
+    }
+
     /// Case-insensitive match of `query` against the name or any tag.
     pub fn matches(&self, query: &str) -> bool {
         let q = query.trim().to_ascii_lowercase();
@@ -36,18 +61,18 @@ impl AssetMetadata {
         }
         self.name.to_ascii_lowercase().contains(&q)
             || self
-                .tags
+                .tags()
                 .iter()
                 .any(|t| t.to_ascii_lowercase().contains(&q))
     }
 
-    /// Whether this asset carries `tag` (case-insensitive).
+    /// Whether this asset carries `tag` (case-insensitive, default or user).
     pub fn has_tag(&self, tag: &str) -> bool {
-        self.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+        self.tags().iter().any(|t| t.eq_ignore_ascii_case(tag))
     }
 
     /// A short origin label for the UI (the parent folder name of the source).
-    pub fn origin(&self) -> &str {
+    pub fn origin_folder(&self) -> &str {
         self.source
             .parent()
             .and_then(|p| p.file_name())
