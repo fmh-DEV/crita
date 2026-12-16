@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn gbr_becomes_tip_with_suggested_spacing() {
         // A 2×2 brush: gray(2) bpp=1 spacing 40%.
-        let bytes = crate::format::tests::gbr_bytes(2, 2, 40, &[10, 20, 30, 40]);
+        let bytes = crate::format::tests::gbr_bytes(2, 2, 1, 40, &[10, 20, 30, 40]);
         let tip = prepare_tip_bytes(
             AssetId::from_raw("g"),
             "g".into(),
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn pat_becomes_texture() {
-        let bytes = crate::format::tests::pat_bytes(2, 2, &[1, 2, 3, 4]);
+        let bytes = crate::format::tests::pat_bytes(2, 2, 1, &[1, 2, 3, 4]);
         let tex = prepare_texture_bytes(
             AssetId::from_raw("p"),
             "p".into(),

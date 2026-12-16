@@ -82,6 +82,42 @@ impl MaskedItem {
     }
 }
 
+/// Identity + settings of a tip used to decide whether the cached summary
+/// preview must be regenerated. Uses the bitmap `Arc` pointer (not its bytes)
+/// so comparing is O(1) and only a real tip/settings change invalidates it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TipSummaryKey {
+    ptr: usize,
+    len: usize,
+    width: u32,
+    height: u32,
+    kind: crita_brush_engine::TipKind,
+    application: crita_brush_engine::BrushApplication,
+    auto_midpoint: bool,
+    midpoint: u8,
+    auto_midpoint_value: f32,
+    brightness: f32,
+    contrast: f32,
+}
+
+impl TipSummaryKey {
+    fn from_tip(tip: &crita_brush_engine::SampledTip) -> Self {
+        TipSummaryKey {
+            ptr: std::sync::Arc::as_ptr(&tip.bitmap.data) as *const u8 as usize,
+            len: tip.bitmap.data.len(),
+            width: tip.bitmap.width,
+            height: tip.bitmap.height,
+            kind: tip.kind,
+            application: tip.effective_application(),
+            auto_midpoint: tip.auto_midpoint,
+            midpoint: tip.midpoint,
+            auto_midpoint_value: tip.auto_midpoint_value,
+            brightness: tip.brightness,
+            contrast: tip.contrast,
+        }
+    }
+}
+
 pub struct BrushEditor {
     pub opts: PixelBrushParams,
     pub selected: OptionId,
@@ -132,12 +168,18 @@ pub struct BrushEditor {
     /// (from `CRITA_ASSETS_DIR` or `assets/`), listed without loading pixels;
     /// a tip is decoded only when selected. Empty fallback = built-in tips.
     assets: crate::brush_assets::BrushAssets,
-    /// Modal brush-tip picker state (search + grid + import + rescan). Shared by
-    /// the primary and masked tips (the masked tip reuses `tip_ui`, which opens
-    /// this same picker filtered to brush tips).
+    /// Modal brush-tip picker state (search + grid + import + rescan) for the
+    /// primary tip.
     tip_picker: crate::brush_editor::asset_picker::AssetPicker,
+    /// Separate picker state for the masked brush's tip, so its search/grid
+    /// never leaks into the primary tip's picker.
+    masked_tip_picker: crate::brush_editor::asset_picker::AssetPicker,
     /// Modal texture picker state.
     texture_picker: crate::brush_editor::asset_picker::AssetPicker,
+    /// Cached 40×40 preview of the current tip for `tip_summary_row`, with the
+    /// signature it was built from (so the texture is only regenerated when the
+    /// tip/settings actually change, not every frame).
+    tip_summary_tex: Option<(TipSummaryKey, egui::TextureHandle)>,
 }
 
 /// Text-tab settings (Krita `TextBrushData`: text, font, pipe mode).
@@ -241,7 +283,9 @@ impl Default for BrushEditor {
             predefined_name: String::new(),
             assets: crate::brush_assets::BrushAssets::load_default(),
             tip_picker: crate::brush_editor::asset_picker::AssetPicker::for_tips(),
+            masked_tip_picker: crate::brush_editor::asset_picker::AssetPicker::for_tips(),
             texture_picker: crate::brush_editor::asset_picker::AssetPicker::for_textures(),
+            tip_summary_tex: None,
         }
     }
 }

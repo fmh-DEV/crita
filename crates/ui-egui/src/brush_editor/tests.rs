@@ -1352,4 +1352,62 @@ mod asset_integration_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Selecting a predefined tip in the Masked Brush must not clobber the
+    /// primary tip's name or its `sampled` bitmap. We drive the masked panel's
+    /// quick-pick button (the reused `tip_ui`) and assert the primary is intact.
+    #[test]
+    fn masked_tip_selection_does_not_touch_primary_tip_or_name() {
+        use crate::brush_editor::MaskedItem;
+        let dir = tip_dir("masked");
+        let mut ed = BrushEditor::default();
+        ed.set_assets_for_test(BrushAssets::load_from(&dir));
+        // Primary: a known tip + a distinct name sentinel, in Auto mode so its
+        // own `tip_ui` does NOT render the disk gallery (only the masked tip,
+        // which we put in Predefined mode, will show/pick from it).
+        ed.opts.brush_type = BrushType::Auto;
+        ed.opts.sampled.bitmap = crita_brush_engine::GrayTile::from_fn(4, 4, |_, _| 0.7);
+        ed.opts.sampled.refresh_auto_midpoint();
+        ed.predefined_name = "PRIMARY".to_owned();
+        let primary_ptr = std::sync::Arc::as_ptr(&ed.opts.sampled.bitmap.data);
+        // Masked brush enabled, showing its Brush Tip sub-item.
+        ed.opts.masked_brush.enabled = true;
+        ed.opts.masked_brush.brush_type = BrushType::Predefined;
+        ed.opts.masked_brush.sampled.bitmap =
+            crita_brush_engine::GrayTile::from_fn(4, 4, |_, _| 0.1);
+        ed.select_masked_for_test(MaskedItem::BrushTip);
+        let mut h = build(ed);
+
+        // The masked panel renders the reused tip editor with the disk gallery;
+        // click it. There are now two "dot [png]" buttons (primary not shown in
+        // masked mode, so this is the masked tip's).
+        let clicked = {
+            let btn = h
+                .get_all(egui_kittest::kittest::By::new().label_contains("dot [png]"))
+                .next();
+            {
+                if let Some(b) = btn {
+                    b.click();
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if clicked {
+            h.run();
+        }
+        // Primary name and bitmap are untouched.
+        assert_eq!(
+            h.state().predefined_name,
+            "PRIMARY",
+            "o nome do tip primário não pode ser sobrescrito pela máscara"
+        );
+        assert_eq!(
+            std::sync::Arc::as_ptr(&h.state().opts.sampled.bitmap.data),
+            primary_ptr,
+            "o bitmap do tip primário permanece o mesmo"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

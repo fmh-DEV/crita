@@ -266,29 +266,38 @@ impl BrushAssets {
 /// Well-known Krita resource roots (`brushes/` and `patterns/`), if present.
 /// Honours `CRITA_KRITA_DIR` (a `krita/` root with `brushes/` + `patterns/`).
 fn krita_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+    // `CRITA_KRITA_DIR` wins: a `krita/` root with `brushes/` + `patterns/`.
     if let Some(dir) = std::env::var_os("CRITA_KRITA_DIR") {
         let base = PathBuf::from(dir);
-        roots.push(base.join("brushes"));
-        roots.push(base.join("patterns"));
-        return roots;
+        return vec![base.join("brushes"), base.join("patterns")];
     }
-    // Best-effort default locations per OS (missing → scan is a no-op).
-    let candidates: &[&str] = &[
-        // macOS
-        "Library/Application Support/Krita/brushes",
-        "Library/Application Support/Krita/patterns",
-        // Linux
-        ".local/share/krita/brushes",
-        ".local/share/krita/patterns",
-    ];
+    let mut roots = Vec::new();
+    let mut push_if_dir = |p: PathBuf| {
+        if p.is_dir() {
+            roots.push(p);
+        }
+    };
+    // Unix/macOS: relative to HOME (missing entries are a no-op).
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
-        for c in candidates {
-            let p = home.join(c);
-            if p.is_dir() {
-                roots.push(p);
-            }
+        for c in [
+            // macOS
+            "Library/Application Support/Krita/brushes",
+            "Library/Application Support/Krita/patterns",
+            // Linux
+            ".local/share/krita/brushes",
+            ".local/share/krita/patterns",
+        ] {
+            push_if_dir(home.join(c));
+        }
+    }
+    // Windows: `%APPDATA%\krita\{brushes,patterns}` and the same under
+    // `%LOCALAPPDATA%` (Krita uses `%APPDATA%`; check both if present).
+    for env in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env) {
+            let base = PathBuf::from(base);
+            push_if_dir(base.join("krita").join("brushes"));
+            push_if_dir(base.join("krita").join("patterns"));
         }
     }
     roots

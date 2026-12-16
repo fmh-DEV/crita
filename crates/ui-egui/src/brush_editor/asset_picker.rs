@@ -40,6 +40,13 @@ pub(crate) struct AssetPicker {
     thumbs: HashMap<AssetId, egui::TextureHandle>,
 }
 
+impl Default for AssetPicker {
+    /// A closed, empty brush-tip picker (used to `mem::take` for a swap).
+    fn default() -> Self {
+        AssetPicker::for_tips()
+    }
+}
+
 impl AssetPicker {
     pub(crate) fn new(kind: BrushAssetKind) -> Self {
         AssetPicker {

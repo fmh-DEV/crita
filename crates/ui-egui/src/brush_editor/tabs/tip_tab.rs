@@ -303,15 +303,23 @@ impl BrushEditor {
             self.predefined_name.clone()
         };
         ui.horizontal(|ui| {
-            // 40×40 thumbnail of the current sampled bitmap.
-            let preview = crate::brush_editor::tip_preview::gray_tile_preview(
-                &self.opts.sampled.bitmap,
-                &self.opts.sampled,
-            );
-            let tex = ui
-                .ctx()
-                .load_texture("tip-summary", preview, egui::TextureOptions::LINEAR);
-            ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(40.0, 40.0)));
+            // 40×40 thumbnail of the current sampled bitmap. The preview + texture
+            // are cached and only regenerated when the tip/settings change (see
+            // `TipSummaryKey`), so this is not rebuilt every frame.
+            let key = crate::brush_editor::TipSummaryKey::from_tip(&self.opts.sampled);
+            if self.tip_summary_tex.as_ref().map(|(k, _)| k) != Some(&key) {
+                let preview = crate::brush_editor::tip_preview::gray_tile_preview(
+                    &self.opts.sampled.bitmap,
+                    &self.opts.sampled,
+                );
+                let handle =
+                    ui.ctx()
+                        .load_texture("tip-summary", preview, egui::TextureOptions::LINEAR);
+                self.tip_summary_tex = Some((key, handle));
+            }
+            if let Some((_, tex)) = &self.tip_summary_tex {
+                ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(40.0, 40.0)));
+            }
             ui.vertical(|ui| {
                 ui.label(egui::RichText::new(name).strong());
                 if ui

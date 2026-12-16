@@ -412,10 +412,12 @@ pub fn pbm_mix(base: [f32; 3], tint: [f32; 3], a: f32) -> [f32; 3] {
     // pigments (yellow+blue |Δ|=1.0, dark+white, etc.) sit far above `NEAR_EPS`
     // and keep the exact PBM path.
     const NEAR_EPS: f64 = 0.05;
-    // 0.12 (≈43°): the feedback pairs sit < 5° apart (same pigment, slightly
-    // different lightness), while genuinely distinct pigments that must keep the
-    // physical mix (yellow+blue, etc.) are far more separated in hue.
-    const HUE_EPS: f64 = 0.12;
+    // 0.04 (≈14.4°): wide enough to cover the same-pigment feedback pairs of the
+    // dirty-brush loop (they sit < 5° apart — same pigment, slightly different
+    // lightness) but narrow enough that genuinely distinct neighbouring pigments
+    // (red+orange ~30°, yellow+yellow-green ~35°, blue+violet ~35°) stay on the
+    // exact PBM path instead of collapsing into the linear blend.
+    const HUE_EPS: f64 = 0.04;
     let maxdiff = (base[0] - tint[0])
         .abs()
         .max((base[1] - tint[1]).abs())
@@ -812,6 +814,44 @@ mod tests {
             let ab = pbm_mix(a, b, t);
             let ba = pbm_mix(b, a, 1.0 - t);
             assert!(diff_f32(ab, ba) < 1e-6, "t={t}: {ab:?} vs {ba:?}");
+        }
+    }
+
+    /// The narrow `HUE_EPS` (0.04) must NOT swallow distinct neighbouring
+    /// pigments into the linear blend: red+orange and blue+violet go through the
+    /// real PBM path, which differs from a plain linear mix.
+    #[test]
+    fn distinct_neighbouring_hues_use_the_real_pbm_path() {
+        let pairs = [
+            ([1.0f32, 0.0, 0.0], [1.0f32, 0.5, 0.0]), // red + orange (~30°)
+            ([0.0f32, 0.0, 1.0], [0.45f32, 0.0, 0.85]), // blue + violet (~35°)
+        ];
+        for (base, tint) in pairs {
+            let pbm = pbm_mix(base, tint, 0.5);
+            let linear = [
+                (base[0] + tint[0]) * 0.5,
+                (base[1] + tint[1]) * 0.5,
+                (base[2] + tint[2]) * 0.5,
+            ];
+            let d = diff_f32(pbm, linear);
+            assert!(
+                d > 1e-3,
+                "{base:?}+{tint:?}: caiu no blend linear (d={d:.4}), esperava PBM real: {pbm:?}"
+            );
+        }
+    }
+
+    /// The narrow band still covers the feedback pairs: cyan-over-black self-mix
+    /// stays teal (never green) across alphas.
+    #[test]
+    fn cyan_over_black_stays_teal_with_narrow_hue_band() {
+        let black = [0.0f32, 0.0, 0.0];
+        let cyan = [0.0f32, 1.0, 1.0];
+        for &a in &[0.25f32, 0.5, 0.75] {
+            let m = pbm_mix(black, cyan, a);
+            let h = hue_deg(m);
+            assert!((165.0..=195.0).contains(&h), "a={a}: h={h:.0} {m:?}");
+            assert!((m[1] - m[2]).abs() < 0.05, "a={a}: G≈B {m:?}");
         }
     }
 }

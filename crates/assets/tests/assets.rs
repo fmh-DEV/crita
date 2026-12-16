@@ -274,30 +274,34 @@ fn png_bytes_rgb(w: u32, h: u32, data: &[u8]) -> Vec<u8> {
 
 // ---- New: gbr/pat scan, external dirs, textures, lazy caches ---------------
 
+/// Real big-endian `.gbr` (v2, bpp=1 grayscale) header + pixels.
 fn gbr_file(w: u32, h: u32, spacing_pct: u32, pixels: &[u8]) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.extend_from_slice(b"GIMP");
-    v.extend_from_slice(&2u32.to_le_bytes());
-    v.extend_from_slice(&w.to_le_bytes());
-    v.extend_from_slice(&h.to_le_bytes());
-    v.extend_from_slice(&1u32.to_le_bytes());
-    v.extend_from_slice(&spacing_pct.to_le_bytes());
     let name = b"brush\0";
-    v.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    let header_size = (28 + name.len()) as u32;
+    let mut v = Vec::new();
+    v.extend_from_slice(&header_size.to_be_bytes());
+    v.extend_from_slice(&2u32.to_be_bytes());
+    v.extend_from_slice(&w.to_be_bytes());
+    v.extend_from_slice(&h.to_be_bytes());
+    v.extend_from_slice(&1u32.to_be_bytes());
+    v.extend_from_slice(b"GIMP");
+    v.extend_from_slice(&spacing_pct.to_be_bytes());
     v.extend_from_slice(name);
     v.extend_from_slice(pixels);
     v
 }
 
+/// Real big-endian `.pat` (bpp=1 grayscale) header + pixels.
 fn pat_file(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.extend_from_slice(b"GPAT");
-    v.extend_from_slice(&1u32.to_le_bytes());
-    v.extend_from_slice(&w.to_le_bytes());
-    v.extend_from_slice(&h.to_le_bytes());
-    v.extend_from_slice(&1u32.to_le_bytes());
     let name = b"tex\0";
-    v.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    let header_size = (24 + name.len()) as u32;
+    let mut v = Vec::new();
+    v.extend_from_slice(&header_size.to_be_bytes());
+    v.extend_from_slice(&1u32.to_be_bytes());
+    v.extend_from_slice(&w.to_be_bytes());
+    v.extend_from_slice(&h.to_be_bytes());
+    v.extend_from_slice(&1u32.to_be_bytes());
+    v.extend_from_slice(b"GPAT");
     v.extend_from_slice(name);
     v.extend_from_slice(pixels);
     v
@@ -422,4 +426,31 @@ fn corrupt_gbr_and_pat_do_not_panic_and_are_skipped() {
     assert_eq!(report.added, 1, "só o válido entra: {report:?}");
     assert_eq!(report.skipped, 2);
     assert_eq!(catalog.len(), 1);
+}
+
+#[test]
+fn scan_indexes_real_gih_image_hose() {
+    let dir = TempDir::new("gih");
+    let tips = dir.path().join("tips");
+    std::fs::create_dir_all(&tips).unwrap();
+    // Two concatenated .gbr cells after two text header lines.
+    let cell1 = gbr_file(4, 4, 30, &[11u8; 16]);
+    let cell2 = gbr_file(4, 4, 30, &[22u8; 16]);
+    let mut gih = Vec::new();
+    gih.extend_from_slice(b"hose\n");
+    gih.extend_from_slice(b"2 ncells:2 rank0:2 sel0:random\n");
+    gih.extend_from_slice(&cell1);
+    gih.extend_from_slice(&cell2);
+    std::fs::write(tips.join("hose.gih"), &gih).unwrap();
+
+    let (catalog, report) = Catalog::scan(dir.path());
+    assert_eq!(report.added, 1, "{report:?}");
+    let hose = catalog.assets().iter().find(|a| a.name == "hose").unwrap();
+    assert_eq!(hose.kind, BrushAssetKind::PredefinedTip);
+    assert_eq!(hose.format, crita_assets::AssetFormat::Gih);
+    assert_eq!((hose.width, hose.height), (4, 4));
+    // Decode uses the first frame.
+    let mut cache = crita_assets::TipCache::new();
+    let tip = cache.get(&catalog, &hose.id).unwrap();
+    assert_eq!((tip.width(), tip.height()), (4, 4));
 }

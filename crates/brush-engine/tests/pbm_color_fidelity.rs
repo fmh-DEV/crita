@@ -1078,3 +1078,29 @@ fn pbm_yellow_over_blue_still_mixes_to_green_after_near_equal_fallback() {
         );
     }
 }
+
+/// The narrow hue band must keep distinct neighbouring pigments on the real PBM
+/// path at the mix level (not the linear fallback): red+orange and blue+violet
+/// at 0.5 differ measurably from a plain linear average.
+#[test]
+fn distinct_neighbouring_hues_keep_the_pbm_mix() {
+    let pairs = [
+        ([1.0f32, 0.0, 0.0], [1.0f32, 0.5, 0.0]),   // red + orange
+        ([0.0f32, 0.0, 1.0], [0.45f32, 0.0, 0.85]), // blue + violet
+    ];
+    for (base, tint) in pairs {
+        let pbm = pbm_mix(base, tint, 0.5);
+        let linear = [
+            (base[0] + tint[0]) * 0.5,
+            (base[1] + tint[1]) * 0.5,
+            (base[2] + tint[2]) * 0.5,
+        ];
+        let d: f32 = (0..3)
+            .map(|i| (pbm[i] - linear[i]).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            d > 1e-3,
+            "{base:?}+{tint:?} virou blend linear (d={d:.4}): {pbm:?}"
+        );
+    }
+}

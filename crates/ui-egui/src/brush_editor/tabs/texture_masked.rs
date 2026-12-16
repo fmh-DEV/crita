@@ -178,7 +178,10 @@ impl BrushEditor {
                 );
                 ui.separator();
                 // Reuse the full Brush Tip editor on the secondary tip by
-                // temporarily swapping it into `opts`.
+                // temporarily swapping it into `opts`. The masked tip must NOT
+                // clobber the primary tip's name or its picker state, so we save
+                // `predefined_name` and swap in the dedicated masked picker for
+                // the duration of `tip_ui`.
                 let mb = std::mem::take(&mut self.opts.masked_brush);
                 let saved_type = self.opts.brush_type;
                 let saved_tip = std::mem::replace(&mut self.opts.tip, mb.tip.clone());
@@ -186,6 +189,12 @@ impl BrushEditor {
                 let saved_size = self.opts.size;
                 let saved_spacing = self.opts.spacing;
                 let saved_size_locked = self.tip_size_locked;
+                let saved_name = std::mem::take(&mut self.predefined_name);
+                let saved_summary_tex = self.tip_summary_tex.take();
+                let primary_picker = std::mem::replace(
+                    &mut self.tip_picker,
+                    std::mem::take(&mut self.masked_tip_picker),
+                );
                 self.opts.brush_type = mb.brush_type;
                 // Krita: with `Use master size` on, the secondary diameter follows
                 // the primary — show that effective size on a disabled control
@@ -205,6 +214,11 @@ impl BrushEditor {
                 let new_sampled = std::mem::replace(&mut self.opts.sampled, saved_sampled);
                 let new_size = self.opts.size;
                 let new_spacing = self.opts.spacing;
+                let masked_name = std::mem::replace(&mut self.predefined_name, saved_name);
+                self.tip_summary_tex = saved_summary_tex;
+                // Restore the primary picker; keep the masked picker for next time.
+                self.masked_tip_picker = std::mem::replace(&mut self.tip_picker, primary_picker);
+                let _ = masked_name; // masked tip name is shown by the reused editor
                 self.opts.brush_type = saved_type;
                 self.opts.size = saved_size;
                 self.opts.spacing = saved_spacing;
