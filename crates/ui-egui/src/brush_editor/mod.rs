@@ -161,13 +161,15 @@ pub struct BrushEditor {
     /// switching tabs because they live here, not in the shared `sampled`.
     text: TextUi,
     /// Path typed in the Predefined tab's Import field (PNG/JPEG tip file).
-    import_path: String,
+    /// A queued native-file import request (set by a picker's Import button, run
+    /// by the app on a later frame through `craft::dialogs`). Cleared once run.
+    pub(crate) pending_import: Option<crate::brush_editor::asset_picker::ImportRequest>,
     /// Name of the selected predefined tip (Krita: the tip-name label).
     predefined_name: String,
     /// Disk-backed brush-asset catalog + lazy prepared-tip cache. Scanned once
     /// (from `CRITA_ASSETS_DIR` or `assets/`), listed without loading pixels;
     /// a tip is decoded only when selected. Empty fallback = built-in tips.
-    assets: crate::brush_assets::BrushAssets,
+    pub(crate) assets: crate::brush_assets::BrushAssets,
     /// Modal brush-tip picker state (search + grid + import + rescan) for the
     /// primary tip.
     tip_picker: crate::brush_editor::asset_picker::AssetPicker,
@@ -279,7 +281,7 @@ impl Default for BrushEditor {
             live_preview: true,
             precision_ui: PrecisionUi::default(),
             text: TextUi::default(),
-            import_path: String::new(),
+            pending_import: None,
             predefined_name: String::new(),
             assets: crate::brush_assets::BrushAssets::load_default(),
             tip_picker: crate::brush_editor::asset_picker::AssetPicker::for_tips(),
@@ -447,6 +449,41 @@ impl BrushEditor {
     #[cfg(test)]
     pub(crate) fn set_assets_for_test(&mut self, assets: crate::brush_assets::BrushAssets) {
         self.assets = assets;
+    }
+
+    /// Applies an asset picked through the native file picker (or any caller)
+    /// to the primary tip: binds the shared `SampledTip`, sets the name. Same
+    /// path as the picker grid, so imported assets behave like catalogued ones.
+    pub(crate) fn apply_picked_tip(
+        &mut self,
+        id: &crita_assets::AssetId,
+        name: &str,
+        spacing: Option<f32>,
+    ) {
+        if let Some(sampled) = self
+            .assets
+            .load_sampled(id, self.opts.sampled.effective_application())
+        {
+            self.opts.sampled = sampled;
+            self.opts.brush_type = crita_brush_engine::BrushType::Predefined;
+            self.predefined_name = name.to_owned();
+            if let (Some(sp), false) = (spacing, self.opts.tip.auto_spacing) {
+                self.opts.spacing = sp;
+            }
+        }
+    }
+
+    /// Surfaces a failed import inline on the relevant picker (or the tip tab),
+    /// so the app never pops a blocking dialog for a bad file.
+    pub(crate) fn report_import_error(
+        &mut self,
+        kind: crate::brush_assets::CatalogKind,
+        msg: String,
+    ) {
+        match kind {
+            crate::brush_assets::CatalogKind::Pattern => self.texture_picker.set_error(msg),
+            _ => self.tip_picker.set_error(msg),
+        }
     }
 
     /// Test-only: preselect a Masked sub-item without going through the tree.

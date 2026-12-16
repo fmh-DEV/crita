@@ -231,6 +231,11 @@ impl BrushAssets {
     }
 
     /// Suggested spacing (fraction) for a tip, if the source header carried one.
+    /// The catalog name of `id`, if it is indexed.
+    pub fn name_of(&self, id: &AssetId) -> Option<String> {
+        self.catalog.get(id).map(|m| m.name.clone())
+    }
+
     pub fn suggested_spacing(&self, id: &AssetId) -> Option<f32> {
         self.catalog.get(id).and_then(|m| m.suggested_spacing)
     }

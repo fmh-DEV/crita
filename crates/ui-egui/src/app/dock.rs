@@ -125,6 +125,12 @@ impl eframe::App for CritaApp {
         if brush_changed || color_changed {
             self.maybe_rerender_live_stroke();
         }
+        // Native asset import (craft::dialogs): queue any request the editor
+        // raised, pump the panels with the window as parent, then index the
+        // answered files and select them — never a blocking dialog in a handler.
+        self.service_import_requests();
+        crate::app::file_import::pump(&mut self.file_panels, frame);
+        self.collect_import_answers();
         self.tick_stats(ui.ctx());
     }
 }

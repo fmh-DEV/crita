@@ -248,6 +248,13 @@ pub struct CritaApp {
     pub(crate) lang: craft::i18n::Lang,
     /// The craft framework's host, rebuilt when the language changes.
     pub(crate) host: Arc<craft::host::Host>,
+    /// Native file-picker service (craft::dialogs): queued picks answered on a
+    /// later frame, never a blocking dialog inside a UI handler (ADR-0022).
+    pub(crate) file_service: Arc<dyn craft::host::Files>,
+    /// The file-picker panels, pumped once per frame with the window as parent.
+    pub(crate) file_panels: crate::app::file_import::FilePanels,
+    /// Live asset import picks, keyed by the ticket that asked for them.
+    pub(crate) import_picks: Vec<(craft::host::PickId, crate::brush_assets::CatalogKind)>,
     pub(crate) line_ms_sum: f32,
     pub(crate) line_ms_worst: f32,
     pub(crate) line_n: u32,
@@ -281,6 +288,9 @@ impl CritaApp {
         let lang = crate::i18n::lang_from_pref(&language);
         crate::i18n::set_current(lang);
         let host = crate::i18n::build_host(lang);
+        // Native file picker (craft::dialogs): queued, answered on a later
+        // frame. Wired into the host so any host.files() path uses it too.
+        let (file_service, file_panels) = crate::app::file_import::build_service(&cc.egui_ctx);
         let pixels_per_point = cc.egui_ctx.pixels_per_point();
         let doc = DocPreset::default();
         let (canvas_w, canvas_h) = doc.size();
@@ -378,6 +388,9 @@ impl CritaApp {
             language,
             lang,
             host,
+            file_service: file_service.clone(),
+            file_panels,
+            import_picks: Vec::new(),
             line_ms_sum: 0.0,
             line_ms_worst: 0.0,
             line_n: 0,
@@ -573,6 +586,55 @@ impl CritaApp {
         self.undo_stack.push(Rc::new(self.canvas.data.clone()));
         if self.undo_stack.len() > 8 {
             self.undo_stack.remove(0);
+        }
+    }
+
+    /// Runs any native-import request the brush editor queued this frame (its
+    /// pickers' Import buttons, the Predefined tab's Import…) through the
+    /// craft::dialogs service, recording the ticket to collect later.
+    pub(crate) fn service_import_requests(&mut self) {
+        let Some(req) = self.brush_editor.pending_import.take() else {
+            return;
+        };
+        let id = crate::app::file_import::queue_pick(self.file_service.as_ref(), req.kind);
+        self.import_picks.push((id, req.kind));
+    }
+
+    /// Collects answered import picks: indexes each file with the catalog and
+    /// selects it in the editor (or shows the failure inline on its picker).
+    pub(crate) fn collect_import_answers(&mut self) {
+        if self.import_picks.is_empty() {
+            return;
+        }
+        let answers = crate::app::file_import::collect(
+            self.file_service.as_ref(),
+            &mut self.import_picks,
+            &mut self.brush_editor.assets,
+        );
+        for answer in answers {
+            match answer {
+                Ok((kind, id)) => {
+                    let name = self
+                        .brush_editor
+                        .assets
+                        .name_of(&id)
+                        .unwrap_or_else(|| "Imported".to_owned());
+                    match kind {
+                        crate::brush_assets::CatalogKind::Pattern => {
+                            if let Some(tile) = self.brush_editor.assets.load_texture(&id) {
+                                self.brush_editor.opts.texture.bitmap = Some(tile);
+                                self.brush_editor.opts.texture.enabled = true;
+                            }
+                        }
+                        _ => {
+                            // Apply to the tip editor's current tip (primary).
+                            let spacing = self.brush_editor.assets.suggested_spacing(&id);
+                            self.brush_editor.apply_picked_tip(&id, &name, spacing);
+                        }
+                    }
+                }
+                Err((kind, msg)) => self.brush_editor.report_import_error(kind, msg),
+            }
         }
     }
 

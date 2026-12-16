@@ -11,6 +11,7 @@ impl BrushEditor {
         ui.horizontal(|ui| {
             crate::widgets::checkbox_sm(ui, &mut self.opts.texture.enabled, t("Texture"));
         });
+        let mut texture_opener: Option<egui::Response> = None;
         ui.add_enabled_ui(tex_enabled, |ui| {
             // Texture source: an imported bitmap (`.pat`/`.png`) takes precedence
             // over the procedural pattern. Both are chosen through the picker.
@@ -26,13 +27,15 @@ impl BrushEditor {
                     }
                 };
                 ui.label(current);
-                if ui
-                    .button(t("Choose texture…"))
+                let opener = ui.button(t("Choose texture…"));
+                if opener
+                    .clone()
                     .on_hover_text(t("Open the texture picker (disk .pat/.png catalog)"))
                     .clicked()
                 {
                     self.texture_picker.open();
                 }
+                texture_opener = Some(opener);
                 if bitmap_bound && ui.button(t("Use procedural")).clicked() {
                     self.opts.texture.bitmap = None;
                 }
@@ -84,21 +87,30 @@ impl BrushEditor {
                 true,
             );
         });
-        // The modal texture picker (search + grid + import + rescan).
-        let mut picker = std::mem::replace(
-            &mut self.texture_picker,
-            crate::brush_editor::asset_picker::AssetPicker::for_textures(),
-        );
-        let picked = picker.show(
-            ui.ctx(),
-            &mut self.assets,
-            crita_brush_engine::BrushApplication::AlphaMask,
-        );
-        self.texture_picker = picker;
-        if let Some((id, _name, _spacing)) = picked {
-            if let Some(tile) = self.assets.load_texture(&id) {
-                self.opts.texture.bitmap = Some(tile);
-                self.opts.texture.enabled = true;
+        // The craft popover texture picker (search + grid + native import + rescan).
+        if let Some(opener) = texture_opener {
+            let mut picker = std::mem::replace(
+                &mut self.texture_picker,
+                crate::brush_editor::asset_picker::AssetPicker::for_textures(),
+            );
+            let action = picker.show(
+                ui,
+                &opener,
+                &mut self.assets,
+                crita_brush_engine::BrushApplication::AlphaMask,
+            );
+            self.texture_picker = picker;
+            match action {
+                crate::brush_editor::asset_picker::PickerAction::None => {}
+                crate::brush_editor::asset_picker::PickerAction::Picked(p) => {
+                    if let Some(tile) = self.assets.load_texture(&p.id) {
+                        self.opts.texture.bitmap = Some(tile);
+                        self.opts.texture.enabled = true;
+                    }
+                }
+                crate::brush_editor::asset_picker::PickerAction::Import(req) => {
+                    self.pending_import = Some(req);
+                }
             }
         }
     }

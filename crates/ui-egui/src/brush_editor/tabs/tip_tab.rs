@@ -9,8 +9,7 @@ use eframe::egui;
 
 use crate::brush_editor::curve_widget::{curve_editor, spacing_slider};
 use crate::brush_editor::tip_preview::{
-    brush_kind_label, brush_tip_preview, builtin_tips, gray_tile_preview, load_image_as_tip,
-    rasterize_text,
+    brush_kind_label, brush_tip_preview, builtin_tips, gray_tile_preview, rasterize_text,
 };
 use crate::brush_editor::BrushEditor;
 use crate::i18n::t;
@@ -302,6 +301,7 @@ impl BrushEditor {
         } else {
             self.predefined_name.clone()
         };
+        let mut opener: Option<egui::Response> = None;
         ui.horizontal(|ui| {
             // 40×40 thumbnail of the current sampled bitmap. The preview + texture
             // are cached and only regenerated when the tip/settings change (see
@@ -322,16 +322,19 @@ impl BrushEditor {
             }
             ui.vertical(|ui| {
                 ui.label(egui::RichText::new(name).strong());
-                if ui
-                    .button(t("Choose tip…"))
-                    .on_hover_text(t("Open the brush tip picker (disk catalog)"))
-                    .clicked()
-                {
-                    self.tip_picker.open();
-                }
+                let resp = ui.button(t("Choose tip…"));
+                opener = Some(resp);
             });
         });
-        // The modal AssetPicker (search + grid + import + rescan).
+        let Some(opener) = opener else { return };
+        let open_clicked = opener
+            .clone()
+            .on_hover_text(t("Open the brush tip picker (disk catalog)"))
+            .clicked();
+        if open_clicked {
+            self.tip_picker.open();
+        }
+        // The craft popover AssetPicker (search + grid + native import + rescan).
         let mut picker = std::mem::replace(
             &mut self.tip_picker,
             crate::brush_editor::asset_picker::AssetPicker::new(
@@ -339,10 +342,26 @@ impl BrushEditor {
             ),
         );
         let app = self.opts.sampled.effective_application();
-        let picked = picker.show(ui.ctx(), &mut self.assets, app);
+        let action = picker.show(ui, &opener, &mut self.assets, app);
         self.tip_picker = picker;
-        if let Some((id, name, spacing)) = picked {
-            self.apply_tip_asset(&id, &name, spacing);
+        self.handle_picker_action(action);
+    }
+
+    /// Applies a picker result to the current (primary) tip: binds a picked
+    /// asset, or queues the native-file import request for the app to run.
+    pub(crate) fn handle_picker_action(
+        &mut self,
+        action: crate::brush_editor::asset_picker::PickerAction,
+    ) {
+        use crate::brush_editor::asset_picker::PickerAction;
+        match action {
+            PickerAction::None => {}
+            PickerAction::Picked(p) => {
+                self.apply_tip_asset(&p.id, &p.name, p.suggested_spacing);
+            }
+            PickerAction::Import(req) => {
+                self.pending_import = Some(req);
+            }
         }
     }
 
@@ -362,34 +381,6 @@ impl BrushEditor {
                 if !self.opts.tip.auto_spacing {
                     self.opts.spacing = sp;
                 }
-            }
-        }
-    }
-
-    /// Imports the path typed in the Import field into the catalog and loads it.
-    fn import_tip_from_path(&mut self) {
-        let path = std::path::Path::new(self.import_path.trim()).to_path_buf();
-        if let Some(id) = self.assets.import_file(&path) {
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Imported")
-                .to_owned();
-            let spacing = self.assets.suggested_spacing(&id);
-            self.apply_tip_asset(&id, &name, spacing);
-        } else {
-            // Fallback: the old in-place PNG load (e.g. a file outside any known
-            // folder) so a typed path still works even if cataloging failed.
-            if let Some(tile) = load_image_as_tip(&self.import_path) {
-                self.opts.sampled.bitmap = tile;
-                self.opts.sampled.kind = TipKind::Image;
-                self.opts.sampled.refresh_auto_midpoint();
-                self.opts.brush_type = BrushType::Predefined;
-                self.predefined_name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Imported")
-                    .to_owned();
             }
         }
     }
@@ -462,15 +453,17 @@ impl BrushEditor {
                     }
                 }
             });
+        // Import goes through the native OS file picker (craft::dialogs): no
+        // manual path field. The app runs the request and applies the answer.
         ui.horizontal(|ui| {
-            ui.label(t("Import"));
-            ui.text_edit_singleline(&mut self.import_path);
             if ui
-                .button(t("Load"))
-                .on_hover_text(t("Load the typed file path (.gbr/.gih/.png) as a tip"))
+                .button(t("Import…"))
+                .on_hover_text(t("Open the file picker (.gbr/.gih/.png)"))
                 .clicked()
             {
-                self.import_tip_from_path();
+                self.pending_import = Some(crate::brush_editor::asset_picker::ImportRequest {
+                    kind: crate::brush_assets::CatalogKind::PredefinedTip,
+                });
             }
         });
         ui.separator();

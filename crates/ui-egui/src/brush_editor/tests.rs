@@ -1410,4 +1410,89 @@ mod asset_integration_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The AssetPicker must use the craft `Popover`, never a raw `egui::Window`.
+    #[test]
+    fn asset_picker_source_does_not_use_egui_window() {
+        let src = include_str!("asset_picker.rs");
+        assert!(
+            !src.contains("egui::Window"),
+            "AssetPicker não pode usar egui::Window (deve usar craft Popover)"
+        );
+        assert!(src.contains("Popover::new"), "deve usar craft Popover");
+    }
+
+    /// `Choose tip…` opens the craft popover; `Esc` closes it.
+    #[test]
+    fn choose_tip_opens_popover_and_esc_closes_it() {
+        let dir = tip_dir("popover");
+        let mut ed = BrushEditor::default();
+        ed.set_assets_for_test(BrushAssets::load_from(&dir));
+        ed.opts.brush_type = BrushType::Predefined;
+        let mut h = build(ed);
+
+        // The picker starts closed.
+        assert!(
+            !h.state().tip_picker.is_open_for_test(),
+            "fechado no início"
+        );
+        // Click the opener button.
+        h.get_all(egui_kittest::kittest::By::new().label_contains("Choose tip"))
+            .next()
+            .expect("botão Choose tip…")
+            .click();
+        h.run();
+        assert!(
+            h.state().tip_picker.is_open_for_test(),
+            "Choose tip… abre o popover"
+        );
+        // Escape dismisses it (the craft Popover closes on Esc).
+        h.key_press(egui::Key::Escape);
+        h.run();
+        h.run();
+        assert!(
+            !h.state().tip_picker.is_open_for_test(),
+            "Esc fecha o popover"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the popover open, clicking a tile picks the tip and closes it.
+    #[test]
+    fn clicking_a_tile_selects_the_tip_and_closes_the_popover() {
+        let dir = tip_dir("picktile");
+        let mut ed = BrushEditor::default();
+        ed.set_assets_for_test(BrushAssets::load_from(&dir));
+        ed.opts.brush_type = BrushType::Predefined;
+        // Start from a distinctive bitmap so a change is observable.
+        ed.opts.sampled.bitmap = crita_brush_engine::GrayTile::from_fn(4, 4, |_, _| 0.0);
+        ed.opts.sampled.refresh_auto_midpoint();
+        let mut h = build(ed);
+
+        h.get_all(egui_kittest::kittest::By::new().label_contains("Choose tip"))
+            .next()
+            .expect("botão Choose tip…")
+            .click();
+        h.run();
+        assert!(h.state().tip_picker.is_open_for_test(), "popover aberto");
+
+        // Click the tile named after the asset ("dot").
+        let tile = h
+            .get_all(egui_kittest::kittest::By::new().label_contains("dot"))
+            .next()
+            .expect("tile do asset");
+        tile.click();
+        h.run();
+        h.run();
+        assert!(
+            h.state().predefined_name == "dot",
+            "selecionar o tile define o nome: {}",
+            h.state().predefined_name
+        );
+        assert!(
+            !h.state().tip_picker.is_open_for_test(),
+            "selecionar fecha o popover"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

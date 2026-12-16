@@ -155,50 +155,6 @@ fn dots() -> impl Fn(u32, u32) -> f32 {
     }
 }
 
-/// Loads a PNG file from `path` as a grayscale tip (luminance → coverage).
-/// Returns `None` if the file can't be read or isn't a supported image.
-pub(crate) fn load_image_as_tip(path: &str) -> Option<GrayTile> {
-    let path = path.trim();
-    if path.is_empty() {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let decoder = png::Decoder::new(std::io::BufReader::new(file));
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let (w, h) = (info.width, info.height);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let channels = match info.color_type {
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        _ => return None,
-    };
-    let mut data = Vec::with_capacity((w * h) as usize);
-    for i in 0..(w * h) as usize {
-        let px = &buf[i * channels..i * channels + channels];
-        let (lum, alpha) = match channels {
-            1 => (px[0], 255),
-            2 => (px[0], px[1]),
-            3 => (
-                ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8,
-                255,
-            ),
-            _ => (
-                ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8,
-                px[3],
-            ),
-        };
-        // Alpha-0 pixels (transparent) become empty; otherwise use luminance.
-        data.push(((u16::from(lum) * u16::from(alpha)) / 255) as u8);
-    }
-    Some(GrayTile::from_u8(w, h, data))
-}
-
 /// Rasterises `text` to a grayscale tip using a system font via `fontdue`.
 /// `px` is the target cap height in tip pixels. Returns `None` if no font is
 /// found or the text is blank.
