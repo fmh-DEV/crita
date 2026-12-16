@@ -35,6 +35,15 @@ Regra: **core não conhece craft/egui** (já vale: `brush-engine`, `render`);
   compositor wgpu; não é box filter no widget.
 - Dock/janela/menu/color vêm do craft (`ADR-0007`); canvas e editor usam a
   `DockArea` do craft.
+- **Assets de pincel/textura (Brush Tips/Textures reais):** `crates/assets`
+  (catálogo de disco + cache preguiçoso de bitmaps preparados, sem GUI) alimenta
+  a UI, que produz `SampledTip`/`GrayTile` e os entrega à engine via
+  `crita-engine` (`ToolState::set_predefined_tip` / `set_texture_bitmap`). A
+  **engine (`crita-brush-engine`) NÃO depende de `assets`**: recebe apenas o
+  `GrayTile` imutável (`Arc`), sem disco e sem alocação por dab. `assets`
+  depende de `brush-engine` (puro) e é consumido só por `ui-egui`. Formatos de
+  disco (`.gbr`/`.gih`/`.pat`/`.png`) são lidos pelo `assets`; a UI só mostra
+  thumbnails (`Vec<u8>` RGBA, sem `egui` dentro do crate de assets).
 
 ## Dívida declarada (o que ainda não é craft-first)
 

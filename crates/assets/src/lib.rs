@@ -1,39 +1,42 @@
 //! # Crita brush-asset management
 //!
-//! Disk layout, metadata index and a lazy cache of *prepared* brush tips, kept
-//! strictly separate from the paint hot path.
+//! Disk layout, metadata index and a lazy cache of *prepared* brush tips and
+//! textures, kept strictly separate from the paint hot path.
 //!
-//! ## Layering (ADR: brush assets)
+//! ## Layering (ADR-0022 / ADR-0018)
 //!
 //! ```text
-//!   disk (assets/{tips,presets,patterns,gradients}/*.png)
-//!        │  scan + decode (this crate, off the paint thread)
+//!   disk (assets/{tips,patterns}/*.{gbr,gih,pat,png}  +  external Krita dirs)
+//!        │  scan + header-only dimension read (this crate, off the paint thread)
 //!        ▼
-//!   Catalog (metadata: AssetId, name, kind, size, tags, source)
-//!        │  lightweight list/search/filter  → craftlib (UI grid, tags, thumb)
+//!   Catalog (metadata: AssetId, name, kind, format, size, spacing, tags, source)
+//!        │  lightweight list/search/filter  → ui-egui (AssetPicker grid, thumbs)
 //!        ▼
-//!   TipCache (lazy: decode + prepare on demand, cached as Arc<PreparedBrushTip>)
+//!   TipCache / TextureCache (lazy: decode + prepare on demand, Arc<..>)
 //!        │  immutable Arc<GrayTile> handed to the engine
 //!        ▼
-//!   crita_brush_engine (SampledTip.from_sampled) — no disk, no per-dab alloc
+//!   crita_brush_engine (SampledTip / TextureBinding) — no disk, no per-dab alloc
 //! ```
 //!
-//! The engine (`crita-brush-engine`) never touches this crate: it only receives
-//! an immutable [`GrayTile`](crita_brush_engine::GrayTile) through a
-//! [`PreparedBrushTip`]. The UI (`craftlib` / `ui-egui`) lists
-//! [`AssetMetadata`] and asks the [`TipCache`] for a prepared tip only when one
-//! is actually selected — a catalog of a thousand tips costs a few small
-//! previews, not gigabytes of bitmaps.
+//! **Dependency boundary:** this crate depends on `crita-brush-engine` (pure,
+//! no GUI) and has **no GUI dependency** of its own. `crita-brush-engine` does
+//! **not** depend on this crate: the engine receives an immutable `GrayTile`
+//! (inside a `SampledTip` / `TextureBinding`) and knows nothing about the disk or
+//! the catalog. `ui-egui` is the only crate that owns a `Catalog` + caches and
+//! turns selections into engine data.
 //!
 //! ## Disk layout
 //!
 //! ```text
 //! assets/
-//!   tips/        *.png    Predefined brush tips (grayscale or colour)
-//!   presets/     *.json   Brush presets (future; metadata only for now)
-//!   patterns/    *.png    Texture / pattern tiles (future)
-//!   gradients/   *.json   Gradients (future)
+//!   tips/        *.gbr *.gih *.png   Brush tips (grayscale or colour)
+//!   patterns/    *.pat *.png         Texture / pattern tiles
+//!   presets/     *.json              Brush presets (future; metadata only)
+//!   gradients/   *.json              Gradients (future)
 //! ```
+//!
+//! External resource folders (e.g. Krita's `brushes/`, `patterns/`) are scanned
+//! flat and bucketed by extension via [`Catalog::scan_external`].
 //!
 //! Each file gets a **stable id** derived from its content (FNV-1a hash of the
 //! bytes), so presets can reference a tip even after the file is renamed or the
@@ -42,8 +45,11 @@
 //! ## Resilience
 //!
 //! Scanning and loading never panic on bad input: unreadable/undecodable files
-//! are skipped during a scan, and [`TipCache::get`] returns `None` for a missing
-//! or corrupt asset instead of unwrapping.
+//! are skipped during a scan, headers are bounds-checked and dimension-capped
+//! ([`format::MAX_PIXELS`]), and the caches return `None` for a missing or
+//! corrupt asset instead of unwrapping.
+
+pub mod format;
 
 mod cache;
 mod catalog;
@@ -51,10 +57,18 @@ mod id;
 mod kind;
 mod metadata;
 mod prepared;
+mod texture_cache;
+mod thumbnail;
 
 pub use cache::TipCache;
-pub use catalog::{Catalog, ScanReport};
+pub use catalog::{Catalog, ScanReport, ScanRoot};
+pub use format::{AssetFormat, DecodedImage, FormatError};
 pub use id::AssetId;
 pub use kind::BrushAssetKind;
 pub use metadata::AssetMetadata;
-pub use prepared::{prepare_from_png, prepare_from_png_bytes, PrepareError, PreparedBrushTip};
+pub use prepared::{
+    prepare_from_png, prepare_from_png_bytes, prepare_texture, prepare_texture_bytes, prepare_tip,
+    prepare_tip_bytes, PrepareError, PreparedBrushTip, PreparedTexture,
+};
+pub use texture_cache::TextureCache;
+pub use thumbnail::Thumbnail;

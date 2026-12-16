@@ -5,6 +5,7 @@
 use crate::mask::{dab_grid_bounds, DabGeometry};
 use crate::sensors::{wrap_value, CurveOption, SensorInput, StrokeMetrics};
 use crate::surface::Rgba;
+use crate::tip::GrayTile;
 
 use super::params::*;
 
@@ -694,9 +695,18 @@ pub(crate) fn dither_level(px: u32, py: u32, channel: u32) -> f32 {
     ((h >> 40) as f32 / (1u64 << 24) as f32) - 0.5
 }
 
-/// Value of the procedural pattern at (x, y) of the canvas, 0..1, tiled.
-/// Determinístico e sem recursos; define a fração de cobertura preservada.
+/// Value of the texture at (x, y) of the canvas, 0..1, tiled.
+///
+/// When a bitmap texture is bound (`texture.bitmap`), it is sampled with
+/// bilinear interpolation, tiled by `scale`, scaled to the canvas; otherwise the
+/// procedural `pattern` is evaluated. Determinístico e sem recursos; define a
+/// fração de cobertura preservada. No allocation in either path.
 pub(crate) fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f32) -> f32 {
+    if let Some(bitmap) = texture.bitmap.as_ref() {
+        if bitmap.is_valid() {
+            return sample_texture_bitmap(bitmap, texture.scale, texture.offset, world_x, world_y);
+        }
+    }
     let scale = texture.scale.max(1.0);
     let u = (world_x + texture.offset.0) / scale;
     let v = (world_y + texture.offset.1) / scale;
@@ -729,6 +739,41 @@ pub(crate) fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f3
             (h >> 40) as f32 / (1u64 << 24) as f32
         }
     }
+}
+
+/// Bilinear sample of a bound texture bitmap, tiled by `scale` (px per texture
+/// tile, the texture scaled to `scale` px across its width). No allocation.
+fn sample_texture_bitmap(
+    bitmap: &GrayTile,
+    scale: f32,
+    offset: (f32, f32),
+    world_x: f32,
+    world_y: f32,
+) -> f32 {
+    let (bw, bh) = (bitmap.width, bitmap.height);
+    if bw == 0 || bh == 0 {
+        return 1.0;
+    }
+    // Map world px → texture px: one whole tile spans `scale` canvas px.
+    let scale = scale.max(1.0);
+    let tx = (world_x + offset.0) / scale * bw as f32;
+    let ty = (world_y + offset.1) / scale * bh as f32;
+    // Tile with wrap-around (rem_euclid keeps it in 0..dim).
+    let fx = tx.rem_euclid(bw as f32);
+    let fy = ty.rem_euclid(bh as f32);
+    let x0 = fx.floor() as u32 % bw;
+    let y0 = fy.floor() as u32 % bh;
+    let x1 = (x0 + 1) % bw;
+    let y1 = (y0 + 1) % bh;
+    let ax = fx - fx.floor();
+    let ay = fy - fy.floor();
+    let p00 = bitmap.get(x0, y0);
+    let p10 = bitmap.get(x1, y0);
+    let p01 = bitmap.get(x0, y1);
+    let p11 = bitmap.get(x1, y1);
+    let top = p00 + (p10 - p00) * ax;
+    let bot = p01 + (p11 - p01) * ax;
+    (top + (bot - top) * ay).clamp(0.0, 1.0)
 }
 
 /// Média móvel da opacidade do traço (Krita: `KoCompositeOp::ParameterInfo::

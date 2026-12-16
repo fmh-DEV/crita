@@ -294,26 +294,126 @@ impl BrushEditor {
         }
     }
 
+    /// Current-tip summary row: thumbnail + name + "open picker" button. The
+    /// picker (`AssetPicker`) shows the disk catalog grid with search/import.
+    fn tip_summary_row(&mut self, ui: &mut egui::Ui) {
+        let name = if self.predefined_name.is_empty() {
+            t("Brush Tip")
+        } else {
+            self.predefined_name.clone()
+        };
+        ui.horizontal(|ui| {
+            // 40×40 thumbnail of the current sampled bitmap.
+            let preview = crate::brush_editor::tip_preview::gray_tile_preview(
+                &self.opts.sampled.bitmap,
+                &self.opts.sampled,
+            );
+            let tex = ui
+                .ctx()
+                .load_texture("tip-summary", preview, egui::TextureOptions::LINEAR);
+            ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(40.0, 40.0)));
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(name).strong());
+                if ui
+                    .button(t("Choose tip…"))
+                    .on_hover_text(t("Open the brush tip picker (disk catalog)"))
+                    .clicked()
+                {
+                    self.tip_picker.open();
+                }
+            });
+        });
+        // The modal AssetPicker (search + grid + import + rescan).
+        let mut picker = std::mem::replace(
+            &mut self.tip_picker,
+            crate::brush_editor::asset_picker::AssetPicker::new(
+                crate::brush_assets::CatalogKind::PredefinedTip,
+            ),
+        );
+        let app = self.opts.sampled.effective_application();
+        let picked = picker.show(ui.ctx(), &mut self.assets, app);
+        self.tip_picker = picker;
+        if let Some((id, name, spacing)) = picked {
+            self.apply_tip_asset(&id, &name, spacing);
+        }
+    }
+
+    /// Loads `id` from the catalog into the current (primary) tip. Uses the
+    /// shared-Arc `SampledTip`; seeds Spacing from the header if provided.
+    fn apply_tip_asset(&mut self, id: &crita_assets::AssetId, name: &str, spacing: Option<f32>) {
+        if let Some(sampled) = self
+            .assets
+            .load_sampled(id, self.opts.sampled.effective_application())
+        {
+            self.opts.sampled = sampled;
+            self.opts.brush_type = BrushType::Predefined;
+            self.predefined_name = name.to_owned();
+            if let Some(sp) = spacing {
+                // Seed the manual spacing only when auto-spacing is off, so we
+                // never silently override the auto drive.
+                if !self.opts.tip.auto_spacing {
+                    self.opts.spacing = sp;
+                }
+            }
+        }
+    }
+
+    /// Imports the path typed in the Import field into the catalog and loads it.
+    fn import_tip_from_path(&mut self) {
+        let path = std::path::Path::new(self.import_path.trim()).to_path_buf();
+        if let Some(id) = self.assets.import_file(&path) {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Imported")
+                .to_owned();
+            let spacing = self.assets.suggested_spacing(&id);
+            self.apply_tip_asset(&id, &name, spacing);
+        } else {
+            // Fallback: the old in-place PNG load (e.g. a file outside any known
+            // folder) so a typed path still works even if cataloging failed.
+            if let Some(tile) = load_image_as_tip(&self.import_path) {
+                self.opts.sampled.bitmap = tile;
+                self.opts.sampled.kind = TipKind::Image;
+                self.opts.sampled.refresh_auto_midpoint();
+                self.opts.brush_type = BrushType::Predefined;
+                self.predefined_name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Imported")
+                    .to_owned();
+            }
+        }
+    }
+
     /// Predefined tab (Krita: `kis_predefined_brush_chooser`). Order matches
     /// Krita's panel top-to-bottom: the tip gallery/import first, then the
     /// current tip's name/details, then **Size → Rotation → Spacing → Brush
     /// mode (+ adjustments) → Reset Predefined Tip**.
     pub(crate) fn predefined_tip_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(t("Predefined brush tips"));
-        // Disk-backed tips first (from the brush-asset catalog; metadata only —
+        // Current tip summary (name + thumbnail) with a button to open the
+        // AssetPicker; procedural built-ins stay a one-click fallback below.
+        self.tip_summary_row(ui);
+        ui.add_space(4.0);
+        // Disk-backed tips (from the brush-asset catalog; metadata only —
         // pixels load lazily on click). Falls back to built-in procedural tips
-        // when no `assets/tips` folder is present.
+        // when no tips are found on disk.
         let disk_tips = self.assets.tips();
         if !disk_tips.is_empty() {
-            let mut clicked: Option<crate::brush_assets::TipEntry> = None;
+            let mut clicked: Option<crate::brush_assets::AssetEntry> = None;
             egui::Grid::new("asset-gallery")
                 .num_columns(5)
                 .spacing([4.0, 4.0])
                 .show(ui, |ui| {
-                    for (i, entry) in disk_tips.iter().enumerate() {
+                    for (i, entry) in disk_tips.iter().take(15).enumerate() {
+                        let label = format!("{} [{}]", entry.name, entry.format.extension());
                         if ui
-                            .add(egui::Button::new(&entry.name).min_size(egui::vec2(44.0, 26.0)))
-                            .on_hover_text(format!("{} × {}", entry.width, entry.height))
+                            .add(egui::Button::new(label).min_size(egui::vec2(52.0, 26.0)))
+                            .on_hover_text(format!(
+                                "{} × {} ({})",
+                                entry.width, entry.height, entry.origin
+                            ))
                             .clicked()
                         {
                             clicked = Some(entry.clone());
@@ -324,64 +424,45 @@ impl BrushEditor {
                     }
                 });
             if let Some(entry) = clicked {
-                // Load (and cache) the prepared tip, then hand the engine a
-                // SampledTip whose bitmap is a shared Arc — no per-dab alloc.
-                if let Some(sampled) = self
-                    .assets
-                    .load_sampled(&entry.id, self.opts.sampled.effective_application())
-                {
-                    self.opts.sampled = sampled;
-                    self.opts.brush_type = BrushType::Predefined;
-                    self.predefined_name = entry.name;
-                }
+                self.apply_tip_asset(&entry.id, &entry.name, entry.suggested_spacing);
             }
-        } else {
-            // Gallery of procedural tips (no `.gbr` parser yet; a task of its own).
-            egui::Grid::new("predefined-gallery")
-                .num_columns(5)
-                .spacing([4.0, 4.0])
-                .show(ui, |ui| {
-                    for (i, (name, make)) in builtin_tips().into_iter().enumerate() {
-                        if ui
-                            .add(egui::Button::new(t(name)).min_size(egui::vec2(44.0, 26.0)))
-                            .clicked()
-                        {
-                            // Keep the brush-mode adjustments, swap the bitmap + name.
-                            // Built-in tips are generated grayscale images, treated as
-                            // IMAGE tips (they can use Color image/Lightness map, like a
-                            // colour .gbr in Krita).
-                            self.opts.sampled.bitmap = make();
-                            self.opts.sampled.kind = TipKind::Image;
-                            self.opts.sampled.refresh_auto_midpoint();
-                            self.opts.brush_type = BrushType::Predefined;
-                            self.predefined_name = name.to_owned();
-                        }
-                        if (i + 1) % 5 == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
         }
+        // Procedural built-ins, always available as the fallback.
+        ui.add_space(2.0);
+        ui.label(t("Procedural"));
+        egui::Grid::new("predefined-gallery")
+            .num_columns(5)
+            .spacing([4.0, 4.0])
+            .show(ui, |ui| {
+                for (i, (name, make)) in builtin_tips().into_iter().enumerate() {
+                    if ui
+                        .add(egui::Button::new(t(name)).min_size(egui::vec2(44.0, 26.0)))
+                        .clicked()
+                    {
+                        // Keep the brush-mode adjustments, swap the bitmap + name.
+                        // Built-in tips are generated grayscale images, treated as
+                        // IMAGE tips (they can use Color image/Lightness map, like a
+                        // colour .gbr in Krita).
+                        self.opts.sampled.bitmap = make();
+                        self.opts.sampled.kind = TipKind::Image;
+                        self.opts.sampled.refresh_auto_midpoint();
+                        self.opts.brush_type = BrushType::Predefined;
+                        self.predefined_name = name.to_owned();
+                    }
+                    if (i + 1) % 5 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
         ui.horizontal(|ui| {
             ui.label(t("Import"));
             ui.text_edit_singleline(&mut self.import_path);
             if ui
                 .button(t("Load"))
-                .on_hover_text(t("Load the typed image path (PNG) as a tip"))
+                .on_hover_text(t("Load the typed file path (.gbr/.gih/.png) as a tip"))
                 .clicked()
             {
-                if let Some(tile) = load_image_as_tip(&self.import_path) {
-                    self.opts.sampled.bitmap = tile;
-                    // An imported image carries colour → IMAGE tip.
-                    self.opts.sampled.kind = TipKind::Image;
-                    self.opts.sampled.refresh_auto_midpoint();
-                    self.opts.brush_type = BrushType::Predefined;
-                    self.predefined_name = std::path::Path::new(self.import_path.trim())
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Imported")
-                        .to_owned();
-                }
+                self.import_tip_from_path();
             }
         });
         ui.separator();

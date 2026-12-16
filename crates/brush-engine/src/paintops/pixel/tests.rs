@@ -224,6 +224,7 @@ mod texture_tests {
         p.texture = Texture {
             enabled: true,
             pattern: TexturePattern::Noise,
+            bitmap: None,
             strength: 0.0,
             scale: 8.0,
             offset: (0.0, 0.0),
@@ -251,6 +252,7 @@ mod texture_tests {
         p.texture = Texture {
             enabled: true,
             pattern: TexturePattern::Checker,
+            bitmap: None,
             strength: 1.0,
             scale: 8.0,
             offset: (0.0, 0.0),
@@ -274,6 +276,7 @@ mod texture_tests {
             let t = Texture {
                 enabled: true,
                 pattern: pat,
+                bitmap: None,
                 strength: 1.0,
                 scale: 7.0,
                 offset: (1.5, -2.0),
@@ -291,6 +294,7 @@ mod texture_tests {
         let t = Texture {
             enabled: true,
             pattern: TexturePattern::Checker,
+            bitmap: None,
             strength: 1.0,
             scale: 10.0,
             offset: (0.0, 0.0),
@@ -299,6 +303,103 @@ mod texture_tests {
         let a = texture_pattern_value(&t, 3.0, 4.0);
         let b = texture_pattern_value(&t, 3.0 + 20.0, 4.0 + 20.0);
         assert!((a - b).abs() < 1e-6, "tile repete: {a} vs {b}");
+    }
+}
+
+#[cfg(test)]
+mod texture_bitmap_tests {
+    use super::super::*;
+    use crate::{GrayTile, Image, Surface};
+
+    fn base() -> PixelBrushParams {
+        let mut p = PixelBrushParams {
+            size: 40.0,
+            opacity: 1.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        p
+    }
+
+    fn coverage(img: &Image) -> f32 {
+        let mut sum = 0.0;
+        for y in 0..img.height {
+            for x in 0..img.width {
+                sum += img.get(x, y).a;
+            }
+        }
+        sum
+    }
+
+    /// A checker texture bitmap: 8×8, half opaque / half empty per row+col.
+    fn checker_bitmap() -> GrayTile {
+        GrayTile::from_fn(
+            8,
+            8,
+            |x, y| if (x / 2 + y / 2) % 2 == 0 { 1.0 } else { 0.0 },
+        )
+    }
+
+    #[test]
+    fn bound_bitmap_texture_modulates_dab_coverage() {
+        let plain = {
+            let mut img = Image::new(120, 120, Rgba::TRANSPARENT);
+            PixelBrush::new(base()).dab(&mut img, 60.0, 60.0, 1.0);
+            coverage(&img)
+        };
+        let mut p = base();
+        p.texture = Texture {
+            enabled: true,
+            pattern: TexturePattern::Checker,
+            bitmap: Some(checker_bitmap()),
+            strength: 1.0,
+            scale: 8.0,
+            offset: (0.0, 0.0),
+        };
+        let mut img = Image::new(120, 120, Rgba::TRANSPARENT);
+        PixelBrush::new(p).dab(&mut img, 60.0, 60.0, 1.0);
+        let tex = coverage(&img);
+        assert!(
+            tex < plain * 0.98,
+            "textura bitmap reduz cobertura: {tex} vs {plain}"
+        );
+        assert!(tex > 0.0, "não zera tudo");
+    }
+
+    #[test]
+    fn bitmap_texture_is_deterministic_and_tiled() {
+        let tex = Texture {
+            enabled: true,
+            pattern: TexturePattern::Checker,
+            bitmap: Some(checker_bitmap()),
+            strength: 1.0,
+            scale: 8.0,
+            offset: (0.0, 0.0),
+        };
+        let a = texture_pattern_value(&tex, 12.3, 45.6);
+        let b = texture_pattern_value(&tex, 12.3, 45.6);
+        assert_eq!(a, b, "determinístico");
+        // One tile = `scale` px: a point one tile away maps to the same value.
+        let c = texture_pattern_value(&tex, 12.3 + 8.0, 45.6);
+        assert!((a - c).abs() < 1e-5, "tile de 8 px: {a} vs {c}");
+    }
+
+    #[test]
+    fn bitmap_texture_overrides_procedural_pattern() {
+        // With a bitmap bound, the (dithery) procedural pattern is not used:
+        // two different procedural patterns give the same result.
+        let mk = |pat| Texture {
+            enabled: true,
+            pattern: pat,
+            bitmap: Some(checker_bitmap()),
+            strength: 1.0,
+            scale: 6.0,
+            offset: (0.0, 0.0),
+        };
+        let a = texture_pattern_value(&mk(TexturePattern::Noise), 3.0, 4.0);
+        let b = texture_pattern_value(&mk(TexturePattern::Dots), 3.0, 4.0);
+        assert!((a - b).abs() < 1e-6);
     }
 }
 

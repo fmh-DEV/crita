@@ -86,8 +86,10 @@ fn search_filters_by_name_tag_and_kind() {
         id: AssetId::from_raw(id),
         name: name.into(),
         kind: BrushAssetKind::PredefinedTip,
+        format: crita_assets::AssetFormat::Png,
         width: 4,
         height: 4,
+        suggested_spacing: None,
         tags: tags.iter().map(|s| s.to_string()).collect(),
         source: PathBuf::from("/x.png"),
     };
@@ -98,8 +100,10 @@ fn search_filters_by_name_tag_and_kind() {
         id: AssetId::from_raw("3"),
         name: "Soft Pattern".to_string(),
         kind: BrushAssetKind::Pattern,
+        format: crita_assets::AssetFormat::Png,
         width: 4,
         height: 4,
+        suggested_spacing: None,
         tags: vec!["soft".into()],
         source: PathBuf::from("/p.png"),
     });
@@ -266,4 +270,156 @@ fn png_bytes_rgb(w: u32, h: u32, data: &[u8]) -> Vec<u8> {
         wr.write_image_data(data).unwrap();
     }
     out
+}
+
+// ---- New: gbr/pat scan, external dirs, textures, lazy caches ---------------
+
+fn gbr_file(w: u32, h: u32, spacing_pct: u32, pixels: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(b"GIMP");
+    v.extend_from_slice(&2u32.to_le_bytes());
+    v.extend_from_slice(&w.to_le_bytes());
+    v.extend_from_slice(&h.to_le_bytes());
+    v.extend_from_slice(&1u32.to_le_bytes());
+    v.extend_from_slice(&spacing_pct.to_le_bytes());
+    let name = b"brush\0";
+    v.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    v.extend_from_slice(name);
+    v.extend_from_slice(pixels);
+    v
+}
+
+fn pat_file(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(b"GPAT");
+    v.extend_from_slice(&1u32.to_le_bytes());
+    v.extend_from_slice(&w.to_le_bytes());
+    v.extend_from_slice(&h.to_le_bytes());
+    v.extend_from_slice(&1u32.to_le_bytes());
+    let name = b"tex\0";
+    v.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    v.extend_from_slice(name);
+    v.extend_from_slice(pixels);
+    v
+}
+
+#[test]
+fn scan_indexes_gbr_tips_and_pat_textures_with_format_and_spacing() {
+    let dir = TempDir::new("fmt");
+    let tips = dir.path().join("tips");
+    let patterns = dir.path().join("patterns");
+    std::fs::create_dir_all(&tips).unwrap();
+    std::fs::create_dir_all(&patterns).unwrap();
+    std::fs::write(tips.join("ink.gbr"), gbr_file(8, 8, 33, &[90u8; 64])).unwrap();
+    std::fs::write(patterns.join("canvas.pat"), pat_file(4, 4, &[10u8; 16])).unwrap();
+
+    let (catalog, report) = Catalog::scan(dir.path());
+    assert_eq!(report.added, 2, "{report:?}");
+
+    let ink = catalog.assets().iter().find(|a| a.name == "ink").unwrap();
+    assert_eq!(ink.kind, BrushAssetKind::PredefinedTip);
+    assert_eq!(ink.format, crita_assets::AssetFormat::Gbr);
+    assert_eq!((ink.width, ink.height), (8, 8));
+    assert!((ink.suggested_spacing.unwrap() - 0.33).abs() < 1e-6);
+
+    let canvas = catalog
+        .assets()
+        .iter()
+        .find(|a| a.name == "canvas")
+        .unwrap();
+    assert_eq!(canvas.kind, BrushAssetKind::Pattern);
+    assert_eq!(canvas.format, crita_assets::AssetFormat::Pat);
+    assert!(canvas.suggested_spacing.is_none());
+}
+
+#[test]
+fn scan_external_buckets_png_by_folder_name_and_tags_it() {
+    let dir = TempDir::new("ext");
+    let brushes = dir.path().join("krita_brushes");
+    let patterns = dir.path().join("krita_patterns");
+    std::fs::create_dir_all(&brushes).unwrap();
+    std::fs::create_dir_all(&patterns).unwrap();
+    write_png(&brushes.join("dot.png"), 8, 8, &[200u8; 64]);
+    std::fs::write(brushes.join("ink.gbr"), gbr_file(4, 4, 20, &[5u8; 16])).unwrap();
+    std::fs::write(patterns.join("paper.pat"), pat_file(4, 4, &[3u8; 16])).unwrap();
+
+    let mut catalog = Catalog::default();
+    let mut report = crita_assets::ScanReport::default();
+    report.merge(catalog.scan_external(&crita_assets::ScanRoot {
+        path: brushes.clone(),
+        tag: "krita-brushes".into(),
+    }));
+    report.merge(catalog.scan_external(&crita_assets::ScanRoot {
+        path: patterns.clone(),
+        tag: "krita-patterns".into(),
+    }));
+    assert_eq!(report.added, 3, "{report:?}");
+
+    let dot = catalog.assets().iter().find(|a| a.name == "dot").unwrap();
+    assert_eq!(
+        dot.kind,
+        BrushAssetKind::PredefinedTip,
+        "brushes/ png = tip"
+    );
+    assert!(dot.has_tag("krita-brushes"));
+    let paper = catalog.assets().iter().find(|a| a.name == "paper").unwrap();
+    assert_eq!(paper.kind, BrushAssetKind::Pattern, "patterns/ = texture");
+    assert!(paper.has_tag("krita-patterns"));
+}
+
+#[test]
+fn texture_cache_is_lazy_and_reuses_the_same_arc() {
+    let dir = TempDir::new("tex");
+    let patterns = dir.path().join("patterns");
+    std::fs::create_dir_all(&patterns).unwrap();
+    std::fs::write(patterns.join("t.pat"), pat_file(4, 4, &[8u8; 16])).unwrap();
+    let (catalog, _) = Catalog::scan(dir.path());
+
+    let mut cache = crita_assets::TextureCache::new();
+    assert_eq!(cache.len(), 0, "scan não decodifica");
+    let id = catalog.assets()[0].id.clone();
+    let a = cache.get(&catalog, &id).expect("carrega textura");
+    assert_eq!((a.width(), a.height()), (4, 4));
+    assert_eq!(cache.loads(), 1);
+    let b = cache.get(&catalog, &id).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+    assert_eq!(cache.loads(), 1);
+    assert_eq!(cache.hits(), 1);
+}
+
+#[test]
+fn thumbnail_from_prepared_tip_is_square_and_sized() {
+    let tip = prepare_from_png_bytes(
+        AssetId::from_raw("t"),
+        "t".into(),
+        &png_bytes_gray(8, 8, &[128u8; 64]),
+    )
+    .unwrap();
+    let th = crita_assets::Thumbnail::from_coverage(
+        &tip.bitmap.data,
+        tip.width(),
+        tip.height(),
+        crita_assets::Thumbnail::DEFAULT_SIDE,
+    );
+    assert_eq!(th.side, crita_assets::Thumbnail::DEFAULT_SIDE);
+    assert_eq!(th.rgba.len() as u32, th.side * th.side * 4);
+    // Half-gray coverage → mid alpha somewhere.
+    assert!(th.rgba.chunks(4).any(|p| p[3] > 100 && p[3] < 200));
+}
+
+#[test]
+fn corrupt_gbr_and_pat_do_not_panic_and_are_skipped() {
+    let dir = TempDir::new("badfmt");
+    let tips = dir.path().join("tips");
+    let patterns = dir.path().join("patterns");
+    std::fs::create_dir_all(&tips).unwrap();
+    std::fs::create_dir_all(&patterns).unwrap();
+    std::fs::write(tips.join("bad.gbr"), b"GIMP garbage header").unwrap();
+    std::fs::write(patterns.join("bad.pat"), b"GPAT garbage").unwrap();
+    std::fs::write(tips.join("good.gbr"), gbr_file(4, 4, 20, &[1u8; 16])).unwrap();
+
+    let (catalog, report) = Catalog::scan(dir.path());
+    assert_eq!(report.added, 1, "só o válido entra: {report:?}");
+    assert_eq!(report.skipped, 2);
+    assert_eq!(catalog.len(), 1);
 }

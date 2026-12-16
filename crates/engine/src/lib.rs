@@ -15,8 +15,20 @@ pub use live_stroke::LiveStroke;
 
 use crita_brush_engine::{
     factory_for, MaskingBehavior, PaintOp, PaintingMode, PixelBrush, PixelBrushParams, Rgba,
-    Stabilization, StrokeCommand,
+    SampledTip, Stabilization, StrokeCommand,
 };
+
+/// Where a texture comes from: a procedural pattern (built-in, no asset) or a
+/// prepared bitmap (`GrayTile`). This is the engine-facing, GUI-free binding
+/// the UI produces from a `crita_assets::PreparedTexture` (ADR-0022: the asset
+/// crate prepares, the engine consumes an immutable bitmap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureSource {
+    /// Use the brush's procedural `TexturePattern` (no imported asset).
+    Procedural,
+    /// Use an imported texture bitmap bound in `Texture::bitmap`.
+    Bitmap,
+}
 
 /// O estado da ferramenta ativa: engine e preset do brush. A estabilização de
 /// traço é propriedade do brush (`brush.stabilization`), estilo CSP — não é
@@ -178,6 +190,35 @@ impl ToolState {
                 .unwrap_or_else(|| Box::new(PixelBrush::new(PixelBrushParams::default())));
         }
         Box::new(PixelBrush::new(self.physical_brush_params(dpi_scale)))
+    }
+
+    /// Binds a prepared brush tip to the primary Predefined slot (ADR-0022).
+    ///
+    /// The UI decodes a `crita_assets::PreparedBrushTip` and passes the
+    /// engine-ready `SampledTip` here; the engine never sees the asset crate.
+    /// Selecting a tip switches `brush_type` to `Predefined` (the Auto tip is
+    /// kept so "reset to procedural" only needs to switch back).
+    pub fn set_predefined_tip(&mut self, sampled: SampledTip) {
+        self.brush.sampled = sampled;
+        self.brush.brush_type = crita_brush_engine::BrushType::Predefined;
+    }
+
+    /// Binds a prepared texture bitmap to the brush texture (Krita `textureData`),
+    /// `None` reverts to the procedural pattern. Keeps `strength`/`scale`.
+    pub fn set_texture_bitmap(&mut self, bitmap: Option<crita_brush_engine::GrayTile>) {
+        if bitmap.is_some() {
+            self.brush.texture.enabled = true;
+        }
+        self.brush.texture.bitmap = bitmap;
+    }
+
+    /// Whether the current texture is a bound bitmap or the procedural pattern.
+    pub fn texture_source(&self) -> TextureSource {
+        if self.brush.texture.bitmap.is_some() {
+            TextureSource::Bitmap
+        } else {
+            TextureSource::Procedural
+        }
     }
 }
 
@@ -459,5 +500,46 @@ mod flow_tests {
             canvas2.data != first,
             "brush diferente re-renderiza diferente"
         );
+    }
+}
+
+#[cfg(test)]
+mod asset_binding_tests {
+    use super::*;
+    use crita_brush_engine::{BrushApplication, BrushType, GrayTile};
+
+    #[test]
+    fn set_predefined_tip_switches_type_and_shares_bitmap() {
+        let mut st = ToolState::default();
+        assert_eq!(st.brush.brush_type, BrushType::Auto);
+        let tile = GrayTile::from_fn(8, 8, |x, y| if x == y { 1.0 } else { 0.0 });
+        let mut sampled = crita_brush_engine::SampledTip {
+            bitmap: tile.clone(),
+            ..Default::default()
+        };
+        sampled.application = BrushApplication::AlphaMask;
+        st.set_predefined_tip(sampled);
+        assert_eq!(st.brush.brush_type, BrushType::Predefined);
+        assert!(std::sync::Arc::ptr_eq(
+            &st.brush.sampled.bitmap.data,
+            &tile.data
+        ));
+    }
+
+    #[test]
+    fn set_texture_bitmap_enables_and_reports_source() {
+        let mut st = ToolState::default();
+        assert_eq!(st.texture_source(), TextureSource::Procedural);
+        let tile = GrayTile::from_fn(4, 4, |_, _| 0.5);
+        st.set_texture_bitmap(Some(tile.clone()));
+        assert_eq!(st.texture_source(), TextureSource::Bitmap);
+        assert!(st.brush.texture.enabled);
+        assert!(std::sync::Arc::ptr_eq(
+            &st.brush.texture.bitmap.as_ref().unwrap().data,
+            &tile.data
+        ));
+        // Reverting to procedural clears the bitmap.
+        st.set_texture_bitmap(None);
+        assert_eq!(st.texture_source(), TextureSource::Procedural);
     }
 }

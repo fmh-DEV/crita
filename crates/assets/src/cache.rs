@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::catalog::Catalog;
-use crate::prepared::{prepare_from_png, PreparedBrushTip};
+use crate::prepared::{prepare_tip, PreparedBrushTip};
 use crate::AssetId;
 
 /// A lazily-populated cache of prepared tips keyed by [`AssetId`].
@@ -38,7 +38,7 @@ impl TipCache {
             return Some(Arc::clone(hit));
         }
         let meta = catalog.get(id)?;
-        let prepared = prepare_from_png(meta.id.clone(), meta.name.clone(), &meta.source).ok()?;
+        let prepared = prepare_tip(meta.id.clone(), meta.name.clone(), &meta.source).ok()?;
         self.loads += 1;
         let arc = Arc::new(prepared);
         self.entries.insert(id.clone(), Arc::clone(&arc));
@@ -82,7 +82,7 @@ impl TipCache {
         self.hits = 0;
     }
 
-    /// Convenience: prepare a PNG path directly (bypasses the catalog).
+    /// Convenience: prepare a file path directly (bypasses the catalog).
     pub fn prepare_path(
         &mut self,
         id: AssetId,
@@ -93,7 +93,7 @@ impl TipCache {
             self.hits += 1;
             return Some(Arc::clone(hit));
         }
-        let prepared = prepare_from_png(id.clone(), name, path).ok()?;
+        let prepared = prepare_tip(id.clone(), name, path).ok()?;
         self.loads += 1;
         let arc = Arc::new(prepared);
         self.entries.insert(id, Arc::clone(&arc));

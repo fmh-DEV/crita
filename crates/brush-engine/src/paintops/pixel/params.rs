@@ -9,18 +9,23 @@ use crate::mask::BrushTip;
 use crate::sensors::{CurveOption, MirrorOption, SensorInput, StrokeMetrics};
 use crate::stabilization::Stabilization;
 use crate::surface::{Rgba, SampleMode};
-use crate::tip::{BrushType, SampledTip};
+use crate::tip::{BrushType, GrayTile, SampledTip};
 
 /// Textura do dab (Krita: KisTextureOptionData, subconjunto procedural).
 /// Modula a cobertura do dab por um padrão em *tile*, dentro do bbox do dab.
 /// Desativada (default) = caminho rápido, sem amostragem.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Texture {
     /// Krita: `isEnabled`.
     pub enabled: bool,
     /// Padrão procedural (Krita usa uma imagem `textureData`; aqui um padrão
     /// determinístico, portável e sem recursos externos).
     pub pattern: TexturePattern,
+    /// Imagem de textura importada (`.pat`/`.png`), se houver — tem precedência
+    /// sobre o padrão procedural quando presente (Krita: `textureData`). O
+    /// `GrayTile` é compartilhado por `Arc`, então nenhuma alocação por dab.
+    /// `None` = usar `pattern`.
+    pub bitmap: Option<GrayTile>,
     /// Krita: `strength` — quanto o padrão modula a máscara, 0..1. 0 = noop.
     pub strength: f32,
     /// Tamanho do tile em px (Krita: `scale`, simplificado).
@@ -34,6 +39,7 @@ impl Default for Texture {
         Texture {
             enabled: false,
             pattern: TexturePattern::Checker,
+            bitmap: None,
             strength: 0.0,
             scale: 16.0,
             offset: (0.0, 0.0),

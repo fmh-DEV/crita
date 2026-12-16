@@ -1,18 +1,22 @@
-//! Decoding a bitmap file into a `PreparedBrushTip` — the ready-to-paint form.
+//! Decoding a bitmap file into a `PreparedBrushTip` / `PreparedTexture` — the
+//! ready-to-paint form. Formats are handled by [`crate::format`] (`.gbr`,
+//! `.gih`, `.pat`, `.png`); this module turns the decoded coverage into the
+//! engine's `GrayTile`.
 
 use std::path::Path;
 
 use crita_brush_engine::{BrushApplication, GrayTile, SampledTip, TipKind};
 
+use crate::format::{self, DecodedImage};
 use crate::AssetId;
 
-/// Why a bitmap tip could not be prepared. Never a panic; callers fall back to
+/// Why a bitmap could not be prepared. Never a panic; callers fall back to
 /// skipping the asset (scan) or to `None` (lazy load).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrepareError {
     /// The file could not be read (missing/permission).
     Read(String),
-    /// The PNG could not be decoded (corrupt/unsupported).
+    /// The file failed to parse/decode (corrupt/unsupported).
     Decode(String),
     /// The image has no pixels.
     Empty,
@@ -30,6 +34,12 @@ impl std::fmt::Display for PrepareError {
 
 impl std::error::Error for PrepareError {}
 
+impl From<format::FormatError> for PrepareError {
+    fn from(e: format::FormatError) -> Self {
+        PrepareError::Decode(e.to_string())
+    }
+}
+
 /// A decoded, prepared brush tip: the grayscale coverage bitmap plus the
 /// metadata the UI needs. This is the boundary to the engine — the engine only
 /// ever sees the immutable `GrayTile` inside a `SampledTip`, never this type.
@@ -44,6 +54,9 @@ pub struct PreparedBrushTip {
     /// Mean luminance (0..=1), precomputed so the auto Neutral point is O(1)
     /// per dab once this tip becomes a `SampledTip`.
     pub auto_midpoint: f32,
+    /// Suggested spacing (fraction of the diameter) from the source header, if
+    /// any; the UI may seed the Spacing field from it (never applied silently).
+    pub suggested_spacing: Option<f32>,
 }
 
 impl PreparedBrushTip {
@@ -73,77 +86,212 @@ impl PreparedBrushTip {
     }
 }
 
-/// Decodes a PNG file into a `PreparedBrushTip`, mapping colour to coverage.
-///
-/// Luminance × alpha becomes the coverage (`AlphaMask` semantics); a coloured
-/// source is flagged `TipKind::Image` so it can use Color image / Lightness /
-/// Gradient map, while a pure grayscale/aligned-alpha source is `TipKind::Mask`.
-pub fn prepare_from_png(
+/// A decoded, prepared texture/pattern tile: a grayscale coverage bitmap the
+/// engine modulates the dab by (tiled). Shared via `Arc`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedTexture {
+    pub id: AssetId,
+    pub name: String,
+    pub bitmap: GrayTile,
+    /// Whether the source carried real colour (kept for future colour textures).
+    pub is_color: bool,
+}
+
+impl PreparedTexture {
+    pub fn width(&self) -> u32 {
+        self.bitmap.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.bitmap.height
+    }
+}
+
+/// Builds a `PreparedBrushTip` from an already-decoded image.
+fn tip_from_decoded(
+    id: AssetId,
+    name: String,
+    img: DecodedImage,
+) -> Result<PreparedBrushTip, PrepareError> {
+    let (w, h) = (img.width, img.height);
+    if w == 0 || h == 0 || img.coverage.is_empty() {
+        return Err(PrepareError::Empty);
+    }
+    let mean = mean_luma(&img.coverage);
+    let bitmap = GrayTile::from_u8(w, h, img.coverage);
+    Ok(PreparedBrushTip {
+        id,
+        name,
+        bitmap,
+        kind: if img.is_color {
+            TipKind::Image
+        } else {
+            TipKind::Mask
+        },
+        auto_midpoint: mean,
+        suggested_spacing: img.spacing,
+    })
+}
+
+/// Builds a `PreparedTexture` from an already-decoded image.
+fn texture_from_decoded(
+    id: AssetId,
+    name: String,
+    img: DecodedImage,
+) -> Result<PreparedTexture, PrepareError> {
+    let (w, h) = (img.width, img.height);
+    if w == 0 || h == 0 || img.coverage.is_empty() {
+        return Err(PrepareError::Empty);
+    }
+    let bitmap = GrayTile::from_u8(w, h, img.coverage);
+    Ok(PreparedTexture {
+        id,
+        name,
+        bitmap,
+        is_color: img.is_color,
+    })
+}
+
+fn mean_luma(data: &[u8]) -> f32 {
+    if data.is_empty() {
+        return 0.5;
+    }
+    let sum: u64 = data.iter().map(|&b| u64::from(b)).sum();
+    (sum as f32 / (data.len() as f32 * 255.0)).clamp(0.0, 1.0)
+}
+
+/// Decodes a brush-tip file (any supported format) into a `PreparedBrushTip`.
+pub fn prepare_tip(
     id: AssetId,
     name: String,
     path: &Path,
 ) -> Result<PreparedBrushTip, PrepareError> {
     let bytes = std::fs::read(path).map_err(|e| PrepareError::Read(e.to_string()))?;
-    prepare_from_png_bytes(id, name, &bytes)
+    prepare_tip_bytes(id, name, path, &bytes)
 }
 
-/// Same as [`prepare_from_png`] but from in-memory bytes (tests, bundles later).
+/// Same as [`prepare_tip`] but from in-memory bytes (tests, bundles later).
+pub fn prepare_tip_bytes(
+    id: AssetId,
+    name: String,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<PreparedBrushTip, PrepareError> {
+    let img = format::decode(path, bytes)?;
+    tip_from_decoded(id, name, img)
+}
+
+/// Decodes a texture/pattern file into a `PreparedTexture`.
+pub fn prepare_texture(
+    id: AssetId,
+    name: String,
+    path: &Path,
+) -> Result<PreparedTexture, PrepareError> {
+    let bytes = std::fs::read(path).map_err(|e| PrepareError::Read(e.to_string()))?;
+    prepare_texture_bytes(id, name, path, &bytes)
+}
+
+/// Same as [`prepare_texture`] but from in-memory bytes.
+pub fn prepare_texture_bytes(
+    id: AssetId,
+    name: String,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<PreparedTexture, PrepareError> {
+    let img = format::decode(path, bytes)?;
+    texture_from_decoded(id, name, img)
+}
+
+// ---- Backwards-compatible PNG helpers ---------------------------------------
+
+/// Decodes a PNG file into a `PreparedBrushTip` (kept for existing callers).
+pub fn prepare_from_png(
+    id: AssetId,
+    name: String,
+    path: &Path,
+) -> Result<PreparedBrushTip, PrepareError> {
+    prepare_tip(id, name, path)
+}
+
+/// Same as [`prepare_from_png`] but from in-memory bytes.
 pub fn prepare_from_png_bytes(
     id: AssetId,
     name: String,
     bytes: &[u8],
 ) -> Result<PreparedBrushTip, PrepareError> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| PrepareError::Decode(e.to_string()))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader
-        .next_frame(&mut buf)
-        .map_err(|e| PrepareError::Decode(e.to_string()))?;
-    let (w, h) = (info.width, info.height);
-    if w == 0 || h == 0 {
-        return Err(PrepareError::Empty);
+    prepare_tip_bytes(id, name, Path::new("inline.png"), bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png_gray(w: u32, h: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), w, h);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(data).unwrap();
+        }
+        out
     }
-    let channels = match info.color_type {
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        _ => return Err(PrepareError::Decode("unsupported colour type".into())),
-    };
-    let is_color = matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba);
-    let mut data = Vec::with_capacity((w * h) as usize);
-    let mut lum_sum: u64 = 0;
-    for i in 0..(w * h) as usize {
-        let px = &buf[i * channels..i * channels + channels];
-        let (lum, alpha) = match channels {
-            1 => (px[0], 255),
-            2 => (px[0], px[1]),
-            3 => (
-                ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8,
-                255,
-            ),
-            _ => (
-                ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8,
-                px[3],
-            ),
-        };
-        let cov = ((u16::from(lum) * u16::from(alpha)) / 255) as u8;
-        lum_sum += u64::from(cov);
-        data.push(cov);
+
+    #[test]
+    fn png_becomes_mask_tip_with_mean() {
+        let bytes = png_gray(2, 2, &[0, 100, 200, 255]);
+        let tip = prepare_tip_bytes(
+            AssetId::from_raw("t"),
+            "t".into(),
+            Path::new("t.png"),
+            &bytes,
+        )
+        .unwrap();
+        assert_eq!((tip.width(), tip.height()), (2, 2));
+        assert_eq!(tip.kind, TipKind::Mask);
+        assert!(tip.suggested_spacing.is_none());
+        assert!((tip.auto_midpoint - (555.0 / (4.0 * 255.0))).abs() < 1e-5);
     }
-    let mean = lum_sum as f32 / ((w * h) as f32 * 255.0);
-    let bitmap = GrayTile::from_u8(w, h, data);
-    Ok(PreparedBrushTip {
-        id,
-        name,
-        bitmap,
-        kind: if is_color {
-            TipKind::Image
-        } else {
-            TipKind::Mask
-        },
-        auto_midpoint: mean.clamp(0.0, 1.0),
-    })
+
+    #[test]
+    fn gbr_becomes_tip_with_suggested_spacing() {
+        // A 2×2 brush: gray(2) bpp=1 spacing 40%.
+        let bytes = crate::format::tests::gbr_bytes(2, 2, 40, &[10, 20, 30, 40]);
+        let tip = prepare_tip_bytes(
+            AssetId::from_raw("g"),
+            "g".into(),
+            Path::new("g.gbr"),
+            &bytes,
+        )
+        .unwrap();
+        assert_eq!((tip.width(), tip.height()), (2, 2));
+        assert_eq!(tip.suggested_spacing, Some(0.4));
+        assert!((tip.bitmap.get(1, 1) * 255.0).round() as u8 == 40);
+    }
+
+    #[test]
+    fn pat_becomes_texture() {
+        let bytes = crate::format::tests::pat_bytes(2, 2, &[1, 2, 3, 4]);
+        let tex = prepare_texture_bytes(
+            AssetId::from_raw("p"),
+            "p".into(),
+            Path::new("p.pat"),
+            &bytes,
+        )
+        .unwrap();
+        assert_eq!((tex.width(), tex.height()), (2, 2));
+        assert!((tex.bitmap.get(0, 1) * 255.0).round() as u8 == 3); // (0,1) → second row, first col = 3
+    }
+
+    #[test]
+    fn corrupt_png_is_error_not_panic() {
+        assert!(prepare_tip_bytes(
+            AssetId::from_raw("x"),
+            "x".into(),
+            Path::new("x.png"),
+            b"garbage"
+        )
+        .is_err());
+    }
 }

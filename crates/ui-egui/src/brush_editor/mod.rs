@@ -14,6 +14,7 @@
 //! - `stabilization`— the Stabilization section.
 //! - `tabs/`        — `tip_tab`, `texture_masked`, `dynamics_tab`.
 //! - `tests`        — unit tests.
+pub(crate) mod asset_picker;
 mod curve_widget;
 pub(crate) mod options;
 pub mod stabilization;
@@ -131,6 +132,12 @@ pub struct BrushEditor {
     /// (from `CRITA_ASSETS_DIR` or `assets/`), listed without loading pixels;
     /// a tip is decoded only when selected. Empty fallback = built-in tips.
     assets: crate::brush_assets::BrushAssets,
+    /// Modal brush-tip picker state (search + grid + import + rescan). Shared by
+    /// the primary and masked tips (the masked tip reuses `tip_ui`, which opens
+    /// this same picker filtered to brush tips).
+    tip_picker: crate::brush_editor::asset_picker::AssetPicker,
+    /// Modal texture picker state.
+    texture_picker: crate::brush_editor::asset_picker::AssetPicker,
 }
 
 /// Text-tab settings (Krita `TextBrushData`: text, font, pipe mode).
@@ -233,6 +240,8 @@ impl Default for BrushEditor {
             import_path: String::new(),
             predefined_name: String::new(),
             assets: crate::brush_assets::BrushAssets::load_default(),
+            tip_picker: crate::brush_editor::asset_picker::AssetPicker::for_tips(),
+            texture_picker: crate::brush_editor::asset_picker::AssetPicker::for_textures(),
         }
     }
 }
@@ -389,8 +398,13 @@ impl BrushEditor {
         ui.separator();
     }
 
-    /// Publishes the edited precision to the preset draft (the app commits the
-    /// draft to the tool state, like every other editor control).
+    /// Test-only: swap the asset catalog (e.g. a temp dir) without rescanning
+    /// the user's folders.
+    #[cfg(test)]
+    pub(crate) fn set_assets_for_test(&mut self, assets: crate::brush_assets::BrushAssets) {
+        self.assets = assets;
+    }
+
     /// Test-only: preselect a Masked sub-item without going through the tree.
     #[cfg(test)]
     pub(crate) fn select_masked_for_test(&mut self, item: crate::brush_editor::MaskedItem) {

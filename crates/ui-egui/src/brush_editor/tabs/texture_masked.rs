@@ -7,30 +7,60 @@ use crate::i18n::t;
 impl BrushEditor {
     pub(crate) fn texture_ui(&mut self, ui: &mut egui::Ui) {
         use crita_brush_engine::TexturePattern;
-        let tex = &mut self.opts.texture;
-        ui.label(t("Texture"));
-        ui.add_enabled_ui(tex.enabled, |ui| {
-            egui::ComboBox::from_id_salt("texture_pattern")
-                .selected_text(match tex.pattern {
-                    TexturePattern::Checker => t("Checker"),
-                    TexturePattern::Dots => t("Dots"),
-                    TexturePattern::Noise => t("Noise"),
-                })
-                .show_ui(ui, |ui| {
-                    for p in [
-                        TexturePattern::Checker,
-                        TexturePattern::Dots,
-                        TexturePattern::Noise,
-                    ] {
-                        let label = match p {
-                            TexturePattern::Checker => t("Checker"),
-                            TexturePattern::Dots => t("Dots"),
-                            TexturePattern::Noise => t("Noise"),
-                        };
-                        ui.selectable_value(&mut tex.pattern, p, label);
+        let tex_enabled = self.opts.texture.enabled;
+        ui.horizontal(|ui| {
+            crate::widgets::checkbox_sm(ui, &mut self.opts.texture.enabled, t("Texture"));
+        });
+        ui.add_enabled_ui(tex_enabled, |ui| {
+            // Texture source: an imported bitmap (`.pat`/`.png`) takes precedence
+            // over the procedural pattern. Both are chosen through the picker.
+            let bitmap_bound = self.opts.texture.bitmap.is_some();
+            ui.horizontal(|ui| {
+                let current = if bitmap_bound {
+                    t("Imported texture")
+                } else {
+                    match self.opts.texture.pattern {
+                        TexturePattern::Checker => t("Checker"),
+                        TexturePattern::Dots => t("Dots"),
+                        TexturePattern::Noise => t("Noise"),
                     }
-                });
-            let mut strength = tex.strength * 100.0;
+                };
+                ui.label(current);
+                if ui
+                    .button(t("Choose texture…"))
+                    .on_hover_text(t("Open the texture picker (disk .pat/.png catalog)"))
+                    .clicked()
+                {
+                    self.texture_picker.open();
+                }
+                if bitmap_bound && ui.button(t("Use procedural")).clicked() {
+                    self.opts.texture.bitmap = None;
+                }
+            });
+            // Procedural pattern dropdown (still offered when no bitmap bound).
+            if !bitmap_bound {
+                egui::ComboBox::from_id_salt("texture_pattern")
+                    .selected_text(match self.opts.texture.pattern {
+                        TexturePattern::Checker => t("Checker"),
+                        TexturePattern::Dots => t("Dots"),
+                        TexturePattern::Noise => t("Noise"),
+                    })
+                    .show_ui(ui, |ui| {
+                        for p in [
+                            TexturePattern::Checker,
+                            TexturePattern::Dots,
+                            TexturePattern::Noise,
+                        ] {
+                            let label = match p {
+                                TexturePattern::Checker => t("Checker"),
+                                TexturePattern::Dots => t("Dots"),
+                                TexturePattern::Noise => t("Noise"),
+                            };
+                            ui.selectable_value(&mut self.opts.texture.pattern, p, label);
+                        }
+                    });
+            }
+            let mut strength = self.opts.texture.strength * 100.0;
             if crate::widgets::slider_f32_unit(
                 ui,
                 &mut strength,
@@ -41,11 +71,11 @@ impl BrushEditor {
                 false,
                 true,
             ) {
-                tex.strength = strength / 100.0;
+                self.opts.texture.strength = strength / 100.0;
             }
             let _ = crate::widgets::slider_f32_unit(
                 ui,
-                &mut tex.scale,
+                &mut self.opts.texture.scale,
                 2.0..=64.0,
                 t("Scale px"),
                 crate::widgets::Unit::Px,
@@ -54,6 +84,23 @@ impl BrushEditor {
                 true,
             );
         });
+        // The modal texture picker (search + grid + import + rescan).
+        let mut picker = std::mem::replace(
+            &mut self.texture_picker,
+            crate::brush_editor::asset_picker::AssetPicker::for_textures(),
+        );
+        let picked = picker.show(
+            ui.ctx(),
+            &mut self.assets,
+            crita_brush_engine::BrushApplication::AlphaMask,
+        );
+        self.texture_picker = picker;
+        if let Some((id, _name, _spacing)) = picked {
+            if let Some(tile) = self.assets.load_texture(&id) {
+                self.opts.texture.bitmap = Some(tile);
+                self.opts.texture.enabled = true;
+            }
+        }
     }
 
     /// Right-panel for the selected Masked Brush sub-item. Reuses the primary

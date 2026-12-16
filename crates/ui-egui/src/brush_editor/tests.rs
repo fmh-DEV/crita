@@ -1279,3 +1279,77 @@ mod craft_tree_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod asset_integration_tests {
+    use super::craft_tree_tests::install_runtime;
+    use crate::brush_assets::BrushAssets;
+    use crate::brush_editor::BrushEditor;
+    use crita_brush_engine::BrushType;
+    use eframe::egui;
+    use egui_kittest::kittest::Queryable;
+
+    fn build(ed: BrushEditor) -> egui_kittest::Harness<'static, BrushEditor> {
+        let preview = crita_brush_engine::PixelBrushParams::default();
+        let mut h = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(egui::vec2(420.0, 1500.0))
+            .with_context_setup(install_runtime)
+            .build_ui_state(
+                move |ui, ed: &mut BrushEditor| {
+                    ed.show(ui, &preview);
+                },
+                ed,
+            );
+        h.run();
+        h
+    }
+
+    fn write_png(path: &std::path::Path, w: u32, h: u32, data: &[u8]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().unwrap();
+        wr.write_image_data(data).unwrap();
+    }
+
+    fn tip_dir(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("crita_ui_asset_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        let tips = p.join("tips");
+        std::fs::create_dir_all(&tips).unwrap();
+        write_png(&tips.join("dot.png"), 8, 8, &[200u8; 64]);
+        p
+    }
+
+    #[test]
+    fn selecting_a_disk_tip_updates_brush_type_and_bitmap() {
+        let dir = tip_dir("tip");
+        let mut ed = BrushEditor::default();
+        ed.set_assets_for_test(BrushAssets::load_from(&dir));
+        // Show the Predefined tab (where the disk quick-pick gallery lives).
+        ed.opts.brush_type = BrushType::Predefined;
+        let mut h = build(ed);
+
+        // Click the disk-tip quick-pick button (label "dot [png]").
+        let btn = h
+            .get_all(egui_kittest::kittest::By::new().label_contains("dot [png]"))
+            .next()
+            .expect("botão do tip do disco");
+        btn.click();
+        h.run();
+        assert_eq!(
+            h.state().opts.brush_type,
+            BrushType::Predefined,
+            "tip do disco carregado fica em Predefined"
+        );
+        assert!(
+            h.state().opts.sampled.bitmap.is_valid(),
+            "o bitmap do tip selecionado é válido"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
