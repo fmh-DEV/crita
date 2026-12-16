@@ -21,10 +21,14 @@ use eframe::egui;
 /// What the user is importing, so the answer is routed correctly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImportTarget {
-    /// A single asset file (`.gbr`/`.gih`/`.pat`/`.png`/`.kpp`).
+    /// A single asset file from the Asset Manager (`.gbr`/`.gih`/`.pat`/`.png`/
+    /// `.kpp`).
     File,
     /// A Krita `.bundle` pack.
     Bundle,
+    /// A file picked from a BrushEditor picker (tip/texture); on success it is
+    /// applied to the active brush immediately. Carries the wanted catalog kind.
+    BrushPicker(crita_assets::AssetKind),
 }
 
 impl ImportTarget {
@@ -32,6 +36,13 @@ impl ImportTarget {
         match self {
             ImportTarget::File => (&["gbr", "gih", "pat", "png", "kpp"], "Import asset"),
             ImportTarget::Bundle => (&["bundle"], "Import .bundle"),
+            ImportTarget::BrushPicker(kind) => match kind {
+                crita_assets::AssetKind::Pattern
+                | crita_assets::AssetKind::PaperTexture
+                | crita_assets::AssetKind::Tone => (&["pat", "png"], "Import texture"),
+                crita_assets::AssetKind::BrushPreset => (&["kpp", "json"], "Import preset"),
+                _ => (&["gbr", "gih", "png"], "Import brush tip"),
+            },
         }
     }
 }

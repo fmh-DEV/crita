@@ -165,7 +165,7 @@ pub struct BrushEditor {
     /// by the app on a later frame through `craft::dialogs`). Cleared once run.
     pub(crate) pending_import: Option<crate::brush_editor::asset_picker::ImportRequest>,
     /// Name of the selected predefined tip (Krita: the tip-name label).
-    predefined_name: String,
+    pub(crate) predefined_name: String,
     /// Disk-backed brush-asset catalog + lazy prepared-tip cache. Scanned once
     /// (from `CRITA_ASSETS_DIR` or `assets/`), listed without loading pixels;
     /// a tip is decoded only when selected. Empty fallback = built-in tips.
@@ -470,6 +470,22 @@ impl BrushEditor {
             if let (Some(sp), false) = (spacing, self.opts.tip.auto_spacing) {
                 self.opts.spacing = sp;
             }
+        }
+    }
+
+    /// Surfaces a failed picker-import inline on the tip or texture picker,
+    /// depending on the wanted kind.
+    pub(crate) fn report_picker_import_error(
+        &mut self,
+        kind: crita_assets::AssetKind,
+        msg: impl Into<String>,
+    ) {
+        let msg = msg.into();
+        match kind {
+            crita_assets::AssetKind::Pattern
+            | crita_assets::AssetKind::PaperTexture
+            | crita_assets::AssetKind::Tone => self.texture_picker.set_error(msg),
+            _ => self.tip_picker.set_error(msg),
         }
     }
 

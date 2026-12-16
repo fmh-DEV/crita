@@ -169,6 +169,27 @@ impl Catalog {
             .collect();
         paths.sort();
         for path in paths {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            // A `.kpp` preset is a PNG container; index it as a preset.
+            if ext == "kpp" {
+                match self.index_file(
+                    &path,
+                    Some(AssetKind::BrushPreset),
+                    &lib,
+                    std::slice::from_ref(&root.tag),
+                ) {
+                    Ok(()) => report.added += 1,
+                    Err(reason) => {
+                        report.skipped += 1;
+                        report.errors.push((path, reason));
+                    }
+                }
+                continue;
+            }
             let Some(format) = AssetFormat::from_extension(&path) else {
                 continue;
             };

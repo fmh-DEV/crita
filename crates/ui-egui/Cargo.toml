@@ -32,6 +32,8 @@ fontdue = "0.9"
 [dev-dependencies]
 # Headless UI tests (AccessKit): drive the brush editor and assert widget state.
 egui_kittest = { version = "0.37", default-features = false }
+# Build synthetic .bundle archives in tests (already in the lock via crita-assets).
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 craft-i18n-build = { workspace = true }

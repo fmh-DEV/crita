@@ -161,6 +161,12 @@ impl BrushAssets {
         let _ = data.ensure_layout();
         let mut assets = BrushAssets::empty(data);
         assets.scan_user_library();
+        // Also re-index already-installed packs (real startup behaviour).
+        assets.load_installed_packs();
+        // Apply persisted user opinions (favourites/tags/enabled).
+        assets
+            .catalog
+            .set_user_meta(crita_assets::UserMeta::load(&assets.data.user_meta_path()));
         assets
     }
 
@@ -189,8 +195,9 @@ impl BrushAssets {
         self.catalog.scan_into_library(&lib);
     }
 
-    /// Registers every installed pack folder under `packs/` as a Bundle library
-    /// and indexes its contents.
+    /// Re-indexes every installed pack folder under `packs/` from its own
+    /// `meta.xml`/`manifest.xml` (Krita layout: brushes/, paintoppresets/,
+    /// patterns/, …), preserving name/author/description/tags and `.kpp`s.
     fn load_installed_packs(&mut self) {
         let packs = self.data.packs_root();
         let Ok(entries) = std::fs::read_dir(&packs) else {
@@ -203,111 +210,8 @@ impl BrushAssets {
             .collect();
         dirs.sort();
         for dir in dirs {
-            let name = dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("pack")
-                .to_owned();
-            let lib = LibraryInfo {
-                id: LibraryId::derived(crita_assets::LibraryKind::Bundle, &dir),
-                name,
-                kind: crita_assets::LibraryKind::Bundle,
-                root_path: dir.clone(),
-                author: String::new(),
-                description: String::new(),
-                enabled: true,
-            };
-            self.catalog.add_library(lib.clone());
-            // Index the pack's files (bundle importer path, but from a folder).
-            self.index_pack_folder(&lib, &dir);
+            crita_assets::index_installed_bundle(&mut self.catalog, &dir);
         }
-    }
-
-    /// Indexes an already-extracted pack folder into the catalog.
-    fn index_pack_folder(&mut self, lib: &LibraryInfo, dir: &Path) {
-        // Reuse the bundle tree indexer by scanning the pack's folders.
-        for kind in AssetKind::ALL {
-            let sub = dir.join(kind.folder());
-            if !sub.is_dir() {
-                continue;
-            }
-            let Ok(rd) = std::fs::read_dir(&sub) else {
-                continue;
-            };
-            let mut paths: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .collect();
-            paths.sort();
-            for path in paths {
-                self.index_one(lib, &path, kind);
-            }
-        }
-        // Some packs put `.kpp` / brushes at the root.
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            let mut paths: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .collect();
-            paths.sort();
-            for path in paths {
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                let kind = match ext {
-                    "kpp" => AssetKind::BrushPreset,
-                    "gbr" | "gih" => AssetKind::BrushTip,
-                    "pat" => AssetKind::Pattern,
-                    _ => continue,
-                };
-                self.index_one(lib, &path, kind);
-            }
-        }
-    }
-
-    fn index_one(&mut self, lib: &LibraryInfo, path: &Path, kind: AssetKind) {
-        if !AssetFormat::from_extension(path).is_some() {
-            return;
-        }
-        // Reuse the catalog's public insert via a lightweight metadata build.
-        // (The bundle module has the full indexer; here we mirror it simply.)
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let id = AssetId::from_bytes(&bytes);
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("asset")
-            .to_owned();
-        let format = match AssetFormat::from_extension(path) {
-            Some(f) => f,
-            None => return,
-        };
-        let (w, h) = if kind.is_bitmap() || format == AssetFormat::Png {
-            crita_assets::format::read_dimensions(path, &bytes)
-                .map(|(w, h, _)| (w, h))
-                .unwrap_or((0, 0))
-        } else {
-            (0, 0)
-        };
-        self.catalog.insert_external_asset(AssetMetadata {
-            id,
-            name: name.clone(),
-            kind,
-            format,
-            width: w,
-            height: h,
-            suggested_spacing: None,
-            library_id: lib.id.clone(),
-            origin: AssetOrigin::Downloaded,
-            virtual_folder: kind.virtual_folder().to_owned(),
-            default_tags: vec![kind.folder().to_owned()],
-            user_tags: Vec::new(),
-            favorite: false,
-            last_used_at: None,
-            source: path.to_path_buf(),
-        });
     }
 
     /// Scans an external (flat) folder. Never fails; returns assets found.
@@ -332,6 +236,9 @@ impl BrushAssets {
         for r in roots {
             self.catalog.scan_external(&r);
         }
+        // Re-apply the persisted user opinions so favourites/tags/enabled flags
+        // survive a rescan (inserted assets otherwise start with defaults).
+        self.catalog.apply_user_meta();
         self.catalog.len().saturating_sub(before)
     }
 
@@ -414,10 +321,12 @@ impl BrushAssets {
 
     /// Filters assets of `kind` by `query` and optional `tag`.
     pub fn list(&self, kind: AssetKind, query: &str, tag: Option<&str>) -> Vec<AssetEntry> {
+        // Active-use pickers honour library `enabled` flags.
         self.query(&AssetFilter {
             kind: Some(kind),
             tag,
             query,
+            enabled_only: true,
             ..Default::default()
         })
     }
@@ -499,7 +408,17 @@ impl BrushAssets {
         if let Some(t) = self.thumb_cache.get(id, side) {
             return Some(t);
         }
-        let kind = self.catalog.get(id)?.kind;
+        let meta = self.catalog.get(id)?;
+        let kind = meta.kind;
+        let source = meta.source.clone();
+        // A `.kpp` preset renders its own embedded PNG preview (colour), not a
+        // grayscale tip mask.
+        if kind == AssetKind::BrushPreset {
+            let bytes = std::fs::read(&source).ok()?;
+            let t = crita_assets::thumbnail_from_kpp_bytes(&bytes, side)?;
+            self.thumb_cache.put(id, &t);
+            return Some(t);
+        }
         let bitmap = match kind {
             AssetKind::Pattern | AssetKind::PaperTexture => {
                 self.tex_cache.get(&self.catalog, id)?.bitmap.clone()
@@ -570,7 +489,11 @@ fn now_unix() -> u64 {
 fn krita_roots() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("CRITA_KRITA_DIR") {
         let base = PathBuf::from(dir);
-        return vec![base.join("brushes"), base.join("patterns")];
+        return vec![
+            base.join("brushes"),
+            base.join("patterns"),
+            base.join("paintoppresets"),
+        ];
     }
     let mut roots = Vec::new();
     let mut push_if_dir = |p: PathBuf| {
@@ -583,8 +506,10 @@ fn krita_roots() -> Vec<PathBuf> {
         for c in [
             "Library/Application Support/Krita/brushes",
             "Library/Application Support/Krita/patterns",
+            "Library/Application Support/Krita/paintoppresets",
             ".local/share/krita/brushes",
             ".local/share/krita/patterns",
+            ".local/share/krita/paintoppresets",
         ] {
             push_if_dir(home.join(c));
         }
@@ -594,6 +519,7 @@ fn krita_roots() -> Vec<PathBuf> {
             let base = PathBuf::from(base);
             push_if_dir(base.join("krita").join("brushes"));
             push_if_dir(base.join("krita").join("patterns"));
+            push_if_dir(base.join("krita").join("paintoppresets"));
         }
     }
     roots
@@ -676,5 +602,64 @@ mod tests {
         let tile = assets.load_texture(&texs[0].id).expect("carrega textura");
         assert_eq!((tile.width, tile.height), (4, 4));
         assert!(assets.thumbnail(&texs[0].id, 16).is_some());
+    }
+
+    /// A bundle import is preserved after a "restart" (fresh BrushAssets over the
+    /// same data dir re-indexes the installed pack from packs/<slug>/).
+    #[test]
+    fn bundle_survives_restart_via_index_installed_bundle() {
+        let root = temp("restart");
+        let data = DataDir::at(root.clone());
+        data.ensure_layout().unwrap();
+        // Build a tiny bundle in memory and "install" it by extracting to packs/.
+        let mut zipbytes = Vec::new();
+        {
+            use std::io::Write;
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zipbytes));
+            let opts: zip::write::FileOptions = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let gbr = {
+                // Build a minimal grayscale PNG as a tip.
+                let mut out = Vec::new();
+                {
+                    let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 4, 4);
+                    enc.set_color(png::ColorType::Grayscale);
+                    enc.set_depth(png::BitDepth::Eight);
+                    let mut h = enc.write_header().unwrap();
+                    h.write_image_data(&[90u8; 16]).unwrap();
+                }
+                out
+            };
+            w.start_file("meta.xml", opts).unwrap();
+            w.write_all(b"<meta><name>Pack A</name></meta>").unwrap();
+            w.start_file("brushes/ink.png", opts).unwrap();
+            w.write_all(&gbr).unwrap();
+            w.finish().unwrap();
+        }
+        // Simulate restart: first session imports; second session re-indexes.
+        let pack_path = root.join("source.bundle");
+        std::fs::write(&pack_path, &zipbytes).unwrap();
+        {
+            let mut assets = BrushAssets::with_data_dir(data.clone());
+            assets.import_bundle(&pack_path).expect("import");
+            assert!(assets.libraries().iter().any(|l| l.name == "Pack A"));
+        }
+        // "Restart": a fresh BrushAssets over the same data dir re-indexes packs/.
+        let assets2 = BrushAssets::with_data_dir(data.clone());
+        assert!(
+            assets2.libraries().iter().any(|l| l.name == "Pack A"),
+            "biblioteca do pack reaparece após restart"
+        );
+        assert!(
+            assets2
+                .query(&AssetFilter {
+                    kind: Some(AssetKind::BrushTip),
+                    ..Default::default()
+                })
+                .iter()
+                .any(|e| e.name == "ink"),
+            "tip do pack reaparece após restart"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

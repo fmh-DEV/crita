@@ -599,11 +599,9 @@ impl CritaApp {
         use crate::app::file_import::{queue_pick, ImportTarget};
         // Requests raised by the brush editor's pickers (a tip/texture import).
         if let Some(req) = self.brush_editor.pending_import.take() {
-            // Both tip (.gbr/.gih/.png) and texture (.pat/.png) imports go
-            // through the single-file picker; the target only carries the kind.
-            let _ = req.kind;
-            let id = queue_pick(self.file_service.as_ref(), ImportTarget::File);
-            self.import_picks.push((id, ImportTarget::File));
+            let target = ImportTarget::BrushPicker(req.kind);
+            let id = queue_pick(self.file_service.as_ref(), target);
+            self.import_picks.push((id, target));
         }
         // Requests raised by the Asset Manager panel.
         for target in self.asset_manager.take_import_requests() {
@@ -633,6 +631,21 @@ impl CritaApp {
                         .asset_manager
                         .set_status(format!("Could not read {}", path.display())),
                 },
+                (ImportTarget::BrushPicker(kind), Ok(path)) => {
+                    match self.brush_editor.assets.import_file(&path) {
+                        Some(id) => {
+                            // Apply to the active brush immediately + select in
+                            // the Asset Manager.
+                            self.apply_brush_picker_import(kind, &id);
+                            self.asset_manager.select_imported(&id);
+                            self.asset_manager.refresh(&self.brush_editor.assets);
+                        }
+                        None => self.brush_editor.report_picker_import_error(
+                            kind,
+                            format!("Could not read {}", path.display()),
+                        ),
+                    }
+                }
                 (ImportTarget::Bundle, Ok(path)) => {
                     match self.brush_editor.assets.import_bundle(&path) {
                         Ok(slug) => {
@@ -644,6 +657,9 @@ impl CritaApp {
                             .asset_manager
                             .set_status(format!("Bundle import failed: {e}")),
                     }
+                }
+                (ImportTarget::BrushPicker(kind), Err(msg)) => {
+                    self.brush_editor.report_picker_import_error(kind, msg)
                 }
                 (_, Err(msg)) => self.asset_manager.set_status(msg),
             }
@@ -786,16 +802,51 @@ impl CritaApp {
             crate::asset_manager::show(ui, &mut self.asset_manager, &mut self.brush_editor.assets);
 
         // A `.kpp` preset mapped by the panel is installed into the active brush.
-        if let Some((params, _unsupported)) = self.asset_manager.preset_to_apply.take() {
+        if let Some((params, _unsupported, name)) = self.asset_manager.preset_to_apply.take() {
             // Preserve the current colour (foreground comes from the picker).
             let color = self.brush_editor.opts.color;
             self.brush_editor.opts = params;
             self.brush_editor.opts.color = color;
+            // Name the applied preset (or the resolved tip), cleared for Auto.
+            self.brush_editor.predefined_name =
+                if self.brush_editor.opts.brush_type == crita_brush_engine::BrushType::Auto {
+                    String::new()
+                } else {
+                    name
+                };
             // The dock's end-of-frame commit (`set_brush`) installs it.
         }
 
         if let crate::asset_manager::AssetApply::Applied { id } = apply {
             self.apply_asset_to_brush(&id);
+        }
+    }
+
+    /// Applies a freshly imported (picker) file to the active brush: a tip is
+    /// bound as the sampled tip, a texture as the texture bitmap.
+    fn apply_brush_picker_import(
+        &mut self,
+        kind: crita_assets::AssetKind,
+        id: &crita_assets::AssetId,
+    ) {
+        match kind {
+            crita_assets::AssetKind::Pattern
+            | crita_assets::AssetKind::PaperTexture
+            | crita_assets::AssetKind::Tone => {
+                if let Some(tile) = self.brush_editor.assets.load_texture(id) {
+                    self.brush_editor.opts.texture.bitmap = Some(tile);
+                    self.brush_editor.opts.texture.enabled = true;
+                }
+            }
+            _ => {
+                let spacing = self.brush_editor.assets.suggested_spacing(id);
+                let name = self
+                    .brush_editor
+                    .assets
+                    .name_of(id)
+                    .unwrap_or_else(|| "Imported".to_owned());
+                self.brush_editor.apply_picked_tip(id, &name, spacing);
+            }
         }
     }
 

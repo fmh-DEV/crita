@@ -67,6 +67,7 @@ mod thumb_cache;
 mod thumbnail;
 mod user_meta;
 
+pub use bundle::index_installed_bundle;
 pub use bundle::{import_bundle, import_bundle_bytes, remove_bundle, BundleError, BundleImport};
 pub use cache::TipCache;
 pub use catalog::{AssetFilter, Catalog, ScanReport, ScanRoot};
@@ -74,8 +75,8 @@ pub use format::{AssetFormat, DecodedImage, FormatError};
 pub use id::AssetId;
 pub use kind::{AssetKind, AssetOrigin, BrushAssetKind};
 pub use kpp::{
-    import_kpp, map_preset_xml, read_kpp, read_kpp_bytes, read_kpp_header, KppError, KppHeader,
-    KppImportReport, KppPreset,
+    import_kpp, map_preset_xml, read_kpp, read_kpp_bytes, read_kpp_header,
+    thumbnail_from_kpp_bytes, KppError, KppHeader, KppImportReport, KppPreset,
 };
 pub use library::{LibraryId, LibraryInfo, LibraryKind};
 pub use metadata::AssetMetadata;

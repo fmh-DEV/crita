@@ -116,6 +116,71 @@ pub fn read_kpp_bytes(bytes: &[u8]) -> Result<KppPreset, KppError> {
     Ok(KppPreset { xml, name })
 }
 
+/// Renders a colour RGBA thumbnail from a `.kpp`'s embedded PNG image (the
+/// preview stored in the file itself), down-sampled to `side` square. Unlike a
+/// brush-tip mask thumbnail this keeps the preset's colours, so the Asset
+/// Manager card shows the preset preview, not a grayscale silhouette.
+pub fn thumbnail_from_kpp_bytes(bytes: &[u8], side: u32) -> Option<crate::Thumbnail> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width, info.height);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let channels = match info.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        _ => return None,
+    };
+    let side = side.max(1);
+    let mut rgba = vec![0u8; (side * side * 4) as usize];
+    // Fit the source into the centred square, preserving aspect (box filter on
+    // the source region under each thumbnail texel).
+    let scale = side as f32 / w.max(h) as f32;
+    let dw = ((w as f32 * scale).round() as u32).max(1);
+    let dh = ((h as f32 * scale).round() as u32).max(1);
+    let ox = (side - dw) / 2;
+    let oy = (side - dh) / 2;
+    let px_rgba = |idx: usize| -> [u8; 4] {
+        let p = &buf[idx * channels..idx * channels + channels];
+        match channels {
+            1 => [p[0], p[0], p[0], 255],
+            2 => [p[0], p[0], p[0], p[1]],
+            3 => [p[0], p[1], p[2], 255],
+            _ => [p[0], p[1], p[2], p[3]],
+        }
+    };
+    for ty in 0..dh {
+        for tx in 0..dw {
+            let sx0 = (tx as f32 / dw as f32 * w as f32) as u32;
+            let sx1 = (((tx + 1) as f32 / dw as f32 * w as f32).ceil() as u32).min(w);
+            let sy0 = (ty as f32 / dh as f32 * h as f32) as u32;
+            let sy1 = (((ty + 1) as f32 / dh as f32 * h as f32).ceil() as u32).min(h);
+            let mut acc = [0u32; 4];
+            let mut n = 0u32;
+            for sy in sy0..sy1.max(sy0 + 1).min(h) {
+                for sx in sx0..sx1.max(sx0 + 1).min(w) {
+                    let c = px_rgba((sy * w + sx) as usize);
+                    for k in 0..4 {
+                        acc[k] += u32::from(c[k]);
+                    }
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            let px = ((oy + ty) * side + (ox + tx)) as usize * 4;
+            for k in 0..4 {
+                rgba[px + k] = (acc[k] / n) as u8;
+            }
+        }
+    }
+    Some(crate::Thumbnail { side, rgba })
+}
+
 /// Finds the text of the `"preset"` chunk across tEXt/zTXt/iTXt.
 fn find_preset_text(info: &png::Info<'_>) -> Option<String> {
     for t in &info.uncompressed_latin1_text {
@@ -152,6 +217,13 @@ pub fn import_kpp(
 
 /// Maps preset XML into `(PixelBrushParams, KppImportReport)`. `name_hint` is
 /// used when the XML has no `name` attribute.
+///
+/// Supports the **real** Krita 4.x/5.x shape — `<Preset paintopid=… name=…>`
+/// with `<param name="…" type="…">value</param>` — and falls back to the
+/// legacy invented tags (`<Opacity>`, `<Size curve=…>`, `<Texture>`, …) so old
+/// fixtures keep working. The real `<param name="brush_definition">` carries an
+/// escaped inner XML (`<!DOCTYPE Brush><Brush><MaskGenerator …/></Brush>`),
+/// parsed here with a second `roxmltree` pass.
 pub fn map_preset_xml(
     xml: &str,
     catalog: &mut Catalog,
@@ -172,105 +244,179 @@ pub fn map_preset_xml(
         .map(str::to_owned)
         .or_else(|| name_hint.map(str::to_owned))
         .unwrap_or_default();
+    let is_pixel = PAINTBRUSH_IDS
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(&paintop_id));
 
-    // Helper: first element text by tag name.
+    // All `<param name=…>` values (real Krita). Later duplicates win.
+    let mut params: Vec<(String, String)> = Vec::new();
+    for n in doc.descendants().filter(|n| n.tag_name().name() == "param") {
+        if let Some(k) = n.attribute("name") {
+            params.push((k.to_owned(), n.text().unwrap_or("").trim().to_owned()));
+        }
+    }
+    let param = |name: &str| -> Option<&str> {
+        params
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let f32_param = |name: &str| -> Option<f32> { param(name).and_then(|t| t.parse().ok()) };
+    let bool_param = |name: &str| -> Option<bool> {
+        param(name).map(|t| t.eq_ignore_ascii_case("true") || t == "1")
+    };
+    // Legacy fallbacks (invented tags), still honoured.
     let text_of = |tag: &str| -> Option<String> {
         doc.descendants()
             .find(|n| n.tag_name().name() == tag)
             .and_then(|n| n.text())
             .map(|s| s.trim().to_owned())
     };
+    let f32_of = |tag: &str| -> Option<f32> { text_of(tag).and_then(|t| t.parse().ok()) };
     let bool_of = |tag: &str| -> Option<bool> {
         text_of(tag).map(|t| t.eq_ignore_ascii_case("true") || t == "1")
     };
-    let f32_of = |tag: &str| -> Option<f32> { text_of(tag).and_then(|t| t.parse().ok()) };
-
-    let is_pixel = PAINTBRUSH_IDS
-        .iter()
-        .any(|id| id.eq_ignore_ascii_case(&paintop_id));
+    // Normalise a 0..255 or 0..1 opacity/flow to 0..1.
+    let norm01 = |v: f32| -> f32 {
+        let x = if v > 1.0 { v / 255.0 } else { v };
+        x.clamp(0.0, 1.0)
+    };
 
     // ---- brush definition (tip) ------------------------------------------
-    if let Some(def) = doc
+    // Real: <param name="brush_definition"> escaped <Brush> XML.
+    if let Some(inner) = param("brush_definition") {
+        map_brush_definition(inner, catalog, &mut p, &mut report);
+    } else if let Some(def) = doc
         .descendants()
         .find(|n| n.tag_name().name() == "brush_definition")
     {
-        let def_text = def.text().map(|s| s.trim()).unwrap_or("");
-        // Predefined tips carry a filename attribute (type="gbr" filename="x").
-        let def_type = def.attribute("type").unwrap_or("");
-        let filename = def.attribute("filename").unwrap_or("");
-        if !filename.is_empty() || matches!(def_type, "gbr" | "gih" | "png") {
-            if let Some((sampled, name)) = resolve_tip(catalog, filename) {
-                p.sampled = sampled;
-                p.brush_type = BrushType::Predefined;
-                report.mapped_fields.push(format!("tip: {def_type} {name}"));
-            } else {
-                report
-                    .warnings
-                    .push(format!("tip '{filename}' not found in catalog"));
-            }
+        // Legacy: an element with inline attributes, or escaped text.
+        let text = def.text().map(|s| s.trim()).unwrap_or("");
+        if text.starts_with('<') {
+            map_brush_definition(text, catalog, &mut p, &mut report);
+        } else if let Some(brush) = doc.descendants().find(|n| n.tag_name().name() == "Brush") {
+            map_brush_definition(&brush_doc_of(brush), catalog, &mut p, &mut report);
         } else {
-            // Auto brush: inline attributes on the empty brush_definition tag.
-            map_auto_tip(def, &mut p.tip);
-            p.brush_type = BrushType::Auto;
-            report.mapped_fields.push("tip: Auto".to_owned());
+            map_legacy_inline_tip(def, catalog, &mut p, &mut report);
         }
-        let _ = def_text;
     }
 
-    // ---- painting ---------------------------------------------------------
-    if let Some(v) = f32_of("Opacity") {
-        p.opacity = v.clamp(0.0, 1.0);
+    // ---- painting (real param names, legacy tags fallback) ---------------
+    if let Some(v) = f32_param("OpacityValue").or_else(|| f32_of("Opacity")) {
+        p.opacity = norm01(v);
         report.mapped_fields.push("opacity".to_owned());
     }
-    if let Some(v) = f32_of("Flow") {
-        p.flow_option.strength = f64::from(v.clamp(0.0, 1.0));
+    if let Some(v) = f32_param("FlowValue").or_else(|| f32_of("Flow")) {
+        p.flow_option.strength = f64::from(norm01(v));
         report.mapped_fields.push("flow".to_owned());
     }
-    if let Some(mode) = text_of("PaintingMode") {
+    if let Some(v) = param("PaintOpAction") {
+        p.color_dynamics.painting_mode = match v.trim() {
+            "2" => PaintingMode::Wash,
+            _ => PaintingMode::BuildUp,
+        };
+        report
+            .mapped_fields
+            .push("painting_mode (PaintOpAction)".to_owned());
+    } else if let Some(mode) = text_of("PaintingMode") {
         p.color_dynamics.painting_mode = match mode.to_ascii_lowercase().as_str() {
             "wash" => PaintingMode::Wash,
             _ => PaintingMode::BuildUp,
         };
         report.mapped_fields.push(format!("painting_mode: {mode}"));
     }
+    if bool_param("EraserMode")
+        .or_else(|| bool_of("Eraser"))
+        .unwrap_or(false)
+    {
+        p.color_dynamics.painting_mode = PaintingMode::Erase;
+        report.mapped_fields.push("eraser".to_owned());
+    }
+    // Legacy standalone Spacing (real spacing lives on <Brush spacing=…>).
     if let Some(spacing) = f32_of("Spacing") {
         p.spacing = (spacing / 100.0).clamp(0.01, 5.0);
         report.mapped_fields.push("spacing".to_owned());
     }
-    if let Some(opt) = doc.descendants().find(|n| n.tag_name().name() == "Size") {
-        apply_curve_option(opt, &mut p.size_option, "Size");
-        report.mapped_fields.push("size dynamics".to_owned());
-    }
 
-    // ---- texture ----------------------------------------------------------
-    if let Some(tex) = doc.descendants().find(|n| n.tag_name().name() == "Texture") {
-        let enabled = tex
-            .attribute("isEnabled")
-            .map(|v| v == "true")
-            .unwrap_or(false);
-        let filename = tex.attribute("textureName").unwrap_or("");
-        p.texture.enabled = enabled;
-        if enabled {
-            p.texture.strength = f32_of("strength").unwrap_or(1.0).clamp(0.0, 1.0);
-            p.texture.scale = f32_of("scale").unwrap_or(16.0).max(1.0);
-            if let Some(bitmap) = resolve_texture(catalog, filename) {
-                p.texture.bitmap = Some(bitmap);
-                report.mapped_fields.push(format!("texture: {filename}"));
-            } else if !filename.is_empty() {
-                report
-                    .warnings
-                    .push(format!("texture '{filename}' not found"));
-            } else {
-                p.texture.pattern = TexturePattern::Checker;
+    // ---- curve options (real prefix params) ------------------------------
+    // Each option maps sensors + curve from `<Sensor><Opt>` / `<Opt>UseCurve`…
+    for (opt_name, target) in [
+        ("Size", OptSlot::Size),
+        ("Opacity", OptSlot::Opacity),
+        ("Flow", OptSlot::Flow),
+        ("Rotation", OptSlot::Rotation),
+        ("Scatter", OptSlot::Scatter),
+    ] {
+        if map_curve_option_params(&params, &mut p, opt_name, target) {
+            report.mapped_fields.push(format!("{opt_name} dynamics"));
+        }
+        // Legacy element form `<Size isChecked=… curve=…>`.
+        if param(&format!("{opt_name}Strength")).is_none() {
+            if let Some(node) = doc.descendants().find(|n| n.tag_name().name() == opt_name) {
+                let opt = slot_mut(&mut p, target);
+                apply_curve_option(node, opt, opt_name);
+                report.mapped_fields.push(format!("{opt_name} dynamics"));
             }
         }
     }
 
-    // ---- eraser / color mix ----------------------------------------------
-    if bool_of("Eraser").unwrap_or(false) {
-        p.color_dynamics.painting_mode = PaintingMode::Erase;
-        report.mapped_fields.push("eraser".to_owned());
+    // ---- texture (real Texture/Pattern/* params) -------------------------
+    let tex_enabled = bool_param("Texture/Pattern/Enabled")
+        .or_else(|| {
+            doc.descendants()
+                .find(|n| n.tag_name().name() == "Texture")
+                .and_then(|t| t.attribute("isEnabled"))
+                .map(|v| v == "true")
+        })
+        .unwrap_or(false);
+    p.texture.enabled = tex_enabled;
+    if tex_enabled {
+        let name = param("Texture/Pattern/PatternFileName")
+            .map(str::to_owned)
+            .or_else(|| {
+                doc.descendants()
+                    .find(|n| n.tag_name().name() == "Texture")
+                    .and_then(|t| t.attribute("textureName"))
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        p.texture.strength = f32_param("Texture/Pattern/Strength")
+            .or_else(|| f32_of("strength"))
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        p.texture.scale = f32_param("Texture/Pattern/Scale")
+            .or_else(|| f32_of("scale"))
+            .unwrap_or(16.0)
+            .max(1.0);
+        if !name.is_empty() {
+            if let Some(bitmap) = resolve_texture(catalog, &name) {
+                p.texture.bitmap = Some(bitmap);
+                report.mapped_fields.push(format!("texture: {name}"));
+            } else {
+                report.warnings.push(format!("texture '{name}' not found"));
+            }
+        } else {
+            p.texture.pattern = TexturePattern::Checker;
+        }
     }
+
+    // ---- stabilisation / airbrush ---------------------------------------
+    let smoothing = param("smoothingType").and_then(|t| t.trim().parse::<i32>().ok());
+    if let Some(kind) = smoothing {
+        p.stabilization = map_stabilization_params(&params, kind);
+        if kind > 0 {
+            report.mapped_fields.push("stabilizer".to_owned());
+        }
+    } else if doc
+        .descendants()
+        .any(|n| n.tag_name().name() == "Stabilizer")
+    {
+        p.stabilization = map_stabilization(&doc);
+        report.mapped_fields.push("stabilizer".to_owned());
+    }
+
+    // Color mix (Crita extension / legacy).
     if let Some(v) = text_of("ColorMixMode") {
         p.color_mix_mode = match v.to_ascii_lowercase().as_str() {
             "spectral" => ColorMixMode::Spectral,
@@ -280,64 +426,328 @@ pub fn map_preset_xml(
         report.mapped_fields.push(format!("color_mix: {v}"));
     }
 
-    // ---- stabilization ----------------------------------------------------
-    if doc
-        .descendants()
-        .any(|n| n.tag_name().name() == "Stabilizer")
-    {
-        p.stabilization = map_stabilization(&doc);
-        report.mapped_fields.push("stabilizer".to_owned());
+    // ---- airbrush --------------------------------------------------------
+    if bool_param("airbrushEnabled").unwrap_or(false) {
+        p.airbrush = Airbrush {
+            enabled: true,
+            rate: f32_param("airbrushRate")
+                .unwrap_or(f32_of("Rate").unwrap_or(p.airbrush.rate))
+                .clamp(
+                    crita_brush_engine::AIRBRUSH_RATE_MIN,
+                    crita_brush_engine::AIRBRUSH_RATE_MAX,
+                ),
+            ..p.airbrush
+        };
+        report.mapped_fields.push("airbrush".to_owned());
     }
 
-    // ---- report unsupported dynamics present but not mapped --------------
-    for name in [
-        "MaskedBrush",
-        "ColorSource",
-        "CompositeOp",
-        "Smudge",
-        "ColorRate",
-        "SmudgeLength",
-        "Mirror",
-        "Sharpness",
-        "Airbrush",
-        "Rate",
-        "BrushPrecision",
-    ] {
-        if doc.descendants().any(|n| n.tag_name().name() == name) {
-            report.unsupported_fields.push(name.to_owned());
-        }
-    }
+    // ---- report unsupported (present but no pixel-engine equivalent) -----
+    report_unsupported(&params, &doc, &mut report);
     if !is_pixel {
         report
             .unsupported_fields
             .push(format!("paintop '{paintop_id}' (non-pixel)"));
     }
 
-    // Keep the engine default precision (subpixel level 5, no auto).
     p.precision = PrecisionMode::default();
-    if let Some(rate) = f32_of("Rate") {
-        p.airbrush = Airbrush {
-            enabled: true,
-            rate: rate.clamp(
-                crita_brush_engine::AIRBRUSH_RATE_MIN,
-                crita_brush_engine::AIRBRUSH_RATE_MAX,
-            ),
-            ..p.airbrush
-        };
-        report.mapped_fields.push("airbrush rate".to_owned());
-    }
-
     Ok((p, report))
 }
 
-/// Maps an `Auto` brush's inline attributes (`<brush_definition …>`) to `BrushTip`.
-fn map_auto_tip(def: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
-    let a = |k: &str| def.attribute(k);
-    if let Some(v) = a("diameter").and_then(|s| s.parse::<f32>().ok()) {
-        // diameter is in px; the tip is sized by the brush Size elsewhere, but
-        // keep ratio/spikes from the generator.
-        let _ = v;
+/// A slot in `PixelBrushParams` a curve option maps into.
+#[derive(Clone, Copy)]
+enum OptSlot {
+    Size,
+    Opacity,
+    Flow,
+    Rotation,
+    Scatter,
+}
+
+fn slot_mut(p: &mut PixelBrushParams, slot: OptSlot) -> &mut CurveOption {
+    match slot {
+        OptSlot::Size => &mut p.size_option,
+        OptSlot::Opacity => &mut p.opacity_option,
+        OptSlot::Flow => &mut p.flow_option,
+        OptSlot::Rotation => &mut p.rotation_option,
+        OptSlot::Scatter => &mut p.scatter_option,
     }
+}
+
+/// Sensor param key prefixes → `SensorId`, for `<Sensor><Opt>` param names.
+const SENSOR_PREFIXES: &[(&str, SensorId)] = &[
+    ("Pressure", SensorId::Pressure),
+    ("PressureIn", SensorId::PressureIn),
+    ("TangentialPressure", SensorId::TangentialPressure),
+    ("DrawingAngle", SensorId::DrawingAngle),
+    ("XTilt", SensorId::XTilt),
+    ("YTilt", SensorId::YTilt),
+    ("TiltDirection", SensorId::TiltDirection),
+    ("TiltElevation", SensorId::TiltElevation),
+    ("Rotation", SensorId::Rotation),
+    ("FuzzyPerDab", SensorId::FuzzyPerDab),
+    ("FuzzyPerStroke", SensorId::FuzzyPerStroke),
+    ("Speed", SensorId::Speed),
+    ("Fade", SensorId::Fade),
+    ("Distance", SensorId::Distance),
+    ("Time", SensorId::Time),
+    ("Perspective", SensorId::Perspective),
+];
+
+/// Reads an option's `<Opt>UseCurve` / `<Opt>CurveMode` / `<Opt>Strength` /
+/// `<Curve><Opt>` / `<Sensor><Opt>` params into `p`. Returns true if any was set.
+fn map_curve_option_params(
+    params: &[(String, String)],
+    p: &mut PixelBrushParams,
+    opt: &str,
+    slot: OptSlot,
+) -> bool {
+    let lookup = |key: &str| -> Option<&str> {
+        params
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let param = |key: &str| lookup(key);
+    let mut any = false;
+    let use_curve =
+        param(&format!("{opt}UseCurve")).map(|t| t == "1" || t.eq_ignore_ascii_case("true"));
+    let curve_mode = param(&format!("{opt}CurveMode")).and_then(|t| t.trim().parse::<i32>().ok());
+    let strength = param(&format!("{opt}Strength")).and_then(|t| t.parse::<f64>().ok());
+    let curve_key = format!("Curve{opt}");
+    let curve = param(&curve_key);
+    let mut sensors: Vec<SensorData> = Vec::new();
+    for (prefix, sid) in SENSOR_PREFIXES {
+        if let Some(v) = param(&format!("{prefix}{opt}")) {
+            if v == "1" || v.eq_ignore_ascii_case("true") {
+                let mut sd = SensorData::new(*sid);
+                sd.is_active = true;
+                sensors.push(sd);
+                any = true;
+            }
+        }
+    }
+    let target = slot_mut(p, slot);
+    if let Some(u) = use_curve {
+        target.use_curve = u;
+        any = true;
+    }
+    if let Some(m) = curve_mode {
+        target.curve_mode = CurveMode::from_int(m);
+        any = true;
+    }
+    if let Some(s) = strength {
+        target.strength = s;
+        any = true;
+    }
+    if let Some(c) = curve {
+        if !c.is_empty() {
+            target.common_curve = CubicCurve::from_string(c);
+            any = true;
+        }
+    }
+    if !sensors.is_empty() {
+        target.sensors.extend(sensors);
+        target.is_checked = true;
+    }
+    any
+}
+
+/// Maps the escaped inner `<Brush>` XML of `brush_definition`.
+fn map_brush_definition(
+    inner: &str,
+    catalog: &mut Catalog,
+    p: &mut PixelBrushParams,
+    report: &mut KppImportReport,
+) {
+    // Krita prefixes the brush XML with a `<!DOCTYPE Brush>` — roxmltree
+    // refuses documents with a DTD, so strip the prolog before parsing.
+    let cleaned = strip_doctype(inner);
+    let Ok(doc) = roxmltree::Document::parse(&cleaned) else {
+        report
+            .warnings
+            .push("brush_definition: unparsable inner XML".to_owned());
+        return;
+    };
+    let Some(brush) = doc.descendants().find(|n| n.tag_name().name() == "Brush") else {
+        report
+            .warnings
+            .push("brush_definition: no <Brush>".to_owned());
+        return;
+    };
+    let btype = brush.attribute("type").unwrap_or("");
+    let filename = brush.attribute("filename").unwrap_or("");
+    let spacing = brush
+        .attribute("spacing")
+        .and_then(|s| s.parse::<f32>().ok());
+    let angle_deg = brush.attribute("angle").and_then(|s| s.parse::<f32>().ok());
+    let scale = brush.attribute("scale").and_then(|s| s.parse::<f32>().ok());
+
+    let is_gbr = filename.to_ascii_lowercase().ends_with(".gbr");
+    let is_gih = filename.to_ascii_lowercase().ends_with(".gih");
+    let is_png = filename.to_ascii_lowercase().ends_with(".png");
+    let predefined = matches!(btype, "gbr_brush" | "png_brush" | "gih_brush")
+        || !filename.is_empty()
+        || is_gbr
+        || is_gih
+        || is_png;
+
+    if predefined {
+        let application = map_brush_application(&brush);
+        match resolve_tip_with_app(catalog, filename, application) {
+            Some((sampled, name)) => {
+                p.sampled = sampled;
+                p.brush_type = BrushType::Predefined;
+                report.mapped_fields.push(format!("tip: {btype} {name}"));
+            }
+            None => report
+                .warnings
+                .push(format!("tip '{filename}' not found in catalog")),
+        }
+        if let Some(sp) = spacing {
+            // Krita spacing on <Brush> is a fraction already.
+            p.spacing = sp.clamp(0.01, 5.0);
+        }
+        if let Some(sc) = scale {
+            if sc > 0.0 {
+                p.size = (p.size * sc).clamp(1.0, 1000.0);
+            }
+        }
+        if let Some(a) = angle_deg {
+            p.tip.angle = a.to_radians();
+        }
+        return;
+    }
+
+    // auto_brush (or a MaskGenerator-bearing Brush): map the generator.
+    p.brush_type = BrushType::Auto;
+    if let Some(mg) = brush
+        .descendants()
+        .find(|n| n.tag_name().name() == "MaskGenerator")
+    {
+        map_auto_tip(mg, &mut p.tip);
+        if let Some(d) = mg.attribute("diameter").and_then(|s| s.parse::<f32>().ok()) {
+            p.size = d.clamp(1.0, 1000.0);
+        }
+    }
+    if let Some(sp) = spacing {
+        p.tip.auto_spacing = sp > 0.0;
+        p.tip.auto_spacing_coeff = if sp > 0.0 { sp } else { 1.0 };
+        p.spacing = sp.clamp(0.01, 5.0);
+    }
+    if let Some(a) = angle_deg {
+        p.tip.angle = a.to_radians();
+    }
+    report.mapped_fields.push("tip: Auto".to_owned());
+}
+
+/// Maps `Brush@BrushApplication` / `preserveColor` to a `BrushApplication`.
+fn map_brush_application(brush: &roxmltree::Node<'_, '_>) -> BrushApplication {
+    if let Some(v) = brush.attribute("BrushApplication") {
+        return match v {
+            "1" | "lightnessmap" | "LightnessMap" => BrushApplication::LightnessMap,
+            "2" | "gradientmap" | "GradientMap" => BrushApplication::GradientMap,
+            "3" | "colorimage" | "ColorImage" => BrushApplication::ColorImage,
+            _ => BrushApplication::AlphaMask,
+        };
+    }
+    if brush
+        .attribute("preserveColor")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || brush
+            .attribute("useColorAsMask")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    {
+        return BrushApplication::ColorImage;
+    }
+    BrushApplication::AlphaMask
+}
+
+/// Removes a leading `<!DOCTYPE …>` prolog (roxmltree rejects DTDs).
+fn strip_doctype(s: &str) -> String {
+    let t = s.trim_start();
+    if let Some(rest) = t.strip_prefix("<!DOCTYPE") {
+        if let Some(end) = rest.find('>') {
+            return rest[end + 1..].trim_start().to_owned();
+        }
+    }
+    s.to_owned()
+}
+
+/// Serialises a `<Brush>` node back to a string (for the legacy nested path).
+fn brush_doc_of(brush: roxmltree::Node<'_, '_>) -> String {
+    // roxmltree has no pretty-printer; build a minimal `<Brush ...>` start tag
+    // plus its main attributes (enough for `map_brush_definition`).
+    let mut s = String::from("<Brush");
+    for a in brush.attributes() {
+        s.push_str(&format!(" {}=\"{}\"", a.name(), a.value()));
+    }
+    s.push_str("></Brush>");
+    s
+}
+
+/// Legacy inline `<brush_definition ratio=…>` element (old invented shape).
+fn map_legacy_inline_tip(
+    def: roxmltree::Node<'_, '_>,
+    catalog: &mut Catalog,
+    p: &mut PixelBrushParams,
+    report: &mut KppImportReport,
+) {
+    let a = |k: &str| def.attribute(k);
+    let filename = a("filename").unwrap_or("");
+    let def_type = a("type").unwrap_or("");
+    if !filename.is_empty() || matches!(def_type, "gbr" | "gih" | "png") {
+        if let Some((sampled, name)) =
+            resolve_tip_with_app(catalog, filename, BrushApplication::AlphaMask)
+        {
+            p.sampled = sampled;
+            p.brush_type = BrushType::Predefined;
+            report.mapped_fields.push(format!("tip: {def_type} {name}"));
+        } else {
+            report.warnings.push(format!("tip '{filename}' not found"));
+        }
+    } else {
+        map_auto_attrs(def, &mut p.tip);
+        p.brush_type = BrushType::Auto;
+        report.mapped_fields.push("tip: Auto".to_owned());
+    }
+}
+
+/// Maps auto-brush attributes (both `MaskGenerator` and legacy inline shapes).
+fn map_auto_tip(mg: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
+    let a = |k: &str| mg.attribute(k);
+    if let Some(v) = a("ratio").and_then(|s| s.parse::<f32>().ok()) {
+        tip.ratio = v.clamp(0.01, 1.0);
+    }
+    if let Some(v) = a("spikes").and_then(|s| s.parse::<u32>().ok()) {
+        tip.spikes = v.max(2);
+    }
+    if let Some(v) = a("hfade").and_then(|s| s.parse::<f32>().ok()) {
+        tip.fade_h = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = a("vfade").and_then(|s| s.parse::<f32>().ok()) {
+        tip.fade_v = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = a("antialiasEdges").or_else(|| a("antialias")) {
+        tip.antialias = v == "1" || v.eq_ignore_ascii_case("true");
+    }
+    if let Some(shape) = a("type").or_else(|| a("shape")) {
+        if shape.eq_ignore_ascii_case("rectangle") {
+            tip.shape = TipShape::Rectangle;
+        }
+    }
+    if let Some(mask) = a("maskType").or_else(|| a("softness")) {
+        tip.mask_type = match mask.to_ascii_lowercase().as_str() {
+            "gaussian" => MaskType::Gaussian,
+            "soft" => MaskType::Soft,
+            _ => MaskType::Default,
+        };
+    }
+}
+
+/// Legacy inline auto-brush attributes (no MaskGenerator).
+fn map_auto_attrs(def: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
+    let a = |k: &str| def.attribute(k);
     if let Some(v) = a("ratio").and_then(|s| s.parse::<f32>().ok()) {
         tip.ratio = v.clamp(0.01, 1.0);
     }
@@ -359,7 +769,6 @@ fn map_auto_tip(def: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
     if let Some(v) = a("spacing").and_then(|s| s.parse::<f32>().ok()) {
         tip.auto_spacing_coeff = v;
     }
-    // Shape: "circle" | "rectangle", mask type gaussian/soft.
     if let Some(shape) = a("shape") {
         tip.shape = if shape.eq_ignore_ascii_case("rectangle") {
             TipShape::Rectangle
@@ -376,7 +785,84 @@ fn map_auto_tip(def: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
     }
 }
 
-/// Applies a `<Size>`/`<Opacity>`… curve-option element to a `CurveOption`.
+/// Builds a `Stabilization` from real `smoothingType` + distance params.
+fn map_stabilization_params(params: &[(String, String)], kind: i32) -> Stabilization {
+    let param = |key: &str| -> Option<&str> {
+        params
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let mut st = Stabilization::off();
+    st.mode = match kind {
+        1 => crita_brush_engine::StabilizationMode::Basic,
+        2 => crita_brush_engine::StabilizationMode::Weighted,
+        3 => crita_brush_engine::StabilizationMode::Stabilizer,
+        _ => crita_brush_engine::StabilizationMode::None,
+    };
+    let f = |name: &str| param(name).and_then(|t| t.parse::<f32>().ok());
+    if let Some(v) = f("smoothnessDistanceMin") {
+        st.smoothness_distance_min = v;
+    }
+    if let Some(v) = f("smoothnessDistanceMax") {
+        st.smoothness_distance_max = v;
+    }
+    if let Some(v) = f("tailAggressiveness") {
+        st.tail_aggressiveness = v;
+    }
+    if let Some(v) = f("delayDistance") {
+        st.delay_distance = v;
+    }
+    st
+}
+
+/// Collects preset fields that exist but have no pixel-engine equivalent.
+fn report_unsupported(
+    params: &[(String, String)],
+    doc: &roxmltree::Document<'_>,
+    report: &mut KppImportReport,
+) {
+    // Real param prefixes/names known to be unported.
+    const UNSUPPORTED_PARAMS: &[(&str, &str)] = &[
+        ("MaskedBrush", "MaskedBrush"),
+        ("ColorSource", "ColorSource"),
+        ("CompositeOp", "CompositeOp"),
+        ("SmudgeRadius", "SmudgeRadius"),
+        ("SmudgeLength", "SmudgeLength"),
+        ("ColorRate", "ColorRate"),
+        ("Mirror", "Mirror"),
+        ("Sharpness", "Sharpness"),
+        ("BrushPrecision", "BrushPrecision"),
+        ("Texture/Pattern/Mode", "Texture mode"),
+        ("Texture/Pattern/OffsetX", "Texture offset"),
+        ("Texture/Pattern/OffsetY", "Texture offset"),
+    ];
+    let mut push = |name: &str| {
+        if !report.unsupported_fields.iter().any(|f| f == name) {
+            report.unsupported_fields.push(name.to_owned());
+        }
+    };
+    for (key, label) in UNSUPPORTED_PARAMS {
+        if params.iter().any(|(k, _)| k.starts_with(key)) {
+            push(label);
+        }
+    }
+    // Legacy element tags.
+    for name in [
+        "MaskedBrush",
+        "ColorSource",
+        "CompositeOp",
+        "Smudge",
+        "Mirror",
+        "Sharpness",
+    ] {
+        if doc.descendants().any(|n| n.tag_name().name() == name) {
+            push(name);
+        }
+    }
+}
+/// Applies a legacy `<Size>`/`<Opacity>`… curve-option element.
 fn apply_curve_option(node: roxmltree::Node<'_, '_>, opt: &mut CurveOption, id: &str) {
     opt.id = id.to_owned();
     let a = |k: &str| node.attribute(k);
@@ -395,7 +881,6 @@ fn apply_curve_option(node: roxmltree::Node<'_, '_>, opt: &mut CurveOption, id: 
     if let Some(v) = a("strength").and_then(|s| s.parse::<f64>().ok()) {
         opt.strength = v;
     }
-    // Active sensors → SensorData.
     for child in node.children().filter(|c| c.is_element()) {
         let tag = child.tag_name().name();
         if let Some(sid) = sensor_from_tag(tag) {
@@ -406,12 +891,6 @@ fn apply_curve_option(node: roxmltree::Node<'_, '_>, opt: &mut CurveOption, id: 
                 .unwrap_or(false);
             if let Some(c) = child.attribute("curve") {
                 sd.curve = CubicCurve::from_string(c);
-            }
-            if let Some(l) = child
-                .attribute("length")
-                .and_then(|s| s.parse::<i32>().ok())
-            {
-                sd.length = l;
             }
             opt.sensors.push(sd);
         }
@@ -476,16 +955,16 @@ fn map_stabilization(doc: &roxmltree::Document<'_>) -> Stabilization {
     st
 }
 
-/// Resolves a tip referenced by name/filename through the catalog, returning the
-/// engine-ready `SampledTip` (bitmap + application defaults) and the name.
-fn resolve_tip(
+/// Like [`resolve_tip`] but with an explicit `BrushApplication`.
+fn resolve_tip_with_app(
     catalog: &mut Catalog,
     filename: &str,
+    application: BrushApplication,
 ) -> Option<(crita_brush_engine::SampledTip, String)> {
     let meta = find_asset_by_name(catalog, filename, |k| k.is_tip())?;
     let id = meta.id.clone();
     let name = meta.name.clone();
-    let sampled = catalog_to_sampled(catalog, &id, BrushApplication::AlphaMask)?;
+    let sampled = catalog_to_sampled(catalog, &id, application)?;
     Some((sampled, name))
 }
 
@@ -686,5 +1165,144 @@ mod tests {
         assert_eq!(p.sampled.bitmap.width, 4);
         assert!(report.warnings.is_empty(), "resolveu o tip: {report:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real Krita 5.x `.kpp` XML: `<param name=…>` shape with an escaped
+    /// inner `brush_definition` XML carrying a `<MaskGenerator>`.
+    const REAL_PRESET: &str = r#"<Preset paintopid="paintbrush" name="Wet Ink">
+        <param name="OpacityValue" type="float">204</param>
+        <param name="FlowValue" type="float">0.75</param>
+        <param name="PaintOpAction" type="int">2</param>
+        <param name="PressureSize" type="bool">true</param>
+        <param name="CurveSize" type="string">0,0;1,1</param>
+        <param name="SizeUseCurve" type="bool">true</param>
+        <param name="SizeCurveMode" type="int">0</param>
+        <param name="SizeStrength" type="float">1.0</param>
+        <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.15" angle="30"><MaskGenerator type="circle" diameter="40" ratio="0.5" spikes="4" hfade="0.9" vfade="0.8" antialiasEdges="1"/></Brush>]]></param>
+        <param name="Texture/Pattern/Enabled" type="bool">true</param>
+        <param name="Texture/Pattern/PatternFileName" type="string">paper.pat</param>
+        <param name="Texture/Pattern/Strength" type="float">0.4</param>
+        <param name="Texture/Pattern/Scale" type="float">24</param>
+        <param name="smoothingType" type="int">3</param>
+        <param name="smoothnessDistanceMax" type="float">80</param>
+        <param name="tailAggressiveness" type="float">0.3</param>
+        <param name="airbrushEnabled" type="bool">true</param>
+        <param name="airbrushRate" type="float">15</param>
+        <param name="MaskedBrush" type="string">x</param>
+    </Preset>"#;
+
+    #[test]
+    fn real_krita_param_xml_maps_core_fields() {
+        let mut cat = Catalog::default();
+        let (p, report) = map_preset_xml(REAL_PRESET, &mut cat, Some("Wet Ink")).unwrap();
+        assert_eq!(report.preset_name, "Wet Ink");
+        assert_eq!(report.paintop_id, "paintbrush");
+        // OpacityValue 204 (0..255) → 0.8.
+        assert!((p.opacity - 0.8).abs() < 1e-3, "opacity {}", p.opacity);
+        assert!((p.flow_option.strength - 0.75).abs() < 1e-6);
+        assert_eq!(p.color_dynamics.painting_mode, PaintingMode::Wash);
+        // brush_definition → Auto tip (MaskGenerator).
+        assert_eq!(p.brush_type, BrushType::Auto);
+        assert!((p.size - 40.0).abs() < 1e-3, "diameter→size: {}", p.size);
+        assert!((p.tip.ratio - 0.5).abs() < 1e-6);
+        assert_eq!(p.tip.spikes, 4);
+        assert!(p.tip.antialias, "antialiasEdges=1");
+        assert!((p.tip.angle - 30f32.to_radians()).abs() < 1e-5);
+        // Size dynamics from prefix params.
+        assert!(p.size_option.use_curve);
+        assert!(!p.size_option.sensors.is_empty(), "PressureSize sensor");
+        // Texture params (no paper.pat in empty catalog → warning).
+        assert!(p.texture.enabled);
+        assert!((p.texture.strength - 0.4).abs() < 1e-6);
+        assert!((p.texture.scale - 24.0).abs() < 1e-6);
+        assert!(report.warnings.iter().any(|w| w.contains("paper.pat")));
+        // Stabilization + airbrush.
+        assert_eq!(
+            p.stabilization.mode,
+            crita_brush_engine::StabilizationMode::Stabilizer
+        );
+        assert!((p.stabilization.smoothness_distance_max - 80.0).abs() < 1e-6);
+        assert!(p.airbrush.enabled);
+        // Unsupported surfaced.
+        assert!(report.unsupported_fields.iter().any(|f| f == "MaskedBrush"));
+    }
+
+    #[test]
+    fn real_krita_gbr_brush_definition_resolves_tip() {
+        // Catalog a `.gbr` tip named "ink" then reference it via brush_definition.
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("crita_kpp_gbr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tips = dir.join("tips");
+        std::fs::create_dir_all(&tips).unwrap();
+        std::fs::write(
+            tips.join("ink.gbr"),
+            crate::format::tests::gbr_bytes(4, 4, 1, 25, &[80u8; 16]),
+        )
+        .unwrap();
+        let (mut cat, _) = Catalog::scan(&dir);
+
+        let xml = r#"<Preset paintopid="paintbrush" name="Gbr">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="gbr_brush" filename="ink.gbr" spacing="0.2" angle="10" BrushApplication="1"/>]]></param>
+            <param name="OpacityValue" type="float">1.0</param>
+        </Preset>"#;
+        let (p, report) = map_preset_xml(xml, &mut cat, None).unwrap();
+        assert_eq!(p.brush_type, BrushType::Predefined);
+        assert_eq!(p.sampled.bitmap.width, 4);
+        // A grayscale (.gbr) tip is a MASK tip, so even though the preset asked
+        // for LightnessMap, the engine coerces it to AlphaMask (its only app).
+        assert_eq!(p.sampled.kind, crita_brush_engine::TipKind::Mask);
+        assert_eq!(p.sampled.application, BrushApplication::AlphaMask);
+        assert!((p.spacing - 0.2).abs() < 1e-6);
+        assert!(report.warnings.is_empty(), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_krita_pressure_opacity_and_eraser() {
+        let xml = r#"<Preset paintopid="paintbrush" name="E">
+            <param name="PressureOpacity" type="bool">true</param>
+            <param name="CurveOpacity" type="string">0,0;1,1</param>
+            <param name="OpacityStrength" type="float">1.0</param>
+            <param name="EraserMode" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _r) = map_preset_xml(xml, &mut cat, None).unwrap();
+        assert!(p.opacity_option.use_curve || !p.opacity_option.sensors.is_empty());
+        assert_eq!(p.color_dynamics.painting_mode, PaintingMode::Erase);
+    }
+
+    #[test]
+    fn thumbnail_from_kpp_keeps_colour() {
+        // A colour PNG (RGB) carrying a preset chunk → colour thumbnail.
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 4, 4);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk(
+                "preset".to_string(),
+                "<Preset paintopid=\"paintbrush\" name=\"C\"/>".to_string(),
+            )
+            .unwrap();
+            let mut w = enc.write_header().unwrap();
+            // Solid red 4×4.
+            let mut px = Vec::new();
+            for _ in 0..16 {
+                px.extend_from_slice(&[220, 10, 10]);
+            }
+            w.write_image_data(&px).unwrap();
+        }
+        let t = thumbnail_from_kpp_bytes(&out, 8).expect("thumb");
+        assert_eq!(t.side, 8);
+        // Somewhere in the square the pixel is red (R high, G/B low).
+        let mut red_seen = false;
+        for p in t.rgba.as_chunks::<4>().0 {
+            if p[3] > 0 && p[0] > 150 && p[1] < 60 && p[2] < 60 {
+                red_seen = true;
+                break;
+            }
+        }
+        assert!(red_seen, "a miniatura preserva a cor do .kpp");
     }
 }

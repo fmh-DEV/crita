@@ -119,8 +119,13 @@ pub(crate) struct AssetManagerState {
     confirm_remove: Option<String>,
     /// A newly imported asset to auto-select on the next refresh.
     pending_select: Option<crita_assets::AssetId>,
+    /// The inspector's "add tag" field (persisted across frames).
+    new_tag: String,
+    /// In-memory thumbnail cache (AssetId, side) → texture, so tiles/inspector
+    /// do not reload from disk every frame.
+    thumbs: std::collections::HashMap<(crita_assets::AssetId, u32), egui::TextureHandle>,
     /// A `.kpp` preset mapped this pass, for the app to install into the brush.
-    pub(crate) preset_to_apply: Option<(crita_brush_engine::PixelBrushParams, Vec<String>)>,
+    pub(crate) preset_to_apply: Option<(crita_brush_engine::PixelBrushParams, Vec<String>, String)>,
 }
 
 impl AssetManagerState {
@@ -136,6 +141,7 @@ impl AssetManagerState {
     /// Marks `id` to be selected after the next refresh (post-import).
     pub(crate) fn select_imported(&mut self, id: &crita_assets::AssetId) {
         self.pending_select = Some(id.clone());
+        self.new_tag.clear();
         self.category = Some(Category::All);
         self.query.clear();
         self.origin = None;
@@ -148,6 +154,7 @@ impl AssetManagerState {
     pub(crate) fn refresh(&mut self, assets: &BrushAssets) {
         if let Some(id) = self.pending_select.take() {
             self.selected = Some(id);
+            self.new_tag.clear();
         }
         if let Some(id) = &self.selected {
             if assets.entry(id).is_none() {
@@ -179,8 +186,10 @@ impl AssetManagerState {
             },
             tag: self.tag.as_deref(),
             query: &self.query,
-            // Active-use lists hide disabled libraries.
-            enabled_only: true,
+            // Overview hides disabled libraries; but when the user explicitly
+            // selected a library in the left list, show it regardless so they
+            // can inspect before re-enabling.
+            enabled_only: self.library.is_none(),
         }
     }
 }
@@ -235,6 +244,7 @@ pub(crate) fn show(
         if Button::new(t("Rescan")).show(ui).clicked() {
             let added = assets.rescan();
             state.set_status(format!("{added} {}", t("new assets")));
+            state.thumbs.clear();
             state.refresh(assets);
         }
     });
@@ -369,9 +379,21 @@ fn left_column(ui: &mut egui::Ui, state: &mut AssetManagerState, assets: &mut Br
         Some(Category::Presets) => Some(AssetKind::BrushPreset),
         _ => None,
     };
+    // With no single kind (All/Favorites/Recent/None), aggregate across kinds.
     let tags = match kind {
         Some(k) => assets.tags(k),
-        None => assets.tags(AssetKind::BrushTip),
+        None => {
+            let mut all = Vec::new();
+            for k in AssetKind::ALL {
+                for t in assets.tags(k) {
+                    if !all.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                        all.push(t);
+                    }
+                }
+            }
+            all.sort();
+            all
+        }
     };
     let mut new_tag: Option<Option<String>> = None;
     ui.horizontal_wrapped(|ui| {
@@ -431,6 +453,7 @@ fn bundle_remove_row(
                 Err(e) => state.set_status(format!("Could not remove '{slug}': {e}")),
             }
             open = false;
+            state.thumbs.clear();
             state.refresh(assets);
         }
         if !open {
@@ -458,7 +481,7 @@ fn grid(
     let mut double_clicked = None;
     ui.horizontal_wrapped(|ui| {
         for entry in &entries {
-            let tex = thumb(ui.ctx(), assets, &entry.id, side);
+            let tex = cached_thumb(ui.ctx(), state, assets, &entry.id, side);
             let selected = state.selected.as_ref() == Some(&entry.id);
             let label = entry.name.clone();
             let detail = format!("{} · {}", entry.kind.folder(), entry.origin.as_str());
@@ -513,7 +536,7 @@ fn inspector(
         return;
     };
     ui.horizontal(|ui| {
-        if let Some(h) = thumb(ui.ctx(), assets, &id, 72) {
+        if let Some(h) = cached_thumb(ui.ctx(), state, assets, &id, 72) {
             ui.add(egui::Image::new(&h).fit_to_exact_size(egui::vec2(72.0, 72.0)));
         }
         ui.vertical(|ui| {
@@ -531,19 +554,19 @@ fn inspector(
     // Quick tag editing + favourite + apply.
     ui.horizontal(|ui| {
         let mut fav = entry.favorite;
-        if ui.checkbox(&mut fav, t("Favorite")).changed() {
+        if crate::widgets::checkbox_sm(ui, &mut fav, t("Favorite")) {
             assets.set_favorite(&id, fav);
             state.refresh(assets);
         }
-        let mut new_tag = String::new();
         ui.label(t("Add tag:"));
-        if ui
-            .add(egui::TextEdit::singleline(&mut new_tag).desired_width(120.0))
-            .lost_focus()
-            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-            && !new_tag.trim().is_empty()
-        {
-            assets.add_user_tag(&id, new_tag.trim());
+        let mut tag = std::mem::take(&mut state.new_tag);
+        TextField::new(t("tag"), Bind::bound(&mut tag)).show(ui);
+        state.new_tag = tag;
+        let add_clicked = Button::new("+").show(ui).clicked();
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (add_clicked || enter) && !state.new_tag.trim().is_empty() {
+            assets.add_user_tag(&id, state.new_tag.trim());
+            state.new_tag.clear();
             state.refresh(assets);
         }
     });
@@ -575,8 +598,11 @@ fn apply_asset(
         AssetKind::BrushPreset => {
             if let Some(applied) = assets.apply_kpp(id) {
                 // The app reads this from `state` to install the preset.
-                state.preset_to_apply =
-                    Some((applied.params.clone(), applied.unsupported_fields.clone()));
+                state.preset_to_apply = Some((
+                    applied.params.clone(),
+                    applied.unsupported_fields.clone(),
+                    entry.name.clone(),
+                ));
                 if !applied.unsupported_fields.is_empty() {
                     state.set_status(format!(
                         "Preset applied; not yet supported in the pixel engine: {}",
@@ -609,13 +635,18 @@ fn apply_asset(
 }
 
 /// Cached (by egui texture) thumbnail for `id`.
-fn thumb(
+fn cached_thumb(
     ctx: &egui::Context,
+    state: &mut AssetManagerState,
     assets: &mut BrushAssets,
     id: &crita_assets::AssetId,
     side: u32,
 ) -> Option<egui::TextureHandle> {
     let side = side.max(8);
+    let key = (id.clone(), side);
+    if let Some(h) = state.thumbs.get(&key) {
+        return Some(h.clone());
+    }
     let th = assets.thumbnail(id, side)?;
     let mut pixels = Vec::with_capacity(th.rgba.len() / 4);
     for p in th.rgba.as_chunks::<4>().0 {
@@ -624,11 +655,13 @@ fn thumb(
         ));
     }
     let img = egui::ColorImage::new([side as usize, side as usize], pixels);
-    Some(ctx.load_texture(
+    let handle = ctx.load_texture(
         format!("am-thumb-{}-{side}", id.as_str()),
         img,
         egui::TextureOptions::LINEAR,
-    ))
+    );
+    state.thumbs.insert(key, handle.clone());
+    Some(handle)
 }
 
 fn origin_label(origin: AssetOrigin) -> &'static str {

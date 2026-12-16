@@ -1994,6 +1994,7 @@ dependencies = [
  "egui_kittest",
  "fontdue",
  "png 0.17.16",
+ "zip 0.6.6",
 ]
 
 [[package]]

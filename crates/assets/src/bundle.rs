@@ -165,6 +165,44 @@ pub fn import_bundle_bytes(
     })
 }
 
+/// Re-indexes an **already-extracted** bundle folder (`<data>/packs/<slug>/`),
+/// reading its `meta.xml` + `META-INF/manifest.xml` from `dir` itself. Used at
+/// startup to rebuild the catalog from installed packs without re-extracting.
+/// Registers the library (idempotent) and returns its [`LibraryInfo`].
+pub fn index_installed_bundle(catalog: &mut Catalog, dir: &Path) -> Option<LibraryInfo> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let meta = std::fs::read(dir.join("meta.xml"))
+        .ok()
+        .and_then(|b| parse_meta(Some(&b)))
+        .unwrap_or_default();
+    let manifest = std::fs::read(dir.join("META-INF").join("manifest.xml"))
+        .ok()
+        .map(|b| parse_manifest(Some(&b)))
+        .unwrap_or_default();
+    let name = if meta.name.is_empty() {
+        dir.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("pack")
+            .to_owned()
+    } else {
+        meta.name.clone()
+    };
+    let lib = LibraryInfo {
+        id: LibraryId::derived(LibraryKind::Bundle, dir),
+        name,
+        kind: LibraryKind::Bundle,
+        root_path: dir.to_path_buf(),
+        author: meta.author,
+        description: meta.description,
+        enabled: true,
+    };
+    catalog.add_library(lib.clone());
+    index_bundle_tree(catalog, &lib, dir, &manifest);
+    Some(lib)
+}
+
 /// Removes an installed pack: deletes `<data>/packs/<slug>/` and its library.
 pub fn remove_bundle(data: &DataDir, catalog: &mut Catalog, slug: &str) -> std::io::Result<()> {
     let dir = data.pack_dir(slug);
@@ -217,7 +255,13 @@ fn parse_manifest(xml: Option<&[u8]>) -> std::collections::HashMap<String, Vec<S
         if node.tag_name().name() != "file-entry" {
             continue;
         }
-        let Some(full) = node.attribute("full-path") else {
+        // Accept both `full-path` and the namespaced `manifest:full-path`
+        // (roxmltree's `a.name()` returns the local name, so match on that).
+        let Some(full) = node
+            .attributes()
+            .find(|a| a.name() == "full-path")
+            .map(|a| a.value())
+        else {
             continue;
         };
         let mut tags = Vec::new();
@@ -296,18 +340,30 @@ fn index_bundle_file(
         .and_then(|s| s.to_str())
         .unwrap_or("asset")
         .to_owned();
-    let format = crate::format::AssetFormat::from_extension(path)
-        .ok_or_else(|| "unknown format".to_string())?;
-    let (width, height) = if kind.is_bitmap() {
-        crate::format::read_dimensions(path, &bytes)
-            .map(|(w, h, _)| (w, h))
-            .unwrap_or((0, 0))
-    } else if format == crate::format::AssetFormat::Png {
-        crate::format::read_dimensions(path, &bytes)
-            .map(|(w, h, _)| (w, h))
-            .unwrap_or((0, 0))
+    // A `.kpp` is a PNG container; index it via the PNG header reader.
+    let is_kpp = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("kpp"))
+        .unwrap_or(false);
+    let format = if is_kpp {
+        crate::format::AssetFormat::Png
     } else {
-        (0, 0)
+        crate::format::AssetFormat::from_extension(path)
+            .ok_or_else(|| "unknown format".to_string())?
+    };
+    let dims = if kind.is_bitmap() || format == crate::format::AssetFormat::Png {
+        crate::format::read_dimensions(path, &bytes).ok()
+    } else {
+        None
+    };
+    let (width, height) = dims.map(|(w, h, _)| (w, h)).unwrap_or((0, 0));
+    // Preserve the GIMP brush's suggested spacing (BrushTip only), like
+    // `Catalog::index_file`.
+    let suggested_spacing = if kind == AssetKind::BrushTip {
+        dims.map(|(_, _, s)| s).filter(|s| (*s - 1.0).abs() > 1e-6)
+    } else {
+        None
     };
     // Manifest tags for the file's path relative to the bundle root.
     let rel = path
@@ -336,7 +392,7 @@ fn index_bundle_file(
         format,
         width,
         height,
-        suggested_spacing: None,
+        suggested_spacing,
         library_id: lib.id.clone(),
         origin: AssetOrigin::Downloaded,
         virtual_folder: kind.virtual_folder().to_owned(),
@@ -351,6 +407,24 @@ fn index_bundle_file(
 
 /// Maps a bundle file path's folder to an asset kind.
 fn kind_for_bundle_path(path: &Path, ext: &str) -> Option<AssetKind> {
+    // Administrative files at the bundle root are not assets.
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        let n = name.to_ascii_lowercase();
+        if matches!(
+            n.as_str(),
+            "preview.png" | "meta.xml" | "mimetype" | "icon.png"
+        ) {
+            return None;
+        }
+    }
+    // `META-INF/*` is administrative.
+    if path.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("META-INF")
+    }) {
+        return None;
+    }
     let folder = path
         .parent()
         .and_then(|p| p.file_name())
@@ -432,6 +506,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 2, 2);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0u8; 4]).unwrap();
+        }
+        out
     }
 
     fn gbr_bytes() -> Vec<u8> {
@@ -533,5 +619,123 @@ mod tests {
     fn slug_is_filesystem_safe() {
         assert_eq!(slug_for(Path::new("My Pack 1.kpp")), "my-pack-1");
         assert_eq!(slug_for(Path::new("...")), "pack");
+    }
+
+    #[test]
+    fn preview_and_admin_files_are_not_indexed() {
+        let dir = temp("admin");
+        let zip = zip_of(&[
+            ("meta.xml", b"<meta><name>P</name></meta>"),
+            ("preview.png", &tiny_png()),
+            ("mimetype", b"application/x-krita-resourcebundle"),
+            ("META-INF/manifest.xml", b"<manifest/>"),
+            ("brushes/ink.gbr", &gbr_bytes()),
+        ]);
+        let dest = dir.join("packs").join("p");
+        let mut catalog = Catalog::default();
+        let out = import_bundle_bytes(&mut catalog, &zip, &dest, "p").unwrap();
+        assert_eq!(out.assets, 1, "só o .gbr é asset");
+        // The preview.png was not indexed as a pattern.
+        assert!(
+            !catalog.assets().iter().any(|a| a.name == "preview"),
+            "preview.png ignorado"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_namespaced_full_path_is_accepted() {
+        let dir = temp("ns");
+        let manifest = br#"<manifest xmlns:manifest="urn:x"><file-entry manifest:full-path="brushes/ink.gbr"><manifest:tag>blue</manifest:tag></file-entry></manifest>"#;
+        let zip = zip_of(&[
+            ("meta.xml", b"<meta><name>P</name></meta>"),
+            ("META-INF/manifest.xml", manifest),
+            ("brushes/ink.gbr", &gbr_bytes()),
+        ]);
+        let dest = dir.join("packs").join("ns");
+        let mut catalog = Catalog::default();
+        import_bundle_bytes(&mut catalog, &zip, &dest, "ns").unwrap();
+        let ink = catalog.assets().iter().find(|a| a.name == "ink").unwrap();
+        assert!(
+            ink.has_tag("blue"),
+            "tag do manifest namespaced: {:?}",
+            ink.tags()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gbr_suggested_spacing_is_preserved_in_bundle() {
+        let dir = temp("spacing");
+        // A .gbr with spacing 40% (0.4) inside the bundle.
+        let gbr = crate::format::tests::gbr_bytes(4, 4, 1, 40, &[90u8; 16]);
+        let zip = zip_of(&[
+            ("meta.xml", b"<meta><name>P</name></meta>"),
+            ("brushes/tip.gbr", &gbr),
+        ]);
+        let dest = dir.join("packs").join("s");
+        let mut catalog = Catalog::default();
+        import_bundle_bytes(&mut catalog, &zip, &dest, "s").unwrap();
+        let tip = catalog.assets().iter().find(|a| a.name == "tip").unwrap();
+        assert_eq!(tip.kind, AssetKind::BrushTip);
+        assert!(
+            (tip.suggested_spacing.unwrap_or(0.0) - 0.4).abs() < 1e-5,
+            "spacing preservado: {:?}",
+            tip.suggested_spacing
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_installed_bundle_reindexes_krita_folders_and_kpp() {
+        // Extract a bundle, then re-index it from disk (simulating restart) and
+        // confirm the .gbr/.pat/.kpp + manifest tag reappear.
+        let dir = temp("reindex");
+        let manifest = br#"<manifest><file-entry full-path="brushes/ink.gbr"><tag>myink</tag></file-entry></manifest>"#;
+        let mut kpp = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut kpp), 8, 8);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk(
+                "preset".to_string(),
+                "<Preset paintopid=\"paintbrush\" name=\"K\"/>".to_string(),
+            )
+            .unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[90u8; 64]).unwrap();
+        }
+        let pat = crate::format::tests::pat_bytes(2, 2, 1, &[1u8, 2, 3, 4]);
+        let zip = zip_of(&[
+            (
+                "meta.xml",
+                b"<meta><name>P</name><author>Ada</author></meta>",
+            ),
+            ("META-INF/manifest.xml", manifest),
+            ("brushes/ink.gbr", &gbr_bytes()),
+            ("patterns/paper.pat", &pat),
+            ("paintoppresets/k.kpp", &kpp),
+        ]);
+        let dest = dir.join("packs").join("rex");
+        let mut cat = Catalog::default();
+        import_bundle_bytes(&mut cat, &zip, &dest, "rex").unwrap();
+
+        // Restart: fresh catalog, re-index the installed folder.
+        let mut cat2 = Catalog::default();
+        let lib = index_installed_bundle(&mut cat2, &dest).expect("reindexed");
+        assert_eq!(lib.name, "P");
+        assert_eq!(lib.author, "Ada");
+        assert!(cat2
+            .assets()
+            .iter()
+            .any(|a| a.name == "ink" && a.has_tag("myink")));
+        assert!(cat2.assets().iter().any(|a| a.name == "paper"));
+        assert!(
+            cat2.assets()
+                .iter()
+                .any(|a| a.name == "k" && a.kind == AssetKind::BrushPreset),
+            "kpp reindexado"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
