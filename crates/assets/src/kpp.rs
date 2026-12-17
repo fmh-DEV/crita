@@ -121,12 +121,21 @@ pub fn read_kpp_bytes(bytes: &[u8]) -> Result<KppPreset, KppError> {
 /// brush-tip mask thumbnail this keeps the preset's colours, so the Asset
 /// Manager card shows the preset preview, not a grayscale silhouette.
 pub fn thumbnail_from_kpp_bytes(bytes: &[u8], side: u32) -> Option<crate::Thumbnail> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    // Expand paletted/sub-8-bit to 8-bit RGB/RGBA/Grayscale, and strip 16-bit to
+    // 8-bit, so the pixel slicing below is uniform (Krita presets may be Indexed
+    // or 16-bit).
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width, info.height);
     if w == 0 || h == 0 {
+        return None;
+    }
+    // After EXPAND/STRIP_16 the output must be 8-bit (guard against truncated or
+    // unusual inputs that bypass the transform).
+    if info.bit_depth != png::BitDepth::Eight {
         return None;
     }
     let channels = match info.color_type {
@@ -136,6 +145,10 @@ pub fn thumbnail_from_kpp_bytes(bytes: &[u8], side: u32) -> Option<crate::Thumbn
         png::ColorType::Rgba => 4,
         _ => return None,
     };
+    // Bounds guard: never slice past the decoded frame.
+    if buf.len() < (w as usize) * (h as usize) * channels {
+        return None;
+    }
     let side = side.max(1);
     let mut rgba = vec![0u8; (side * side * 4) as usize];
     // Fit the source into the centred square, preserving aspect (box filter on
@@ -229,7 +242,8 @@ pub fn map_preset_xml(
     catalog: &mut Catalog,
     name_hint: Option<&str>,
 ) -> Result<(PixelBrushParams, KppImportReport), KppError> {
-    let doc = roxmltree::Document::parse(xml).map_err(|e| KppError::BadXml(e.to_string()))?;
+    let cleaned = strip_doctype(xml);
+    let doc = roxmltree::Document::parse(&cleaned).map_err(|e| KppError::BadXml(e.to_string()))?;
     let root = doc.root_element();
     let mut report = KppImportReport::default();
     let mut p = PixelBrushParams::default();
@@ -665,10 +679,23 @@ fn map_brush_application(brush: &roxmltree::Node<'_, '_>) -> BrushApplication {
 
 /// Removes a leading `<!DOCTYPE …>` prolog (roxmltree rejects DTDs).
 fn strip_doctype(s: &str) -> String {
-    let t = s.trim_start();
-    if let Some(rest) = t.strip_prefix("<!DOCTYPE") {
-        if let Some(end) = rest.find('>') {
-            return rest[end + 1..].trim_start().to_owned();
+    // Remove a leading BOM, then walk past any leading `<?xml …?>` prolog and
+    // whitespace before a `<!DOCTYPE …>` directive. Only the DOCTYPE is dropped;
+    // everything before/after is preserved (roxmltree rejects documents with a
+    // DTD, but tolerates the XML declaration, which we keep if it precedes the
+    // doctype only by re-emitting nothing since it is itself a prolog — we
+    // simply drop the DOCTYPE and any prolog before it, keeping the rest).
+    let mut rest = s.strip_prefix('\u{feff}').unwrap_or(s).trim_start();
+    // Drop an XML declaration if present (it, like the DOCTYPE, is a prolog).
+    if let Some(after) = rest.strip_prefix("<?xml") {
+        if let Some(end) = after.find("?>") {
+            // `end` is relative to `after`; skip the `<?xml` prefix (5) + `?>` (2).
+            rest = after[end + 2..].trim_start();
+        }
+    }
+    if let Some(after) = rest.strip_prefix("<!DOCTYPE") {
+        if let Some(end) = after.find('>') {
+            return after[end + 1..].trim_start().to_owned();
         }
     }
     s.to_owned()
@@ -1020,7 +1047,8 @@ fn catalog_to_sampled(
 
 /// Extracts a preset display name from the XML (for `KppHeader`/`read_kpp`).
 fn preset_name_from_xml(xml: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(xml).ok()?;
+    let cleaned = strip_doctype(xml);
+    let doc = roxmltree::Document::parse(&cleaned).ok()?;
     doc.root_element().attribute("name").map(str::to_owned)
 }
 
@@ -1304,5 +1332,88 @@ mod tests {
             }
         }
         assert!(red_seen, "a miniatura preserva a cor do .kpp");
+    }
+
+    #[test]
+    fn external_doctype_and_xml_prolog_are_handled() {
+        // Real Krita exports open the chunk with <!DOCTYPE Preset> (sometimes
+        // preceded by an XML declaration).
+        let with_doctype = r#"<!DOCTYPE Preset>
+<Preset paintopid="paintbrush" name="Doc">
+    <param name="OpacityValue" type="float">0.5</param>
+</Preset>"#;
+        let with_prolog = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE Preset>\n<Preset paintopid=\"paintbrush\" name=\"Pro\">\n  <param name=\"OpacityValue\" type=\"float\">0.25</param>\n</Preset>";
+
+        // read_kpp_bytes fills the name.
+        let png = kpp_png(with_doctype);
+        let p = read_kpp_bytes(&png).unwrap();
+        assert_eq!(p.name, "Doc");
+        let png2 = kpp_png(with_prolog);
+        let p2 = read_kpp_bytes(&png2).unwrap();
+        assert_eq!(p2.name, "Pro");
+
+        // map_preset_xml succeeds for both.
+        let mut cat = Catalog::default();
+        let (params, _r) = map_preset_xml(with_doctype, &mut cat, None).unwrap();
+        assert!((params.opacity - 0.5).abs() < 1e-6);
+        let (params2, _r) = map_preset_xml(with_prolog, &mut cat, None).unwrap();
+        assert!((params2.opacity - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn thumbnail_supports_indexed_and_16bit_png() {
+        // Indexed (palette) PNG: a 4×4 red palette entry.
+        let mut indexed = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut indexed), 4, 4);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(vec![220, 10, 10]); // one palette colour (RGB)
+            enc.add_text_chunk(
+                "preset".to_string(),
+                "<Preset paintopid=\"paintbrush\" name=\"I\"/>".to_string(),
+            )
+            .unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0u8; 16]).unwrap();
+        }
+        let t = thumbnail_from_kpp_bytes(&indexed, 8).expect("indexed thumb");
+        assert!(
+            t.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 0 && p[0] > 150),
+            "indexed → cor preservada"
+        );
+
+        // 16-bit RGB PNG: solid green.
+        let mut deep = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut deep), 4, 4);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Sixteen);
+            enc.add_text_chunk(
+                "preset".to_string(),
+                "<Preset paintopid=\"paintbrush\" name=\"D\"/>".to_string(),
+            )
+            .unwrap();
+            let mut w = enc.write_header().unwrap();
+            let mut px = Vec::new();
+            for _ in 0..16 {
+                // Green pixel at 16-bit (big-endian samples).
+                px.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00]);
+            }
+            w.write_image_data(&px).unwrap();
+        }
+        let t = thumbnail_from_kpp_bytes(&deep, 8).expect("16-bit thumb");
+        assert!(
+            t.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 0 && p[1] > 150 && p[0] < 60),
+            "16-bit → verde preservado"
+        );
     }
 }

@@ -512,8 +512,9 @@ fn grid(
             }
         }
     });
-    // Enter also applies the selected asset.
-    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+    // Enter applies the selected asset, but only when no text field (Search /
+    // Add tag) is capturing the keyboard.
+    if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         if let Some(id) = &state.selected {
             double_clicked = Some(id.clone());
         }
@@ -560,14 +561,19 @@ fn inspector(
         }
         ui.label(t("Add tag:"));
         let mut tag = std::mem::take(&mut state.new_tag);
-        TextField::new(t("tag"), Bind::bound(&mut tag)).show(ui);
+        let tf = TextField::new(t("tag"), Bind::bound(&mut tag)).show(ui);
         state.new_tag = tag;
         let add_clicked = Button::new("+").show(ui).clicked();
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (add_clicked || enter) && !state.new_tag.trim().is_empty() {
+        // Enter only commits when the tag field itself is focused (or just lost
+        // focus to Enter), never from a global Enter elsewhere.
+        let enter_in_field = (tf.response.has_focus() || tf.response.lost_focus())
+            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (add_clicked || enter_in_field) && !state.new_tag.trim().is_empty() {
             assets.add_user_tag(&id, state.new_tag.trim());
             state.new_tag.clear();
             state.refresh(assets);
+            // Keep focus in the field for quick successive tags.
+            tf.response.request_focus();
         }
     });
     if !entry.tags.is_empty() {

@@ -1718,4 +1718,64 @@ mod asset_manager_tests {
         assert!(h.query_all(By::new().label_contains("Brush Tips")).count() >= 1);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// Typing in the Search field and pressing Enter must NOT apply the selected
+    /// asset (the grid's Enter is gated on `!ctx.egui_wants_keyboard_input()`).
+    #[test]
+    fn enter_in_search_does_not_apply_the_selected_asset() {
+        let (data, assets, root) = seeded("enter");
+        // Add a .kpp preset so applying it is observable via `preset_to_apply`.
+        let presets = data.library_kind_dir(AssetKind::BrushPreset);
+        let xml = r#"<Preset paintopid="paintbrush" name="K"><param name="OpacityValue" type="float">0.5</param></Preset>"#;
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 8, 8);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk("preset".to_string(), xml.to_string())
+                .unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[100u8; 64]).unwrap();
+        }
+        std::fs::write(presets.join("k.kpp"), &out).unwrap();
+        let mut state = AssetManagerState::default();
+        // Preselect the preset so the grid would apply it on a stray Enter.
+        {
+            let mut a = assets;
+            a.scan_user_library();
+            let e = a.query(&crita_assets::AssetFilter {
+                kind: Some(AssetKind::BrushPreset),
+                ..Default::default()
+            });
+            state.select_imported(&e[0].id);
+            let mut h = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .with_accessibility_check(false)
+                .with_size(egui::vec2(1000.0, 700.0))
+                .with_context_setup(install_runtime)
+                .build_ui_state(
+                    move |ui, (state, assets): &mut (AssetManagerState, BrushAssets)| {
+                        crate::asset_manager::show(ui, state, assets);
+                    },
+                    (state, a),
+                );
+            h.run();
+            // Focus the search field, type, press Enter.
+            let search = h
+                .get_all(By::new().label_contains("Search"))
+                .next()
+                .expect("campo de busca");
+            search.focus();
+            h.run();
+            h.key_press(egui::Key::Enter);
+            h.run();
+            // Nothing was applied: no pending preset, no status "Preset applied".
+            let st = &h.state().0;
+            assert!(
+                st.preset_to_apply.is_none(),
+                "Enter na busca não pode aplicar um preset"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
