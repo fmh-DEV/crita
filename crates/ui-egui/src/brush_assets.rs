@@ -547,12 +547,18 @@ fn krita_roots() -> Vec<PathBuf> {
     }
     // System-wide install locations (Linux packages, macOS bundles, Windows
     // Program Files). Each is a `krita`/Krita root with brushes/patterns/….
-    let program_dirs: Vec<PathBuf> = ["/usr/share/krita", "/usr/local/share/krita"]
-        .into_iter()
-        .map(PathBuf::from)
-        .chain(std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Krita")))
-        .chain(std::env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("Krita")))
-        .collect();
+    let program_dirs: Vec<PathBuf> = [
+        "/usr/share/krita",
+        "/usr/local/share/krita",
+        // macOS app bundle: resources live under `Contents/Resources/krita`.
+        "/Applications/krita.app/Contents/Resources/krita",
+        "/Applications/Krita.app/Contents/Resources/krita",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .chain(std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Krita")))
+    .chain(std::env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("Krita")))
+    .collect();
     for base in program_dirs {
         // Brush resources may live directly under the root or under `share/krita`.
         for sub in ["", "share/krita"] {

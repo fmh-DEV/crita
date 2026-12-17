@@ -821,6 +821,7 @@ impl CritaApp {
             // it here to avoid showing a stale name.
             self.brush_editor.texture_name.clear();
             // Name the applied preset (or the resolved tip), cleared for Auto.
+            self.brush_editor.selected_tip_id = None;
             self.brush_editor.predefined_name =
                 if self.brush_editor.opts.brush_type == crita_brush_engine::BrushType::Auto {
                     String::new()

@@ -1048,14 +1048,40 @@ mod craft_tree_tests {
 
     #[test]
     fn texture_row_selection_opens_texture_controls_in_right_panel() {
-        // A press on the Texture row opens its controls (Pattern, Strength %,
-        // Scale px) on the right.
+        // A press on the Texture row opens its controls on the right: the
+        // `Texture` sub-tab shows the source (Strength %), the `Options`
+        // sub-tab shows the sampling options (Scale, Brightness, ...).
         let mut ed = BrushEditor::default();
         super::super::tree::apply_events(&mut ed, &[lead_moved(TreeNodeKey::Texture)]);
         assert_eq!(ed.selected_node(), TreeNodeKey::Texture);
         let h = harness(ed);
         assert_eq!(slider_count(&h, "Strength %"), 1, "Texture: Strength %");
-        assert_eq!(slider_count(&h, "Scale px"), 1, "Texture: Scale px");
+        assert_eq!(
+            slider_count(&h, "Scale:"),
+            0,
+            "Options hidden on Texture tab"
+        );
+
+        // Switch to the Options sub-tab and check the Krita option sliders.
+        let mut ed = BrushEditor::default();
+        ed.select_node(TreeNodeKey::Texture);
+        ed.set_texture_subtab_for_test(crate::brush_editor::TextureSubtab::Options);
+        let h = harness(ed);
+        for name in ["Scale:", "Brightness:", "Contrast:", "Neutral point:"] {
+            assert_eq!(slider_count(&h, name), 1, "Options: {name}");
+        }
+        assert!(
+            h.query_by_label_contains("Texturing Mode").is_some(),
+            "Options: Texturing Mode combo"
+        );
+        assert!(
+            h.query_by_label("Invert Pattern").is_some(),
+            "Options: Invert Pattern"
+        );
+        assert!(
+            h.query_by_label("Auto Invert For Eraser").is_some(),
+            "Options: Auto Invert For Eraser"
+        );
     }
 
     #[test]

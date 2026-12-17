@@ -139,6 +139,14 @@ impl TextureSummaryKey {
     }
 }
 
+/// The Texture section's sub-tabs (Krita: `Texture` | `Options`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum TextureSubtab {
+    #[default]
+    Texture,
+    Options,
+}
+
 pub struct BrushEditor {
     pub opts: PixelBrushParams,
     pub selected: OptionId,
@@ -187,6 +195,9 @@ pub struct BrushEditor {
     pub(crate) pending_import: Option<crate::brush_editor::asset_picker::ImportRequest>,
     /// Name of the selected predefined tip (Krita: the tip-name label).
     pub(crate) predefined_name: String,
+    /// Id of the selected predefined tip asset (to highlight it in the compact
+    /// `Predefined` grid); `None` for a procedural built-in or the default tip.
+    pub(crate) selected_tip_id: Option<crita_assets::AssetId>,
     /// Disk-backed brush-asset catalog + lazy prepared-tip cache. Scanned once
     /// (from `CRITA_ASSETS_DIR` or `assets/`), listed without loading pixels;
     /// a tip is decoded only when selected. Empty fallback = built-in tips.
@@ -208,6 +219,8 @@ pub struct BrushEditor {
     /// Cached 48×48 preview of `opts.texture.bitmap` for the Texture -> Pattern
     /// summary row.
     texture_summary_tex: Option<(TextureSummaryKey, egui::TextureHandle)>,
+    /// Active sub-tab of the Texture section (Krita: `Texture` | `Options`).
+    texture_subtab: TextureSubtab,
     /// Cached 48×48 gallery thumbnails for the Predefined tip grid, keyed by
     /// (id, side) so tiles do not reload from disk every frame.
     gallery_thumbs: std::collections::HashMap<(crita_assets::AssetId, u32), egui::TextureHandle>,
@@ -312,6 +325,7 @@ impl Default for BrushEditor {
             text: TextUi::default(),
             pending_import: None,
             predefined_name: String::new(),
+            selected_tip_id: None,
             assets: crate::brush_assets::BrushAssets::load_default(),
             tip_picker: crate::brush_editor::asset_picker::AssetPicker::for_tips(),
             masked_tip_picker: crate::brush_editor::asset_picker::AssetPicker::for_tips(),
@@ -319,6 +333,7 @@ impl Default for BrushEditor {
             tip_summary_tex: None,
             texture_name: String::new(),
             texture_summary_tex: None,
+            texture_subtab: TextureSubtab::default(),
             gallery_thumbs: std::collections::HashMap::new(),
         }
     }
@@ -481,6 +496,12 @@ impl BrushEditor {
     #[cfg(test)]
     pub(crate) fn set_assets_for_test(&mut self, assets: crate::brush_assets::BrushAssets) {
         self.assets = assets;
+    }
+
+    /// Test-only: choose the active Texture sub-tab.
+    #[cfg(test)]
+    pub(crate) fn set_texture_subtab_for_test(&mut self, tab: TextureSubtab) {
+        self.texture_subtab = tab;
     }
 
     /// A cached 48×48 gallery thumbnail for `id` (asset id), loaded from the

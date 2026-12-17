@@ -17,8 +17,8 @@ use std::path::Path;
 
 use crita_brush_engine::{
     Airbrush, BrushApplication, BrushTip, BrushType, ColorMixMode, CubicCurve, CurveMode,
-    CurveOption, MaskType, PaintingMode, PixelBrushParams, PrecisionMode, SensorData, SensorId,
-    Stabilization, TexturePattern, TipShape,
+    CurveOption, CutoffPolicy, MaskType, PaintingMode, PixelBrushParams, PrecisionMode, SensorData,
+    SensorId, Stabilization, TexturePattern, TexturingMode, TipShape,
 };
 
 use crate::{AssetId, Catalog};
@@ -399,10 +399,73 @@ pub fn map_preset_xml(
             .or_else(|| f32_of("strength"))
             .unwrap_or(1.0)
             .clamp(0.0, 1.0);
+        // Krita 5+: `Texture/Strength/Value`; legacy `<Texture><strength>`.
+        if let Some(v) = f32_param("Texture/Strength/Value") {
+            p.texture.strength = norm01(v);
+        }
+        // Scale is a multiplier of the texture's native size (1.00 = 1 texel per
+        // canvas px). Krita 5 stores `Texture/Pattern/Scale`, the legacy tag
+        // keeps the old name.
         p.texture.scale = f32_param("Texture/Pattern/Scale")
             .or_else(|| f32_of("scale"))
-            .unwrap_or(16.0)
-            .max(1.0);
+            .unwrap_or(1.0)
+            .clamp(0.01, 10.0);
+        // Texturing mode (int index or enum name), and the sample adjustments.
+        if let Some(v) = param("Texture/Pattern/TexturingMode") {
+            p.texture.mode = TexturingMode::from_str_or_index(v);
+            report.mapped_fields.push("texture mode".to_owned());
+        }
+        if let Some(v) = bool_param("Texture/Pattern/SoftTexturing") {
+            p.texture.soft_texturing = v;
+        }
+        if let Some(v) = f32_param("Texture/Pattern/Brightness") {
+            p.texture.brightness = v.clamp(-1.0, 1.0);
+        }
+        if let Some(v) = f32_param("Texture/Pattern/Contrast") {
+            p.texture.contrast = v.clamp(0.0, 2.0);
+        }
+        if let Some(v) = f32_param("Texture/Pattern/NeutralPoint") {
+            p.texture.neutral_point = norm01(v);
+        }
+        if let Some(v) = param("Texture/Pattern/CutoffPolicy") {
+            p.texture.cutoff_policy = CutoffPolicy::from_str_or_index(v);
+        }
+        if let Some(v) = param("Texture/Pattern/CutoffLeft").and_then(|t| t.parse::<f32>().ok()) {
+            p.texture.cutoff_left = v.clamp(0.0, 255.0) as u8;
+        }
+        if let Some(v) = param("Texture/Pattern/CutoffRight").and_then(|t| t.parse::<f32>().ok()) {
+            p.texture.cutoff_right = v.clamp(0.0, 255.0) as u8;
+        }
+        // Offsets: the fixed `OffsetX/Y`, and the random per-stroke ranges
+        // (`MaximumOffsetX/Y` with `isRandomOffsetX/Y`). Krita stores the max
+        // offset even when the axis is not random.
+        let ox = f32_param("Texture/Pattern/OffsetX").unwrap_or(0.0);
+        let oy = f32_param("Texture/Pattern/OffsetY").unwrap_or(0.0);
+        p.texture.offset = (ox, oy);
+        let rnd_x = bool_param("Texture/Pattern/isRandomOffsetX").unwrap_or(false);
+        let rnd_y = bool_param("Texture/Pattern/isRandomOffsetY").unwrap_or(false);
+        p.texture.random_offset_x = rnd_x;
+        p.texture.random_offset_y = rnd_y;
+        if rnd_x {
+            if let Some(max) = f32_param("Texture/Pattern/MaximumOffsetX") {
+                if ox == 0.0 {
+                    p.texture.offset.0 = max;
+                }
+            }
+        }
+        if rnd_y {
+            if let Some(max) = f32_param("Texture/Pattern/MaximumOffsetY") {
+                if oy == 0.0 {
+                    p.texture.offset.1 = max;
+                }
+            }
+        }
+        if let Some(v) = bool_param("Texture/Pattern/Invert") {
+            p.texture.invert = v;
+        }
+        if let Some(v) = bool_param("Texture/Pattern/AutoInvertForEraser") {
+            p.texture.auto_invert_for_eraser = v;
+        }
         if !name.is_empty() {
             if let Some(bitmap) = resolve_texture(catalog, &name) {
                 p.texture.bitmap = Some(bitmap);
@@ -1083,7 +1146,7 @@ mod tests {
         </Size>
         <Texture isEnabled="true" textureName="paper.pat">
             <strength>0.4</strength>
-            <scale>24</scale>
+            <scale>0.5</scale>
         </Texture>
         <MaskedBrush/>
         <ColorSource>2</ColorSource>
@@ -1122,7 +1185,7 @@ mod tests {
         assert!(!params.size_option.sensors.is_empty());
         assert!(params.texture.enabled);
         assert!((params.texture.strength - 0.4).abs() < 1e-6);
-        assert!((params.texture.scale - 24.0).abs() < 1e-6);
+        assert!((params.texture.scale - 0.5).abs() < 1e-6);
         // No paper.pat in the (empty) catalog → a warning, texture not resolved.
         assert!(report.warnings.iter().any(|w| w.contains("paper.pat")));
         // Unsupported dynamics are reported.
@@ -1210,7 +1273,23 @@ mod tests {
         <param name="Texture/Pattern/Enabled" type="bool">true</param>
         <param name="Texture/Pattern/PatternFileName" type="string">paper.pat</param>
         <param name="Texture/Pattern/Strength" type="float">0.4</param>
-        <param name="Texture/Pattern/Scale" type="float">24</param>
+        <param name="Texture/Pattern/Scale" type="float">0.98</param>
+        <param name="Texture/Pattern/TexturingMode" type="int">6</param>
+        <param name="Texture/Pattern/SoftTexturing" type="bool">true</param>
+        <param name="Texture/Pattern/Brightness" type="float">-0.25</param>
+        <param name="Texture/Pattern/Contrast" type="float">1.03</param>
+        <param name="Texture/Pattern/NeutralPoint" type="float">0.4</param>
+        <param name="Texture/Pattern/CutoffPolicy" type="int">2</param>
+        <param name="Texture/Pattern/CutoffLeft" type="int">91</param>
+        <param name="Texture/Pattern/CutoffRight" type="int">255</param>
+        <param name="Texture/Pattern/OffsetX" type="float">3</param>
+        <param name="Texture/Pattern/OffsetY" type="float">4</param>
+        <param name="Texture/Pattern/MaximumOffsetX" type="float">256</param>
+        <param name="Texture/Pattern/MaximumOffsetY" type="float">128</param>
+        <param name="Texture/Pattern/isRandomOffsetX" type="bool">true</param>
+        <param name="Texture/Pattern/isRandomOffsetY" type="bool">false</param>
+        <param name="Texture/Pattern/Invert" type="bool">true</param>
+        <param name="Texture/Pattern/AutoInvertForEraser" type="bool">true</param>
         <param name="smoothingType" type="int">3</param>
         <param name="smoothnessDistanceMax" type="float">80</param>
         <param name="tailAggressiveness" type="float">0.3</param>
@@ -1242,7 +1321,25 @@ mod tests {
         // Texture params (no paper.pat in empty catalog → warning).
         assert!(p.texture.enabled);
         assert!((p.texture.strength - 0.4).abs() < 1e-6);
-        assert!((p.texture.scale - 24.0).abs() < 1e-6);
+        assert!((p.texture.scale - 0.98).abs() < 1e-6);
+        // All Texture/Pattern/* options map faithfully.
+        assert_eq!(p.texture.mode, crita_brush_engine::TexturingMode::Height);
+        assert!(p.texture.soft_texturing);
+        assert!((p.texture.brightness - -0.25).abs() < 1e-6);
+        assert!((p.texture.contrast - 1.03).abs() < 1e-6);
+        assert!((p.texture.neutral_point - 0.4).abs() < 1e-6);
+        assert_eq!(
+            p.texture.cutoff_policy,
+            crita_brush_engine::CutoffPolicy::CutoffPattern
+        );
+        assert_eq!(p.texture.cutoff_left, 91);
+        assert_eq!(p.texture.cutoff_right, 255);
+        assert!((p.texture.offset.0 - 3.0).abs() < 1e-6);
+        assert!((p.texture.offset.1 - 4.0).abs() < 1e-6);
+        assert!(p.texture.random_offset_x);
+        assert!(!p.texture.random_offset_y);
+        assert!(p.texture.invert);
+        assert!(p.texture.auto_invert_for_eraser);
         assert!(report.warnings.iter().any(|w| w.contains("paper.pat")));
         // Stabilization + airbrush.
         assert_eq!(

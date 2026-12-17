@@ -74,6 +74,9 @@ pub struct PixelBrush {
     /// Wash: buffer indireto por traço (baseline + stroke tiles), vazio quando
     /// o modo efetivo não é Wash.
     wash: super::wash::WashBuffer,
+    /// Texture: per-stroke random offset (Krita: `isRandomOffsetX/Y`), drawn
+    /// once in `reset_stroke` from `stroke_seed` so a whole stroke shares it.
+    texture_stroke_offset: (f32, f32),
 }
 
 impl PixelBrush {
@@ -97,6 +100,7 @@ impl PixelBrush {
             mask_buffer: super::masked::MaskingBuffer::default(),
             mask_state: super::masked::MaskedStroke::default(),
             wash: super::wash::WashBuffer::default(),
+            texture_stroke_offset: (0.0, 0.0),
         }
     }
 
@@ -260,6 +264,7 @@ impl PixelBrush {
             None,
             1.0,
             None,
+            (0.0, 0.0),
         )
     }
 
@@ -286,6 +291,7 @@ impl PixelBrush {
         mask_buffer: Option<&super::masked::MaskingBuffer>,
         mask_opacity_hint: f32,
         mut wash: Option<&mut super::wash::WashBuffer>,
+        texture_offset: (f32, f32),
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
@@ -400,10 +406,21 @@ impl PixelBrush {
                     msk = super::masked::compose_masked(masked, buf, px, py, msk, mask_opacity);
                 }
                 if tex_active {
-                    // Krita: textura multiplica a cobertura pela amostra do
-                    // padrão, interpolada pelo strength (0 = máscara intacta).
-                    let t = texture_pattern_value(texture, px as f32 + 0.5, py as f32 + 0.5);
-                    msk *= 1.0 - tex_strength * (1.0 - t);
+                    // Krita: sample the texture at the canvas pixel, adjust it
+                    // (invert/brightness/contrast/neutral/cutoff), then apply the
+                    // texturing mode (and Soft texturing) to the dab coverage.
+                    let t = texture_pattern_value_at(
+                        texture,
+                        px as f32 + 0.5,
+                        py as f32 + 0.5,
+                        texture_offset,
+                    );
+                    let t = texture.adjust(t, erase);
+                    msk = apply_texture(texture, msk, t, tex_strength);
+                    // Cut Off Brush: the cut applies to the resulting mask.
+                    if texture.cutoff_policy == CutoffPolicy::CutoffBrush {
+                        msk = cut(msk, texture.cutoff_lo(), texture.cutoff_hi());
+                    }
                 }
                 // Modo por-pixel (Total/Pattern/Locked): cor varia por pixel.
                 // `pattern` usa coords de canvas; `locked`/`total` usam coords
@@ -679,6 +696,7 @@ impl PixelBrush {
                 } else {
                     None
                 },
+                self.texture_stroke_offset,
             );
             self.average_opacity = avg;
             let (min, max) = dab_bbox(&self.params, &dyn_, sample.pos, size);
@@ -727,6 +745,9 @@ impl PaintOp for PixelBrush {
         self.loaded_dist = 0.0;
         self.mask_buffer.reset();
         self.wash.reset();
+        // Texture: draw the per-stroke random offset once (deterministic in the
+        // stroke seed, so a replayed stroke reproduces the same grain).
+        self.texture_stroke_offset = stroke_texture_offset(&self.params.texture, self.stroke_seed);
     }
 
     /// Continua o traço até `sample.pos`, posicionando dabs com o spacing
@@ -978,6 +999,7 @@ impl PaintOp for PixelBrush {
                     mask_ref,
                     mask_state.last_eff_opacity,
                     if wash_active { Some(&mut *wash) } else { None },
+                    self.texture_stroke_offset,
                 );
                 *last_dab_color = Some(color);
                 *last_dab_pos = Some((dx, dy));

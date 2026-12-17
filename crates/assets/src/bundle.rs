@@ -416,10 +416,18 @@ fn kind_for_bundle_path(path: &Path, ext: &str) -> Option<AssetKind> {
         ) {
             return None;
         }
-        // Hidden/admin files.
+        // Krita/MyPaint preset previews and thumbnails are never assets.
+        if n.ends_with("_prev.png") || n.ends_with("_preview.png") {
+            return None;
+        } // Hidden/admin files.
         if n.starts_with('.') || n.ends_with(".xml") || n.ends_with(".txt") {
             return None;
         }
+    }
+    // A PNG paired with a `.myb` sidecar in the same folder is a MyPaint brush
+    // preview (`pencil.mrb`/`.myb` next to `pencil_prev.png`), not a bitmap tip.
+    if ext == "png" && png_is_myb_preview(path) {
+        return None;
     }
     // Examine **every** path component inside the bundle (not just the direct
     // parent): a nested `brushes/sub/tip.png` is still a BrushTip.
@@ -438,8 +446,14 @@ fn kind_for_bundle_path(path: &Path, ext: &str) -> Option<AssetKind> {
         return None;
     }
     let has = |needles: &[&str]| comps.iter().any(|c| needles.iter().any(|n| c.contains(n)));
-    if ext == "kpp" || has(&["paintoppreset", "presets"]) {
+    // Only a `.kpp` is a brush preset. Any other file living in a
+    // `paintoppresets/`/`presets/` folder (a loose `.png` thumbnail, etc.) is
+    // not an asset.
+    if ext == "kpp" {
         return Some(AssetKind::BrushPreset);
+    }
+    if has(&["paintoppreset", "presets"]) {
+        return None;
     }
     if ext == "gbr" || ext == "gih" || has(&["brushes", "brush"]) {
         return Some(AssetKind::BrushTip);
@@ -456,6 +470,37 @@ fn kind_for_bundle_path(path: &Path, ext: &str) -> Option<AssetKind> {
     // No dangerous `ext == "png"` fallback: a stray PNG in an unknown folder
     // (misc/, icons/, screenshots/) is ignored, not assumed a pattern.
     None
+}
+
+/// Whether the `.png` at `path` pairs with a `.myb` in the same folder: either
+/// its stem ends in `_prev` (`pencil_prev.png` beside `pencil.myb`) or its stem
+/// matches a `.myb` sidecar (`pencil.png` beside `pencil.myb`).
+fn png_is_myb_preview(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let Some(stem) = name.strip_suffix(".png") else {
+        return false;
+    };
+    let base = stem.strip_suffix("_prev").unwrap_or(stem);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let has_stem = |want: &str| {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    let p = e.path();
+                    p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("myb"))
+                        && p.file_stem()
+                            .and_then(|x| x.to_str())
+                            .is_some_and(|x| x.eq_ignore_ascii_case(want))
+                })
+            })
+            .unwrap_or(false)
+    };
+    has_stem(base) || has_stem(stem)
 }
 
 /// Joins `name` to `root`, refusing any path that escapes `root` (Zip Slip):
@@ -783,5 +828,78 @@ mod tests {
         assert!(!catalog.assets().iter().any(|a| a.name == "deco"));
         assert!(!catalog.assets().iter().any(|a| a.name == "p"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paintoppresets_png_thumbnail_and_myb_preview_are_not_indexed() {
+        let dir = temp("presets_preview");
+        let zip = zip_of(&[
+            ("meta.xml", b"<meta><name>P</name></meta>"),
+            ("paintoppresets/preset.kpp", b"\x89PNG fake kpp"),
+            ("paintoppresets/pencil.myb", b"myb"),
+            ("paintoppresets/pencil_prev.png", &tiny_png()),
+            // A loose PNG directly in a nested presets folder: not a tip/pattern.
+            ("paintoppresets/thumbs/x.png", &tiny_png()),
+        ]);
+        let dest = dir.join("packs").join("pp");
+        let mut catalog = Catalog::default();
+        import_bundle_bytes(&mut catalog, &zip, &dest, "pp").unwrap();
+        assert!(
+            catalog
+                .assets()
+                .iter()
+                .any(|a| a.name == "preset" && a.kind == AssetKind::BrushPreset),
+            "o .kpp é indexado: {:?}",
+            catalog.assets()
+        );
+        assert!(
+            !catalog
+                .assets()
+                .iter()
+                .any(|a| a.kind == AssetKind::BrushTip),
+            "png de paintoppresets/ nunca é BrushTip: {:?}",
+            catalog.assets()
+        );
+        assert!(
+            !catalog
+                .assets()
+                .iter()
+                .any(|a| a.name == "pencil" || a.name == "x"),
+            "preview/png solto ignorado: {:?}",
+            catalog.assets()
+        );
+    }
+
+    #[test]
+    fn brushes_preview_png_is_skipped_in_bundle() {
+        let dir = temp("brush_prev");
+        let zip = zip_of(&[
+            ("meta.xml", b"<meta><name>P</name></meta>"),
+            (
+                "brushes/deevad/c)_Pencil_1_Sketch_(mypaint)_prev.png",
+                &tiny_png(),
+            ),
+            ("brushes/real_tip.gbr", &gbr_bytes()),
+            ("brushes/sub/stamp.png", &tiny_png()),
+        ]);
+        let dest = dir.join("packs").join("bp");
+        let mut catalog = Catalog::default();
+        import_bundle_bytes(&mut catalog, &zip, &dest, "bp").unwrap();
+        let mut tips: Vec<String> = catalog
+            .assets()
+            .iter()
+            .filter(|a| a.kind == AssetKind::BrushTip)
+            .map(|a| a.name.clone())
+            .collect();
+        tips.sort();
+        assert_eq!(tips, vec!["real_tip".to_owned(), "stamp".to_owned()]);
+        assert!(
+            !catalog
+                .assets()
+                .iter()
+                .any(|a| a.name.to_ascii_lowercase().contains("_prev")),
+            "*_prev.png ignorado: {:?}",
+            catalog.assets()
+        );
     }
 }

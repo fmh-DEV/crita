@@ -162,49 +162,58 @@ impl Catalog {
         // Recurse into known Krita resource folders (brushes/, patterns/,
         // paintoppresets/ may nest sub-folders), ignoring administrative/icon
         // trees and hidden/xml/txt/preview files.
-        let mut stack = vec![root.path.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            children.sort();
-            for path in children {
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if path.is_dir() {
-                    // Skip admin/icon/preview sub-trees.
-                    if name.starts_with('.')
-                        || name == "meta-inf"
-                        || name == "icons"
-                        || name == "screenshots"
-                        || name == "previews"
-                        || name == "preview"
-                    {
-                        continue;
-                    }
-                    stack.push(path);
+        //
+        // The walk carries the directory's files (sorted, so a `.myb` is always
+        // seen before its paired `*_prev.png` preview) down the stack.
+        let root_entry = DirEntry::read(&root.path);
+        let mut stack = vec![(root.path.clone(), root_entry)];
+        while let Some((_dir, listing)) = stack.pop() {
+            let DirEntry {
+                dirs,
+                files,
+                myb_stems,
+            } = listing;
+            for path in dirs {
+                let name = file_name_lower(&path);
+                // Skip admin/icon/preview sub-trees: they hold UI art, not assets.
+                if name.starts_with('.')
+                    || matches!(
+                        name.as_str(),
+                        "meta-inf"
+                            | "icons"
+                            | "icon"
+                            | "screenshots"
+                            | "screenshot"
+                            | "previews"
+                            | "preview"
+                            | "mypaint"
+                    )
+                {
                     continue;
                 }
-                if !path.is_file() {
-                    continue;
-                }
+                let listing = DirEntry::read(&path);
+                stack.push((path, listing));
+            }
+            for path in files {
+                let name = file_name_lower(&path);
                 if name.starts_with('.')
                     || name.ends_with(".xml")
                     || name.ends_with(".txt")
+                    || is_preset_preview(&name)
                     || matches!(name.as_str(), "preview.png" | "icon.png" | "mimetype")
                 {
                     continue;
                 }
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_lowercase())
-                    .unwrap_or_default();
-                // A `.kpp` preset is a PNG container; index it as a preset.
+                let ext = ext_lower(&path).unwrap_or_default();
+                // Never index a `.png` that is the preview of a MyPaint brush
+                // (`pencil.mrb`/`.myb` next to `pencil_prev.png`) or a regular
+                // PNG paired with a `.myb` sidecar in the same folder.
+                if ext == "png" && paired_with_myb(&name, &myb_stems) {
+                    continue;
+                }
+                // A `.kpp` preset is a PNG container; index it as a preset, even
+                // inside a nested folder. Nothing else in `paintoppresets/` is an
+                // asset (its `.png`s are preset thumbnails).
                 if ext == "kpp" {
                     match self.index_file(
                         &path,
@@ -223,8 +232,12 @@ impl Catalog {
                 let Some(format) = AssetFormat::from_extension(&path) else {
                     continue;
                 };
-                // Older dedupe: an already-indexed path is re-inserted (harmless).
-                let kind = kind_for_external(&path, format);
+                // Only a path under a known resource folder (relative to the
+                // scan root) yields a kind; a stray PNG in an unknown folder is
+                // not guessed to be a brush tip.
+                let Some(kind) = kind_for_external(&path, &root.path, format) else {
+                    continue;
+                };
                 match self.index_file(&path, Some(kind), &lib, std::slice::from_ref(&root.tag)) {
                     Ok(()) => report.added += 1,
                     Err(reason) => {
@@ -603,37 +616,291 @@ fn matches_ext(path: &Path, kind: AssetKind) -> bool {
     ext_lower(path).is_some_and(|e| kind.accepts_ext(&e))
 }
 
-/// Decides the kind for a file in a flat external folder: the folder name wins
-/// if it names a known kind, else the format decides.
-fn kind_for_external(path: &Path, format: AssetFormat) -> AssetKind {
-    let parent = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    if let Some(folder) = parent {
-        // Never treat an icon/preset/screenshot folder as a brush/pattern.
-        if folder.contains("icon") || folder.contains("preset") || folder.contains("screenshot") {
-            return AssetKind::for_format(format);
+/// Decides the kind for a file found while walking an external root. Only a
+/// path whose relative components (from `root`) name a known Krita resource
+/// folder yields a kind; icon/screenshot/preview folders and `paintoppresets/`
+/// never yield a bitmap asset (only `.kpp` presets are indexed, earlier in
+/// [`Catalog::scan_external`]). Returns `None` for a file in an unknown folder.
+fn kind_for_external(path: &Path, root: &Path, format: AssetFormat) -> Option<AssetKind> {
+    // Every component of the path *relative to the scan root*, plus the root's
+    // own folder name (a Krita root *is* `brushes/`, `patterns/` or
+    // `paintoppresets/`, so a file directly inside it has no such relative
+    // component). Lowercased for case-insensitive matching.
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut comps: Vec<String> = Vec::new();
+    if let Some(name) = root.file_name().and_then(|s| s.to_str()) {
+        comps.push(name.to_ascii_lowercase());
+    }
+    comps.extend(
+        rel.components()
+            .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_ascii_lowercase())),
+    );
+    // Anything under an icon/preview tree is never an asset.
+    if comps
+        .iter()
+        .any(|c| c.contains("icon") || c.contains("screenshot") || c.contains("preview"))
+    {
+        return None;
+    }
+    // `paintoppresets/` (and `presets/`) hold presets; a loose `.png` there is a
+    // preset thumbnail, not a tip or pattern. Only `.kpp` (already handled) is
+    // an asset, so nothing here is classified.
+    if comps
+        .iter()
+        .any(|c| c.contains("paintoppreset") || c.contains("presets"))
+    {
+        return None;
+    }
+    let has = |needles: &[&str]| comps.iter().any(|c| needles.iter().any(|n| c.contains(n)));
+    if has(&["pattern"]) {
+        return Some(AssetKind::Pattern);
+    }
+    if has(&["texture", "paper"]) {
+        return Some(AssetKind::PaperTexture);
+    }
+    if has(&["tone"]) {
+        return Some(AssetKind::Tone);
+    }
+    if has(&["brush", "tip"]) {
+        return Some(AssetKind::BrushTip);
+    }
+    // No known folder matched: fall back to the extension only for archival
+    // brush/pattern formats; a bare `.png` is not assumed to be a tip.
+    match format {
+        AssetFormat::Gbr | AssetFormat::Gih => Some(AssetKind::BrushTip),
+        AssetFormat::Pat => Some(AssetKind::Pattern),
+        AssetFormat::Png => None,
+    }
+}
+
+/// Files and sub-folders of one directory, plus the stems (lowercased) of the
+/// `.myb` MyPaint brush definitions it holds, so a paired `*_prev.png` preview
+/// can be recognised regardless of listing order.
+struct DirEntry {
+    dirs: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+    myb_stems: Vec<String>,
+}
+
+impl DirEntry {
+    fn read(dir: &Path) -> Self {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for path in entries.flatten().map(|e| e.path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.is_file() {
+                    files.push(path);
+                }
+            }
         }
-        if folder.contains("paintoppreset") || folder.contains("presets") {
-            return AssetKind::BrushPreset;
-        }
-        if folder.contains("pattern") {
-            return AssetKind::Pattern;
-        }
-        if folder.contains("texture") || folder.contains("paper") {
-            return AssetKind::PaperTexture;
-        }
-        if folder.contains("pattern") {
-            return AssetKind::Pattern;
-        }
-        if folder.contains("brush") || folder.contains("tip") {
-            return AssetKind::BrushTip;
-        }
-        if folder.contains("tone") {
-            return AssetKind::Tone;
+        dirs.sort();
+        files.sort();
+        let myb_stems = files
+            .iter()
+            .filter(|p| ext_lower(p).as_deref() == Some("myb"))
+            .filter_map(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+            })
+            .collect();
+        DirEntry {
+            dirs,
+            files,
+            myb_stems,
         }
     }
-    AssetKind::for_format(format)
+}
+
+/// The lowercased file name of `path` (empty when it is not valid UTF-8).
+fn file_name_lower(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Krita MyPaint preset previews / thumbnails: `*_prev.png`, `*_preview.png`,
+/// and the fixed `preview.png` / `icon.png` names.
+fn is_preset_preview(name_lower: &str) -> bool {
+    name_lower.ends_with("_prev.png")
+        || name_lower.ends_with("_preview.png")
+        || matches!(name_lower, "preview.png" | "icon.png")
+}
+
+/// Whether `name_lower` (a `.png`) is the preview of a MyPaint brush: either its
+/// stem ends in `_prev` (Krita's `pencil_prev.png` beside `pencil.myb`) with a
+/// matching `.myb` in the same folder, or the same stem as a `.myb` sidecar.
+fn paired_with_myb(name_lower: &str, myb_stems: &[String]) -> bool {
+    let Some(stem) = name_lower.strip_suffix(".png") else {
+        return false;
+    };
+    let base = stem.strip_suffix("_prev").unwrap_or(stem);
+    myb_stems.iter().any(|m| m == base || m == stem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let mut p = std::env::temp_dir();
+            p.push(format!("crita_catalog_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Writes a tiny 8-bit grayscale PNG (only header dims are read by the scan).
+    fn write_png(path: &Path, side: u32) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), side, side);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&vec![0x80u8; (side * side) as usize])
+            .unwrap();
+    }
+
+    fn write_file(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn scan(dir: &Path) -> Catalog {
+        let mut catalog = Catalog::default();
+        catalog.scan_external(&ScanRoot {
+            path: dir.to_path_buf(),
+            tag: "krita".into(),
+        });
+        catalog
+    }
+
+    fn names_of(catalog: &Catalog, kind: AssetKind) -> Vec<String> {
+        catalog
+            .assets()
+            .iter()
+            .filter(|a| a.kind == kind)
+            .map(|a| a.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn presets_folder_indexes_only_kpp_not_myb_previews() {
+        let dir = TempDir::new("presets");
+        let presets = dir.path().join("paintoppresets");
+        write_file(&presets.join("preset.kpp"), b"\x89PNG fake kpp");
+        write_file(&presets.join("pencil.myb"), b"myb");
+        write_png(&presets.join("pencil_prev.png"), 4);
+
+        let catalog = scan(dir.path());
+        assert_eq!(
+            names_of(&catalog, AssetKind::BrushPreset),
+            vec!["preset".to_owned()],
+            "só o .kpp é preset: {:?}",
+            catalog.assets()
+        );
+        assert!(
+            names_of(&catalog, AssetKind::BrushTip).is_empty(),
+            "pencil_prev.png não é BrushTip"
+        );
+        assert!(
+            names_of(&catalog, AssetKind::Pattern).is_empty(),
+            "pencil_prev.png não é Pattern"
+        );
+        assert_eq!(catalog.len(), 1);
+    }
+
+    #[test]
+    fn brushes_folder_skips_prev_png_and_keeps_real_tips() {
+        let dir = TempDir::new("brushes");
+        let brushes = dir.path().join("brushes");
+        write_png(
+            &brushes
+                .join("deevad")
+                .join("c)_Pencil_1_Sketch_(mypaint)_prev.png"),
+            8,
+        );
+        write_file(
+            &brushes.join("real_tip.gbr"),
+            &crate::format::tests::gbr_bytes(4, 4, 1, 25, &[90u8; 16]),
+        );
+        write_png(&brushes.join("sub").join("stamp.png"), 4);
+
+        let catalog = scan(dir.path());
+        let mut tips = names_of(&catalog, AssetKind::BrushTip);
+        tips.sort();
+        assert_eq!(tips, vec!["real_tip".to_owned(), "stamp".to_owned()]);
+        assert!(
+            !catalog
+                .assets()
+                .iter()
+                .any(|a| a.name.to_ascii_lowercase().contains("_prev")),
+            "preview MyPaint ignorado: {:?}",
+            catalog.assets()
+        );
+    }
+
+    #[test]
+    fn patterns_folder_png_is_pattern_not_brushtip() {
+        let dir = TempDir::new("patterns");
+        write_png(
+            &dir.path().join("patterns").join("fabric").join("linen.png"),
+            4,
+        );
+
+        let catalog = scan(dir.path());
+        assert_eq!(
+            names_of(&catalog, AssetKind::Pattern),
+            vec!["linen".to_owned()],
+            "{:?}",
+            catalog.assets()
+        );
+        assert!(names_of(&catalog, AssetKind::BrushTip).is_empty());
+    }
+
+    #[test]
+    fn unknown_folder_png_is_not_assumed_a_tip() {
+        let dir = TempDir::new("unknown");
+        write_png(&dir.path().join("misc").join("stray.png"), 4);
+        write_file(
+            &dir.path().join("misc").join("loose.gbr"),
+            &crate::format::tests::gbr_bytes(4, 4, 1, 25, &[90u8; 16]),
+        );
+        // A preview-looking PNG beside a .myb in an unknown folder is ignored too.
+        write_png(&dir.path().join("misc").join("scrawl.png"), 4);
+        write_file(&dir.path().join("misc").join("scrawl.myb"), b"myb");
+
+        let catalog = scan(dir.path());
+        assert!(
+            !catalog.assets().iter().any(|a| a.name == "stray"),
+            "png solto não vira BrushTip"
+        );
+        assert!(
+            !catalog.assets().iter().any(|a| a.name == "scrawl"),
+            "png pareado com .myb ignorado"
+        );
+        assert!(
+            names_of(&catalog, AssetKind::BrushTip).contains(&"loose".to_owned()),
+            ".gbr em pasta desconhecida ainda é tip"
+        );
+    }
 }

@@ -6,6 +6,34 @@ use crate::i18n::t;
 
 impl BrushEditor {
     pub(crate) fn texture_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::brush_editor::TextureSubtab;
+        // Krita: two sub-tabs at the top of the Texture panel, each keeping its
+        // own settings (the texture source vs. the sampling options).
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(self.texture_subtab == TextureSubtab::Texture, t("Texture"))
+                .clicked()
+            {
+                self.texture_subtab = TextureSubtab::Texture;
+            }
+            if ui
+                .selectable_label(self.texture_subtab == TextureSubtab::Options, t("Options"))
+                .clicked()
+            {
+                self.texture_subtab = TextureSubtab::Options;
+            }
+        });
+        ui.separator();
+        match self.texture_subtab {
+            TextureSubtab::Texture => self.texture_source_ui(ui),
+            TextureSubtab::Options => self.texture_options_ui(ui),
+        }
+    }
+
+    /// The `Texture` sub-tab: enable checkbox, strength, the selected bitmap
+    /// summary (48×48 preview, name, dims, Choose/Clear) and the procedural
+    /// fallback when no bitmap is bound.
+    fn texture_source_ui(&mut self, ui: &mut egui::Ui) {
         use crita_brush_engine::TexturePattern;
         let tex_enabled = self.opts.texture.enabled;
         ui.horizontal(|ui| {
@@ -45,7 +73,12 @@ impl BrushEditor {
                         self.opts.texture.bitmap.as_ref().map_or(0, |t| t.height),
                     );
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(name).strong());
+                        // Panel ink keeps the name legible in both themes.
+                        ui.label(
+                            egui::RichText::new(name)
+                                .strong()
+                                .color(ui.visuals().text_color()),
+                        );
                         ui.label(egui::RichText::new(dims).small().weak());
                         let opener = ui.button(t("Choose texture…"));
                         if opener
@@ -129,16 +162,6 @@ impl BrushEditor {
             ) {
                 self.opts.texture.strength = strength / 100.0;
             }
-            let _ = crate::widgets::slider_f32_unit(
-                ui,
-                &mut self.opts.texture.scale,
-                2.0..=64.0,
-                t("Scale px"),
-                crate::widgets::Unit::Px,
-                0,
-                false,
-                true,
-            );
         });
         // The craft popover texture picker (search + grid + native import + rescan).
         if let Some(opener) = texture_opener {
@@ -159,6 +182,10 @@ impl BrushEditor {
                     if let Some(tile) = self.assets.load_texture(&p.id) {
                         self.opts.texture.bitmap = Some(tile);
                         self.opts.texture.enabled = true;
+                        // Krita: a freshly chosen texture has effect at once.
+                        if self.opts.texture.strength == 0.0 {
+                            self.opts.texture.strength = 1.0;
+                        }
                         self.texture_name = p.name.clone();
                     }
                 }
@@ -167,6 +194,135 @@ impl BrushEditor {
                 }
             }
         }
+    }
+
+    /// The `Options` sub-tab (Krita: `Texture -> Options`), layout and order
+    /// matching the Krita panel top to bottom.
+    fn texture_options_ui(&mut self, ui: &mut egui::Ui) {
+        use crita_brush_engine::{CutoffPolicy, TextureScaleMult, TexturingMode};
+        let tex = &mut self.opts.texture;
+        // 1. Texturing mode + Soft texturing.
+        ui.horizontal(|ui| {
+            ui.label(t("Texturing Mode:"));
+            egui::ComboBox::from_id_salt("texture-mode")
+                .selected_text(t(tex.mode.label()))
+                .show_ui(ui, |ui| {
+                    for m in TexturingMode::ALL {
+                        ui.selectable_value(&mut tex.mode, m, t(m.label()));
+                    }
+                });
+            crate::widgets::checkbox_sm(ui, &mut tex.soft_texturing, t("Soft texturing"));
+        });
+        // 2. Scale (2 decimals) + multiplier combo.
+        let mut scale = tex.scale;
+        crate::widgets::slider_f32_unit(
+            ui,
+            &mut scale,
+            0.01..=10.0,
+            t("Scale:"),
+            crate::widgets::Unit::None,
+            2,
+            false,
+            true,
+        );
+        tex.scale = scale.clamp(0.01, 10.0);
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("texture-scale-mult")
+                .selected_text(tex.scale_multiplier.label())
+                .show_ui(ui, |ui| {
+                    for m in TextureScaleMult::ALL {
+                        ui.selectable_value(&mut tex.scale_multiplier, m, m.label());
+                    }
+                });
+        });
+        // 3-5. Brightness / Contrast / Neutral point.
+        let mut brightness = tex.brightness;
+        crate::widgets::slider_f32_unit(
+            ui,
+            &mut brightness,
+            -1.0..=1.0,
+            t("Brightness:"),
+            crate::widgets::Unit::None,
+            2,
+            false,
+            true,
+        );
+        tex.brightness = brightness.clamp(-1.0, 1.0);
+        let mut contrast = tex.contrast;
+        crate::widgets::slider_f32_unit(
+            ui,
+            &mut contrast,
+            0.0..=2.0,
+            t("Contrast:"),
+            crate::widgets::Unit::None,
+            2,
+            false,
+            true,
+        );
+        tex.contrast = contrast.clamp(0.0, 2.0);
+        let mut neutral = tex.neutral_point;
+        crate::widgets::slider_f32_unit(
+            ui,
+            &mut neutral,
+            0.0..=1.0,
+            t("Neutral point:"),
+            crate::widgets::Unit::None,
+            2,
+            false,
+            true,
+        );
+        tex.neutral_point = neutral.clamp(0.0, 1.0);
+        // 6. Cutoff policy.
+        ui.horizontal(|ui| {
+            ui.label(t("Cutoff Policy:"));
+            egui::ComboBox::from_id_salt("texture-cutoff-policy")
+                .selected_text(t(tex.cutoff_policy.label()))
+                .show_ui(ui, |ui| {
+                    for p in CutoffPolicy::ALL {
+                        ui.selectable_value(&mut tex.cutoff_policy, p, t(p.label()));
+                    }
+                });
+        });
+        // 7. Cutoff gradient bar with two draggable handles (disabled when the
+        //    policy is Cut Off Disabled).
+        let cutoff_enabled = tex.cutoff_policy != CutoffPolicy::Disabled;
+        let (lo, hi) = cutoff_bar(ui, cutoff_enabled, tex.cutoff_left, tex.cutoff_right);
+        tex.cutoff_left = lo;
+        tex.cutoff_right = hi;
+        // 8-9. Horizontal / Vertical offset (disabled unless Random Offset on).
+        // Krita: the field is the *maximum* offset used when random is on, else
+        // the fixed offset; here we keep one value per axis and toggle the flag.
+        ui.horizontal(|ui| {
+            let mut ox = tex.offset.0.round() as i32;
+            crate::widgets::slider_i32(
+                ui,
+                &mut ox,
+                -512..=512,
+                t("Horizontal Offset:"),
+                !tex.random_offset_x,
+            );
+            tex.offset.0 = ox as f32;
+            crate::widgets::checkbox_sm(ui, &mut tex.random_offset_x, t("Random Offset"));
+        });
+        ui.horizontal(|ui| {
+            let mut oy = tex.offset.1.round() as i32;
+            crate::widgets::slider_i32(
+                ui,
+                &mut oy,
+                -512..=512,
+                t("Vertical Offset:"),
+                !tex.random_offset_y,
+            );
+            tex.offset.1 = oy as f32;
+            crate::widgets::checkbox_sm(ui, &mut tex.random_offset_y, t("Random Offset"));
+        });
+        // 10-11. Invert / Auto invert for eraser.
+        crate::widgets::checkbox_sm(ui, &mut tex.invert, t("Invert Pattern"));
+        crate::widgets::checkbox_sm(
+            ui,
+            &mut tex.auto_invert_for_eraser,
+            t("Auto Invert For Eraser"),
+        );
     }
 
     /// Right-panel for the selected Masked Brush sub-item. Reuses the primary
@@ -256,6 +412,7 @@ impl BrushEditor {
                 let saved_spacing = self.opts.spacing;
                 let saved_size_locked = self.tip_size_locked;
                 let saved_name = std::mem::take(&mut self.predefined_name);
+                let saved_tip_id = self.selected_tip_id.take();
                 let saved_summary_tex = self.tip_summary_tex.take();
                 let primary_picker = std::mem::replace(
                     &mut self.tip_picker,
@@ -281,6 +438,7 @@ impl BrushEditor {
                 let new_size = self.opts.size;
                 let new_spacing = self.opts.spacing;
                 let masked_name = std::mem::replace(&mut self.predefined_name, saved_name);
+                self.selected_tip_id = saved_tip_id;
                 self.tip_summary_tex = saved_summary_tex;
                 // Restore the primary picker; keep the masked picker for next time.
                 self.masked_tip_picker = std::mem::replace(&mut self.tip_picker, primary_picker);
@@ -428,6 +586,93 @@ pub(crate) fn masked_item_set_checked(
         MaskedItem::Scatter => mb.scatter_option.is_checked = on,
         _ => {}
     }
+}
+
+/// Draws the `Cutoff` bar of the Texture -> Options tab (Krita's two-handle
+/// gradient from black to white) and returns the dragged
+/// `(cutoff_left, cutoff_right)` in `0..=255`; when `enabled` is false it draws
+/// dimmed and unchanged.
+fn cutoff_bar(ui: &mut egui::Ui, enabled: bool, left: u8, right: u8) -> (u8, u8) {
+    let height = 18.0;
+    let width = ui.available_width().max(80.0);
+    let sense = if enabled {
+        egui::Sense::click_and_drag()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.center().y - 5.0),
+        egui::pos2(rect.right(), rect.center().y + 5.0),
+    );
+    let painter = ui.painter();
+    // Track: black -> white gradient across the full 0..255 range.
+    let n = 32;
+    for i in 0..n {
+        let t0 = i as f32 / n as f32;
+        let t1 = (i + 1) as f32 / n as f32;
+        let g = (t0 * 255.0) as u8;
+        let c = egui::Color32::from_gray(if enabled { g } else { 90 + g / 4 });
+        let x0 = bar.left() + bar.width() * t0;
+        let x1 = bar.left() + bar.width() * t1;
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(x0, bar.top()),
+                egui::pos2(x1 + 0.5, bar.bottom()),
+            ),
+            egui::CornerRadius::ZERO,
+            c,
+        );
+    }
+    painter.rect_stroke(
+        bar,
+        egui::CornerRadius::same(2),
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Outside,
+    );
+    let (mut left, mut right) = (left, right);
+    if enabled {
+        let to_x = |v: u8| bar.left() + bar.width() * (f32::from(v) / 255.0);
+        let from_x =
+            |x: f32| (((x - bar.left()) / bar.width()).clamp(0.0, 1.0) * 255.0).round() as u8;
+        if let Some(pos) = response.interact_pointer_pos() {
+            let x = pos.x;
+            // Grab the nearest handle and drag it, keeping left <= right.
+            let d_left = (x - to_x(left)).abs();
+            let d_right = (x - to_x(right)).abs();
+            if d_left <= d_right {
+                left = from_x(x).min(right);
+            } else {
+                right = from_x(x).max(left);
+            }
+        }
+    }
+    // Handles: a thin marker line + a small triangle pointing at the value.
+    let handle = |v: u8, color: egui::Color32| {
+        let x = bar.left() + bar.width() * (f32::from(v) / 255.0);
+        painter.line_segment(
+            [egui::pos2(x, bar.top()), egui::pos2(x, bar.bottom())],
+            egui::Stroke::new(1.0, color),
+        );
+        let top = bar.top();
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(x, top - 1.0),
+                egui::pos2(x - 4.0, top - 7.0),
+                egui::pos2(x + 4.0, top - 7.0),
+            ],
+            color,
+            egui::Stroke::NONE,
+        ));
+    };
+    let ink = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    handle(left, ui.visuals().selection.bg_fill);
+    handle(right, ink);
+    (left, right)
 }
 
 /// A 48×48 (or `side`) tinted preview of a texture tile (real tones, no

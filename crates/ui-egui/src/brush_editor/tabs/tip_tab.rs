@@ -2,10 +2,8 @@
 //! tip preview, the built-in gallery, image import and text rasterisation.
 use craft::ui::contract::Show as _;
 use craft::ui::display::{Picture, PictureSize};
-use craft::ui::list::ThumbAspect;
 use craft::ui::list::ThumbSize;
 use craft::ui::primitives::Revision;
-use craft::ui::tile_grid::Tile;
 use crita_brush_engine::{BrushType, MaskType, SampledTip, TipKind, TipShape};
 use eframe::egui;
 
@@ -323,7 +321,14 @@ impl BrushEditor {
                 ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(40.0, 40.0)));
             }
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new(name).strong());
+                // Paint the selected tip's name in the panel ink so it stays
+                // legible in both the light and the dark theme (a bare default
+                // label can resolve to near-white on a light surface).
+                ui.label(
+                    egui::RichText::new(name)
+                        .strong()
+                        .color(ui.visuals().strong_text_color()),
+                );
                 let resp = ui.button(t("Choose tip…"));
                 opener = Some(resp);
             });
@@ -377,6 +382,7 @@ impl BrushEditor {
             self.opts.sampled = sampled;
             self.opts.brush_type = BrushType::Predefined;
             self.predefined_name = name.to_owned();
+            self.selected_tip_id = Some(id.clone());
             if let Some(sp) = spacing {
                 // Seed the manual spacing only when auto-spacing is off, so we
                 // never silently override the auto drive.
@@ -403,43 +409,68 @@ impl BrushEditor {
         let disk_tips = self.assets.tips();
         if !disk_tips.is_empty() {
             let mut clicked: Option<crita_assets::AssetId> = None;
-            // Krita-style visual grid: white-bg tip thumbnails (craft Tiles) in
-            // a scrollable row; click selects. Thumbs are cached per (id, side).
+            // Krita-style compact grid: small square tip thumbnails on a white
+            // card with a subtle border, the selected tip ringed. Five columns,
+            // names/dimensions shown on hover (Krita's predefined brush grid).
+            let side = 44.0_f32;
             egui::ScrollArea::vertical()
                 .id_salt("predefined-gallery-scroll")
-                .max_height(180.0)
+                .max_height(200.0)
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for entry in disk_tips.iter() {
-                            let tex = self.gallery_thumb(ui.ctx(), &entry.id, 48);
-                            let name = entry.name.clone();
-                            let dims = format!("{} × {}", entry.width, entry.height);
-                            let mut tile = Tile::new(name.clone()).detail(format!(
-                                "{} [{}]",
-                                entry.origin.as_str(),
-                                entry.format.extension()
-                            ));
-                            if let Some(h) = &tex {
-                                let h = h.clone();
-                                tile = tile.thumb(ThumbAspect::SQUARE, move |cx, rect| {
-                                    cx.picture(
-                                        h.id(),
+                    egui::Grid::new("predefined-disk-grid")
+                        .num_columns(5)
+                        .spacing([4.0, 4.0])
+                        .show(ui, |ui| {
+                            for (i, entry) in disk_tips.iter().enumerate() {
+                                let selected = self.selected_tip_id.as_ref() == Some(&entry.id);
+                                let tex = self.gallery_thumb(ui.ctx(), &entry.id, 48);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(side, side),
+                                    egui::Sense::click(),
+                                );
+                                if ui.is_rect_visible(rect) {
+                                    let painter = ui.painter();
+                                    // White tile (tips are transparent over white).
+                                    painter.rect_filled(
                                         rect,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        0.0,
+                                        egui::CornerRadius::same(3),
+                                        egui::Color32::WHITE,
                                     );
-                                });
+                                    if let Some(tex) = &tex {
+                                        let pad = 3.0;
+                                        painter.image(
+                                            tex.id(),
+                                            rect.shrink(pad),
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+                                    // Subtle border; accent ring when selected.
+                                    let (stroke, width) = if selected {
+                                        (ui.visuals().selection.bg_fill, 2.0)
+                                    } else {
+                                        (ui.visuals().widgets.noninteractive.bg_stroke.color, 1.0)
+                                    };
+                                    painter.rect_stroke(
+                                        rect,
+                                        egui::CornerRadius::same(3),
+                                        egui::Stroke::new(width, stroke),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                let dims = format!("{} × {}", entry.width, entry.height);
+                                let resp = resp.on_hover_text(format!("{} — {}", entry.name, dims));
+                                if resp.clicked() {
+                                    clicked = Some(entry.id.clone());
+                                }
+                                if (i + 1) % 5 == 0 {
+                                    ui.end_row();
+                                }
                             }
-                            let out = tile.show(ui);
-                            let r = out.response.on_hover_text(format!("{name} — {dims}"));
-                            if r.clicked() {
-                                clicked = Some(entry.id.clone());
-                            }
-                        }
-                    });
+                        });
                 });
             if let Some(id) = clicked {
                 if let Some(entry) = disk_tips.iter().find(|e| e.id == id) {
@@ -469,6 +500,8 @@ impl BrushEditor {
                         self.opts.sampled.refresh_auto_midpoint();
                         self.opts.brush_type = BrushType::Predefined;
                         self.predefined_name = name.to_owned();
+                        // A procedural tip is not a catalog asset.
+                        self.selected_tip_id = None;
                     }
                     if (i + 1) % 5 == 0 {
                         ui.end_row();
@@ -613,6 +646,7 @@ impl BrushEditor {
         {
             self.opts.sampled = SampledTip::default();
             self.predefined_name.clear();
+            self.selected_tip_id = None;
         }
     }
 

@@ -11,12 +11,13 @@ use crate::stabilization::Stabilization;
 use crate::surface::{Rgba, SampleMode};
 use crate::tip::{BrushType, GrayTile, SampledTip};
 
-/// Textura do dab (Krita: KisTextureOptionData, subconjunto procedural).
-/// Modula a cobertura do dab por um padrão em *tile*, dentro do bbox do dab.
-/// Desativada (default) = caminho rápido, sem amostragem.
+/// Textura do dab (Krita: `KisTextureOptionData` / `KisTexturingProperties`).
+/// Modula a cobertura do dab por um padrão ou bitmap em *tile*, casado às
+/// coordenadas do canvas (não ao dab). Desativada (default) = caminho rápido,
+/// sem amostragem.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Texture {
-    /// Krita: `isEnabled`.
+    /// Krita: `isEnabled` (`Texture/Pattern/Enabled`).
     pub enabled: bool,
     /// Padrão procedural (Krita usa uma imagem `textureData`; aqui um padrão
     /// determinístico, portável e sem recursos externos).
@@ -28,21 +29,69 @@ pub struct Texture {
     pub bitmap: Option<GrayTile>,
     /// Krita: `strength` — quanto o padrão modula a máscara, 0..1. 0 = noop.
     pub strength: f32,
-    /// Tamanho do tile em px (Krita: `scale`, simplificado).
+    /// Multiplicador do tamanho **nativo** da textura: `1.0` = 1 texel da
+    /// textura por 1 px do canvas (Krita: `Texture/Pattern/Scale`). `0.01..=10.0`.
     pub scale: f32,
-    /// Deslocamento do padrão (Krita: offsetX/Y).
+    /// Multiplicador de escala aplicado junto a [`scale`](Self::scale)
+    /// (Krita: o combo `x0.1 / x1 / x10` da UI). Efetivo =
+    /// `scale × scale_multiplier.factor()`.
+    pub scale_multiplier: TextureScaleMult,
+    /// Modo de aplicação da amostra sobre a cobertura (Krita: `TexturingMode`).
+    pub mode: TexturingMode,
+    /// Krita: `SoftTexturing` — suaviza a transição do modo sobre a borda do dab
+    /// em vez de um corte duro.
+    pub soft_texturing: bool,
+    /// Ajuste de brilho da amostra, `-1.0..=1.0` (Krita: `Brightness`).
+    pub brightness: f32,
+    /// Ajuste de contraste, `0.0..=2.0` (Krita: `Contrast`).
+    pub contrast: f32,
+    /// Ponto neutro em torno do qual brilho/contraste operam, `0.0..=1.0`
+    /// (Krita: `NeutralPoint`).
+    pub neutral_point: f32,
+    /// Corte dos extremos da amostra (Krita: `CutoffPolicy`).
+    pub cutoff_policy: CutoffPolicy,
+    /// Início do corte, `0..=255` (Krita: `CutoffLeft`).
+    pub cutoff_left: u8,
+    /// Fim do corte, `0..=255` (Krita: `CutoffRight`).
+    pub cutoff_right: u8,
+    /// Deslocamento fixo do padrão em px (Krita: `MaximumOffsetX/Y` /
+    /// `OffsetX/Y`). Usado quando o eixo correspondente não é aleatório.
     pub offset: (f32, f32),
+    /// Sorteia um deslocamento X por traço (Krita: `isRandomOffsetX`).
+    pub random_offset_x: bool,
+    /// Sorteia um deslocamento Y por traço (Krita: `isRandomOffsetY`).
+    pub random_offset_y: bool,
+    /// Inverte a amostra (`t = 1 - t`) (Krita: `Invert`).
+    pub invert: bool,
+    /// Inverte a amostra só em traços de apagar (Krita: `AutoInvertForEraser`).
+    pub auto_invert_for_eraser: bool,
 }
 
 impl Default for Texture {
+    /// Krita "Texture/Options" defaults (a texture switched on): Scale `1.00`
+    /// `x1`, Multiply, Brightness `0.00`, Contrast `1.00`, Neutral point `0.50`,
+    /// cutoff disabled (`0..255`), no offset, not inverted.
     fn default() -> Self {
         Texture {
             enabled: false,
             pattern: TexturePattern::Checker,
             bitmap: None,
             strength: 0.0,
-            scale: 16.0,
+            scale: 1.0,
+            scale_multiplier: TextureScaleMult::X1,
+            mode: TexturingMode::Multiply,
+            soft_texturing: false,
+            brightness: 0.0,
+            contrast: 1.0,
+            neutral_point: 0.5,
+            cutoff_policy: CutoffPolicy::Disabled,
+            cutoff_left: 0,
+            cutoff_right: 255,
             offset: (0.0, 0.0),
+            random_offset_x: false,
+            random_offset_y: false,
+            invert: false,
+            auto_invert_for_eraser: false,
         }
     }
 }
@@ -51,6 +100,238 @@ impl Texture {
     /// Ativa só quando ligada E com força > 0 (senão o fast path roda intacto).
     pub fn is_active(&self) -> bool {
         self.enabled && self.strength > 0.0
+    }
+
+    /// Multiplicador de escala efetivo (`scale × combo`), nunca abaixo de
+    /// `0.01` para evitar divisão por zero no sampling.
+    pub fn effective_scale(&self) -> f32 {
+        let s = if self.scale.is_finite() {
+            self.scale
+        } else {
+            1.0
+        };
+        (s * self.scale_multiplier.factor()).max(0.01)
+    }
+
+    /// Ajusta uma amostra crua `t` (0..1) na ordem do Krita:
+    /// invert (e auto-invert em apagar) → brilho/contraste em torno do ponto
+    /// neutro → corte (`CutoffPattern`).
+    pub fn adjust(&self, t: f32, erasing: bool) -> f32 {
+        let mut t = t.clamp(0.0, 1.0);
+        if self.invert ^ (erasing && self.auto_invert_for_eraser) {
+            t = 1.0 - t;
+        }
+        let n = self.neutral_point.clamp(0.0, 1.0);
+        let contrast = if self.contrast.is_finite() {
+            self.contrast
+        } else {
+            1.0
+        };
+        let brightness = if self.brightness.is_finite() {
+            self.brightness.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        t = ((t - n) * contrast + n + brightness).clamp(0.0, 1.0);
+        if self.cutoff_policy == CutoffPolicy::CutoffPattern {
+            t = cut(t, self.cutoff_lo(), self.cutoff_hi());
+        }
+        t
+    }
+
+    pub fn cutoff_lo(&self) -> f32 {
+        f32::from(self.cutoff_left) / 255.0
+    }
+
+    pub fn cutoff_hi(&self) -> f32 {
+        f32::from(self.cutoff_right) / 255.0
+    }
+}
+
+/// Rampa linear do corte: `lo`..`hi` mapeado para `0`..`1` (Krita's
+/// `KisTextureOption::cutoffToTransparent` mix), monotônica e limitada em
+/// 0..1. Amostras acima de `hi` viram 1 (cobertura preservada), abaixo de `lo`
+/// viram 0 (cobertura removida).
+#[inline]
+pub fn cut(t: f32, lo: f32, hi: f32) -> f32 {
+    let (lo, hi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
+    if hi <= lo {
+        return if t >= hi { 1.0 } else { 0.0 };
+    }
+    ((t - lo) / (hi - lo)).clamp(0.0, 1.0)
+}
+
+/// Multiplicador de escala da textura (Krita's `x0.1 / x1 / x10` combo).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TextureScaleMult {
+    X0_1,
+    #[default]
+    X1,
+    X10,
+}
+
+impl TextureScaleMult {
+    pub fn factor(self) -> f32 {
+        match self {
+            TextureScaleMult::X0_1 => 0.1,
+            TextureScaleMult::X1 => 1.0,
+            TextureScaleMult::X10 => 10.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextureScaleMult::X0_1 => "x0.1",
+            TextureScaleMult::X1 => "x1",
+            TextureScaleMult::X10 => "x10",
+        }
+    }
+
+    /// Krita's combo order.
+    pub const ALL: [TextureScaleMult; 3] = [
+        TextureScaleMult::X0_1,
+        TextureScaleMult::X1,
+        TextureScaleMult::X10,
+    ];
+}
+
+/// Como a amostra da textura modifica a cobertura do dab (Krita:
+/// `TexturingMode`, `KisTextureOption::TexturingMode`). The integer indices
+/// match the `.kpp` `Texture/Pattern/TexturingMode` value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum TexturingMode {
+    /// `MULTIPLY` (0, default): `msk *= 1 - strength·(1 - t)`.
+    #[default]
+    Multiply = 0,
+    /// `SUBTRACT` (1): `msk = (msk - strength·(1 - t)).max(0)`.
+    Subtract = 1,
+    /// `DARKEN` / Darker Color (2): tonal minimum, `msk = min(msk, 1 - strength·(1 - t))`.
+    Darken = 2,
+    /// `LIGHTEN` (3): `msk = max(msk, t)` (lightens the mask, keeps coverage).
+    Lighten = 3,
+    /// `HARD_MIX` (4): hard mix around the neutral point (`1` if `t >= n`, else darken).
+    HardMix = 4,
+    /// `OVERLAY` (5): overlay blend of the sample over the mask.
+    Overlay = 5,
+    /// `HEIGHT` (6): the sample drives height; use the darker of mask and sample.
+    Height = 6,
+    /// `LINEAR_HEIGHT` (7): linear height (`msk - (1 - t)`).
+    LinearHeight = 7,
+    /// `HEIGHT_PHOTOSHOP` (8): as HeightPhotoshop (darker with antialiasing).
+    HeightPhotoshop = 8,
+}
+
+impl TexturingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            TexturingMode::Multiply => "Multiply",
+            TexturingMode::Subtract => "Subtract",
+            TexturingMode::Darken => "Darker Color",
+            TexturingMode::Lighten => "Lighten",
+            TexturingMode::HardMix => "Hard Mix",
+            TexturingMode::Overlay => "Overlay",
+            TexturingMode::Height => "Height",
+            TexturingMode::LinearHeight => "Linear Height",
+            TexturingMode::HeightPhotoshop => "Height (Photoshop)",
+        }
+    }
+
+    /// Krita's dropdown order (indices == `.kpp` values).
+    pub const ALL: [TexturingMode; 9] = [
+        TexturingMode::Multiply,
+        TexturingMode::Subtract,
+        TexturingMode::Darken,
+        TexturingMode::Lighten,
+        TexturingMode::HardMix,
+        TexturingMode::Overlay,
+        TexturingMode::Height,
+        TexturingMode::LinearHeight,
+        TexturingMode::HeightPhotoshop,
+    ];
+
+    /// From the Krita `.kpp` integer (unknown values fall back to Multiply).
+    pub fn from_index(v: i64) -> TexturingMode {
+        match v {
+            1 => TexturingMode::Subtract,
+            2 => TexturingMode::Darken,
+            3 => TexturingMode::Lighten,
+            4 => TexturingMode::HardMix,
+            5 => TexturingMode::Overlay,
+            6 => TexturingMode::Height,
+            7 => TexturingMode::LinearHeight,
+            8 => TexturingMode::HeightPhotoshop,
+            _ => TexturingMode::Multiply,
+        }
+    }
+
+    /// Parses a `.kpp` value as either an integer or the Krita enum name.
+    pub fn from_str_or_index(s: &str) -> TexturingMode {
+        let t = s.trim();
+        if let Ok(v) = t.parse::<i64>() {
+            return TexturingMode::from_index(v);
+        }
+        match t.to_ascii_uppercase().as_str() {
+            "SUBTRACT" => TexturingMode::Subtract,
+            "DARKEN" | "DARKERCOLOR" => TexturingMode::Darken,
+            "LIGHTEN" => TexturingMode::Lighten,
+            "HARD_MIX" | "HARDMIX" => TexturingMode::HardMix,
+            "OVERLAY" => TexturingMode::Overlay,
+            "HEIGHT" => TexturingMode::Height,
+            "LINEAR_HEIGHT" | "LINEARHEIGHT" => TexturingMode::LinearHeight,
+            "HEIGHT_PHOTOSHOP" | "HEIGHTPHOTOSHOP" => TexturingMode::HeightPhotoshop,
+            _ => TexturingMode::Multiply,
+        }
+    }
+}
+
+/// Corte dos extremos da amostra (Krita: `CutoffPolicy`). The integer indices
+/// match the `.kpp` `Texture/Pattern/CutoffPolicy` value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum CutoffPolicy {
+    /// `CUTOFF_DISABLED` (0, default).
+    #[default]
+    Disabled = 0,
+    /// `CUTOFF_BRUSH` (1): the cut applies to the resulting brush mask.
+    CutoffBrush = 1,
+    /// `CUTOFF_PATTERN` (2): the cut remaps the sampled pattern.
+    CutoffPattern = 2,
+}
+
+impl CutoffPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            CutoffPolicy::Disabled => "Cut Off Disabled",
+            CutoffPolicy::CutoffBrush => "Cut Off Brush",
+            CutoffPolicy::CutoffPattern => "Cut Off Pattern",
+        }
+    }
+
+    pub const ALL: [CutoffPolicy; 3] = [
+        CutoffPolicy::Disabled,
+        CutoffPolicy::CutoffBrush,
+        CutoffPolicy::CutoffPattern,
+    ];
+
+    pub fn from_index(v: i64) -> CutoffPolicy {
+        match v {
+            1 => CutoffPolicy::CutoffBrush,
+            2 => CutoffPolicy::CutoffPattern,
+            _ => CutoffPolicy::Disabled,
+        }
+    }
+
+    pub fn from_str_or_index(s: &str) -> CutoffPolicy {
+        let t = s.trim();
+        if let Ok(v) = t.parse::<i64>() {
+            return CutoffPolicy::from_index(v);
+        }
+        match t.to_ascii_uppercase().as_str() {
+            "CUTOFF_BRUSH" => CutoffPolicy::CutoffBrush,
+            "CUTOFF_PATTERN" => CutoffPolicy::CutoffPattern,
+            _ => CutoffPolicy::Disabled,
+        }
     }
 }
 

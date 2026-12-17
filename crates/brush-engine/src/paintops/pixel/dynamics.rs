@@ -698,18 +698,38 @@ pub(crate) fn dither_level(px: u32, py: u32, channel: u32) -> f32 {
 /// Value of the texture at (x, y) of the canvas, 0..1, tiled.
 ///
 /// When a bitmap texture is bound (`texture.bitmap`), it is sampled with
-/// bilinear interpolation, tiled by `scale`, scaled to the canvas; otherwise the
-/// procedural `pattern` is evaluated. Determinístico e sem recursos; define a
-/// fração de cobertura preservada. No allocation in either path.
+/// bilinear interpolation at its **native** size times `texture.effective_scale()`
+/// (Scale `1.00 × x1` = one texel per canvas px); otherwise the procedural
+/// `pattern` is evaluated over a `32 px × scale` cell. The offsets are
+/// `texture.offset` (fixed); a per-stroke random offset is added by the caller
+/// through [`texture_pattern_value_at`]. Determinístico e sem recursos; no
+/// allocation in either path. (Kept for tests and callers that do not need the
+/// per-stroke random offset.)
+#[allow(dead_code)] // used by tests; the dab pipeline calls `..._at`.
 pub(crate) fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f32) -> f32 {
+    texture_pattern_value_at(texture, world_x, world_y, (0.0, 0.0))
+}
+
+/// [`texture_pattern_value`] with an extra `(dx, dy)` offset in canvas px,
+/// added after the configured `texture.offset` (used for the per-stroke random
+/// offset from [`stroke_texture_offset`]).
+pub(crate) fn texture_pattern_value_at(
+    texture: &Texture,
+    world_x: f32,
+    world_y: f32,
+    delta: (f32, f32),
+) -> f32 {
+    let ox = texture.offset.0 + delta.0;
+    let oy = texture.offset.1 + delta.1;
+    let scale = texture.effective_scale();
     if let Some(bitmap) = texture.bitmap.as_ref() {
         if bitmap.is_valid() {
-            return sample_texture_bitmap(bitmap, texture.scale, texture.offset, world_x, world_y);
+            return sample_texture_bitmap(bitmap, scale, ox, oy, world_x, world_y);
         }
     }
-    let scale = texture.scale.max(1.0);
-    let u = (world_x + texture.offset.0) / scale;
-    let v = (world_y + texture.offset.1) / scale;
+    // Procedural patterns: one cell is `32 px × scale` of canvas.
+    let u = (world_x + ox) / (32.0 * scale);
+    let v = (world_y + oy) / (32.0 * scale);
     match texture.pattern {
         TexturePattern::Checker => {
             // Xadrez 2×2 no tile: metade clara, metade escura.
@@ -741,12 +761,90 @@ pub(crate) fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f3
     }
 }
 
-/// Bilinear sample of a bound texture bitmap, tiled by `scale` (px per texture
-/// tile, the texture scaled to `scale` px across its width). No allocation.
+/// The per-stroke random texture offset (Krita: `isRandomOffsetX/Y` with
+/// `MaximumOffsetX/Y`). When an axis is random, a deterministic value in
+/// `0..=max` (the bitmap's own width/height, or 256 px for a procedural
+/// pattern) is drawn from `seed`; otherwise that axis is `0.0` (the configured
+/// `texture.offset` is applied separately). Pure and allocation-free.
+pub(crate) fn stroke_texture_offset(texture: &Texture, seed: u64) -> (f32, f32) {
+    if !texture.random_offset_x && !texture.random_offset_y {
+        return (0.0, 0.0);
+    }
+    let (mw, mh) = texture
+        .bitmap
+        .as_ref()
+        .filter(|b| b.is_valid())
+        .map(|b| (b.width as f32, b.height as f32))
+        .unwrap_or((256.0, 256.0));
+    // Two independent, deterministic draws from the stroke seed.
+    let draw = |salt: u64| -> f32 {
+        let mut h = seed ^ salt;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51afd7ed558ccd);
+        h ^= h >> 29;
+        (h >> 40) as f32 / (1u64 << 24) as f32
+    };
+    (
+        if texture.random_offset_x {
+            draw(0x51ED_270B_3AB1_9E37) * mw
+        } else {
+            0.0
+        },
+        if texture.random_offset_y {
+            draw(0xC2B2_AE3D_27D4_EB4F) * mh
+        } else {
+            0.0
+        },
+    )
+}
+
+/// Applies the texturing mode + `Soft texturing` to a mask sample `msk`
+/// (0..1) with a texture sample `t` (already adjusted by
+/// [`Texture::adjust`]) and `strength` (0..1). Mirrors Krita's
+/// `KisTextureOption::apply` branches.
+#[inline]
+pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) -> f32 {
+    let d = (strength * (1.0 - t)).clamp(0.0, 1.0);
+    // Soft texturing eases the transition, so the mode modulates the mask with
+    // an interpolated delta instead of the full one at the dab edge.
+    let d = if texture.soft_texturing { d * msk } else { d };
+    let out = match texture.mode {
+        TexturingMode::Multiply => msk * (1.0 - d),
+        TexturingMode::Subtract => (msk - d).max(0.0),
+        TexturingMode::Darken => msk.min(1.0 - d),
+        TexturingMode::Lighten => msk.max(t),
+        TexturingMode::HardMix => {
+            // Binary around the neutral point, weighted by strength: near-white
+            // samples keep the mask, dark samples open it fully.
+            let n = texture.neutral_point.clamp(0.0, 1.0);
+            let hi = if t >= n { 1.0 } else { 0.0 };
+            if strength >= 1.0 {
+                hi
+            } else {
+                msk + (hi - msk) * strength
+            }
+        }
+        TexturingMode::Overlay => {
+            let blended = if msk < 0.5 {
+                2.0 * msk * t
+            } else {
+                1.0 - 2.0 * (1.0 - msk) * (1.0 - t)
+            };
+            msk + (blended - msk) * strength
+        }
+        TexturingMode::Height | TexturingMode::HeightPhotoshop => msk.min(t),
+        TexturingMode::LinearHeight => (msk - (1.0 - t)).max(0.0),
+    };
+    out.clamp(0.0, 1.0)
+}
+
+/// Bilinear sample of a bound texture bitmap at its native size times
+/// `scale` (texels per canvas px). Tiled with wrap-around. No allocation.
 fn sample_texture_bitmap(
     bitmap: &GrayTile,
     scale: f32,
-    offset: (f32, f32),
+    offset_x: f32,
+    offset_y: f32,
     world_x: f32,
     world_y: f32,
 ) -> f32 {
@@ -754,19 +852,19 @@ fn sample_texture_bitmap(
     if bw == 0 || bh == 0 {
         return 1.0;
     }
-    // Map world px → texture px: one whole tile spans `scale` canvas px.
-    let scale = scale.max(1.0);
-    let tx = (world_x + offset.0) / scale * bw as f32;
-    let ty = (world_y + offset.1) / scale * bh as f32;
-    // Tile with wrap-around (rem_euclid keeps it in 0..dim).
-    let fx = tx.rem_euclid(bw as f32);
-    let fy = ty.rem_euclid(bh as f32);
-    let x0 = fx.floor() as u32 % bw;
-    let y0 = fy.floor() as u32 % bh;
+    // Map world px → texel coordinates where texel `i` is centred at `i` and
+    // spans [i-0.5, i+0.5): 1 texel per `scale` canvas px (scale 1 = 1:1, so
+    // world 0..1 lands on texel 0..1). Bilinear across texel centres.
+    let scale = scale.max(0.01);
+    let tx = (world_x + offset_x) / scale;
+    let ty = (world_y + offset_y) / scale;
+    let (bx, by) = (tx.floor(), ty.floor());
+    let ax = tx - bx;
+    let ay = ty - by;
+    let x0 = bx.rem_euclid(bw as f32) as u32;
+    let y0 = by.rem_euclid(bh as f32) as u32;
     let x1 = (x0 + 1) % bw;
     let y1 = (y0 + 1) % bh;
-    let ax = fx - fx.floor();
-    let ay = fy - fy.floor();
     let p00 = bitmap.get(x0, y0);
     let p10 = bitmap.get(x1, y0);
     let p01 = bitmap.get(x0, y1);
