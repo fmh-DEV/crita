@@ -289,9 +289,10 @@ impl BrushEditor {
         let (lo, hi) = cutoff_bar(ui, cutoff_enabled, tex.cutoff_left, tex.cutoff_right);
         tex.cutoff_left = lo;
         tex.cutoff_right = hi;
-        // 8-9. Horizontal / Vertical offset (disabled unless Random Offset on).
-        // Krita: the field is the *maximum* offset used when random is on, else
-        // the fixed offset; here we keep one value per axis and toggle the flag.
+        // 8-9. Horizontal / Vertical offset. Krita: the field is the **maximum**
+        // offset used when `Random Offset` is on (so it is disabled while the
+        // axis is not random) and the fixed offset when it is off. One value per
+        // axis, toggled by the matching `Random Offset` checkbox.
         ui.horizontal(|ui| {
             let mut ox = tex.offset.0.round() as i32;
             crate::widgets::slider_i32(
@@ -299,7 +300,7 @@ impl BrushEditor {
                 &mut ox,
                 -512..=512,
                 t("Horizontal Offset:"),
-                !tex.random_offset_x,
+                tex.random_offset_x,
             );
             tex.offset.0 = ox as f32;
             crate::widgets::checkbox_sm(ui, &mut tex.random_offset_x, t("Random Offset"));
@@ -311,7 +312,7 @@ impl BrushEditor {
                 &mut oy,
                 -512..=512,
                 t("Vertical Offset:"),
-                !tex.random_offset_y,
+                tex.random_offset_y,
             );
             tex.offset.1 = oy as f32;
             crate::widgets::checkbox_sm(ui, &mut tex.random_offset_y, t("Random Offset"));
@@ -588,6 +589,14 @@ pub(crate) fn masked_item_set_checked(
     }
 }
 
+/// Which handle of the `Cutoff` bar a drag holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Handle {
+    #[default]
+    Left,
+    Right,
+}
+
 /// Draws the `Cutoff` bar of the Texture -> Options tab (Krita's two-handle
 /// gradient from black to white) and returns the dragged
 /// `(cutoff_left, cutoff_right)` in `0..=255`; when `enabled` is false it draws
@@ -635,15 +644,52 @@ fn cutoff_bar(ui: &mut egui::Ui, enabled: bool, left: u8, right: u8) -> (u8, u8)
         let to_x = |v: u8| bar.left() + bar.width() * (f32::from(v) / 255.0);
         let from_x =
             |x: f32| (((x - bar.left()) / bar.width()).clamp(0.0, 1.0) * 255.0).round() as u8;
-        if let Some(pos) = response.interact_pointer_pos() {
-            let x = pos.x;
-            // Grab the nearest handle and drag it, keeping left <= right.
+        // Which handle the current drag holds. An id per bar keeps the two
+        // cutoff bars of different editors apart.
+        let handle_id = response.id.with("cutoff_handle");
+        // Pick the handle for a new press: the nearest one, but on an exact tie
+        // (equal handles, e.g. both 0) follow the pointer side so the bar never
+        // locks the two handles together.
+        let pick = |x: f32| -> Handle {
             let d_left = (x - to_x(left)).abs();
             let d_right = (x - to_x(right)).abs();
-            if d_left <= d_right {
-                left = from_x(x).min(right);
+            if (d_left - d_right).abs() < 0.5 {
+                if from_x(x) >= right {
+                    Handle::Right
+                } else {
+                    Handle::Left
+                }
+            } else if d_left < d_right {
+                Handle::Left
             } else {
-                right = from_x(x).max(left);
+                Handle::Right
+            }
+        };
+        let mut held: Option<Handle> = ui
+            .data(|d| d.get_temp::<Option<Handle>>(handle_id))
+            .flatten();
+        if response.drag_started() || response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                held = Some(pick(pos.x));
+                ui.data_mut(|d| d.insert_temp(handle_id, held));
+            }
+        }
+        if !response.dragged() && response.drag_stopped() {
+            held = None;
+            ui.data_mut(|d| d.insert_temp(handle_id, None::<Handle>));
+        } else if !ui.input(|i| i.pointer.any_down()) {
+            held = None;
+            ui.data_mut(|d| d.insert_temp(handle_id, None::<Handle>));
+        }
+        // During a held drag move only the held handle (clamped so the pair
+        // never crosses), so crossing the other cursor cannot jump.
+        if let (Some(h), Some(pos)) = (held, response.interact_pointer_pos()) {
+            if response.dragged() {
+                let v = from_x(pos.x);
+                match h {
+                    Handle::Left => left = v.min(right),
+                    Handle::Right => right = v.max(left),
+                }
             }
         }
     }

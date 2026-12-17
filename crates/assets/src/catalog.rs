@@ -200,7 +200,6 @@ impl Catalog {
                     || name.ends_with(".xml")
                     || name.ends_with(".txt")
                     || is_preset_preview(&name)
-                    || matches!(name.as_str(), "preview.png" | "icon.png" | "mimetype")
                 {
                     continue;
                 }
@@ -622,21 +621,26 @@ fn matches_ext(path: &Path, kind: AssetKind) -> bool {
 /// never yield a bitmap asset (only `.kpp` presets are indexed, earlier in
 /// [`Catalog::scan_external`]). Returns `None` for a file in an unknown folder.
 fn kind_for_external(path: &Path, root: &Path, format: AssetFormat) -> Option<AssetKind> {
-    // Every component of the path *relative to the scan root*, plus the root's
-    // own folder name (a Krita root *is* `brushes/`, `patterns/` or
+    // Directory components of the path relative to the scan root, plus the
+    // root's own folder name (a Krita root *is* `brushes/`, `patterns/` or
     // `paintoppresets/`, so a file directly inside it has no such relative
-    // component). Lowercased for case-insensitive matching.
+    // component). The **file name** is deliberately excluded: a valid tip or
+    // texture named e.g. `icon_star.png` or `preview_grain.png` must not be
+    // discarded because its name contains a reserved word — only *directories*
+    // named icon/preview/preset exclude a file.
     let rel = path.strip_prefix(root).unwrap_or(path);
-    let mut comps: Vec<String> = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
     if let Some(name) = root.file_name().and_then(|s| s.to_str()) {
-        comps.push(name.to_ascii_lowercase());
+        dirs.push(name.to_ascii_lowercase());
     }
-    comps.extend(
-        rel.components()
+    let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    dirs.extend(
+        rel_parent
+            .components()
             .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_ascii_lowercase())),
     );
     // Anything under an icon/preview tree is never an asset.
-    if comps
+    if dirs
         .iter()
         .any(|c| c.contains("icon") || c.contains("screenshot") || c.contains("preview"))
     {
@@ -645,13 +649,13 @@ fn kind_for_external(path: &Path, root: &Path, format: AssetFormat) -> Option<As
     // `paintoppresets/` (and `presets/`) hold presets; a loose `.png` there is a
     // preset thumbnail, not a tip or pattern. Only `.kpp` (already handled) is
     // an asset, so nothing here is classified.
-    if comps
+    if dirs
         .iter()
         .any(|c| c.contains("paintoppreset") || c.contains("presets"))
     {
         return None;
     }
-    let has = |needles: &[&str]| comps.iter().any(|c| needles.iter().any(|n| c.contains(n)));
+    let has = |needles: &[&str]| dirs.iter().any(|c| needles.iter().any(|n| c.contains(n)));
     if has(&["pattern"]) {
         return Some(AssetKind::Pattern);
     }
@@ -725,9 +729,10 @@ fn file_name_lower(path: &Path) -> String {
 /// Krita MyPaint preset previews / thumbnails: `*_prev.png`, `*_preview.png`,
 /// and the fixed `preview.png` / `icon.png` names.
 fn is_preset_preview(name_lower: &str) -> bool {
-    name_lower.ends_with("_prev.png")
-        || name_lower.ends_with("_preview.png")
-        || matches!(name_lower, "preview.png" | "icon.png")
+    // Only the Krita MyPaint preview siblings. A bare `icon.png`/`preview.png`
+    // is NOT blanket-skipped: a valid tip named `icon.png` in `brushes/` must
+    // survive (reserved *folder* names are handled by `kind_for_external`).
+    name_lower.ends_with("_prev.png") || name_lower.ends_with("_preview.png")
 }
 
 /// Whether `name_lower` (a `.png`) is the preview of a MyPaint brush: either its
@@ -856,6 +861,32 @@ mod tests {
                 .any(|a| a.name.to_ascii_lowercase().contains("_prev")),
             "preview MyPaint ignorado: {:?}",
             catalog.assets()
+        );
+    }
+
+    #[test]
+    fn brushes_folder_png_name_with_reserved_word_is_kept() {
+        // A file *name* containing `icon`/`preview` is still a valid tip; only
+        // a reserved *directory* excludes it.
+        let dir = TempDir::new("reserved_names");
+        let brushes = dir.path().join("brushes");
+        write_png(&brushes.join("icon_star.png"), 8);
+        write_png(&brushes.join("preview_grain.png"), 6);
+        // A real reserved folder is ignored.
+        write_png(&brushes.join("icons").join("foo.png"), 5);
+
+        let catalog = scan(dir.path());
+        let mut tips = names_of(&catalog, AssetKind::BrushTip);
+        tips.sort();
+        assert_eq!(
+            tips,
+            vec!["icon_star".to_owned(), "preview_grain".to_owned()],
+            "nomes reservados válidos; pasta icons/ ignorada: {:?}",
+            catalog.assets()
+        );
+        assert!(
+            !catalog.assets().iter().any(|a| a.name == "foo"),
+            "brushes/icons/foo.png ignorado"
         );
     }
 

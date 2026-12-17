@@ -438,7 +438,8 @@ pub fn map_preset_xml(
         }
         // Offsets: the fixed `OffsetX/Y`, and the random per-stroke ranges
         // (`MaximumOffsetX/Y` with `isRandomOffsetX/Y`). Krita stores the max
-        // offset even when the axis is not random.
+        // offset even when the axis is not random; when the axis IS random the
+        // max is what the field means, so prefer it over the fixed offset.
         let ox = f32_param("Texture/Pattern/OffsetX").unwrap_or(0.0);
         let oy = f32_param("Texture/Pattern/OffsetY").unwrap_or(0.0);
         p.texture.offset = (ox, oy);
@@ -448,16 +449,12 @@ pub fn map_preset_xml(
         p.texture.random_offset_y = rnd_y;
         if rnd_x {
             if let Some(max) = f32_param("Texture/Pattern/MaximumOffsetX") {
-                if ox == 0.0 {
-                    p.texture.offset.0 = max;
-                }
+                p.texture.offset.0 = max;
             }
         }
         if rnd_y {
             if let Some(max) = f32_param("Texture/Pattern/MaximumOffsetY") {
-                if oy == 0.0 {
-                    p.texture.offset.1 = max;
-                }
+                p.texture.offset.1 = max;
             }
         }
         if let Some(v) = bool_param("Texture/Pattern/Invert") {
@@ -1334,7 +1331,9 @@ mod tests {
         );
         assert_eq!(p.texture.cutoff_left, 91);
         assert_eq!(p.texture.cutoff_right, 255);
-        assert!((p.texture.offset.0 - 3.0).abs() < 1e-6);
+        // X axis is random → offset.0 is the MaximumOffsetX (256), not the
+        // fixed OffsetX (3). Y axis is not random → keeps the fixed OffsetY (4).
+        assert!((p.texture.offset.0 - 256.0).abs() < 1e-6);
         assert!((p.texture.offset.1 - 4.0).abs() < 1e-6);
         assert!(p.texture.random_offset_x);
         assert!(!p.texture.random_offset_y);

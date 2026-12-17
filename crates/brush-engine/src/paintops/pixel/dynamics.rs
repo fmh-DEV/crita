@@ -713,14 +713,27 @@ pub(crate) fn texture_pattern_value(texture: &Texture, world_x: f32, world_y: f3
 /// [`texture_pattern_value`] with an extra `(dx, dy)` offset in canvas px,
 /// added after the configured `texture.offset` (used for the per-stroke random
 /// offset from [`stroke_texture_offset`]).
+///
+/// Offset semantics (Krita): for an axis with `random_offset_*` on, the
+/// per-stroke `delta` is the **only** offset (the field holds the maximum the
+/// random draw used); for an axis with it off, the fixed `texture.offset` is
+/// used as-is.
 pub(crate) fn texture_pattern_value_at(
     texture: &Texture,
     world_x: f32,
     world_y: f32,
     delta: (f32, f32),
 ) -> f32 {
-    let ox = texture.offset.0 + delta.0;
-    let oy = texture.offset.1 + delta.1;
+    let ox = if texture.random_offset_x {
+        delta.0
+    } else {
+        texture.offset.0
+    };
+    let oy = if texture.random_offset_y {
+        delta.1
+    } else {
+        texture.offset.1
+    };
     let scale = texture.effective_scale();
     if let Some(bitmap) = texture.bitmap.as_ref() {
         if bitmap.is_valid() {
@@ -762,20 +775,33 @@ pub(crate) fn texture_pattern_value_at(
 }
 
 /// The per-stroke random texture offset (Krita: `isRandomOffsetX/Y` with
-/// `MaximumOffsetX/Y`). When an axis is random, a deterministic value in
-/// `0..=max` (the bitmap's own width/height, or 256 px for a procedural
-/// pattern) is drawn from `seed`; otherwise that axis is `0.0` (the configured
-/// `texture.offset` is applied separately). Pure and allocation-free.
+/// `MaximumOffsetX/Y`). When an axis is random, `texture.offset.*` is the
+/// **maximum** magnitude of the draw: a deterministic value in
+/// `0.0..=offset.abs()` is drawn from `seed` (using the bitmap's own
+/// width/height, or 256 px for a procedural pattern, when the configured
+/// offset is 0). A non-random axis contributes `0.0` (the fixed `texture.offset`
+/// is applied directly by `texture_pattern_value_at`). Pure, allocation-free.
 pub(crate) fn stroke_texture_offset(texture: &Texture, seed: u64) -> (f32, f32) {
     if !texture.random_offset_x && !texture.random_offset_y {
         return (0.0, 0.0);
     }
-    let (mw, mh) = texture
+    let (dw, dh) = texture
         .bitmap
         .as_ref()
         .filter(|b| b.is_valid())
         .map(|b| (b.width as f32, b.height as f32))
         .unwrap_or((256.0, 256.0));
+    // The axis max is the configured offset magnitude, or the draw span when 0.
+    let max_x = if texture.offset.0.abs() > 0.0 {
+        texture.offset.0.abs()
+    } else {
+        dw
+    };
+    let max_y = if texture.offset.1.abs() > 0.0 {
+        texture.offset.1.abs()
+    } else {
+        dh
+    };
     // Two independent, deterministic draws from the stroke seed.
     let draw = |salt: u64| -> f32 {
         let mut h = seed ^ salt;
@@ -786,12 +812,12 @@ pub(crate) fn stroke_texture_offset(texture: &Texture, seed: u64) -> (f32, f32) 
     };
     (
         if texture.random_offset_x {
-            draw(0x51ED_270B_3AB1_9E37) * mw
+            draw(0x51ED_270B_3AB1_9E37) * max_x
         } else {
             0.0
         },
         if texture.random_offset_y {
-            draw(0xC2B2_AE3D_27D4_EB4F) * mh
+            draw(0xC2B2_AE3D_27D4_EB4F) * max_y
         } else {
             0.0
         },
@@ -804,25 +830,48 @@ pub(crate) fn stroke_texture_offset(texture: &Texture, seed: u64) -> (f32, f32) 
 /// `KisTextureOption::apply` branches.
 #[inline]
 pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) -> f32 {
-    let d = (strength * (1.0 - t)).clamp(0.0, 1.0);
-    // Soft texturing eases the transition, so the mode modulates the mask with
-    // an interpolated delta instead of the full one at the dab edge.
-    let d = if texture.soft_texturing { d * msk } else { d };
+    // Never create coverage outside the brush tip: a pixel the dab does not
+    // touch (`msk == 0`) must stay transparent no matter how bright the
+    // texture sample is (Lighten/HardMix would otherwise paint the square
+    // bounding-box corners).
+    if msk <= 0.0 {
+        return 0.0;
+    }
+    // The effective strength. `Soft texturing` eases the transition with the
+    // mask itself, so the mode modulates proportionally to the local coverage
+    // instead of cutting hard at the dab edge.
+    let eff = if texture.soft_texturing {
+        strength * msk
+    } else {
+        strength
+    }
+    .clamp(0.0, 1.0);
     let out = match texture.mode {
-        TexturingMode::Multiply => msk * (1.0 - d),
-        TexturingMode::Subtract => (msk - d).max(0.0),
-        TexturingMode::Darken => msk.min(1.0 - d),
-        TexturingMode::Lighten => msk.max(t),
+        // The darkening modes shrink the mask by a fraction of `1 - t`.
+        TexturingMode::Multiply => {
+            let d = (eff * (1.0 - t)).clamp(0.0, 1.0);
+            msk * (1.0 - d)
+        }
+        TexturingMode::Subtract => {
+            let d = (eff * (1.0 - t)).clamp(0.0, 1.0);
+            (msk - d).max(0.0)
+        }
+        TexturingMode::Darken => {
+            let d = (eff * (1.0 - t)).clamp(0.0, 1.0);
+            msk.min(1.0 - d)
+        }
+        // The rest interpolate the mask toward a mode-specific target by `eff`,
+        // so `strength == 0` is identity and `strength == 1` is the full mix.
+        TexturingMode::Lighten => {
+            let target = msk.max(t);
+            msk + (target - msk) * eff
+        }
         TexturingMode::HardMix => {
-            // Binary around the neutral point, weighted by strength: near-white
-            // samples keep the mask, dark samples open it fully.
+            // Binary around the neutral point: near-white samples keep the mask,
+            // dark samples open it fully.
             let n = texture.neutral_point.clamp(0.0, 1.0);
-            let hi = if t >= n { 1.0 } else { 0.0 };
-            if strength >= 1.0 {
-                hi
-            } else {
-                msk + (hi - msk) * strength
-            }
+            let target = if t >= n { 1.0 } else { 0.0 };
+            msk + (target - msk) * eff
         }
         TexturingMode::Overlay => {
             let blended = if msk < 0.5 {
@@ -830,10 +879,26 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
             } else {
                 1.0 - 2.0 * (1.0 - msk) * (1.0 - t)
             };
-            msk + (blended - msk) * strength
+            msk + (blended - msk) * eff
         }
-        TexturingMode::Height | TexturingMode::HeightPhotoshop => msk.min(t),
-        TexturingMode::LinearHeight => (msk - (1.0 - t)).max(0.0),
+        // Height: the sample caps the mask (a raised ridge keeps coverage only
+        // where the texture is high enough).
+        TexturingMode::Height => {
+            let target = msk.min(t);
+            msk + (target - msk) * eff
+        }
+        // (Photoshop) Height: the texture's height combined with the tip's
+        // coverage — a smooth elevation that falls to 0 as the heights do not
+        // overlap (target ≤ msk, so it can only remove coverage).
+        TexturingMode::HeightPhotoshop => {
+            let target = (msk + t - 1.0).clamp(0.0, msk);
+            msk + (target - msk) * eff
+        }
+        // Linear height: the deficit `1 - t` is subtracted linearly.
+        TexturingMode::LinearHeight => {
+            let target = (msk - (1.0 - t)).max(0.0);
+            msk + (target - msk) * eff
+        }
     };
     out.clamp(0.0, 1.0)
 }

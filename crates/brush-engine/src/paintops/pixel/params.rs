@@ -54,12 +54,15 @@ pub struct Texture {
     pub cutoff_left: u8,
     /// Fim do corte, `0..=255` (Krita: `CutoffRight`).
     pub cutoff_right: u8,
-    /// Deslocamento fixo do padrão em px (Krita: `MaximumOffsetX/Y` /
-    /// `OffsetX/Y`). Usado quando o eixo correspondente não é aleatório.
+    /// Deslocamento do padrão em px (Krita: `MaximumOffsetX/Y` / `OffsetX/Y`).
+    /// Com o eixo **não aleatório** é o offset fixo aplicado direto; com
+    /// `random_offset_*` ligado é o **máximo** (magnitude) do sorteio por traço.
     pub offset: (f32, f32),
-    /// Sorteia um deslocamento X por traço (Krita: `isRandomOffsetX`).
+    /// Sorteia um deslocamento X por traço em `0..=offset.0.abs()` (Krita:
+    /// `isRandomOffsetX`).
     pub random_offset_x: bool,
-    /// Sorteia um deslocamento Y por traço (Krita: `isRandomOffsetY`).
+    /// Sorteia um deslocamento Y por traço em `0..=offset.1.abs()` (Krita:
+    /// `isRandomOffsetY`).
     pub random_offset_y: bool,
     /// Inverte a amostra (`t = 1 - t`) (Krita: `Invert`).
     pub invert: bool,

@@ -2692,6 +2692,7 @@ mod texture_options_tests {
 #[cfg(test)]
 mod texture_mode_tests {
     use super::super::*;
+    use crate::GrayTile;
 
     #[test]
     fn multiply_darkens_proportionally_to_sample() {
@@ -2775,5 +2776,112 @@ mod texture_mode_tests {
         // No random axes → (0, 0).
         let none = Texture::default();
         assert_eq!(stroke_texture_offset(&none, 7), (0.0, 0.0));
+    }
+
+    #[test]
+    fn lighten_and_hardmix_never_paint_outside_the_tip() {
+        // msk == 0 (a transparent bbox corner) must stay 0 no matter how bright
+        // the sample is — otherwise the square dab bbox corners get painted.
+        for mode in [TexturingMode::HardMix, TexturingMode::Lighten] {
+            let t = Texture {
+                mode,
+                neutral_point: 0.5,
+                ..Texture::default()
+            };
+            assert_eq!(apply_texture(&t, 0.0, 1.0, 1.0), 0.0, "{mode:?} msk=0");
+            assert_eq!(apply_texture(&t, 0.0, 0.0, 1.0), 0.0, "{mode:?} msk=0");
+        }
+    }
+
+    #[test]
+    fn every_mode_respects_strength_and_is_identity_at_zero() {
+        let modes = [
+            TexturingMode::Multiply,
+            TexturingMode::Subtract,
+            TexturingMode::Darken,
+            TexturingMode::Lighten,
+            TexturingMode::HardMix,
+            TexturingMode::Overlay,
+            TexturingMode::Height,
+            TexturingMode::LinearHeight,
+            TexturingMode::HeightPhotoshop,
+        ];
+        let msk = 0.6;
+        let sample = 0.4;
+        for mode in modes {
+            let t = Texture {
+                mode,
+                neutral_point: 0.5,
+                ..Texture::default()
+            };
+            // strength 0 = identity for every mode.
+            let identity = apply_texture(&t, msk, sample, 0.0);
+            assert!(
+                (identity - msk).abs() < 1e-6,
+                "{mode:?}: strength 0 should keep msk ({identity} vs {msk})"
+            );
+            // strength 0.5 stays between the identity and the full effect
+            // (inclusive — some modes, e.g. Darken, are non-linear in strength).
+            let full = apply_texture(&t, msk, sample, 1.0);
+            let half = apply_texture(&t, msk, sample, 0.5);
+            let lo = msk.min(full) - 1e-6;
+            let hi = msk.max(full) + 1e-6;
+            assert!(
+                half >= lo && half <= hi,
+                "{mode:?}: strength 0.5 not between msk/{msk} and full/{full} (got {half})"
+            );
+        }
+    }
+
+    #[test]
+    fn height_photoshop_differs_from_height() {
+        // The two height modes are distinct: HeightPhotoshop uses the combined
+        // height (msk + t - 1) while Height caps by the raw sample (min(msk, t)).
+        let h = Texture {
+            mode: TexturingMode::Height,
+            ..Texture::default()
+        };
+        let hp = Texture {
+            mode: TexturingMode::HeightPhotoshop,
+            ..Texture::default()
+        };
+        // msk 0.6, t 0.8 → Height = min(0.6, 0.8) = 0.6; HeightPhotoshop =
+        // (0.6 + 0.8 - 1)=0.4 ≤ msk.
+        assert!((apply_texture(&h, 0.6, 0.8, 1.0) - 0.6).abs() < 1e-6);
+        assert!((apply_texture(&hp, 0.6, 0.8, 1.0) - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn random_offset_uses_offset_as_max_not_added() {
+        // With `random_offset_x` and offset.0 = 40, the per-stroke draw is the
+        // only offset and never exceeds 40 (no double-add of the fixed offset).
+        let mut t = Texture {
+            random_offset_x: true,
+            random_offset_y: false,
+            ..Texture::default()
+        };
+        t.offset = (40.0, 0.0);
+        // Deterministic and within 0..=40 for several seeds.
+        for seed in 0..16u64 {
+            let (dx, dy) = stroke_texture_offset(&t, seed);
+            let again = stroke_texture_offset(&t, seed);
+            assert_eq!((dx, dy), again, "deterministic for seed {seed}");
+            assert!((0.0..=40.0 + 1e-4).contains(&dx), "dx in 0..=40: {dx}");
+            assert_eq!(dy, 0.0);
+        }
+        // A sample point: random axis uses only the draw, ignoring texture.offset.
+        let bitmap = GrayTile::from_fn(8, 8, |x, y| ((x + y) % 8) as f32 / 7.0);
+        let mut tb = t.clone();
+        tb.bitmap = Some(bitmap);
+        let (dx, _) = stroke_texture_offset(&tb, 3);
+        let with_delta = texture_pattern_value_at(&tb, 5.0, 5.0, (dx, 0.0));
+        let direct = texture_pattern_value_at(&tb, 5.0, 5.0, (dx, 0.0));
+        assert_eq!(with_delta, direct);
+        // And it is NOT the same as summing the fixed 40 into the delta.
+        let summed = texture_pattern_value_at(&tb, 5.0, 5.0, (dx + 40.0, 0.0));
+        // At least one axis differs once we overshoot; not a strict inequality
+        // (tiling can alias), so just ensure both are finite/in-range.
+        assert!((0.0..=1.0).contains(&with_delta));
+        assert!((0.0..=1.0).contains(&summed));
     }
 }

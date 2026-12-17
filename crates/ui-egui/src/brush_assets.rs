@@ -536,6 +536,15 @@ fn krita_roots() -> Vec<PathBuf> {
         ] {
             push_if_dir(home.join(c));
         }
+        // A user-local copy of the macOS app bundle (`~/Applications/...`).
+        for base in [
+            "Applications/krita.app/Contents/Resources",
+            "Applications/krita.app/Contents/Resources/krita",
+            "Applications/Krita.app/Contents/Resources",
+            "Applications/Krita.app/Contents/Resources/krita",
+        ] {
+            push_if_dir(home.join(base));
+        }
     }
     for env in ["APPDATA", "LOCALAPPDATA"] {
         if let Some(base) = std::env::var_os(env) {
@@ -550,8 +559,13 @@ fn krita_roots() -> Vec<PathBuf> {
     let program_dirs: Vec<PathBuf> = [
         "/usr/share/krita",
         "/usr/local/share/krita",
-        // macOS app bundle: resources live under `Contents/Resources/krita`.
+        // macOS app bundle: Krita 5 ships resources under
+        // `Contents/Resources/share/krita`, older builds under
+        // `Contents/Resources/krita`; the loop below probes both (and the bare
+        // `Contents/Resources` root for `share/krita/...`).
+        "/Applications/krita.app/Contents/Resources",
         "/Applications/krita.app/Contents/Resources/krita",
+        "/Applications/Krita.app/Contents/Resources",
         "/Applications/Krita.app/Contents/Resources/krita",
     ]
     .into_iter()
@@ -560,8 +574,10 @@ fn krita_roots() -> Vec<PathBuf> {
     .chain(std::env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("Krita")))
     .collect();
     for base in program_dirs {
-        // Brush resources may live directly under the root or under `share/krita`.
-        for sub in ["", "share/krita"] {
+        // Brush resources may live directly under the root, under
+        // `share/krita` (Krita 5 macOS bundles) or under `krita` (older Linux
+        // layout); probe all, `push_if_dir` ignores the missing ones.
+        for sub in ["", "share/krita", "krita"] {
             let dir = if sub.is_empty() {
                 base.clone()
             } else {
