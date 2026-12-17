@@ -1,5 +1,6 @@
 //! Brush-editor tab bodies, split by area.
 
+mod blending;
 mod dynamics_tab;
 mod texture_masked;
 pub(crate) use texture_masked::{

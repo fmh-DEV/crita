@@ -2885,3 +2885,157 @@ mod texture_mode_tests {
         assert!((0.0..=1.0).contains(&summed));
     }
 }
+
+#[cfg(test)]
+mod composite_op_tests {
+    use super::super::*;
+    use crate::{BrushCompositeOp, Image, PaintingMode, Rgba};
+
+    fn base() -> PixelBrushParams {
+        let mut p = PixelBrushParams {
+            size: 40.0,
+            opacity: 1.0,
+            spacing: 0.1,
+            color: Rgba {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        p
+    }
+
+    /// A canvas pre-filled with opaque mid-blue so blends have a destination.
+    fn filled() -> Image {
+        Image::new(
+            80,
+            80,
+            Rgba {
+                r: 0.2,
+                g: 0.4,
+                b: 0.8,
+                a: 1.0,
+            },
+        )
+    }
+
+    fn paint_on(mut p: PixelBrushParams, img: &mut Image, mode: PaintingMode) {
+        p.color_dynamics.painting_mode = mode;
+        let brush = PixelBrush::new(p);
+        brush.dab(img, 40.0, 40.0, 1.0);
+    }
+
+    fn center(img: &Image) -> Rgba {
+        img.get(40, 40)
+    }
+
+    #[test]
+    fn normal_composite_matches_default_path_bit_for_bit() {
+        // `composite_op = Normal` must be identical to the default (no field set).
+        for mode in [PaintingMode::BuildUp, PaintingMode::Wash] {
+            let mut a = filled();
+            let mut pa = base();
+            pa.color_dynamics.painting_mode = mode;
+            PixelBrush::new(pa).dab(&mut a, 40.0, 40.0, 1.0);
+
+            let mut b = filled();
+            let mut pb = base();
+            pb.color_dynamics.painting_mode = mode;
+            pb.composite_op = BrushCompositeOp::Normal;
+            PixelBrush::new(pb).dab(&mut b, 40.0, 40.0, 1.0);
+
+            for y in 0..a.height {
+                for x in 0..a.width {
+                    let (ca, cb) = (a.get(x, y), b.get(x, y));
+                    assert!((ca.r - cb.r).abs() < 1e-6 && (ca.a - cb.a).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiply_darkens_buildup_and_wash() {
+        for mode in [PaintingMode::BuildUp, PaintingMode::Wash] {
+            let mut img = filled();
+            let mut p = base();
+            p.composite_op = BrushCompositeOp::Multiply;
+            paint_on(p, &mut img, mode);
+            let c = center(&img);
+            let dst = Rgba {
+                r: 0.2,
+                g: 0.4,
+                b: 0.8,
+                a: 1.0,
+            };
+            let src = Rgba {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            };
+            let want =
+                BrushCompositeOp::Multiply.blend_rgb([dst.r, dst.g, dst.b], [src.r, src.g, src.b]);
+            assert!((c.r - want[0]).abs() < 0.05, "{mode:?} r {}", c.r);
+            assert!((c.g - want[1]).abs() < 0.05, "{mode:?} g {}", c.g);
+            assert!((c.b - want[2]).abs() < 0.05, "{mode:?} b {}", c.b);
+        }
+    }
+
+    #[test]
+    fn overlay_composites_in_both_modes() {
+        for mode in [PaintingMode::BuildUp, PaintingMode::Wash] {
+            let mut img = filled();
+            let mut p = base();
+            p.composite_op = BrushCompositeOp::Overlay;
+            paint_on(p, &mut img, mode);
+            let c = center(&img);
+            // Result differs from the plain Normal deposit (which would be pure red).
+            assert!(
+                c.g < 0.9 || c.b < 0.9,
+                "{mode:?}: overlay changed the colour {c:?}"
+            );
+            assert!(c.r.is_finite() && c.a.is_finite());
+        }
+    }
+
+    #[test]
+    fn erase_composite_erases_destination() {
+        for mode in [PaintingMode::BuildUp, PaintingMode::Wash] {
+            let mut img = filled();
+            let mut p = base();
+            p.composite_op = BrushCompositeOp::Erase;
+            paint_on(p, &mut img, mode);
+            // Centre coverage removed (destination-out).
+            assert!(center(&img).a < 0.05, "{mode:?}: erase op must clear alpha");
+        }
+    }
+
+    #[test]
+    fn wash_multiply_does_not_self_multiply_across_dabs() {
+        // Two overlapping dabs of the SAME stroke with Wash+Multiply must not
+        // multiply the stroke into itself: each dab blends against the untouched
+        // baseline, so the second dab gives the same result as the first.
+        let mut p = base();
+        p.spacing = 0.06;
+        p.composite_op = BrushCompositeOp::Multiply;
+        p.color_dynamics.painting_mode = PaintingMode::Wash;
+        let mut img = filled();
+        let mut brush = PixelBrush::new(p);
+        brush.line_to(&mut img, &crate::PenSample::mouse(40.0, 40.0));
+        let after_first = center(&img);
+        for x in 40..48 {
+            brush.line_to(&mut img, &crate::PenSample::mouse(x as f32, 40.0));
+        }
+        let after_many = center(&img);
+        // The colour stays at the single-blend value (not squared/darkened by
+        // repeated self-multiply).
+        assert!(
+            (after_first.r - after_many.r).abs() < 0.06
+                && (after_first.g - after_many.g).abs() < 0.06,
+            "wash multiply self-multiplied: {after_first:?} -> {after_many:?}"
+        );
+    }
+}

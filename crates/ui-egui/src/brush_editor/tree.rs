@@ -31,6 +31,9 @@ const NAME: ColumnKey = ColumnKey::new("name");
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TreeNodeKey {
     General,
+    /// The `Blending Mode` selector node (first child of General, Krita's
+    /// position below Brush Tip). Select-only, no activation checkbox.
+    BlendingMode,
     Option(OptionId),
     Color,
     ColorItem(ColorItem),
@@ -46,6 +49,7 @@ impl TreeNodeKey {
             | TreeNodeKey::Color
             | TreeNodeKey::Texture
             | TreeNodeKey::Masked => 0,
+            TreeNodeKey::BlendingMode => 1,
             _ => 1,
         }
     }
@@ -59,7 +63,7 @@ impl TreeNodeKey {
 
     fn parent(self) -> Option<TreeNodeKey> {
         match self {
-            TreeNodeKey::Option(_) => Some(TreeNodeKey::General),
+            TreeNodeKey::BlendingMode | TreeNodeKey::Option(_) => Some(TreeNodeKey::General),
             TreeNodeKey::ColorItem(_) => Some(TreeNodeKey::Color),
             TreeNodeKey::MaskedItem(_) => Some(TreeNodeKey::Masked),
             _ => None,
@@ -69,6 +73,7 @@ impl TreeNodeKey {
     fn label(self) -> String {
         match self {
             TreeNodeKey::General => t("General"),
+            TreeNodeKey::BlendingMode => t("Blending Mode"),
             TreeNodeKey::Color => t("Color"),
             TreeNodeKey::Texture => t("Texture"),
             TreeNodeKey::Masked => t("Masked Brush"),
@@ -84,6 +89,7 @@ impl TreeNodeKey {
 fn all_nodes() -> Vec<TreeNodeKey> {
     let mut nodes = Vec::new();
     nodes.push(TreeNodeKey::General);
+    nodes.push(TreeNodeKey::BlendingMode);
     for id in OptionId::ALL {
         nodes.push(TreeNodeKey::Option(id));
     }

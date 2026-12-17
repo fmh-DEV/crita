@@ -41,6 +41,8 @@ pub struct AssetEntry {
     pub virtual_folder: String,
     pub favorite: bool,
     pub tags: Vec<String>,
+    /// For `BrushPreset` (`.kpp`): the Krita `paintopid`. `None` otherwise.
+    pub paintop_id: Option<String>,
 }
 
 impl AssetEntry {
@@ -58,6 +60,7 @@ impl AssetEntry {
             virtual_folder: m.virtual_folder.clone(),
             favorite: m.favorite,
             tags: m.tags(),
+            paintop_id: m.paintop_id.clone(),
         }
     }
 }
@@ -70,6 +73,11 @@ pub struct AppliedPreset {
     pub params: PixelBrushParams,
     pub unsupported_fields: Vec<String>,
     pub warnings: Vec<String>,
+    /// The preset's Krita `paintopid` (empty when the header did not carry one).
+    pub paintop_id: String,
+    /// Whether the preset's engine matches the active engine (ADR-0002). `false`
+    /// means the params are NOT safe to install on the current engine.
+    pub is_compatible: bool,
 }
 
 /// Owns the catalog, libraries, caches and user metadata.
@@ -458,16 +466,26 @@ impl BrushAssets {
     /// textures by name; marks the preset used. Returns the applied params + the
     /// import report (unsupported fields surface as a UI notice). `None` if the
     /// file is not a valid preset.
-    pub fn apply_kpp(&mut self, id: &AssetId) -> Option<AppliedPreset> {
+    pub fn apply_kpp(&mut self, id: &AssetId, active_engine_id: &str) -> Option<AppliedPreset> {
         let meta = self.catalog.get(id)?.clone();
+        // The preset's engine (from the header) decides compatibility (ADR-0002).
+        let is_compatible =
+            crita_assets::paintop_matches_engine(meta.paintop_id.as_deref(), active_engine_id);
         match crita_assets::import_kpp(&meta.source, &mut self.catalog) {
             Ok((params, report)) => {
-                self.catalog.mark_used(id, now_unix());
-                self.save_user_meta();
+                if is_compatible {
+                    self.catalog.mark_used(id, now_unix());
+                    self.save_user_meta();
+                }
                 Some(AppliedPreset {
                     params,
                     unsupported_fields: report.unsupported_fields,
                     warnings: report.warnings,
+                    paintop_id: meta
+                        .paintop_id
+                        .clone()
+                        .unwrap_or_else(|| report.paintop_id.clone()),
+                    is_compatible,
                 })
             }
             Err(e) => {
@@ -581,7 +599,28 @@ fn krita_roots() -> Vec<PathBuf> {
         bases.push(PathBuf::from(pf).join("Krita"));
     }
     roots.extend(resource_roots(&bases));
+    // macOS's case-insensitive filesystem makes `/Applications/krita.app` and
+    // `/Applications/Krita.app` both pass `is_dir()`, so two identical resource
+    // sets would be scanned under different `LibraryId`s.
+    dedup_canonical(roots)
+}
+
+/// Canonicalizes each root (falling back to the original when canonicalization
+/// fails) and drops duplicates — so two paths that resolve to the same
+/// directory (the case-insensitive macOS app-bundle aliases) are scanned once.
+fn dedup_canonical(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     roots
+        .into_iter()
+        .filter_map(|p| {
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(canon) {
+                Some(p)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// The existing `brushes`/`patterns`/`paintoppresets` folders under each `base`.
@@ -635,6 +674,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn dedup_canonical_collapses_macos_app_aliases() {
+        // On macOS a case-insensitive FS makes `krita.app` and `Krita.app` both
+        // resolve to the same dir; canonicalization then dedupes them. Simulate
+        // by feeding the same real dir twice (plus a distinct one).
+        let a = temp("dedup_a");
+        let b = temp("dedup_b");
+        let roots = vec![a.clone(), a.clone(), b.clone()];
+        let out = dedup_canonical(roots);
+        assert_eq!(out.len(), 2, "duplicates dropped: {out:?}");
+        assert!(out.contains(&a) && out.contains(&b));
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]

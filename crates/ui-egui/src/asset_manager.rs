@@ -100,7 +100,6 @@ impl Category {
 
 /// Ephemeral Asset Manager UI state (owned by `CritaApp`, persisted catalog in
 /// [`BrushAssets`]).
-#[derive(Default)]
 pub(crate) struct AssetManagerState {
     query: String,
     category: Option<Category>,
@@ -126,6 +125,31 @@ pub(crate) struct AssetManagerState {
     thumbs: std::collections::HashMap<(crita_assets::AssetId, u32), egui::TextureHandle>,
     /// A `.kpp` preset mapped this pass, for the app to install into the brush.
     pub(crate) preset_to_apply: Option<(crita_brush_engine::PixelBrushParams, Vec<String>, String)>,
+    /// Hide presets whose engine differs from the active engine (ADR-0002).
+    /// On by default so the grid only shows applicable presets.
+    only_compatible_presets: bool,
+}
+
+impl Default for AssetManagerState {
+    fn default() -> Self {
+        AssetManagerState {
+            query: String::new(),
+            category: None,
+            origin: None,
+            tag: None,
+            library: None,
+            selected: None,
+            zoom: 1.0,
+            import_requests: Vec::new(),
+            status: None,
+            confirm_remove: None,
+            pending_select: None,
+            new_tag: String::new(),
+            thumbs: std::collections::HashMap::new(),
+            preset_to_apply: None,
+            only_compatible_presets: true,
+        }
+    }
 }
 
 impl AssetManagerState {
@@ -136,6 +160,12 @@ impl AssetManagerState {
 
     pub(crate) fn set_status(&mut self, msg: impl Into<String>) {
         self.status = Some(msg.into());
+    }
+
+    /// Test-only: the current status line.
+    #[cfg(test)]
+    pub(crate) fn status_for_test(&self) -> Option<String> {
+        self.status.clone()
     }
 
     /// Marks `id` to be selected after the next refresh (post-import).
@@ -163,13 +193,20 @@ impl AssetManagerState {
         }
     }
 
-    /// The current filter for the grid.
-    fn filter(&self) -> AssetFilter<'_> {
+    /// The current filter for the grid. `engine_id` is the active brush engine
+    /// (used only when `only_compatible_presets` is on, to hide presets from
+    /// other engines).
+    fn filter<'a>(&'a self, engine_id: &'a str) -> AssetFilter<'a> {
         let cat = self.category.unwrap_or(Category::All);
         // A single-kind category narrows the kind; the composite ones
         // (Textures & Paper, Comic, All, …) are matched per-entry after the query.
         let kind = single_kind(cat);
         AssetFilter {
+            compatible_engine: if self.only_compatible_presets {
+                Some(engine_id)
+            } else {
+                None
+            },
             kind,
             origin: self.origin,
             library_id: self.library.as_ref(),
@@ -224,6 +261,7 @@ pub(crate) fn show(
     ui: &mut egui::Ui,
     state: &mut AssetManagerState,
     assets: &mut BrushAssets,
+    active_engine_id: &str,
 ) -> AssetApply {
     state.refresh(assets);
     let mut apply = AssetApply::None;
@@ -283,17 +321,32 @@ pub(crate) fn show(
                     .show(ui);
                 });
             });
-            let grid_h = (avail - 240.0).max(120.0);
+            // Engine-compatibility toggle (Krita: only presets for the active
+            // paint op). Dynamic label names the current engine.
+            let mut only = state.only_compatible_presets;
+            let label = format!(
+                "{} ({})",
+                t("Compatible with active engine"),
+                crita_assets::paintop_display_name(active_engine_id)
+            );
+            let out = craft::ui::choice::Checkbox::new(Bind::bound(&mut only))
+                .label(label)
+                .size(craft::theme::ControlSize::Sm)
+                .show(ui);
+            if out.value().is_some() {
+                state.only_compatible_presets = only;
+            }
+            let grid_h = (avail - 260.0).max(120.0);
             egui::ScrollArea::vertical()
                 .id_salt("am_grid")
                 .max_height(grid_h)
                 .show(ui, |ui| {
-                    if let Some(id) = grid(ui, state, assets) {
-                        apply_asset(&id, assets, state, &mut apply);
+                    if let Some(id) = grid(ui, state, assets, active_engine_id) {
+                        apply_asset(&id, assets, state, &mut apply, active_engine_id);
                     }
                 });
             ui.separator();
-            inspector(ui, state, assets, &mut apply);
+            inspector(ui, state, assets, &mut apply, active_engine_id);
         });
     });
     apply
@@ -467,9 +520,10 @@ fn grid(
     ui: &mut egui::Ui,
     state: &mut AssetManagerState,
     assets: &mut BrushAssets,
+    active_engine_id: &str,
 ) -> Option<crita_assets::AssetId> {
     let cat = state.category.unwrap_or(Category::All);
-    let mut entries = assets.query(&state.filter());
+    let mut entries = assets.query(&state.filter(active_engine_id));
     // Composite categories (Textures & Paper, Comic, Favorites, All) keep only
     // assets their `accepts` rule admits.
     entries.retain(|e| cat.accepts(e.kind, e.favorite));
@@ -484,7 +538,15 @@ fn grid(
             let tex = cached_thumb(ui.ctx(), state, assets, &entry.id, side);
             let selected = state.selected.as_ref() == Some(&entry.id);
             let label = entry.name.clone();
-            let detail = format!("{} · {}", entry.kind.folder(), entry.origin.as_str());
+            let detail = match &entry.paintop_id {
+                Some(op) => format!(
+                    "{} · {} · {}",
+                    entry.kind.folder(),
+                    crita_assets::paintop_display_name(op),
+                    entry.origin.as_str()
+                ),
+                None => format!("{} · {}", entry.kind.folder(), entry.origin.as_str()),
+            };
             let mut tile = Tile::new(label.clone())
                 .thumb(ThumbAspect::SQUARE, move |cx, rect| {
                     if let Some(h) = &tex {
@@ -528,6 +590,7 @@ fn inspector(
     state: &mut AssetManagerState,
     assets: &mut BrushAssets,
     apply: &mut AssetApply,
+    active_engine_id: &str,
 ) {
     let Some(id) = state.selected.clone() else {
         ui.label(t("Select an asset to inspect."));
@@ -542,12 +605,15 @@ fn inspector(
         }
         ui.vertical(|ui| {
             ui.label(egui::RichText::new(&entry.name).strong());
-            ui.label(format!(
-                "{} · {} · {}",
-                entry.kind.folder(),
-                entry.origin.as_str(),
-                entry.format.extension()
-            ));
+            // Include the preset's engine (Krita `paintopid`) when present.
+            let mut line = format!("{} · {}", entry.kind.folder(), entry.origin.as_str());
+            if let Some(op) = &entry.paintop_id {
+                line.push_str(" · ");
+                line.push_str(crita_assets::paintop_display_name(op));
+            }
+            line.push_str(" · ");
+            line.push_str(entry.format.extension());
+            ui.label(line);
             ui.label(format!("{}: {}", t("Library"), entry.library_id.as_str()));
             ui.label(format!("{}: {}", t("Folder"), entry.virtual_folder));
         });
@@ -584,7 +650,7 @@ fn inspector(
         });
     }
     if Button::new(t("Apply")).show(ui).clicked() {
-        apply_asset(&id, assets, state, apply);
+        apply_asset(&id, assets, state, apply, active_engine_id);
     }
 }
 
@@ -596,13 +662,43 @@ fn apply_asset(
     assets: &mut BrushAssets,
     state: &mut AssetManagerState,
     apply: &mut AssetApply,
+    active_engine_id: &str,
 ) {
     let Some(entry) = assets.entry(id) else {
         return;
     };
     match entry.kind {
         AssetKind::BrushPreset => {
-            if let Some(applied) = assets.apply_kpp(id) {
+            // ADR-0002: never force a preset from another engine into the
+            // active one. Refuse with a clear status instead.
+            if !crita_assets::paintop_matches_engine(entry.paintop_id.as_deref(), active_engine_id)
+            {
+                let preset_engine = entry
+                    .paintop_id
+                    .as_deref()
+                    .map(crita_assets::paintop_display_name)
+                    .unwrap_or("unknown engine");
+                state.set_status(format!(
+                    "Cannot apply '{}': uses {} (active engine is {})",
+                    entry.name,
+                    preset_engine,
+                    crita_assets::paintop_display_name(active_engine_id)
+                ));
+                return;
+            }
+            if let Some(applied) = assets.apply_kpp(id, active_engine_id) {
+                // Defensive: the outcome's compatibility is the source of truth
+                // even if the pre-check above somehow passed a stale flag.
+                if !applied.is_compatible {
+                    let preset_engine = crita_assets::paintop_display_name(&applied.paintop_id);
+                    state.set_status(format!(
+                        "Cannot apply '{}': uses {} (active engine is {})",
+                        entry.name,
+                        preset_engine,
+                        crita_assets::paintop_display_name(active_engine_id)
+                    ));
+                    return;
+                }
                 // The app reads this from `state` to install the preset.
                 state.preset_to_apply = Some((
                     applied.params.clone(),
@@ -687,5 +783,18 @@ pub(crate) fn apply_for_test(
     state: &mut AssetManagerState,
     apply: &mut AssetApply,
 ) {
-    apply_asset(id, assets, state, apply);
+    apply_asset(id, assets, state, apply, "defaultbrush");
+}
+
+/// Test-only: exercise the apply path with an explicit active engine id (to
+/// assert the ADR-0002 cross-engine refusal).
+#[cfg(test)]
+pub(crate) fn apply_for_test_with_engine(
+    id: &crita_assets::AssetId,
+    assets: &mut BrushAssets,
+    state: &mut AssetManagerState,
+    apply: &mut AssetApply,
+    active_engine_id: &str,
+) {
+    apply_asset(id, assets, state, apply, active_engine_id);
 }

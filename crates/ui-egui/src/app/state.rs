@@ -807,8 +807,13 @@ impl CritaApp {
     /// textures / presets to the active brush. Applies the selection into the
     /// `ToolState` + `BrushEditor` (the same fields the brush editor commits).
     pub(crate) fn asset_manager_panel(&mut self, ui: &mut egui::Ui) {
-        let apply =
-            crate::asset_manager::show(ui, &mut self.asset_manager, &mut self.brush_editor.assets);
+        let active_engine = self.tools.engine_id.clone();
+        let apply = crate::asset_manager::show(
+            ui,
+            &mut self.asset_manager,
+            &mut self.brush_editor.assets,
+            &active_engine,
+        );
 
         // A `.kpp` preset mapped by the panel is installed into the active brush.
         if let Some((params, _unsupported, name)) = self.asset_manager.preset_to_apply.take() {

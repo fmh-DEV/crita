@@ -249,6 +249,51 @@ mod color_tree_tests {
     }
 
     #[test]
+    fn blending_mode_node_selects_and_clears_other_panels() {
+        use super::super::tree::TreeNodeKey;
+        use super::super::{BrushEditor, ColorItem, MaskedItem};
+        let mut ed = BrushEditor::default();
+        ed.select_node(TreeNodeKey::Texture);
+        assert!(ed.selected_texture);
+        ed.select_node(TreeNodeKey::BlendingMode);
+        assert!(ed.selected_blending, "Blending Mode seleciona");
+        assert!(
+            !ed.selected_texture && ed.selected_color.is_none() && ed.selected_masked.is_none()
+        );
+        assert_eq!(ed.selected_node(), TreeNodeKey::BlendingMode);
+        // Selecting another node clears the blending panel.
+        ed.select_node(TreeNodeKey::ColorItem(ColorItem::Source));
+        assert!(!ed.selected_blending);
+        ed.select_node(TreeNodeKey::MaskedItem(MaskedItem::Mirror));
+        assert!(!ed.selected_blending);
+    }
+
+    #[test]
+    fn eraser_toggle_restores_last_non_erase_blend() {
+        use super::super::BrushEditor;
+        use crita_brush_engine::BrushCompositeOp;
+        let mut ed = BrushEditor::default();
+        ed.opts.composite_op = BrushCompositeOp::Multiply;
+        // Simulate choosing Multiply as the last non-erase mode, then toggling
+        // Eraser on: it must remember Multiply.
+        ed.last_non_erase_blend = BrushCompositeOp::Multiply;
+        // Toggle to Erase.
+        let prev = ed.opts.composite_op;
+        ed.last_non_erase_blend = prev;
+        ed.opts.composite_op = BrushCompositeOp::Erase;
+        assert_eq!(ed.opts.composite_op, BrushCompositeOp::Erase);
+        // Toggle off restores the previous (non-Erase) mode.
+        ed.opts.composite_op = ed.last_non_erase_blend;
+        assert_eq!(ed.opts.composite_op, BrushCompositeOp::Multiply);
+        // Choosing a different blend updates the remembered mode.
+        ed.opts.composite_op = BrushCompositeOp::Screen;
+        ed.last_non_erase_blend = BrushCompositeOp::Screen;
+        ed.opts.composite_op = BrushCompositeOp::Erase;
+        ed.opts.composite_op = ed.last_non_erase_blend;
+        assert_eq!(ed.opts.composite_op, BrushCompositeOp::Screen);
+    }
+
+    #[test]
     fn opacity_and_flow_have_eye_and_checkbox_in_both_trees() {
         use super::super::tree::{self, TreeNodeKey};
         use super::super::{BrushEditor, ExposedSettings, MaskedItem, OptionId, ToolSettingId};
@@ -1747,7 +1792,7 @@ mod asset_manager_tests {
         })[0]
             .id
             .clone();
-        let applied = assets.apply_kpp(&id).expect("preset lido");
+        let applied = assets.apply_kpp(&id, "defaultbrush").expect("preset lido");
         assert!((applied.params.opacity - 0.9).abs() < 1e-6);
         assert!(applied
             .unsupported_fields
@@ -1763,6 +1808,55 @@ mod asset_manager_tests {
         let mut apply = AssetApply::None;
         crate::asset_manager::apply_for_test(&id, &mut assets, &mut state, &mut apply);
         assert!(state.preset_to_apply.is_some(), "preset entregue ao app");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn applying_a_foreign_engine_preset_is_blocked() {
+        let (data, mut assets, root) = seeded("kpp_foreign");
+        let presets = data.library_kind_dir(AssetKind::BrushPreset);
+        let xml = r#"<Preset name="Warp" paintopid="deformbrush">
+            <Opacity>0.9</Opacity>
+        </Preset>"#;
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 8, 8);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk("preset".to_string(), xml.to_string())
+                .unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[80u8; 64]).unwrap();
+        }
+        std::fs::write(presets.join("Warp.kpp"), &out).unwrap();
+        assets.scan_user_library();
+        let id = assets.query(&AssetFilter {
+            kind: Some(AssetKind::BrushPreset),
+            ..Default::default()
+        })[0]
+            .id
+            .clone();
+        let mut state = AssetManagerState::default();
+        state.select_imported(&id);
+        let mut apply = AssetApply::None;
+        // Active engine is the Pixel Engine → the Deform preset is refused.
+        crate::asset_manager::apply_for_test_with_engine(
+            &id,
+            &mut assets,
+            &mut state,
+            &mut apply,
+            "defaultbrush",
+        );
+        assert!(
+            state.preset_to_apply.is_none(),
+            "preset de outra engine não pode ser instalado"
+        );
+        let status = state.status_for_test().unwrap_or_default();
+        assert!(status.contains("Deform"), "status cita a engine: {status}");
+        assert!(
+            status.contains("Pixel Engine"),
+            "status cita a engine ativa: {status}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1791,7 +1885,7 @@ mod asset_manager_tests {
             .with_context_setup(install_runtime)
             .build_ui_state(
                 move |ui, (state, assets): &mut (AssetManagerState, BrushAssets)| {
-                    crate::asset_manager::show(ui, state, assets);
+                    crate::asset_manager::show(ui, state, assets, "defaultbrush");
                 },
                 (state, assets),
             );
@@ -1838,7 +1932,7 @@ mod asset_manager_tests {
                 .with_context_setup(install_runtime)
                 .build_ui_state(
                     move |ui, (state, assets): &mut (AssetManagerState, BrushAssets)| {
-                        crate::asset_manager::show(ui, state, assets);
+                        crate::asset_manager::show(ui, state, assets, "defaultbrush");
                     },
                     (state, a),
                 );

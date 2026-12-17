@@ -365,6 +365,14 @@ fn index_bundle_file(
     } else {
         None
     };
+    // A `.kpp` preset carries its target `paintopid` in the header chunk.
+    let paintop_id = if is_kpp || kind == AssetKind::BrushPreset {
+        crate::kpp::read_kpp_header(path, &bytes)
+            .ok()
+            .and_then(|h| h.paintop_id)
+    } else {
+        None
+    };
     // Manifest tags for the file's path relative to the bundle root.
     let rel = path
         .strip_prefix(root)
@@ -401,6 +409,7 @@ fn index_bundle_file(
         favorite: false,
         last_used_at: None,
         source: path.to_path_buf(),
+        paintop_id,
     });
     Ok(())
 }
@@ -669,6 +678,45 @@ mod tests {
     fn slug_is_filesystem_safe() {
         assert_eq!(slug_for(Path::new("My Pack 1.kpp")), "my-pack-1");
         assert_eq!(slug_for(Path::new("...")), "pack");
+    }
+
+    /// A `.kpp` PNG carrying a preset chunk with `paintopid`.
+    fn kpp_with_paintop(paintopid: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 8, 8);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk(
+                "preset".to_string(),
+                format!("<Preset name=\"P\" paintopid=\"{paintopid}\"></Preset>"),
+            )
+            .unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[128u8; 64]).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn bundle_preset_carries_paintop_id() {
+        let dir = temp("bundle_paintop");
+        let zip = zip_of(&[
+            ("meta.xml", b"<meta><name>P</name></meta>"),
+            (
+                "paintoppresets/deform.kpp",
+                &kpp_with_paintop("deformbrush"),
+            ),
+        ]);
+        let dest = dir.join("packs").join("bp");
+        let mut catalog = Catalog::default();
+        import_bundle_bytes(&mut catalog, &zip, &dest, "bp").unwrap();
+        let preset = catalog
+            .assets()
+            .iter()
+            .find(|a| a.kind == AssetKind::BrushPreset)
+            .expect("preset do bundle indexado");
+        assert_eq!(preset.paintop_id.as_deref(), Some("deformbrush"));
     }
 
     #[test]

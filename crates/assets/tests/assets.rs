@@ -54,6 +54,7 @@ fn meta(id: &str, name: &str, kind: BrushAssetKind, tags: &[&str], source: &str)
         favorite: false,
         last_used_at: None,
         source: PathBuf::from(source),
+        paintop_id: None,
     }
 }
 

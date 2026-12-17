@@ -33,6 +33,9 @@ pub struct KppHeader {
     pub height: u32,
     /// Whether a `"preset"` text chunk is present (so a load will find XML).
     pub has_preset_chunk: bool,
+    /// The Krita `paintopid` (`<Preset paintopid="...">`), read from the header's
+    /// text chunk without a full XML parse. `None` when absent.
+    pub paintop_id: Option<String>,
 }
 
 /// Why a `.kpp` could not be read/mapped. Never panics.
@@ -83,12 +86,44 @@ pub fn read_kpp_header(_path: &Path, bytes: &[u8]) -> Result<KppHeader, KppError
         .read_info()
         .map_err(|e| KppError::NoPreset(e.to_string()))?;
     let info = reader.info();
-    let has = find_preset_text(info).is_some();
+    let preset = find_preset_text(info);
+    let has = preset.is_some();
+    let paintop_id = preset.as_deref().and_then(paintop_id_from_preset_text);
     Ok(KppHeader {
         width: info.width,
         height: info.height,
         has_preset_chunk: has,
+        paintop_id,
     })
+}
+
+/// Extracts the `paintopid="..."` attribute from the `<Preset ...>` tag of a
+/// preset text chunk, without parsing the whole XML. Returns `None` if the tag
+/// or attribute is absent.
+fn paintop_id_from_preset_text(text: &str) -> Option<String> {
+    // Find the `<Preset` opening tag.
+    let start = text.find("<Preset")?;
+    let tag = &text[start..];
+    let tag_end = tag.find('>')?;
+    let tag = &tag[..tag_end];
+    let attr = "paintopid";
+    let at = tag.find(attr)?;
+    let rest = &tag[at + attr.len()..];
+    // Expect optional whitespace, `=`, whitespace, then a quoted value.
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let body = &rest[1..];
+    let end = body.find(quote)?;
+    let id = body[..end].trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_owned())
+    }
 }
 
 /// Reads the `.kpp` from disk and extracts its preset XML + name.
@@ -339,6 +374,21 @@ pub fn map_preset_xml(
             _ => PaintingMode::BuildUp,
         };
         report.mapped_fields.push(format!("painting_mode: {mode}"));
+    }
+    // Blending mode (Krita: CompositeOp, e.g. "multiply"). Distinct from the
+    // painting mode; a mapped op leaves the fast path only when != Normal.
+    let composite_op = param("CompositeOp")
+        .map(str::to_owned)
+        .or_else(|| text_of("CompositeOp"));
+    if let Some(v) = composite_op {
+        if let Some(op) = crita_brush_engine::BrushCompositeOp::from_krita_id(&v) {
+            p.composite_op = op;
+            report
+                .mapped_fields
+                .push(format!("composite_op: {}", op.label()));
+        } else {
+            report.unsupported_fields.push(format!("CompositeOp ({v})"));
+        }
     }
     if bool_param("EraserMode")
         .or_else(|| bool_of("Eraser"))
@@ -914,7 +964,6 @@ fn report_unsupported(
     const UNSUPPORTED_PARAMS: &[(&str, &str)] = &[
         ("MaskedBrush", "MaskedBrush"),
         ("ColorSource", "ColorSource"),
-        ("CompositeOp", "CompositeOp"),
         ("SmudgeRadius", "SmudgeRadius"),
         ("SmudgeLength", "SmudgeLength"),
         ("ColorRate", "ColorRate"),
@@ -939,7 +988,6 @@ fn report_unsupported(
     for name in [
         "MaskedBrush",
         "ColorSource",
-        "CompositeOp",
         "Smudge",
         "Mirror",
         "Sharpness",
@@ -1112,6 +1160,50 @@ fn preset_name_from_xml(xml: &str) -> Option<String> {
     doc.root_element().attribute("name").map(str::to_owned)
 }
 
+/// Whether `id` is one of the Pixel-Brush paintop ids Krita uses.
+pub fn is_pixel_paintop(id: &str) -> bool {
+    PAINTBRUSH_IDS.iter().any(|p| p.eq_ignore_ascii_case(id))
+}
+
+/// The Krita paint-op display name for a `paintopid` (falls back to the id
+/// itself for unknown engines).
+pub fn paintop_display_name(id: &str) -> &str {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "paintbrush" | "kisbrushop" | "defaultbrush" => "Pixel Engine",
+        "colorsmudge" | "colorsmudgeop" => "Color Smudge",
+        "mypaintbrush" | "mypaint" => "MyPaint",
+        "filter" => "Filter",
+        "deformbrush" | "deform" => "Deform",
+        "duplicate" => "Clone",
+        "sketchbrush" | "sketch" => "Sketch",
+        "spraybrush" | "spray" => "Spray",
+        "hairybrush" | "hairy" => "Bristle",
+        "hatchingbrush" | "hatching" => "Hatching",
+        "gridbrush" | "grid" => "Grid",
+        "tangentnormal" => "Tangent Normal",
+        "curvebrush" | "curve" => "Curve",
+        "particlebrush" | "particle" => "Particle",
+        "dynabrush" | "dyna" => "Dyna",
+        "experimentbrush" => "Shape",
+        "chalkbrush" | "chalk" => "Chalk",
+        "roundmarker" | "quickbrush" | "quick" => "Quick Brush",
+        _ => id,
+    }
+}
+
+/// Whether a preset whose `paintopid` is `preset_paintop` can be applied to the
+/// active engine `active_engine_id` (ADR-0002: never force a preset from a
+/// different engine into the wrong one). The Pixel Engine (`defaultbrush`)
+/// accepts presets with no `paintopid` and every pixel paintop; other engines
+/// accept only their own id.
+pub fn paintop_matches_engine(preset_paintop: Option<&str>, active_engine_id: &str) -> bool {
+    if active_engine_id.eq_ignore_ascii_case("defaultbrush") {
+        preset_paintop.is_none_or(is_pixel_paintop)
+    } else {
+        preset_paintop.is_some_and(|id| id.eq_ignore_ascii_case(active_engine_id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1148,6 +1240,70 @@ mod tests {
         <MaskedBrush/>
         <ColorSource>2</ColorSource>
     </Preset>"#;
+
+    #[test]
+    fn header_extracts_paintop_id() {
+        let h = read_kpp_header(Path::new("x.kpp"), &kpp_png(PRESET)).unwrap();
+        assert_eq!(h.paintop_id.as_deref(), Some("paintbrush"));
+        // A preset without paintopid yields None (no panic).
+        let h2 =
+            read_kpp_header(Path::new("x.kpp"), &kpp_png("<Preset name=\"N\"></Preset>")).unwrap();
+        assert_eq!(h2.paintop_id, None);
+    }
+
+    #[test]
+    fn composite_op_param_maps_to_brush_mode() {
+        let xml = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="CompositeOp" type="string">multiply</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (params, report) = map_preset_xml(xml, &mut cat, Some("M")).unwrap();
+        assert_eq!(
+            params.composite_op,
+            crita_brush_engine::BrushCompositeOp::Multiply
+        );
+        assert!(
+            !report
+                .unsupported_fields
+                .iter()
+                .any(|f| f.contains("CompositeOp")),
+            "CompositeOp não pode ir para unsupported: {:?}",
+            report.unsupported_fields
+        );
+        assert!(report
+            .mapped_fields
+            .iter()
+            .any(|f| f.starts_with("composite_op")));
+        // An unknown id reports unsupported instead.
+        let xml2 = r#"<Preset paintopid="paintbrush" name="U">
+            <param name="CompositeOp" type="string">not_a_mode</param>
+        </Preset>"#;
+        let (_, rep2) = map_preset_xml(xml2, &mut cat, Some("U")).unwrap();
+        assert!(rep2
+            .unsupported_fields
+            .iter()
+            .any(|f| f.contains("CompositeOp (not_a_mode)")));
+    }
+
+    #[test]
+    fn paintop_helpers_display_and_engine_match() {
+        assert!(is_pixel_paintop("defaultbrush"));
+        assert!(is_pixel_paintop("KisBrushOp"));
+        assert!(!is_pixel_paintop("colorsmudge"));
+        assert_eq!(paintop_display_name("defaultbrush"), "Pixel Engine");
+        assert_eq!(paintop_display_name("deformbrush"), "Deform");
+        assert_eq!(paintop_display_name("colorsmudge"), "Color Smudge");
+        assert_eq!(paintop_display_name("unknownx"), "unknownx");
+        // Pixel engine accepts None + pixel ids, rejects other engines.
+        assert!(paintop_matches_engine(None, "defaultbrush"));
+        assert!(paintop_matches_engine(Some("paintbrush"), "defaultbrush"));
+        assert!(!paintop_matches_engine(Some("deformbrush"), "defaultbrush"));
+        assert!(!paintop_matches_engine(Some("filter"), "defaultbrush"));
+        assert!(!paintop_matches_engine(Some("colorsmudge"), "defaultbrush"));
+        // A non-pixel engine accepts only its own id.
+        assert!(paintop_matches_engine(Some("colorsmudge"), "colorsmudge"));
+        assert!(!paintop_matches_engine(Some("paintbrush"), "colorsmudge"));
+    }
 
     #[test]
     fn header_reads_dims_and_preset_chunk_presence() {

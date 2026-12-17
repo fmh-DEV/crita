@@ -912,6 +912,11 @@ pub struct PixelBrushParams {
     /// Sampled bitmap for the `Predefined`/`Text` tabs (Krita: PredefinedBrushData
     /// / rasterised TextBrushData). Ignored when `brush_type == Auto`.
     pub sampled: crate::tip::SampledTip,
+    /// Per-brush blending mode (Krita: `CompositeOp`), distinct from
+    /// `color_dynamics.painting_mode` (BuildUp/Wash/Erase). `Normal` keeps the
+    /// bit-identical fast path; `Erase` erases (destination-out) like the erase
+    /// painting mode; others blend the dab colour with the canvas.
+    pub composite_op: crate::composite::BrushCompositeOp,
 }
 
 /// Auto-mix da cor do pincel com o canvas (modelo ColorPlus, ADR-0005).
@@ -994,6 +999,7 @@ impl Default for PixelBrushParams {
             precision: PrecisionMode::default(),
             brush_type: crate::tip::BrushType::Auto,
             sampled: crate::tip::SampledTip::default(),
+            composite_op: crate::composite::BrushCompositeOp::Normal,
         }
     }
 }

@@ -365,7 +365,8 @@ impl PixelBrush {
         // Transparent color: subtract coverage (destination-out) instead of
         // depositing paint. Coverage (`msk·opacity·src.a`) is what removes alpha;
         // colour dynamics/pickup are irrelevant in this mode.
-        let erase = params.color_dynamics.painting_mode.is_erase();
+        let erase = params.color_dynamics.painting_mode.is_erase()
+            || params.composite_op == crate::composite::BrushCompositeOp::Erase;
         let left = left_f as i32;
         let top = top_f as i32;
         let (sw, sh) = (surface.width() as i32, surface.height() as i32);
@@ -519,7 +520,7 @@ impl PixelBrush {
                         (src.r, src.g, src.b)
                     };
                     let (iw, ih) = (surface.width(), surface.height());
-                    let out = w.paint_texel(
+                    let out = w.paint_texel_with_op(
                         px,
                         py,
                         |qx, qy| {
@@ -529,23 +530,34 @@ impl PixelBrush {
                         },
                         Rgba { r, g, b, a: 1.0 },
                         src_alpha,
+                        params.composite_op,
                     );
                     surface.set_pixel(px as usize, py as usize, out);
                     continue;
                 }
-                // BuildUp: direct composition, lerp `dst -> src` by coverage.
-                let (r, g, b) = if dst.a > f32::EPSILON {
-                    (
-                        dst.r + (src.r - dst.r) * src_alpha,
-                        dst.g + (src.g - dst.g) * src_alpha,
-                        dst.b + (src.b - dst.b) * src_alpha,
-                    )
-                } else {
-                    (src.r, src.g, src.b)
-                };
-                // Alfa: alpha-darken Creamy (união), não máx-cobertura.
+                // Alfa: alpha-darken Creamy (união), não máx-cobertura (o modo
+                // Normal preserva bit-a-bit o caminho anterior).
                 let a = alpha_darken_alpha(flow, opacity, average_opacity, src_alpha, dst.a, msk)
                     .clamp(0.0, 1.0);
+                // Cor por modo de blending. `Normal` mantém exatamente o lerp
+                // `dst -> src` por cobertura (fast path idêntico); os demais
+                // usam o blend funcional + Porter-Duff com `src_alpha`.
+                let (r, g, b) = if params.composite_op == crate::composite::BrushCompositeOp::Normal
+                {
+                    if dst.a > f32::EPSILON {
+                        (
+                            dst.r + (src.r - dst.r) * src_alpha,
+                            dst.g + (src.g - dst.g) * src_alpha,
+                            dst.b + (src.b - dst.b) * src_alpha,
+                        )
+                    } else {
+                        (src.r, src.g, src.b)
+                    }
+                } else {
+                    let out =
+                        crate::blend::blend_pixel_with_op(params.composite_op, dst, src, src_alpha);
+                    (out.r, out.g, out.b)
+                };
                 // Dithering sub-nível da cor (só com dinâmica ativa) para
                 // matar o banding de 8-bit no zoom; ±0.5 nível hashed/pixel.
                 let (r, g, b) = if dither {

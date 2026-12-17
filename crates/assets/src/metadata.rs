@@ -39,6 +39,10 @@ pub struct AssetMetadata {
     pub last_used_at: Option<u64>,
     /// Where the asset lives on disk (for lazy loading / diagnostics).
     pub source: PathBuf,
+    /// For a `BrushPreset` (`.kpp`): the Krita `paintopid` the preset targets
+    /// (e.g. `defaultbrush` / Pixel Engine, `colorsmudge`, `deformbrush`).
+    /// `None` for kinds other than `BrushPreset`.
+    pub paintop_id: Option<String>,
 }
 
 impl AssetMetadata {

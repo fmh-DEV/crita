@@ -11,6 +11,7 @@
 
 pub mod blend;
 pub mod color;
+pub mod composite;
 pub mod curve;
 pub mod mask;
 pub mod paintops;
@@ -22,10 +23,11 @@ pub mod stroke;
 pub mod surface;
 pub mod tip;
 
-pub use blend::{mix, src_over};
+pub use blend::{blend_pixel_with_op, mix, src_over};
 pub use color::pbm::pbm_mix;
 pub use color::spectral::spectral_mix;
 pub use color::{mix_colors, mix_colors_stable, ColorMixMode};
+pub use composite::{BlendCategory, BrushCompositeOp};
 pub use curve::{CubicCurve, CurvePoint};
 pub use mask::{
     dab_bounds, dab_grid_bounds, dab_mask_size, AutoBrushMask, BrushTip, DabGeometry, MaskType,

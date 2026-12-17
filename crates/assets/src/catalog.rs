@@ -62,6 +62,10 @@ pub struct AssetFilter<'a> {
     pub query: &'a str,
     /// Hide assets whose library is disabled (active-use lists).
     pub enabled_only: bool,
+    /// When `Some(engine_id)`, keep only `BrushPreset`s whose `paintopid` is
+    /// compatible with that engine (ADR-0002). Non-preset kinds are never
+    /// filtered by this field (tips/patterns/textures always pass).
+    pub compatible_engine: Option<&'a str>,
 }
 
 /// The asset catalog: metadata + libraries + user opinions.
@@ -153,7 +157,7 @@ impl Catalog {
     pub fn scan_external(&mut self, root: &ScanRoot) -> ScanReport {
         let lib = LibraryInfo::new(
             LibraryId::derived(LibraryKind::ExternalFolder, &root.path),
-            format!("External: {}", folder_name(&root.path)),
+            krita_library_name(&root.path),
             LibraryKind::ExternalFolder,
             root.path.clone(),
         );
@@ -292,6 +296,15 @@ impl Catalog {
         } else {
             (0, 0, 1.0)
         };
+        // A `.kpp` preset exposes its target `paintopid` in the PNG header's
+        // preset text chunk (no XML parse needed).
+        let paintop_id = if is_kpp || kind == AssetKind::BrushPreset {
+            crate::kpp::read_kpp_header(path, &bytes)
+                .ok()
+                .and_then(|h| h.paintop_id)
+        } else {
+            None
+        };
         let suggested_spacing = if kind == AssetKind::BrushTip && (spacing_raw - 1.0).abs() > 1e-6 {
             Some(spacing_raw)
         } else {
@@ -322,6 +335,7 @@ impl Catalog {
             favorite: false,
             last_used_at: None,
             source: path.to_path_buf(),
+            paintop_id,
         });
         Ok(())
     }
@@ -568,6 +582,14 @@ impl Catalog {
             .filter(|m| filter.tag.is_none_or(|t| m.has_tag(t)))
             .filter(|m| m.matches(filter.query))
             .filter(|m| !filter.enabled_only || self.is_library_enabled(&m.library_id))
+            .filter(|m| match filter.compatible_engine {
+                // Only presets are subject to engine compatibility; every other
+                // kind (tips/patterns/textures) passes untouched.
+                Some(engine) if m.kind == AssetKind::BrushPreset => {
+                    crate::kpp::paintop_matches_engine(m.paintop_id.as_deref(), engine)
+                }
+                _ => true,
+            })
             .collect();
         if let Some(n) = filter.recent {
             out.sort_by_key(|m| std::cmp::Reverse(m.last_used_at));
@@ -603,6 +625,32 @@ fn folder_name(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("external")
         .to_owned()
+}
+
+/// The label for an external scan root's library: distinguishes a Krita app
+/// bundle (`"Krita App: brushes"`), a per-user Krita profile
+/// (`"Krita User: brushes"`) and anything else (`"External: <folder>"`), so the
+/// Libraries column does not show several identical "External: brushes" rows.
+fn krita_library_name(path: &Path) -> String {
+    let s = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let folder = folder_name(path);
+    let is_app = s.contains(".app")
+        || s.contains("/applications/krita")
+        || s.contains("/usr/share/krita")
+        || s.contains("/usr/local/share/krita");
+    let is_user = s.contains("application support/krita")
+        || s.contains(".local/share/krita")
+        || (s.contains("/applications/") && !s.contains(".app"));
+    if is_app {
+        format!("Krita App: {folder}")
+    } else if is_user {
+        format!("Krita User: {folder}")
+    } else {
+        format!("External: {folder}")
+    }
 }
 
 fn ext_lower(path: &Path) -> Option<String> {
@@ -861,6 +909,128 @@ mod tests {
                 .any(|a| a.name.to_ascii_lowercase().contains("_prev")),
             "preview MyPaint ignorado: {:?}",
             catalog.assets()
+        );
+    }
+
+    /// A `.kpp` PNG carrying a preset text chunk with the given `paintopid`.
+    fn write_kpp(path: &Path, paintopid: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let xml = format!("<Preset name=\"P\" paintopid=\"{paintopid}\"></Preset>");
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 8, 8);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.add_text_chunk("preset".to_string(), xml).unwrap();
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[128u8; 64]).unwrap();
+    }
+
+    #[test]
+    fn index_file_fills_paintop_id_for_kpp_only() {
+        let dir = TempDir::new("paintop");
+        let presets = dir.path().join("paintoppresets");
+        write_kpp(&presets.join("preset.kpp"), "deformbrush");
+        write_png(&dir.path().join("patterns").join("paper.png"), 4);
+        let catalog = scan(dir.path());
+        let kpp = catalog
+            .assets()
+            .iter()
+            .find(|a| a.kind == AssetKind::BrushPreset)
+            .expect("preset indexado");
+        assert_eq!(kpp.paintop_id.as_deref(), Some("deformbrush"));
+        let pat = catalog
+            .assets()
+            .iter()
+            .find(|a| a.kind == AssetKind::Pattern)
+            .expect("pattern indexado");
+        assert_eq!(pat.paintop_id, None, "não-preset sem paintop_id");
+    }
+
+    #[test]
+    fn compatible_engine_filter_hides_other_engine_presets_only() {
+        let dir = TempDir::new("compat");
+        std::fs::create_dir_all(dir.path().join("paintoppresets")).unwrap();
+        std::fs::create_dir_all(dir.path().join("patterns")).unwrap();
+        write_kpp(
+            &dir.path().join("paintoppresets").join("pixel.kpp"),
+            "paintbrush",
+        );
+        write_kpp(
+            &dir.path().join("paintoppresets").join("deform.kpp"),
+            "deformbrush",
+        );
+        write_kpp(
+            &dir.path().join("paintoppresets").join("filter.kpp"),
+            "filter",
+        );
+        write_kpp(
+            &dir.path().join("paintoppresets").join("smudge.kpp"),
+            "colorsmudge",
+        );
+        write_png(&dir.path().join("patterns").join("grain.png"), 4);
+        write_png(&dir.path().join("brushes").join("tip.png"), 6);
+        let catalog = scan(dir.path());
+
+        // defaultbrush active → keep only the pixel preset; tips/patterns pass.
+        let filtered = catalog.query(&AssetFilter {
+            compatible_engine: Some("defaultbrush"),
+            ..Default::default()
+        });
+        let presets: Vec<&str> = filtered
+            .iter()
+            .filter(|m| m.kind == AssetKind::BrushPreset)
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(presets, vec!["pixel"], "só o preset pixel: {presets:?}");
+        assert!(
+            filtered
+                .iter()
+                .any(|m| m.kind == AssetKind::Pattern && m.name == "grain"),
+            "pattern não é filtrado pela engine"
+        );
+        assert!(
+            filtered
+                .iter()
+                .any(|m| m.kind == AssetKind::BrushTip && m.name == "tip"),
+            "tip não é filtrado pela engine"
+        );
+        // Without the filter every preset passes.
+        let all = catalog.query(&AssetFilter::default());
+        assert_eq!(
+            all.iter()
+                .filter(|m| m.kind == AssetKind::BrushPreset)
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn krita_library_name_distinguishes_app_user_and_external() {
+        assert_eq!(
+            krita_library_name(Path::new(
+                "/Applications/krita.app/Contents/Resources/share/krita/brushes"
+            )),
+            "Krita App: brushes"
+        );
+        assert_eq!(
+            krita_library_name(Path::new("/usr/share/krita/patterns")),
+            "Krita App: patterns"
+        );
+        assert_eq!(
+            krita_library_name(Path::new(
+                "/Users/x/Library/Application Support/Krita/paintoppresets"
+            )),
+            "Krita User: paintoppresets"
+        );
+        assert_eq!(
+            krita_library_name(Path::new("/Users/x/.local/share/krita/brushes")),
+            "Krita User: brushes"
+        );
+        assert_eq!(
+            krita_library_name(Path::new("/tmp/external/brushes")),
+            "External: brushes"
         );
     }
 

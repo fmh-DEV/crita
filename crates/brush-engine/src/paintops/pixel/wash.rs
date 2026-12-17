@@ -108,14 +108,43 @@ impl WashBuffer {
     /// into the **stroke channel only** (dst = stroke alpha, isolated from the
     /// canvas — fixes Wash double-apply), and returns the composed visible pixel
     /// (baseline over which the stroke is laid). 2 map lookups/pixel, fast hash.
+    /// The `Normal` fast path; `op.rs` calls [`paint_texel_with_op`](Self::paint_texel_with_op)
+    /// directly with the brush's `composite_op`.
+    #[allow(dead_code)]
     #[inline]
     pub fn paint_texel(
+        &mut self,
+        px: i32,
+        py: i32,
+        orig_at: impl FnMut(i32, i32) -> Rgba,
+        color: Rgba,
+        cov: f32,
+    ) -> Rgba {
+        self.paint_texel_with_op(
+            px,
+            py,
+            orig_at,
+            color,
+            cov,
+            crate::composite::BrushCompositeOp::Normal,
+        )
+    }
+
+    /// Like [`paint_texel`](Self::paint_texel), but composes the accumulated
+    /// stroke over the baseline with `op` instead of a fixed `src_over`. With
+    /// `op != Normal`, the stroke's accumulated colour (not the canvas) is the
+    /// blend source, so `Multiply`/`Overlay` in `Wash` never multiply the stroke
+    /// into itself at overlapping dabs of the same stroke; the canvas is the
+    /// blend base exactly once.
+    #[inline]
+    pub fn paint_texel_with_op(
         &mut self,
         px: i32,
         py: i32,
         mut orig_at: impl FnMut(i32, i32) -> Rgba,
         color: Rgba,
         cov: f32,
+        op: crate::composite::BrushCompositeOp,
     ) -> Rgba {
         if cov <= 0.0 {
             return orig_at(px, py);
@@ -167,15 +196,30 @@ impl WashBuffer {
         // dark each dab — enough to break `mix_colors_stable`'s identity
         // threshold and drift the hue/brightness on an empty canvas. `src_over`
         // keeps pure straight alpha at every `0.0 <= base.a <= 1.0`.
-        crate::blend::src_over(
-            base,
+        let stroke = Rgba {
+            r: stc.r,
+            g: stc.g,
+            b: stc.b,
+            a,
+        };
+        if op == crate::composite::BrushCompositeOp::Normal {
+            crate::blend::src_over(base, stroke)
+        } else {
+            // A non-Normal op blends the stroke's colour with the untouched
+            // canvas baseline once (the baseline is fixed per stroke), so
+            // overlapping dabs of the same stroke do not self-compose.
+            let tmp = crate::blend::blend_pixel_with_op(op, base, stroke, a);
+            // Keep the stroke's coverage curve: the alpha is `src_over`'s, the
+            // colour comes from the blend (over transparent, `paint_texel`'s own
+            // path already did it).
+            let over = crate::blend::src_over(base, stroke);
             Rgba {
-                r: stc.r,
-                g: stc.g,
-                b: stc.b,
-                a,
-            },
-        )
+                r: tmp.r,
+                g: tmp.g,
+                b: tmp.b,
+                a: over.a,
+            }
+        }
     }
 
     /// Clears the stroke (keeps the tiles/pools for reuse). Called by
