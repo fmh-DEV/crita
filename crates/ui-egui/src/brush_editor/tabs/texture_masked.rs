@@ -1,4 +1,8 @@
 //! Texture and Masked Brush sections of the brush editor.
+use craft::theme::ControlSize;
+use craft::ui::choice::Segmented;
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::value_drag::{RangeSlider, TrackFace};
 use eframe::egui;
 
 use crate::brush_editor::BrushEditor;
@@ -8,21 +12,19 @@ impl BrushEditor {
     pub(crate) fn texture_ui(&mut self, ui: &mut egui::Ui) {
         use crate::brush_editor::TextureSubtab;
         // Krita: two sub-tabs at the top of the Texture panel, each keeping its
-        // own settings (the texture source vs. the sampling options).
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(self.texture_subtab == TextureSubtab::Texture, t("Texture"))
-                .clicked()
-            {
-                self.texture_subtab = TextureSubtab::Texture;
-            }
-            if ui
-                .selectable_label(self.texture_subtab == TextureSubtab::Options, t("Options"))
-                .clicked()
-            {
-                self.texture_subtab = TextureSubtab::Options;
-            }
-        });
+        // own settings (the texture source vs. the sampling options). Craft
+        // `Segmented` gives the Pen/Touch targets and keyboard navigation.
+        let entries = [
+            Entry::new(TextureSubtab::Texture, t("Texture")).key("Texture"),
+            Entry::new(TextureSubtab::Options, t("Options")).key("Options"),
+        ];
+        Segmented::new(
+            t("Texture section"),
+            Bind::bound(&mut self.texture_subtab),
+            &entries,
+        )
+        .size(ControlSize::Sm)
+        .show(ui);
         ui.separator();
         match self.texture_subtab {
             TextureSubtab::Texture => self.texture_source_ui(ui),
@@ -284,21 +286,44 @@ impl BrushEditor {
                 });
         });
         // 7. Cutoff gradient bar with two draggable handles (disabled when the
-        //    policy is Cut Off Disabled).
+        //    policy is Cut Off Disabled). Craft `RangeSlider` gives click/drag/
+        //    scroll/keyboard/accessibility and cursor locking natively, over a
+        //    black→white gradient track face.
         let cutoff_enabled = tex.cutoff_policy != CutoffPolicy::Disabled;
-        let (lo, hi) = cutoff_bar(ui, cutoff_enabled, tex.cutoff_left, tex.cutoff_right);
-        tex.cutoff_left = lo;
-        tex.cutoff_right = hi;
+        let mut pair = (
+            craft::behavior::Mixed::Same(f64::from(tex.cutoff_left)),
+            craft::behavior::Mixed::Same(f64::from(tex.cutoff_right)),
+        );
+        let out = RangeSlider::new(Bind::bound(&mut pair), 0.0..=255.0)
+            .label(t("Cutoff:"))
+            .step(1.0)
+            .enabled(cutoff_enabled)
+            .track_face(TrackFace::new(craft::color_ui::ui::TrackRamp::new(
+                gray_stops(),
+                false,
+            )))
+            .show(ui);
+        // Read the committed (or live) pair back, rounded and ordered.
+        let (lo, hi) = match out.value() {
+            Some((l, r)) => (*l, *r),
+            None => (pair.0, pair.1),
+        };
+        if let (Some(l), Some(r)) = (lo.same().copied(), hi.same().copied()) {
+            let left = l.round().clamp(0.0, 255.0) as u8;
+            let right = r.round().clamp(0.0, 255.0) as u8;
+            tex.cutoff_left = left.min(right);
+            tex.cutoff_right = left.max(right);
+        }
         // 8-9. Horizontal / Vertical offset. Krita: the field is the **maximum**
-        // offset used when `Random Offset` is on (so it is disabled while the
-        // axis is not random) and the fixed offset when it is off. One value per
-        // axis, toggled by the matching `Random Offset` checkbox.
+        // offset used when `Random Offset` is on (disabled while the axis is not
+        // random) and the fixed offset when it is off. The magnitude is what
+        // `stroke_texture_offset` draws from, so the range is `0..=512`.
         ui.horizontal(|ui| {
-            let mut ox = tex.offset.0.round() as i32;
+            let mut ox = tex.offset.0.abs().round() as i32;
             crate::widgets::slider_i32(
                 ui,
                 &mut ox,
-                -512..=512,
+                0..=512,
                 t("Horizontal Offset:"),
                 tex.random_offset_x,
             );
@@ -306,11 +331,11 @@ impl BrushEditor {
             crate::widgets::checkbox_sm(ui, &mut tex.random_offset_x, t("Random Offset"));
         });
         ui.horizontal(|ui| {
-            let mut oy = tex.offset.1.round() as i32;
+            let mut oy = tex.offset.1.abs().round() as i32;
             crate::widgets::slider_i32(
                 ui,
                 &mut oy,
-                -512..=512,
+                0..=512,
                 t("Vertical Offset:"),
                 tex.random_offset_y,
             );
@@ -589,136 +614,15 @@ pub(crate) fn masked_item_set_checked(
     }
 }
 
-/// Which handle of the `Cutoff` bar a drag holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum Handle {
-    #[default]
-    Left,
-    Right,
-}
-
-/// Draws the `Cutoff` bar of the Texture -> Options tab (Krita's two-handle
-/// gradient from black to white) and returns the dragged
-/// `(cutoff_left, cutoff_right)` in `0..=255`; when `enabled` is false it draws
-/// dimmed and unchanged.
-fn cutoff_bar(ui: &mut egui::Ui, enabled: bool, left: u8, right: u8) -> (u8, u8) {
-    let height = 18.0;
-    let width = ui.available_width().max(80.0);
-    let sense = if enabled {
-        egui::Sense::click_and_drag()
-    } else {
-        egui::Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
-    let bar = egui::Rect::from_min_max(
-        egui::pos2(rect.left(), rect.center().y - 5.0),
-        egui::pos2(rect.right(), rect.center().y + 5.0),
-    );
-    let painter = ui.painter();
-    // Track: black -> white gradient across the full 0..255 range.
-    let n = 32;
-    for i in 0..n {
-        let t0 = i as f32 / n as f32;
-        let t1 = (i + 1) as f32 / n as f32;
-        let g = (t0 * 255.0) as u8;
-        let c = egui::Color32::from_gray(if enabled { g } else { 90 + g / 4 });
-        let x0 = bar.left() + bar.width() * t0;
-        let x1 = bar.left() + bar.width() * t1;
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(x0, bar.top()),
-                egui::pos2(x1 + 0.5, bar.bottom()),
-            ),
-            egui::CornerRadius::ZERO,
-            c,
-        );
-    }
-    painter.rect_stroke(
-        bar,
-        egui::CornerRadius::same(2),
-        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-        egui::StrokeKind::Outside,
-    );
-    let (mut left, mut right) = (left, right);
-    if enabled {
-        let to_x = |v: u8| bar.left() + bar.width() * (f32::from(v) / 255.0);
-        let from_x =
-            |x: f32| (((x - bar.left()) / bar.width()).clamp(0.0, 1.0) * 255.0).round() as u8;
-        // Which handle the current drag holds. An id per bar keeps the two
-        // cutoff bars of different editors apart.
-        let handle_id = response.id.with("cutoff_handle");
-        // Pick the handle for a new press: the nearest one, but on an exact tie
-        // (equal handles, e.g. both 0) follow the pointer side so the bar never
-        // locks the two handles together.
-        let pick = |x: f32| -> Handle {
-            let d_left = (x - to_x(left)).abs();
-            let d_right = (x - to_x(right)).abs();
-            if (d_left - d_right).abs() < 0.5 {
-                if from_x(x) >= right {
-                    Handle::Right
-                } else {
-                    Handle::Left
-                }
-            } else if d_left < d_right {
-                Handle::Left
-            } else {
-                Handle::Right
-            }
-        };
-        let mut held: Option<Handle> = ui
-            .data(|d| d.get_temp::<Option<Handle>>(handle_id))
-            .flatten();
-        if response.drag_started() || response.clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                held = Some(pick(pos.x));
-                ui.data_mut(|d| d.insert_temp(handle_id, held));
-            }
-        }
-        if !response.dragged() && response.drag_stopped() {
-            held = None;
-            ui.data_mut(|d| d.insert_temp(handle_id, None::<Handle>));
-        } else if !ui.input(|i| i.pointer.any_down()) {
-            held = None;
-            ui.data_mut(|d| d.insert_temp(handle_id, None::<Handle>));
-        }
-        // During a held drag move only the held handle (clamped so the pair
-        // never crosses), so crossing the other cursor cannot jump.
-        if let (Some(h), Some(pos)) = (held, response.interact_pointer_pos()) {
-            if response.dragged() {
-                let v = from_x(pos.x);
-                match h {
-                    Handle::Left => left = v.min(right),
-                    Handle::Right => right = v.max(left),
-                }
-            }
-        }
-    }
-    // Handles: a thin marker line + a small triangle pointing at the value.
-    let handle = |v: u8, color: egui::Color32| {
-        let x = bar.left() + bar.width() * (f32::from(v) / 255.0);
-        painter.line_segment(
-            [egui::pos2(x, bar.top()), egui::pos2(x, bar.bottom())],
-            egui::Stroke::new(1.0, color),
-        );
-        let top = bar.top();
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(x, top - 1.0),
-                egui::pos2(x - 4.0, top - 7.0),
-                egui::pos2(x + 4.0, top - 7.0),
-            ],
-            color,
-            egui::Stroke::NONE,
-        ));
-    };
-    let ink = if enabled {
-        ui.visuals().text_color()
-    } else {
-        ui.visuals().weak_text_color()
-    };
-    handle(left, ui.visuals().selection.bg_fill);
-    handle(right, ink);
-    (left, right)
+/// Black → white stops for the Cutoff track face (Krita's cutoff gradient runs
+/// from 0 to 255 gray across the track).
+fn gray_stops() -> Vec<craft::theme::Srgba> {
+    (0..=8)
+        .map(|i| {
+            let g = (i as f32) / 8.0;
+            craft::theme::Srgba::new(g, g, g, 1.0)
+        })
+        .collect()
 }
 
 /// A 48×48 (or `side`) tinted preview of a texture tile (real tones, no

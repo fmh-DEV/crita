@@ -1,9 +1,12 @@
 //! Brush Tip tab of the brush editor: the Auto/Predefined/Text sub-tabs, the
 //! tip preview, the built-in gallery, image import and text rasterisation.
-use craft::ui::contract::Show as _;
+use craft::theme::ControlSize;
+use craft::ui::choice::Segmented;
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
 use craft::ui::display::{Picture, PictureSize};
-use craft::ui::list::ThumbSize;
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::primitives::Revision;
+use craft::ui::tile_grid::{CaptionPlace, Tile};
 use crita_brush_engine::{BrushType, MaskType, SampledTip, TipKind, TipShape};
 use eframe::egui;
 
@@ -36,22 +39,20 @@ impl BrushEditor {
     pub(crate) fn tip_ui(&mut self, ui: &mut egui::Ui) {
         // Three exclusive tabs (Krita: Auto / Predefined / Text, each keeping
         // its own settings). The active tab is `opts.brush_type`; switching it
-        // never loses the other tabs' data.
-        ui.horizontal(|ui| {
-            let tabs = [
-                (BrushType::Auto, t("Auto")),
-                (BrushType::Predefined, t("Predefined")),
-                (BrushType::Text, t("Text")),
-            ];
-            for (kind, label) in tabs {
-                if ui
-                    .selectable_label(self.opts.brush_type == kind, label)
-                    .clicked()
-                {
-                    self.opts.brush_type = kind;
-                }
-            }
-        });
+        // never loses the other tabs' data. Craft `Segmented` for parity with
+        // the Texture sub-tabs (Pen/Touch targets, keyboard navigation).
+        let entries = [
+            Entry::new(BrushType::Auto, t("Auto")).key("Auto"),
+            Entry::new(BrushType::Predefined, t("Predefined")).key("Predefined"),
+            Entry::new(BrushType::Text, t("Text")).key("Text"),
+        ];
+        Segmented::new(
+            t("Brush tip type"),
+            Bind::bound(&mut self.opts.brush_type),
+            &entries,
+        )
+        .size(ControlSize::Sm)
+        .show(ui);
         ui.separator();
         // Preview of the current tip (Krita: brush->image() fitted into the tab).
         self.tip_preview(ui);
@@ -409,68 +410,50 @@ impl BrushEditor {
         let disk_tips = self.assets.tips();
         if !disk_tips.is_empty() {
             let mut clicked: Option<crita_assets::AssetId> = None;
-            // Krita-style compact grid: small square tip thumbnails on a white
-            // card with a subtle border, the selected tip ringed. Five columns,
-            // names/dimensions shown on hover (Krita's predefined brush grid).
-            let side = 44.0_f32;
+            // Krita-style compact grid via craft `Tile` with `CaptionPlace::None`:
+            // square thumbnails in five columns, the selected tip ringed, the
+            // name/dimensions on the tooltip (built-ins always follow below).
+            // Thumbs are cached (and regenerated once their size is known), so
+            // no texture is loaded per frame.
             egui::ScrollArea::vertical()
                 .id_salt("predefined-gallery-scroll")
                 .max_height(200.0)
                 .show(ui, |ui| {
-                    egui::Grid::new("predefined-disk-grid")
-                        .num_columns(5)
-                        .spacing([4.0, 4.0])
-                        .show(ui, |ui| {
-                            for (i, entry) in disk_tips.iter().enumerate() {
+                    let per_row = 5usize;
+                    for chunk in disk_tips.chunks(per_row) {
+                        ui.horizontal(|ui| {
+                            for entry in chunk {
                                 let selected = self.selected_tip_id.as_ref() == Some(&entry.id);
                                 let tex = self.gallery_thumb(ui.ctx(), &entry.id, 48);
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    egui::vec2(side, side),
-                                    egui::Sense::click(),
-                                );
-                                if ui.is_rect_visible(rect) {
-                                    let painter = ui.painter();
-                                    // White tile (tips are transparent over white).
-                                    painter.rect_filled(
-                                        rect,
-                                        egui::CornerRadius::same(3),
-                                        egui::Color32::WHITE,
-                                    );
-                                    if let Some(tex) = &tex {
-                                        let pad = 3.0;
-                                        painter.image(
-                                            tex.id(),
-                                            rect.shrink(pad),
-                                            egui::Rect::from_min_max(
-                                                egui::pos2(0.0, 0.0),
-                                                egui::pos2(1.0, 1.0),
-                                            ),
-                                            egui::Color32::WHITE,
-                                        );
-                                    }
-                                    // Subtle border; accent ring when selected.
-                                    let (stroke, width) = if selected {
-                                        (ui.visuals().selection.bg_fill, 2.0)
-                                    } else {
-                                        (ui.visuals().widgets.noninteractive.bg_stroke.color, 1.0)
-                                    };
-                                    painter.rect_stroke(
-                                        rect,
-                                        egui::CornerRadius::same(3),
-                                        egui::Stroke::new(width, stroke),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
+                                let label = entry.name.clone();
                                 let dims = format!("{} × {}", entry.width, entry.height);
-                                let resp = resp.on_hover_text(format!("{} — {}", entry.name, dims));
-                                if resp.clicked() {
-                                    clicked = Some(entry.id.clone());
+                                let mut tile = Tile::new(label.clone())
+                                    .caption(CaptionPlace::None)
+                                    .thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                                        if let Some(h) = &tex {
+                                            cx.picture(
+                                                h.id(),
+                                                rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                0.0,
+                                            );
+                                        }
+                                    });
+                                if selected {
+                                    tile = tile.selected(true);
                                 }
-                                if (i + 1) % 5 == 0 {
-                                    ui.end_row();
+                                let out = tile.show(ui);
+                                let resp =
+                                    out.response.on_hover_text(format!("{} — {}", label, dims));
+                                if craft::ui::contract::clicked(&resp) {
+                                    clicked = Some(entry.id.clone());
                                 }
                             }
                         });
+                    }
                 });
             if let Some(id) = clicked {
                 if let Some(entry) = disk_tips.iter().find(|e| e.id == id) {

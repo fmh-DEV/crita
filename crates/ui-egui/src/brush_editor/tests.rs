@@ -1047,6 +1047,40 @@ mod craft_tree_tests {
     }
 
     #[test]
+    fn texture_subtabs_use_craft_segmented() {
+        // The Texture | Options sub-tabs are a craft `Segmented` (a labelled
+        // group of exclusive segments), not a pair of selectable labels.
+        let mut ed = BrushEditor::default();
+        ed.select_node(TreeNodeKey::Texture);
+        let h = harness(ed);
+        assert!(
+            h.query_by_label_contains("Texture section").is_some(),
+            "Segmented das sub-abas da Textura presente"
+        );
+        // The `Options` segment (unique label) is reachable.
+        assert!(
+            h.query_by_label("Options").is_some(),
+            "segmento Options presente"
+        );
+    }
+
+    #[test]
+    fn texture_cutoff_uses_craft_range_slider() {
+        // The Cutoff control is a craft `RangeSlider` labelled "Cutoff:" (two
+        // thumbs over a black→white track), enabled only off the Disabled
+        // policy.
+        let mut ed = BrushEditor::default();
+        ed.select_node(TreeNodeKey::Texture);
+        ed.set_texture_subtab_for_test(crate::brush_editor::TextureSubtab::Options);
+        ed.opts.texture.cutoff_policy = crita_brush_engine::CutoffPolicy::CutoffPattern;
+        let h = harness(ed);
+        // The `RangeSlider`'s readout names the bar; its arc carries "Cutoff:".
+        let found =
+            h.query_by_label("Cutoff:").is_some() || h.query_by_label_contains("Cutoff:").is_some();
+        assert!(found, "RangeSlider de Cutoff presente (label Cutoff:)");
+    }
+
+    #[test]
     fn texture_row_selection_opens_texture_controls_in_right_panel() {
         // A press on the Texture row opens its controls on the right: the
         // `Texture` sub-tab shows the source (Strength %), the `Options`
@@ -1352,6 +1386,28 @@ mod asset_integration_tests {
     }
 
     #[test]
+    fn tip_subtabs_use_craft_segmented_and_predefined_is_a_tile_grid() {
+        // The Auto | Predefined | Text tabs are a craft `Segmented`; on the
+        // Predefined tab the disk tips are `CaptionPlace::None` craft `Tile`s
+        // (the tile label still names the asset for assistive tech/tooltips).
+        let dir = tip_dir("segmentedgrid");
+        let mut ed = BrushEditor::default();
+        ed.set_assets_for_test(BrushAssets::load_from(&dir));
+        ed.opts.brush_type = BrushType::Predefined;
+        let h = build(ed);
+        assert!(
+            h.query_by_label("Brush tip type").is_some()
+                || h.query_by_label_contains("Brush tip type").is_some(),
+            "Segmented dos tipos de ponta presente"
+        );
+        assert!(
+            h.query_by_label_contains("dot").is_some(),
+            "tile da ponta 'dot' na grade Predefined"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn selecting_a_disk_tip_updates_brush_type_and_bitmap() {
         let dir = tip_dir("tip");
         let mut ed = BrushEditor::default();
@@ -1501,11 +1557,13 @@ mod asset_integration_tests {
         h.run();
         assert!(h.state().tip_picker.is_open_for_test(), "popover aberto");
 
-        // Click the tile named after the asset ("dot").
+        // Click the tile named after the asset ("dot") inside the popover. The
+        // background Predefined grid is also a "dot" `Tile`, so the popover's
+        // copy is the last match the runtime lists (topmost child).
         let tile = h
             .get_all(egui_kittest::kittest::By::new().label_contains("dot"))
-            .next()
-            .expect("tile do asset");
+            .last()
+            .expect("tile do asset no popover");
         tile.click();
         h.run();
         h.run();

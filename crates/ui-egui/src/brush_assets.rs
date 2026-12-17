@@ -519,11 +519,9 @@ fn krita_roots() -> Vec<PathBuf> {
         ];
     }
     let mut roots = Vec::new();
-    let mut push_if_dir = |p: PathBuf| {
-        if p.is_dir() {
-            roots.push(p);
-        }
-    };
+    let push_if_dir = |p: PathBuf| p.is_dir();
+    // Per-user Krita resources (their `brushes/patterns/paintoppresets` live
+    // directly under the profile, so they are pushed as-is below).
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
         for c in [
@@ -534,35 +532,31 @@ fn krita_roots() -> Vec<PathBuf> {
             ".local/share/krita/patterns",
             ".local/share/krita/paintoppresets",
         ] {
-            push_if_dir(home.join(c));
-        }
-        // A user-local copy of the macOS app bundle (`~/Applications/...`).
-        for base in [
-            "Applications/krita.app/Contents/Resources",
-            "Applications/krita.app/Contents/Resources/krita",
-            "Applications/Krita.app/Contents/Resources",
-            "Applications/Krita.app/Contents/Resources/krita",
-        ] {
-            push_if_dir(home.join(base));
+            let p = home.join(c);
+            if push_if_dir(p.clone()) {
+                roots.push(p);
+            }
         }
     }
     for env in ["APPDATA", "LOCALAPPDATA"] {
         if let Some(base) = std::env::var_os(env) {
             let base = PathBuf::from(base);
-            push_if_dir(base.join("krita").join("brushes"));
-            push_if_dir(base.join("krita").join("patterns"));
-            push_if_dir(base.join("krita").join("paintoppresets"));
+            for kind in ["brushes", "patterns", "paintoppresets"] {
+                let p = base.join("krita").join(kind);
+                if push_if_dir(p.clone()) {
+                    roots.push(p);
+                }
+            }
         }
     }
-    // System-wide install locations (Linux packages, macOS bundles, Windows
-    // Program Files). Each is a `krita`/Krita root with brushes/patterns/….
-    let program_dirs: Vec<PathBuf> = [
+    // Install/app-bundle roots, each a `krita` root with brushes/patterns/….
+    // The macOS `.app` bundles are probed for both layouts (Krita 5 ships them
+    // under `Contents/Resources/share/krita`, older builds under
+    // `Contents/Resources/krita`), for the system and the per-user
+    // (`~/Applications/...`) installations alike.
+    let mut bases: Vec<PathBuf> = [
         "/usr/share/krita",
         "/usr/local/share/krita",
-        // macOS app bundle: Krita 5 ships resources under
-        // `Contents/Resources/share/krita`, older builds under
-        // `Contents/Resources/krita`; the loop below probes both (and the bare
-        // `Contents/Resources` root for `share/krita/...`).
         "/Applications/krita.app/Contents/Resources",
         "/Applications/krita.app/Contents/Resources/krita",
         "/Applications/Krita.app/Contents/Resources",
@@ -570,13 +564,34 @@ fn krita_roots() -> Vec<PathBuf> {
     ]
     .into_iter()
     .map(PathBuf::from)
-    .chain(std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Krita")))
-    .chain(std::env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("Krita")))
     .collect();
-    for base in program_dirs {
-        // Brush resources may live directly under the root, under
-        // `share/krita` (Krita 5 macOS bundles) or under `krita` (older Linux
-        // layout); probe all, `push_if_dir` ignores the missing ones.
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for rel in [
+            "Applications/krita.app/Contents/Resources",
+            "Applications/Krita.app/Contents/Resources",
+        ] {
+            bases.push(home.join(rel));
+        }
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        bases.push(PathBuf::from(pf).join("Krita"));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles(x86)") {
+        bases.push(PathBuf::from(pf).join("Krita"));
+    }
+    roots.extend(resource_roots(&bases));
+    roots
+}
+
+/// The existing `brushes`/`patterns`/`paintoppresets` folders under each `base`.
+/// A base may be a `krita` root directly, or a `Contents/Resources` root whose
+/// resources live under `share/krita` (Krita 5 macOS bundles) or `krita` (older
+/// layouts). Only the leaf resource folders are returned — never a bare
+/// `Contents/Resources`, which is not an asset folder.
+fn resource_roots(bases: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for base in bases {
         for sub in ["", "share/krita", "krita"] {
             let dir = if sub.is_empty() {
                 base.clone()
@@ -584,7 +599,10 @@ fn krita_roots() -> Vec<PathBuf> {
                 base.join(sub)
             };
             for kind in ["brushes", "patterns", "paintoppresets"] {
-                push_if_dir(dir.join(kind));
+                let p = dir.join(kind);
+                if p.is_dir() {
+                    roots.push(p);
+                }
             }
         }
     }
@@ -617,6 +635,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn resource_roots_only_return_leaf_krita_folders() {
+        // Simulate a macOS `.app`: resources under `Contents/Resources/share/krita`.
+        let base = temp("macos_app");
+        let res = base.join("Contents/Resources");
+        let share = res.join("share/krita");
+        for kind in ["brushes", "patterns", "paintoppresets"] {
+            std::fs::create_dir_all(share.join(kind)).unwrap();
+        }
+        // A stray file at the raw Resources root must never make it a root.
+        std::fs::write(res.join("marker.txt"), b"x").unwrap();
+
+        let roots = resource_roots(std::slice::from_ref(&res));
+        let mut names: Vec<String> = roots
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["brushes", "paintoppresets", "patterns"],
+            "apenas as folhas share/krita/{{brushes,patterns,paintoppresets}}"
+        );
+        assert!(
+            roots.iter().all(|p| p.is_dir()),
+            "nenhum arquivo/pasta cru retornado"
+        );
+        // The bare Contents/Resources root itself is never returned.
+        assert!(
+            !roots.iter().any(|p| p == &res),
+            "Contents/Resources cru excluído"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
