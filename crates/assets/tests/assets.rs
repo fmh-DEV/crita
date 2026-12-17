@@ -408,7 +408,7 @@ fn thumbnail_from_prepared_tip_is_square_and_sized() {
         &png_bytes_gray(8, 8, &[128u8; 64]),
     )
     .unwrap();
-    let th = crita_assets::Thumbnail::from_coverage(
+    let th = crita_assets::Thumbnail::from_tip_coverage(
         &tip.bitmap.data,
         tip.width(),
         tip.height(),
@@ -416,8 +416,14 @@ fn thumbnail_from_prepared_tip_is_square_and_sized() {
     );
     assert_eq!(th.side, crita_assets::Thumbnail::DEFAULT_SIDE);
     assert_eq!(th.rgba.len() as u32, th.side * th.side * 4);
-    // Half-gray coverage → mid alpha somewhere.
-    assert!(th.rgba.chunks(4).any(|p| p[3] > 100 && p[3] < 200));
+    // Tip thumbnails are opaque (white paper + black ink): a mid-gray value
+    // appears where coverage is ~half (128 coverage → 127 value).
+    assert!(th
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[3] == 255 && p[0] > 100 && p[0] < 160));
 }
 
 #[test]
@@ -592,8 +598,61 @@ fn thumb_cache_persists_and_reloads() {
     let cache = ThumbCache::new(data.thumbs_cache_dir());
     let id = AssetId::from_raw("abc");
     let cov = vec![180u8; 16];
-    let t = cache.get_or_render(&id, 8, 4, 4, &cov);
+    let t = cache.get_or_render(&id, 8, 4, 4, &cov, false);
     // A fresh cache over the same dir finds the persisted thumbnail.
     let cache2 = ThumbCache::new(data.thumbs_cache_dir());
     assert_eq!(cache2.get(&id, 8).unwrap(), t);
+}
+
+// ---- Item 3: single-file import + bundle classification -------------------
+
+#[test]
+fn index_single_file_indexes_only_the_chosen_file() {
+    let dir = TempDir::new("single");
+    let parent = dir.path().join("Downloads");
+    std::fs::create_dir_all(&parent).unwrap();
+    // Three siblings: one chosen tip + two decoys that must NOT be indexed.
+    write_png(&parent.join("wanted.png"), 4, 4, &[120u8; 16]);
+    write_png(&parent.join("screenshot1.png"), 4, 4, &[10u8; 16]);
+    write_png(&parent.join("icon.png"), 4, 4, &[20u8; 16]);
+
+    let mut catalog = Catalog::default();
+    let id = catalog
+        .index_single_file(&parent.join("wanted.png"), Some(AssetKind::BrushTip), &[])
+        .expect("indexa o arquivo escolhido");
+    // Only the one file was indexed.
+    assert_eq!(
+        catalog.len(),
+        1,
+        "não varre a pasta inteira: {:?}",
+        catalog.assets()
+    );
+    assert_eq!(catalog.get(&id).unwrap().name, "wanted");
+    assert_eq!(catalog.get(&id).unwrap().kind, AssetKind::BrushTip);
+    assert!(catalog.assets().iter().all(|a| a.name == "wanted"));
+}
+
+#[test]
+fn scan_external_ignores_icons_and_hidden_and_recurses() {
+    let dir = TempDir::new("ext_rec");
+    let brushes = dir.path().join("brushes");
+    let sub = brushes.join("sub");
+    let icons = dir.path().join("icons");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&icons).unwrap();
+    // A nested tip, an icon folder png (must be ignored), a hidden file, an xml.
+    write_png(&sub.join("tip.png"), 4, 4, &[100u8; 16]);
+    write_png(&icons.join("deco.png"), 4, 4, &[1u8; 16]);
+    write_png(&brushes.join(".hidden.png"), 4, 4, &[2u8; 16]);
+    std::fs::write(brushes.join("notes.txt"), b"x").unwrap();
+
+    let mut catalog = Catalog::default();
+    let report = catalog.scan_external(&crita_assets::ScanRoot {
+        path: brushes.clone(),
+        tag: "krita".into(),
+    });
+    assert_eq!(report.added, 1, "só o tip aninhado: {report:?}");
+    assert!(catalog.assets().iter().any(|a| a.name == "tip"));
+    // Icon folder scanned separately would be ignored—verify it isn't swept here.
+    assert!(!catalog.assets().iter().any(|a| a.name == "deco"));
 }

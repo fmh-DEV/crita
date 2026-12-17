@@ -159,46 +159,78 @@ impl Catalog {
         );
         self.add_library(lib.clone());
         let mut report = ScanReport::default();
-        let Ok(entries) = std::fs::read_dir(&root.path) else {
-            return report;
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        paths.sort();
-        for path in paths {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .unwrap_or_default();
-            // A `.kpp` preset is a PNG container; index it as a preset.
-            if ext == "kpp" {
-                match self.index_file(
-                    &path,
-                    Some(AssetKind::BrushPreset),
-                    &lib,
-                    std::slice::from_ref(&root.tag),
-                ) {
+        // Recurse into known Krita resource folders (brushes/, patterns/,
+        // paintoppresets/ may nest sub-folders), ignoring administrative/icon
+        // trees and hidden/xml/txt/preview files.
+        let mut stack = vec![root.path.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            children.sort();
+            for path in children {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if path.is_dir() {
+                    // Skip admin/icon/preview sub-trees.
+                    if name.starts_with('.')
+                        || name == "meta-inf"
+                        || name == "icons"
+                        || name == "screenshots"
+                        || name == "previews"
+                        || name == "preview"
+                    {
+                        continue;
+                    }
+                    stack.push(path);
+                    continue;
+                }
+                if !path.is_file() {
+                    continue;
+                }
+                if name.starts_with('.')
+                    || name.ends_with(".xml")
+                    || name.ends_with(".txt")
+                    || matches!(name.as_str(), "preview.png" | "icon.png" | "mimetype")
+                {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                // A `.kpp` preset is a PNG container; index it as a preset.
+                if ext == "kpp" {
+                    match self.index_file(
+                        &path,
+                        Some(AssetKind::BrushPreset),
+                        &lib,
+                        std::slice::from_ref(&root.tag),
+                    ) {
+                        Ok(()) => report.added += 1,
+                        Err(reason) => {
+                            report.skipped += 1;
+                            report.errors.push((path, reason));
+                        }
+                    }
+                    continue;
+                }
+                let Some(format) = AssetFormat::from_extension(&path) else {
+                    continue;
+                };
+                // Older dedupe: an already-indexed path is re-inserted (harmless).
+                let kind = kind_for_external(&path, format);
+                match self.index_file(&path, Some(kind), &lib, std::slice::from_ref(&root.tag)) {
                     Ok(()) => report.added += 1,
                     Err(reason) => {
                         report.skipped += 1;
                         report.errors.push((path, reason));
                     }
-                }
-                continue;
-            }
-            let Some(format) = AssetFormat::from_extension(&path) else {
-                continue;
-            };
-            let kind = kind_for_external(&path, format);
-            match self.index_file(&path, Some(kind), &lib, std::slice::from_ref(&root.tag)) {
-                Ok(()) => report.added += 1,
-                Err(reason) => {
-                    report.skipped += 1;
-                    report.errors.push((path, reason));
                 }
             }
         }
@@ -280,6 +312,31 @@ impl Catalog {
             source: path.to_path_buf(),
         });
         Ok(())
+    }
+
+    /// Indexes exactly **one** file (no sibling scanning) under a dedicated
+    /// `ExternalFolder` library rooted at its parent folder. `kind_hint` forces
+    /// the kind (e.g. from a BrushPicker import); when `None` the extension
+    /// decides (a bare `.png` defaults to `Pattern`). Returns the new id.
+    /// This is the safe path for `import_file` — unlike [`Self::scan_external`]
+    /// it never sweeps the whole folder.
+    pub fn index_single_file(
+        &mut self,
+        path: &Path,
+        kind_hint: Option<AssetKind>,
+        extra_tags: &[String],
+    ) -> Result<AssetId, String> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let lib = LibraryInfo::new(
+            LibraryId::derived(LibraryKind::ExternalFolder, parent),
+            format!("Imported: {}", folder_name(parent)),
+            LibraryKind::ExternalFolder,
+            parent.to_path_buf(),
+        );
+        self.add_library(lib.clone());
+        self.index_file(path, kind_hint, &lib, extra_tags)?;
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        Ok(AssetId::from_bytes(&bytes))
     }
 
     /// Adds an asset that was decoded from a bundle or preset (full metadata).
@@ -555,11 +612,21 @@ fn kind_for_external(path: &Path, format: AssetFormat) -> AssetKind {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase());
     if let Some(folder) = parent {
+        // Never treat an icon/preset/screenshot folder as a brush/pattern.
+        if folder.contains("icon") || folder.contains("preset") || folder.contains("screenshot") {
+            return AssetKind::for_format(format);
+        }
+        if folder.contains("paintoppreset") || folder.contains("presets") {
+            return AssetKind::BrushPreset;
+        }
         if folder.contains("pattern") {
             return AssetKind::Pattern;
         }
         if folder.contains("texture") || folder.contains("paper") {
             return AssetKind::PaperTexture;
+        }
+        if folder.contains("pattern") {
+            return AssetKind::Pattern;
         }
         if folder.contains("brush") || folder.contains("tip") {
             return AssetKind::BrushTip;

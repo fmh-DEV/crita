@@ -244,16 +244,17 @@ impl BrushAssets {
 
     /// Imports a brush-tip/texture/preset file into the catalog (no copy): the
     /// file is indexed from whatever folder it lives in. Headless-testable.
+    /// Imports exactly the chosen file (never sweeps siblings). `kind_hint`
+    /// forces the kind (e.g. from a `BrushPicker`); `None` lets the extension
+    /// decide. Returns the new id, or `None` if unreadable/unsupported.
     pub fn import_file(&mut self, path: &Path) -> Option<AssetId> {
-        let dir = path.parent()?.to_path_buf();
-        let tag = "imported".to_owned();
-        let before = self.catalog.len();
-        let _ = self.scan_external_dir(&dir, &tag);
-        if let Some(m) = self.catalog.assets().iter().find(|m| m.source == path) {
-            return Some(m.id.clone());
-        }
-        let _ = before;
-        None
+        self.import_file_as(path, None)
+    }
+
+    /// Like [`Self::import_file`] but with an explicit kind (tip vs texture).
+    pub fn import_file_as(&mut self, path: &Path, kind_hint: Option<AssetKind>) -> Option<AssetId> {
+        let tag = vec!["imported".to_owned()];
+        self.catalog.index_single_file(path, kind_hint, &tag).ok()
     }
 
     /// Imports a `.bundle` into `<data>/packs/<slug>/` and indexes it. Returns
@@ -341,6 +342,22 @@ impl BrushAssets {
             .collect()
     }
 
+    /// Lists assets of any of `kinds` (enabled-only), matching `query`/`tag`.
+    /// Used by the texture picker to show both `Pattern` and `PaperTexture`.
+    pub fn list_kinds(
+        &self,
+        kinds: &[AssetKind],
+        query: &str,
+        tag: Option<&str>,
+    ) -> Vec<AssetEntry> {
+        let mut out = Vec::new();
+        for &k in kinds {
+            out.extend(self.list(k, query, tag));
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
     /// One entry by id (for the inspector).
     pub fn entry(&self, id: &AssetId) -> Option<AssetEntry> {
         self.catalog.get(id).map(AssetEntry::from_meta)
@@ -419,15 +436,21 @@ impl BrushAssets {
             self.thumb_cache.put(id, &t);
             return Some(t);
         }
+        let is_tip = kind == AssetKind::BrushTip;
         let bitmap = match kind {
-            AssetKind::Pattern | AssetKind::PaperTexture => {
+            AssetKind::Pattern | AssetKind::PaperTexture | AssetKind::Tone => {
                 self.tex_cache.get(&self.catalog, id)?.bitmap.clone()
             }
             _ => self.tip_cache.get(&self.catalog, id)?.bitmap.clone(),
         };
-        let t = self
-            .thumb_cache
-            .get_or_render(id, side, bitmap.width, bitmap.height, &bitmap.data);
+        let t = self.thumb_cache.get_or_render(
+            id,
+            side,
+            bitmap.width,
+            bitmap.height,
+            &bitmap.data,
+            is_tip,
+        );
         Some(t)
     }
 
@@ -520,6 +543,27 @@ fn krita_roots() -> Vec<PathBuf> {
             push_if_dir(base.join("krita").join("brushes"));
             push_if_dir(base.join("krita").join("patterns"));
             push_if_dir(base.join("krita").join("paintoppresets"));
+        }
+    }
+    // System-wide install locations (Linux packages, macOS bundles, Windows
+    // Program Files). Each is a `krita`/Krita root with brushes/patterns/….
+    let program_dirs: Vec<PathBuf> = ["/usr/share/krita", "/usr/local/share/krita"]
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Krita")))
+        .chain(std::env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("Krita")))
+        .collect();
+    for base in program_dirs {
+        // Brush resources may live directly under the root or under `share/krita`.
+        for sub in ["", "share/krita"] {
+            let dir = if sub.is_empty() {
+                base.clone()
+            } else {
+                base.join(sub)
+            };
+            for kind in ["brushes", "patterns", "paintoppresets"] {
+                push_if_dir(dir.join(kind));
+            }
         }
     }
     roots

@@ -23,7 +23,9 @@ pub(crate) fn brush_kind_label(app: BrushApplication) -> String {
 /// brush-mode adjustments applied and drawn over transparency.
 pub(crate) fn gray_tile_preview(bitmap: &GrayTile, tip: &SampledTip) -> egui::ColorImage {
     const SIDE: usize = 192;
-    let mut pixels = vec![egui::Color32::TRANSPARENT; SIDE * SIDE];
+    // Krita-style: black ink on a white paper square (crisp contrast), not ink
+    // on the dark theme's transparency.
+    let mut pixels = vec![egui::Color32::from_rgb(255, 255, 255); SIDE * SIDE];
     if !bitmap.is_valid() {
         return egui::ColorImage::new([SIDE, SIDE], pixels);
     }
@@ -47,9 +49,9 @@ pub(crate) fn gray_tile_preview(bitmap: &GrayTile, tip: &SampledTip) -> egui::Co
                 ((v * bh) as u32).min(bitmap.height.saturating_sub(1)),
             );
             let a = (tip.adjust(cov).clamp(0.0, 1.0) * 255.0).round() as u8;
-            if a > 0 {
-                pixels[py * SIDE + px] = egui::Color32::from_rgba_unmultiplied(0, 0, 0, a);
-            }
+            // Ink coverage → value: full coverage = black, empty = white paper.
+            let v = 255 - a;
+            pixels[py * SIDE + px] = egui::Color32::from_rgb(v, v, v);
         }
     }
     egui::ColorImage::new([SIDE, SIDE], pixels)

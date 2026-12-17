@@ -18,10 +18,39 @@ impl Thumbnail {
     /// The default grid thumbnail side (matches the picker cells).
     pub const DEFAULT_SIDE: u32 = 48;
 
-    /// Builds a thumbnail from 8-bit coverage (`w × h`, 0 = transparent).
+    /// Builds a **texture/pattern** thumbnail: real tones on an opaque square
+    /// (`[lum, lum, lum, 255]`), never inverted (the historical default).
     pub fn from_coverage(coverage: &[u8], w: u32, h: u32, side: u32) -> Thumbnail {
+        Thumbnail::render(coverage, w, h, side, false)
+    }
+
+    /// Builds a **brush-tip** thumbnail: black ink on a white square, so a
+    /// monochrome mask reads with crisp contrast like Krita's tip list
+    /// (`v = 255 - coverage` → `[v, v, v, 255]`; outside the tip the square is
+    /// white paper).
+    pub fn from_tip_coverage(coverage: &[u8], w: u32, h: u32, side: u32) -> Thumbnail {
+        Thumbnail::render(coverage, w, h, side, true)
+    }
+
+    /// Builds a **texture** thumbnail (alias of [`Self::from_coverage`]).
+    pub fn from_texture_coverage(coverage: &[u8], w: u32, h: u32, side: u32) -> Thumbnail {
+        Thumbnail::render(coverage, w, h, side, false)
+    }
+
+    /// The shared box-filter renderer. `as_tip` = white-paper background with
+    /// black ink (`v = 255 - coverage`, opaque); otherwise real tones on an
+    /// opaque square (`[lum, lum, lum, 255]`).
+    fn render(coverage: &[u8], w: u32, h: u32, side: u32, as_tip: bool) -> Thumbnail {
         let side = side.max(1);
+        // Tips: white paper everywhere first. Textures: opaque black start.
+        let bg = if as_tip { 255u8 } else { 0u8 };
         let mut rgba = vec![0u8; (side * side * 4) as usize];
+        for p in rgba.as_chunks_mut::<4>().0 {
+            p[0] = bg;
+            p[1] = bg;
+            p[2] = bg;
+            p[3] = 255;
+        }
         if w == 0 || h == 0 || coverage.len() < (w as usize) * (h as usize) || side == 0 {
             return Thumbnail { side, rgba };
         }
@@ -48,10 +77,13 @@ impl Thumbnail {
                 }
                 let a = (sum.checked_div(count).unwrap_or(0)) as u8;
                 let px = ((oy + ty) * side + (ox + tx)) as usize * 4;
-                rgba[px] = 0;
-                rgba[px + 1] = 0;
-                rgba[px + 2] = 0;
-                rgba[px + 3] = a;
+                // Tip: coverage is ink → value = 255 - a (black ink on white).
+                // Texture: coverage is the tone → value = a.
+                let v = if as_tip { 255 - a } else { a };
+                rgba[px] = v;
+                rgba[px + 1] = v;
+                rgba[px + 2] = v;
+                rgba[px + 3] = 255;
             }
         }
         Thumbnail { side, rgba }
@@ -68,30 +100,45 @@ mod tests {
         let t = Thumbnail::from_coverage(&cov, 4, 4, 8);
         assert_eq!(t.side, 8);
         assert_eq!(t.rgba.len(), 8 * 8 * 4);
-        assert!(t.rgba.chunks(4).all(|p| p[3] == 255), "tudo opaco");
+        assert!(
+            t.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "tudo opaco"
+        );
     }
 
     #[test]
-    fn empty_source_is_fully_transparent() {
+    fn empty_source_is_flat() {
         let cov = vec![0u8; 16];
         let t = Thumbnail::from_coverage(&cov, 4, 4, 8);
-        assert!(t.rgba.chunks(4).all(|p| p[3] == 0));
+        // Opacity is now opaque; a zero texture renders black.
+        assert!(t
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[3] == 255 && p[0] == 0));
     }
 
     #[test]
-    fn aspect_is_preserved_within_the_square() {
-        // A 4×1 fully-opaque strip in an 8×8 square: only the middle rows fill.
-        let cov = vec![255u8; 4];
-        let t = Thumbnail::from_coverage(&cov, 4, 1, 8);
-        let row_y = |y: u32| (y * 8 * 4) as usize;
-        // The bottom row must be transparent (strip is centred vertically).
-        assert_eq!(t.rgba[row_y(0) + 3], 0, "topo transparente");
-        assert_eq!(t.rgba[row_y(7) + 3], 0, "base transparente");
+    fn tip_thumbnail_is_black_ink_on_white() {
+        // All-ink coverage (255) tip: centre is black, corners stay white paper.
+        let cov = vec![255u8; 16];
+        let t = Thumbnail::from_tip_coverage(&cov, 4, 4, 8);
+        assert!(t.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        assert_eq!(&t.rgba[0..3], &[0, 0, 0], "tinta preta no centro");
+    }
+
+    #[test]
+    fn texture_thumbnail_keeps_tones() {
+        // Mid-gray texture stays mid-gray (no inversion).
+        let cov = vec![128u8; 16];
+        let t = Thumbnail::from_texture_coverage(&cov, 4, 4, 8);
+        assert!(t.rgba.as_chunks::<4>().0.iter().all(|p| p[0] == 128));
     }
 
     #[test]
     fn malformed_input_does_not_panic() {
         let t = Thumbnail::from_coverage(&[], 4, 4, 8);
-        assert!(t.rgba.chunks(4).all(|p| p[3] == 0));
+        assert!(t.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
     }
 }

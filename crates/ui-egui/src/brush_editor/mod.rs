@@ -118,6 +118,27 @@ impl TipSummaryKey {
     }
 }
 
+/// Identity of the current texture bitmap (by `Arc` pointer + dims) so the
+/// texture summary preview only reloads when the texture actually changes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TextureSummaryKey {
+    ptr: usize,
+    len: usize,
+    width: u32,
+    height: u32,
+}
+
+impl TextureSummaryKey {
+    fn from_tile(tile: &crita_brush_engine::GrayTile) -> Self {
+        TextureSummaryKey {
+            ptr: std::sync::Arc::as_ptr(&tile.data) as *const u8 as usize,
+            len: tile.data.len(),
+            width: tile.width,
+            height: tile.height,
+        }
+    }
+}
+
 pub struct BrushEditor {
     pub opts: PixelBrushParams,
     pub selected: OptionId,
@@ -182,6 +203,14 @@ pub struct BrushEditor {
     /// signature it was built from (so the texture is only regenerated when the
     /// tip/settings actually change, not every frame).
     tip_summary_tex: Option<(TipSummaryKey, egui::TextureHandle)>,
+    /// Name of the currently bound texture/pattern (Krita: pattern name).
+    pub(crate) texture_name: String,
+    /// Cached 48×48 preview of `opts.texture.bitmap` for the Texture -> Pattern
+    /// summary row.
+    texture_summary_tex: Option<(TextureSummaryKey, egui::TextureHandle)>,
+    /// Cached 48×48 gallery thumbnails for the Predefined tip grid, keyed by
+    /// (id, side) so tiles do not reload from disk every frame.
+    gallery_thumbs: std::collections::HashMap<(crita_assets::AssetId, u32), egui::TextureHandle>,
 }
 
 /// Text-tab settings (Krita `TextBrushData`: text, font, pipe mode).
@@ -288,6 +317,9 @@ impl Default for BrushEditor {
             masked_tip_picker: crate::brush_editor::asset_picker::AssetPicker::for_tips(),
             texture_picker: crate::brush_editor::asset_picker::AssetPicker::for_textures(),
             tip_summary_tex: None,
+            texture_name: String::new(),
+            texture_summary_tex: None,
+            gallery_thumbs: std::collections::HashMap::new(),
         }
     }
 }
@@ -449,6 +481,35 @@ impl BrushEditor {
     #[cfg(test)]
     pub(crate) fn set_assets_for_test(&mut self, assets: crate::brush_assets::BrushAssets) {
         self.assets = assets;
+    }
+
+    /// A cached 48×48 gallery thumbnail for `id` (asset id), loaded from the
+    /// catalog on first use and reused thereafter.
+    pub(crate) fn gallery_thumb(
+        &mut self,
+        ctx: &egui::Context,
+        id: &crita_assets::AssetId,
+        side: u32,
+    ) -> Option<egui::TextureHandle> {
+        let key = (id.clone(), side);
+        if let Some(h) = self.gallery_thumbs.get(&key) {
+            return Some(h.clone());
+        }
+        let th = self.assets.thumbnail(id, side)?;
+        let mut pixels = Vec::with_capacity(th.rgba.len() / 4);
+        for p in th.rgba.as_chunks::<4>().0 {
+            pixels.push(egui::Color32::from_rgba_unmultiplied(
+                p[0], p[1], p[2], p[3],
+            ));
+        }
+        let img = egui::ColorImage::new([side as usize, side as usize], pixels);
+        let handle = ctx.load_texture(
+            format!("predet-thumb-{}-{side}", id.as_str()),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        self.gallery_thumbs.insert(key, handle.clone());
+        Some(handle)
     }
 
     /// Applies an asset picked through the native file picker (or any caller)

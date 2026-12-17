@@ -16,28 +16,81 @@ impl BrushEditor {
             // Texture source: an imported bitmap (`.pat`/`.png`) takes precedence
             // over the procedural pattern. Both are chosen through the picker.
             let bitmap_bound = self.opts.texture.bitmap.is_some();
+            // Summary row (like Brush Tip): 48×48 preview + name/dims + Choose +
+            // Clear, or a "None" slot when no bitmap is bound.
             ui.horizontal(|ui| {
-                let current = if bitmap_bound {
-                    t("Imported texture")
-                } else {
-                    match self.opts.texture.pattern {
-                        TexturePattern::Checker => t("Checker"),
-                        TexturePattern::Dots => t("Dots"),
-                        TexturePattern::Noise => t("Noise"),
+                if let Some(tile) = self.opts.texture.bitmap.clone() {
+                    let key = crate::brush_editor::TextureSummaryKey::from_tile(&tile);
+                    if self.texture_summary_tex.as_ref().map(|(k, _)| k) != Some(&key) {
+                        let preview = texture_square_preview(&tile, 48);
+                        let handle = ui.ctx().load_texture(
+                            "texture-summary",
+                            preview,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.texture_summary_tex = Some((key, handle));
                     }
-                };
-                ui.label(current);
-                let opener = ui.button(t("Choose texture…"));
-                if opener
-                    .clone()
-                    .on_hover_text(t("Open the texture picker (disk .pat/.png catalog)"))
-                    .clicked()
-                {
-                    self.texture_picker.open();
-                }
-                texture_opener = Some(opener);
-                if bitmap_bound && ui.button(t("Use procedural")).clicked() {
-                    self.opts.texture.bitmap = None;
+                    if let Some((_, tex)) = &self.texture_summary_tex {
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(48.0, 48.0)));
+                    }
+                    let name = if self.texture_name.is_empty() {
+                        t("Texture")
+                    } else {
+                        self.texture_name.clone()
+                    };
+                    // Clone so the inner closure does not re-borrow `self.opts`.
+                    let dims = format!(
+                        "{} × {}",
+                        self.opts.texture.bitmap.as_ref().map_or(0, |t| t.width),
+                        self.opts.texture.bitmap.as_ref().map_or(0, |t| t.height),
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(name).strong());
+                        ui.label(egui::RichText::new(dims).small().weak());
+                        let opener = ui.button(t("Choose texture…"));
+                        if opener
+                            .clone()
+                            .on_hover_text(t("Open the texture picker (disk .pat/.png catalog)"))
+                            .clicked()
+                        {
+                            self.texture_picker.open();
+                        }
+                        texture_opener = Some(opener);
+                        if ui
+                            .button(t("Clear"))
+                            .on_hover_text(t("Remove the texture"))
+                            .clicked()
+                        {
+                            self.opts.texture.bitmap = None;
+                            self.texture_name.clear();
+                            self.texture_summary_tex = None;
+                        }
+                    });
+                } else {
+                    // Discrete "None" slot.
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 4.0, egui::Color32::from_gray(230));
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        t("None"),
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::from_gray(120),
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(t("Pattern: None"));
+                        let opener = ui.button(t("Choose texture…"));
+                        if opener
+                            .clone()
+                            .on_hover_text(t("Open the texture picker (disk .pat/.png catalog)"))
+                            .clicked()
+                        {
+                            self.texture_picker.open();
+                        }
+                        texture_opener = Some(opener);
+                    });
                 }
             });
             // Procedural pattern dropdown (still offered when no bitmap bound).
@@ -106,6 +159,7 @@ impl BrushEditor {
                     if let Some(tile) = self.assets.load_texture(&p.id) {
                         self.opts.texture.bitmap = Some(tile);
                         self.opts.texture.enabled = true;
+                        self.texture_name = p.name.clone();
                     }
                 }
                 crate::brush_editor::asset_picker::PickerAction::Import(req) => {
@@ -374,4 +428,26 @@ pub(crate) fn masked_item_set_checked(
         MaskedItem::Scatter => mb.scatter_option.is_checked = on,
         _ => {}
     }
+}
+
+/// A 48×48 (or `side`) tinted preview of a texture tile (real tones, no
+/// inversion), used by the Texture summary row.
+fn texture_square_preview(tile: &crita_brush_engine::GrayTile, side: u32) -> egui::ColorImage {
+    let side = side.max(8);
+    let mut pixels = vec![egui::Color32::from_gray(230); (side * side) as usize];
+    if tile.is_valid() {
+        for y in 0..side {
+            for x in 0..side {
+                let u = x as f32 / side as f32;
+                let v = y as f32 / side as f32;
+                let cov = tile.get(
+                    ((u * tile.width as f32) as u32).min(tile.width.saturating_sub(1)),
+                    ((v * tile.height as f32) as u32).min(tile.height.saturating_sub(1)),
+                );
+                let g = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                pixels[(y * side + x) as usize] = egui::Color32::from_gray(g);
+            }
+        }
+    }
+    egui::ColorImage::new([side as usize, side as usize], pixels)
 }

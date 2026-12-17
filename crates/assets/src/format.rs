@@ -159,8 +159,35 @@ pub fn read_dimensions(path: &Path, bytes: &[u8]) -> Result<(u32, u32, f32), For
     }
 }
 
-/// Decodes a full file into coverage bytes + metadata.
+/// Which role a decode serves: a brush-tip *mask* vs a texture/pattern *tone*.
+/// The coverage bytes mean different things for each (see [`decode_png`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeRole {
+    /// A brush tip: coverage is the mask (alpha, or inverted luminance for an
+    /// opaque black-on-white tip).
+    BrushTip,
+    /// A texture/pattern: coverage is the real luminance (never inverted).
+    Texture,
+}
+
+/// Decodes a full file into coverage bytes + metadata, **as a texture** (the
+/// historical default; tags/gradients/patterns read real luminance).
 pub fn decode(path: &Path, bytes: &[u8]) -> Result<DecodedImage, FormatError> {
+    decode_as(path, bytes, DecodeRole::Texture)
+}
+
+/// Decodes a file as a brush tip (mask semantics).
+pub fn decode_for_tip(path: &Path, bytes: &[u8]) -> Result<DecodedImage, FormatError> {
+    decode_as(path, bytes, DecodeRole::BrushTip)
+}
+
+/// Decodes a file as a texture/pattern (real luminance, no inversion).
+pub fn decode_for_texture(path: &Path, bytes: &[u8]) -> Result<DecodedImage, FormatError> {
+    decode_as(path, bytes, DecodeRole::Texture)
+}
+
+/// Decodes a file for the given role.
+pub fn decode_as(path: &Path, bytes: &[u8], role: DecodeRole) -> Result<DecodedImage, FormatError> {
     let format = AssetFormat::from_extension(path).ok_or(FormatError::UnknownFormat)?;
     match format {
         AssetFormat::Gbr => decode_gimp_brush(bytes),
@@ -170,7 +197,7 @@ pub fn decode(path: &Path, bytes: &[u8]) -> Result<DecodedImage, FormatError> {
             decode_gimp_brush(&bytes[off..])
         }
         AssetFormat::Pat => decode_gpat(bytes),
-        AssetFormat::Png => decode_png(bytes),
+        AssetFormat::Png => decode_png(bytes, role),
     }
 }
 
@@ -272,6 +299,7 @@ fn decode_gimp_brush(b: &[u8]) -> Result<DecodedImage, FormatError> {
     }
     let px = &b[h.data_offset..h.data_offset + need];
     let mut coverage = Vec::with_capacity(n);
+    let mut color = false;
     if bpp == 4 {
         // Many real `.gbr` RGBA brushes carry black ink (R=G=B=0) with the shape
         // in the alpha channel. If we multiplied luminance × alpha, a black stamp
@@ -280,12 +308,22 @@ fn decode_gimp_brush(b: &[u8]) -> Result<DecodedImage, FormatError> {
         // coverage (preserving black ink with A > 0). If alpha is fully opaque,
         // the shape is encoded in luminance (grayscale-in-RGB tip).
         let has_alpha = px.chunks(4).any(|p| p[3] < 255);
+        // Grayscale-in-RGB when opaque (R≈G≈B); a colour tip otherwise.
+        color = px
+            .chunks(4)
+            .any(|p| p[3] > 0 && (p[0] != p[1] || p[1] != p[2]));
         for i in 0..n {
             let p = &px[i * 4..i * 4 + 4];
+            let lum = ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8;
             let cov = if has_alpha {
+                // Mask in alpha (black ink on transparent).
                 p[3]
+            } else if color {
+                // Opaque colour tip: keep luminance (no inversion of colour).
+                lum
             } else {
-                ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8
+                // Opaque black-on-white grayscale: invert so black = ink.
+                255 - lum
             };
             coverage.push(cov);
         }
@@ -296,7 +334,7 @@ fn decode_gimp_brush(b: &[u8]) -> Result<DecodedImage, FormatError> {
         width: h.width,
         height: h.height,
         coverage,
-        is_color: bpp == 4,
+        is_color: color,
         spacing: Some(h.spacing),
     })
 }
@@ -403,9 +441,16 @@ fn decode_gpat(b: &[u8]) -> Result<DecodedImage, FormatError> {
                 ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8
             }
             _ => {
+                // Pattern (texture): keep real luminance; with transparency,
+                // composite over white (paper) instead of darkening.
                 let p = &px[i * 4..i * 4 + 4];
-                let lum = ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8;
-                ((u16::from(lum) * u16::from(p[3])) / 255) as u8
+                let lum = (u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3;
+                let a = u16::from(p[3]);
+                if a == 255 {
+                    lum as u8
+                } else {
+                    ((lum * a + 255 * (255 - a)) / 255) as u8
+                }
             }
         };
         coverage.push(v);
@@ -421,8 +466,11 @@ fn decode_gpat(b: &[u8]) -> Result<DecodedImage, FormatError> {
 
 // ---- PNG ---------------------------------------------------------------------
 
-fn decode_png(bytes: &[u8]) -> Result<DecodedImage, FormatError> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+fn decode_png(bytes: &[u8], role: DecodeRole) -> Result<DecodedImage, FormatError> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    // Expand paletted/sub-8-bit to 8-bit RGB/RGBA/Grayscale and strip 16-bit,
+    // so slicing is uniform (Krita tips/patterns can be Indexed or 16-bit).
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|e| FormatError::Decode(e.to_string()))?;
@@ -432,6 +480,9 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedImage, FormatError> {
         .map_err(|e| FormatError::Decode(e.to_string()))?;
     let (w, h) = (info.width, info.height);
     guard_pixels(u64::from(w) * u64::from(h))?;
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(FormatError::Decode("non-8-bit PNG after transform".into()));
+    }
     let channels = match info.color_type {
         png::ColorType::Grayscale => 1,
         png::ColorType::GrayscaleAlpha => 2,
@@ -439,23 +490,79 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedImage, FormatError> {
         png::ColorType::Rgba => 4,
         _ => return Err(FormatError::Decode("unsupported colour type".into())),
     };
-    let is_color = matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba);
-    let mut coverage = Vec::with_capacity((w * h) as usize);
-    for i in 0..(w * h) as usize {
+    let n = (w as usize) * (h as usize);
+    if buf.len() < n * channels {
+        return Err(FormatError::Truncated);
+    }
+    // `has_alpha`: the file actually carries an alpha channel.
+    let has_alpha_channel = matches!(channels, 2 | 4);
+    // Whether any pixel is genuinely transparent (some alpha < 255).
+    let has_transparency = has_alpha_channel
+        && (0..n).any(|i| {
+            let a = if channels == 2 {
+                buf[i * 2 + 1]
+            } else {
+                buf[i * 4 + 3]
+            };
+            a < 255
+        });
+    // `is_color`: a real colour tip (channels differ across the image), as
+    // opposed to grayscale-in-RGB / monochrome ink.
+    let is_color = match info.color_type {
+        png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha => false,
+        png::ColorType::Rgb => (0..n).any(|i| {
+            let p = &buf[i * 3..i * 3 + 3];
+            p[0] != p[1] || p[1] != p[2]
+        }),
+        _ => (0..n).any(|i| {
+            let p = &buf[i * 4..i * 4 + 4];
+            p[3] > 0 && (p[0] != p[1] || p[1] != p[2])
+        }),
+    };
+    let mut coverage = Vec::with_capacity(n);
+    for i in 0..n {
         let p = &buf[i * channels..i * channels + channels];
-        let (lum, alpha) = match channels {
-            1 => (p[0], 255),
-            2 => (p[0], p[1]),
-            3 => (
-                ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8,
-                255,
-            ),
-            _ => (
-                ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8,
-                p[3],
-            ),
+        let lum: u8 = match channels {
+            1 => p[0],
+            2 => p[0],
+            3 => ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8,
+            _ => ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8,
         };
-        coverage.push(((u16::from(lum) * u16::from(alpha)) / 255) as u8);
+        let alpha: u8 = match channels {
+            2 => p[1],
+            4 => p[3],
+            _ => 255,
+        };
+        let cov = match role {
+            DecodeRole::Texture => {
+                // Preserve real luminance (no inversion). If the texture has
+                // genuine transparency, composite over white so the visible tone
+                // is `lum·a + 255·(1-a)` (a transparent texture shows paper white).
+                if has_alpha_channel && has_transparency {
+                    let a = u16::from(alpha);
+                    let l = u16::from(lum);
+                    ((l * a + 255 * (255 - a)) / 255) as u8
+                } else {
+                    lum
+                }
+            }
+            DecodeRole::BrushTip => {
+                if has_alpha_channel && has_transparency {
+                    // Krita RGBA tips carry the mask in alpha (black ink on
+                    // transparent). Coverage = alpha; keep colour tips as image.
+                    alpha
+                } else {
+                    // Opaque black-on-white tip: white is transparent, black is
+                    // ink → invert luminance. A real colour tip keeps luminance.
+                    if is_color {
+                        lum
+                    } else {
+                        255 - lum
+                    }
+                }
+            }
+        };
+        coverage.push(cov);
     }
     Ok(DecodedImage {
         width: w,
@@ -565,14 +672,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn gbr_v2_bpp4_opaque_uses_luminance() {
-        // Fully opaque RGBA: shape is grayscale-in-RGB (alpha all 255).
+    fn gbr_v2_bpp4_opaque_inverts_black_on_white() {
+        // Fully opaque RGBA grayscale (alpha all 255, black-on-white brush):
+        // ink is black → coverage 255; light gray is background → 165.
         let mut px = Vec::new();
-        px.extend_from_slice(&[0, 0, 0, 255]); // black → lum 0
-        px.extend_from_slice(&[90, 90, 90, 255]); // gray → lum 90
+        px.extend_from_slice(&[0, 0, 0, 255]); // black ink → 255
+        px.extend_from_slice(&[90, 90, 90, 255]); // gray → 255-90 = 165
         let bytes = gbr_bytes(2, 1, 4, 0, &px);
         let img = decode(Path::new("x.gbr"), &bytes).unwrap();
-        assert_eq!(img.coverage, vec![0, 90]);
+        assert_eq!(img.coverage, vec![255, 165]);
+        assert!(!img.is_color);
     }
 
     #[test]
@@ -675,8 +784,8 @@ pub(crate) mod tests {
         assert!(img.is_color);
         let rgba = [10u8, 20, 30, 255, 40, 50, 60, 0];
         let img = decode(Path::new("p.pat"), &pat_bytes(2, 1, 4, &rgba)).unwrap();
-        assert_eq!(img.coverage[0], 20); // lum 20 × a 255
-        assert_eq!(img.coverage[1], 0); // a 0 → 0
+        assert_eq!(img.coverage[0], 20); // lum 20, a 255 → 20
+        assert_eq!(img.coverage[1], 255); // a 0 → composto sobre branco (paper)
     }
 
     #[test]
@@ -701,5 +810,96 @@ pub(crate) mod tests {
             read_dimensions(Path::new("x.bmp"), b"...."),
             Err(FormatError::UnknownFormat)
         );
+    }
+
+    // ---- PNG decode role tests (item 1) ----------------------------------
+
+    fn png_rgba(w: u32, h: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(data).unwrap();
+        }
+        out
+    }
+    fn png_rgb(w: u32, h: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), w, h);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(data).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn tip_rgba_black_ink_on_transparent_uses_alpha() {
+        // 2×1: black ink with A=200 and fully transparent.
+        let px = [0, 0, 0, 200, 0, 0, 0, 0];
+        let bytes = png_rgba(2, 1, &px);
+        let img = decode_for_tip(Path::new("t.png"), &bytes).unwrap();
+        assert_eq!(img.coverage, vec![200, 0], "coverage = alpha (não 0)");
+    }
+
+    #[test]
+    fn tip_opaque_black_on_white_inverts() {
+        // 3×1 grayscale-in-RGBA: black centre, white sides (opaque).
+        let px = [255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255];
+        let bytes = png_rgba(3, 1, &px);
+        let img = decode_for_tip(Path::new("t.png"), &bytes).unwrap();
+        assert_eq!(img.coverage, vec![0, 255, 0], "preto=255, branco=0");
+        assert!(!img.is_color);
+    }
+
+    #[test]
+    fn texture_png_keeps_luminance_no_inversion() {
+        // White / mid-gray / black grayscale texture.
+        let bytes = png_rgb(3, 1, &[255, 255, 255, 128, 128, 128, 0, 0, 0]);
+        let img = decode_for_texture(Path::new("p.png"), &bytes).unwrap();
+        assert_eq!(img.coverage, vec![255, 128, 0], "luminância preservada");
+    }
+
+    #[test]
+    fn indexed_and_16bit_png_decode() {
+        // Indexed (palette): 2×1 all palette colour 0 = (200,50,50) → lum ~100.
+        let mut idx = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut idx), 2, 1);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(vec![200, 50, 50]);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(&[0u8, 0]).unwrap();
+        }
+        let img = decode_for_texture(Path::new("i.png"), &idx).unwrap();
+        assert_eq!(img.coverage.len(), 2);
+        assert!(
+            img.coverage[0] > 90 && img.coverage[0] < 110,
+            "lum {}",
+            img.coverage[0]
+        );
+        // 16-bit grayscale: 0xFFFF → 255 after STRIP_16.
+        let mut deep = Vec::new();
+        {
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut deep), 1, 1);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(&[0xFF, 0xFF]).unwrap();
+        }
+        let img2 = decode_for_texture(Path::new("d.png"), &deep).unwrap();
+        assert_eq!(img2.coverage, vec![255]);
+    }
+
+    #[test]
+    fn truncated_png_is_error_not_panic() {
+        let bytes = png_rgb(4, 4, &[0u8; 48]);
+        let truncated = &bytes[..bytes.len() - 10];
+        assert!(decode_for_tip(Path::new("t.png"), truncated).is_err());
     }
 }

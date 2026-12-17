@@ -1334,11 +1334,11 @@ mod asset_integration_tests {
         ed.opts.brush_type = BrushType::Predefined;
         let mut h = build(ed);
 
-        // Click the disk-tip quick-pick button (label "dot [png]").
+        // The disk tip is now a craft Tile labelled with its name ("dot").
         let btn = h
-            .get_all(egui_kittest::kittest::By::new().label_contains("dot [png]"))
+            .get_all(egui_kittest::kittest::By::new().label_contains("dot"))
             .next()
-            .expect("botão do tip do disco");
+            .expect("tile do tip do disco");
         btn.click();
         h.run();
         assert_eq!(
@@ -1378,12 +1378,11 @@ mod asset_integration_tests {
         ed.select_masked_for_test(MaskedItem::BrushTip);
         let mut h = build(ed);
 
-        // The masked panel renders the reused tip editor with the disk gallery;
-        // click it. There are now two "dot [png]" buttons (primary not shown in
-        // masked mode, so this is the masked tip's).
+        // The masked panel renders the reused tip editor with the disk gallery
+        // (now craft Tiles labelled by name). Click the "dot" tile.
         let clicked = {
             let btn = h
-                .get_all(egui_kittest::kittest::By::new().label_contains("dot [png]"))
+                .get_all(egui_kittest::kittest::By::new().label_contains("dot"))
                 .next();
             {
                 if let Some(b) = btn {

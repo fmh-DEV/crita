@@ -2,8 +2,10 @@
 //! tip preview, the built-in gallery, image import and text rasterisation.
 use craft::ui::contract::Show as _;
 use craft::ui::display::{Picture, PictureSize};
+use craft::ui::list::ThumbAspect;
 use craft::ui::list::ThumbSize;
 use craft::ui::primitives::Revision;
+use craft::ui::tile_grid::Tile;
 use crita_brush_engine::{BrushType, MaskType, SampledTip, TipKind, TipShape};
 use eframe::egui;
 
@@ -400,32 +402,50 @@ impl BrushEditor {
         // when no tips are found on disk.
         let disk_tips = self.assets.tips();
         if !disk_tips.is_empty() {
-            let mut clicked: Option<crate::brush_assets::AssetEntry> = None;
-            egui::Grid::new("asset-gallery")
-                .num_columns(5)
-                .spacing([4.0, 4.0])
+            let mut clicked: Option<crita_assets::AssetId> = None;
+            // Krita-style visual grid: white-bg tip thumbnails (craft Tiles) in
+            // a scrollable row; click selects. Thumbs are cached per (id, side).
+            egui::ScrollArea::vertical()
+                .id_salt("predefined-gallery-scroll")
+                .max_height(180.0)
                 .show(ui, |ui| {
-                    for (i, entry) in disk_tips.iter().take(15).enumerate() {
-                        let label = format!("{} [{}]", entry.name, entry.format.extension());
-                        if ui
-                            .add(egui::Button::new(label).min_size(egui::vec2(52.0, 26.0)))
-                            .on_hover_text(format!(
-                                "{} × {} ({})",
-                                entry.width,
-                                entry.height,
-                                entry.origin.as_str()
-                            ))
-                            .clicked()
-                        {
-                            clicked = Some(entry.clone());
+                    ui.horizontal_wrapped(|ui| {
+                        for entry in disk_tips.iter() {
+                            let tex = self.gallery_thumb(ui.ctx(), &entry.id, 48);
+                            let name = entry.name.clone();
+                            let dims = format!("{} × {}", entry.width, entry.height);
+                            let mut tile = Tile::new(name.clone()).detail(format!(
+                                "{} [{}]",
+                                entry.origin.as_str(),
+                                entry.format.extension()
+                            ));
+                            if let Some(h) = &tex {
+                                let h = h.clone();
+                                tile = tile.thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                                    cx.picture(
+                                        h.id(),
+                                        rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        0.0,
+                                    );
+                                });
+                            }
+                            let out = tile.show(ui);
+                            let r = out.response.on_hover_text(format!("{name} — {dims}"));
+                            if r.clicked() {
+                                clicked = Some(entry.id.clone());
+                            }
                         }
-                        if (i + 1) % 5 == 0 {
-                            ui.end_row();
-                        }
-                    }
+                    });
                 });
-            if let Some(entry) = clicked {
-                self.apply_tip_asset(&entry.id, &entry.name, entry.suggested_spacing);
+            if let Some(id) = clicked {
+                if let Some(entry) = disk_tips.iter().find(|e| e.id == id) {
+                    let (name, spacing) = (entry.name.clone(), entry.suggested_spacing);
+                    self.apply_tip_asset(&entry.id, &name, spacing);
+                }
             }
         }
         // Procedural built-ins, always available as the fallback.

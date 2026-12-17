@@ -416,40 +416,45 @@ fn kind_for_bundle_path(path: &Path, ext: &str) -> Option<AssetKind> {
         ) {
             return None;
         }
+        // Hidden/admin files.
+        if n.starts_with('.') || n.ends_with(".xml") || n.ends_with(".txt") {
+            return None;
+        }
     }
-    // `META-INF/*` is administrative.
-    if path.components().any(|c| {
-        c.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case("META-INF")
-    }) {
+    // Examine **every** path component inside the bundle (not just the direct
+    // parent): a nested `brushes/sub/tip.png` is still a BrushTip.
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_ascii_lowercase()))
+        .collect();
+    if comps.iter().any(|c| c == "meta-inf") {
         return None;
     }
-    let folder = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "kpp" || folder.contains("paintoppreset") || folder.contains("presets") {
+    // Icon/screenshot folders are never assets.
+    if comps
+        .iter()
+        .any(|c| c == "icons" || c == "screenshots" || c == "previews" || c == "preview")
+    {
+        return None;
+    }
+    let has = |needles: &[&str]| comps.iter().any(|c| needles.iter().any(|n| c.contains(n)));
+    if ext == "kpp" || has(&["paintoppreset", "presets"]) {
         return Some(AssetKind::BrushPreset);
     }
-    if folder.contains("brush") || ext == "gbr" || ext == "gih" {
+    if ext == "gbr" || ext == "gih" || has(&["brushes", "brush"]) {
         return Some(AssetKind::BrushTip);
     }
-    if folder.contains("pattern") || ext == "pat" {
+    if ext == "pat" || has(&["patterns", "pattern", "textures", "texture", "papers"]) {
         return Some(AssetKind::Pattern);
     }
-    if folder.contains("gradient") {
+    if has(&["gradients", "gradient"]) {
         return Some(AssetKind::Gradient);
     }
-    if folder.contains("palette") {
+    if has(&["palettes", "palette"]) {
         return Some(AssetKind::Palette);
     }
-    if ext == "png" {
-        // A bare PNG in a bundle defaults to a texture.
-        return Some(AssetKind::Pattern);
-    }
+    // No dangerous `ext == "png"` fallback: a stray PNG in an unknown folder
+    // (misc/, icons/, screenshots/) is ignored, not assumed a pattern.
     None
 }
 
@@ -736,6 +741,47 @@ mod tests {
                 .any(|a| a.name == "k" && a.kind == AssetKind::BrushPreset),
             "kpp reindexado"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_brush_folder_is_brushtip_and_stray_png_is_ignored() {
+        let dir = temp("classify");
+        let zip = zip_of(&[
+            ("meta.xml", b"<meta><name>P</name></meta>"),
+            // Nested tip (buried in brushes/sub/) must be a BrushTip.
+            ("brushes/sub/tip.png", &tiny_png()),
+            // A stray png in an unknown folder must NOT become a Pattern.
+            ("misc/screenshot.png", &tiny_png()),
+        ]);
+        let dest = dir.join("packs").join("c");
+        let mut catalog = Catalog::default();
+        import_bundle_bytes(&mut catalog, &zip, &dest, "c").unwrap();
+        let tip = catalog.assets().iter().find(|a| a.name == "tip");
+        assert!(tip.is_some(), "tip aninhado indexado");
+        assert_eq!(tip.unwrap().kind, AssetKind::BrushTip);
+        assert!(
+            !catalog.assets().iter().any(|a| a.name == "screenshot"),
+            "png solto em misc/ ignorado (não vira Pattern)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_and_preview_folders_are_ignored() {
+        let dir = temp("icons");
+        let zip = zip_of(&[
+            ("meta.xml", b"<meta><name>P</name></meta>"),
+            ("icons/deco.png", &tiny_png()),
+            ("previews/p.png", &tiny_png()),
+            ("brushes/tip.gbr", &gbr_bytes()),
+        ]);
+        let dest = dir.join("packs").join("i");
+        let mut catalog = Catalog::default();
+        import_bundle_bytes(&mut catalog, &zip, &dest, "i").unwrap();
+        assert!(catalog.assets().iter().any(|a| a.name == "tip"));
+        assert!(!catalog.assets().iter().any(|a| a.name == "deco"));
+        assert!(!catalog.assets().iter().any(|a| a.name == "p"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

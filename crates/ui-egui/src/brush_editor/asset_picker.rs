@@ -95,6 +95,18 @@ impl AssetPicker {
         self.error = Some(msg.into());
     }
 
+    /// The kinds this picker lists: a texture picker shows both `Pattern` and
+    /// `PaperTexture`; a tip picker shows `BrushTip`.
+    fn listed_kinds(&self) -> Vec<crita_assets::AssetKind> {
+        use crita_assets::AssetKind;
+        match self.kind {
+            AssetKind::Pattern | AssetKind::PaperTexture => {
+                vec![AssetKind::Pattern, AssetKind::PaperTexture]
+            }
+            k => vec![k],
+        }
+    }
+
     fn title(&self) -> String {
         match self.kind {
             BrushAssetKind::Pattern => t("Choose texture"),
@@ -176,8 +188,9 @@ impl AssetPicker {
             {
                 action = PickerAction::Import(ImportRequest { kind: self.kind });
             }
+            let kinds = self.listed_kinds();
             let count = assets
-                .list(self.kind, &self.query, self.tag.as_deref())
+                .list_kinds(&kinds, &self.query, self.tag.as_deref())
                 .len();
             ui.label(egui::RichText::new(format!("{count} {}", t("found"))).weak());
         });
@@ -209,7 +222,8 @@ impl AssetPicker {
             crate::widgets::notice_error(ui, err);
         }
 
-        let entries = assets.list(self.kind, &self.query, self.tag.as_deref());
+        let kinds = self.listed_kinds();
+        let entries = assets.list_kinds(&kinds, &self.query, self.tag.as_deref());
         if entries.is_empty() {
             ui.label(t(
                 "No assets found. Set CRITA_ASSETS_DIR / CRITA_KRITA_DIR or use Import.",

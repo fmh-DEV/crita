@@ -177,7 +177,7 @@ pub fn prepare_tip_bytes(
     path: &Path,
     bytes: &[u8],
 ) -> Result<PreparedBrushTip, PrepareError> {
-    let img = format::decode(path, bytes)?;
+    let img = format::decode_for_tip(path, bytes)?;
     tip_from_decoded(id, name, img)
 }
 
@@ -198,7 +198,7 @@ pub fn prepare_texture_bytes(
     path: &Path,
     bytes: &[u8],
 ) -> Result<PreparedTexture, PrepareError> {
-    let img = format::decode(path, bytes)?;
+    let img = format::decode_for_texture(path, bytes)?;
     texture_from_decoded(id, name, img)
 }
 
@@ -240,6 +240,8 @@ mod tests {
 
     #[test]
     fn png_becomes_mask_tip_with_mean() {
+        // Opaque grayscale (no alpha) is treated as black-on-white ink → inverted
+        // coverage: 255-lum = [255, 155, 55, 0].
         let bytes = png_gray(2, 2, &[0, 100, 200, 255]);
         let tip = prepare_tip_bytes(
             AssetId::from_raw("t"),
@@ -251,7 +253,12 @@ mod tests {
         assert_eq!((tip.width(), tip.height()), (2, 2));
         assert_eq!(tip.kind, TipKind::Mask);
         assert!(tip.suggested_spacing.is_none());
-        assert!((tip.auto_midpoint - (555.0 / (4.0 * 255.0))).abs() < 1e-5);
+        let mean = (255.0 + 155.0 + 55.0 + 0.0) / (4.0 * 255.0);
+        assert!(
+            (tip.auto_midpoint - mean).abs() < 1e-5,
+            "mean {}",
+            tip.auto_midpoint
+        );
     }
 
     #[test]

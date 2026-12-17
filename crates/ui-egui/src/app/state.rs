@@ -632,7 +632,16 @@ impl CritaApp {
                         .set_status(format!("Could not read {}", path.display())),
                 },
                 (ImportTarget::BrushPicker(kind), Ok(path)) => {
-                    match self.brush_editor.assets.import_file(&path) {
+                    // Force the picked kind so a tip/texture import classifies
+                    // correctly regardless of its folder.
+                    let hint = match kind {
+                        crita_assets::AssetKind::Pattern
+                        | crita_assets::AssetKind::PaperTexture => {
+                            crate::brush_assets::CatalogKind::Pattern
+                        }
+                        _ => kind,
+                    };
+                    match self.brush_editor.assets.import_file_as(&path, Some(hint)) {
                         Some(id) => {
                             // Apply to the active brush immediately + select in
                             // the Asset Manager.
@@ -807,6 +816,10 @@ impl CritaApp {
             let color = self.brush_editor.opts.color;
             self.brush_editor.opts = params;
             self.brush_editor.opts.color = color;
+            // A preset's texture is resolved by filename inside the engine; the
+            // display name is only known for picker/manager selections, so clear
+            // it here to avoid showing a stale name.
+            self.brush_editor.texture_name.clear();
             // Name the applied preset (or the resolved tip), cleared for Auto.
             self.brush_editor.predefined_name =
                 if self.brush_editor.opts.brush_type == crita_brush_engine::BrushType::Auto {
@@ -836,6 +849,9 @@ impl CritaApp {
                 if let Some(tile) = self.brush_editor.assets.load_texture(id) {
                     self.brush_editor.opts.texture.bitmap = Some(tile);
                     self.brush_editor.opts.texture.enabled = true;
+                    if let Some(name) = self.brush_editor.assets.name_of(id) {
+                        self.brush_editor.texture_name = name;
+                    }
                 }
             }
             _ => {
@@ -867,6 +883,9 @@ impl CritaApp {
                 if let Some(tile) = self.brush_editor.assets.load_texture(id) {
                     self.brush_editor.opts.texture.bitmap = Some(tile);
                     self.brush_editor.opts.texture.enabled = true;
+                    if let Some(name) = self.brush_editor.assets.name_of(id) {
+                        self.brush_editor.texture_name = name;
+                    }
                 }
             }
             _ => {}
