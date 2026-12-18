@@ -77,6 +77,10 @@ pub struct PixelBrush {
     /// Texture: per-stroke random offset (Krita: `isRandomOffsetX/Y`), drawn
     /// once in `reset_stroke` from `stroke_seed` so a whole stroke shares it.
     texture_stroke_offset: (f32, f32),
+    /// Reusable scratch for the per-dab mask buffer (`with_tip_into`), so the
+    /// hot paint path does not allocate a fresh `Vec<f32>` on every dab. Taken
+    /// out (`mem::take`) around the dab and reclaimed via `into_data`.
+    mask_scratch: Vec<f32>,
 }
 
 impl PixelBrush {
@@ -101,6 +105,7 @@ impl PixelBrush {
             mask_state: super::masked::MaskedStroke::default(),
             wash: super::wash::WashBuffer::default(),
             texture_stroke_offset: (0.0, 0.0),
+            mask_scratch: Vec::new(),
         }
     }
 
@@ -265,6 +270,7 @@ impl PixelBrush {
             1.0,
             None,
             (0.0, 0.0),
+            None,
         )
     }
 
@@ -292,6 +298,7 @@ impl PixelBrush {
         mask_opacity_hint: f32,
         mut wash: Option<&mut super::wash::WashBuffer>,
         texture_offset: (f32, f32),
+        scrub: Option<&mut Vec<f32>>,
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
@@ -324,8 +331,16 @@ impl PixelBrush {
         let left_f = left_f + subpixel[0].floor();
         let top_f = top_f + subpixel[1].floor();
         let subpixel = [subpixel[0].fract(), subpixel[1].fract()];
+        // Reuse the stroke's scratch buffer for the mask when available
+        // (`with_tip_into` / `from_sampled_into`): zero heap allocation after
+        // the first dab. The mask is immutable during the pixel loop; the buffer
+        // is reclaimed right after (`into_data` -> `put_back`).
+        let mut scratch = scrub;
+        let mut local_scratch = Vec::new();
+        let buf = scratch.as_deref_mut().unwrap_or(&mut local_scratch);
         let mask = match params.brush_type {
-            crate::tip::BrushType::Auto => AutoBrushMask::with_tip(
+            crate::tip::BrushType::Auto => AutoBrushMask::with_tip_into(
+                buf,
                 radius,
                 &dyn_.geometry,
                 &params.tip,
@@ -335,7 +350,13 @@ impl PixelBrush {
             // Predefined and Text: a sampled bitmap (Krita uses the same
             // KisImageMaskGenerator path for both). No per-dab randomness.
             crate::tip::BrushType::Predefined | crate::tip::BrushType::Text => {
-                AutoBrushMask::from_sampled(radius, &dyn_.geometry, &params.sampled, subpixel)
+                AutoBrushMask::from_sampled_into(
+                    buf,
+                    radius,
+                    &dyn_.geometry,
+                    &params.sampled,
+                    subpixel,
+                )
             }
         };
         // Fonte de cor (Krita colorSource): Plain/Gradient/UUniform resolvem
@@ -574,6 +595,11 @@ impl PixelBrush {
                 surface.set_pixel(px as usize, py as usize, Rgba { r, g, b, a });
             }
         }
+        // Reclaim the mask buffer for the next dab (zero alloc across a stroke).
+        // `buf`'s borrow of `scratch` ends here, so `scratch` can be moved.
+        if let Some(slot) = scratch {
+            *slot = mask.into_data();
+        }
     }
 }
 
@@ -709,6 +735,7 @@ impl PixelBrush {
                     None
                 },
                 self.texture_stroke_offset,
+                Some(&mut self.mask_scratch),
             );
             self.average_opacity = avg;
             let (min, max) = dab_bbox(&self.params, &dyn_, sample.pos, size);
@@ -815,6 +842,7 @@ impl PaintOp for PixelBrush {
         let loaded_dist = &mut self.loaded_dist;
         let mask_buffer = &mut self.mask_buffer;
         let mask_state = &mut self.mask_state;
+        let mask_scratch = &mut self.mask_scratch;
         let wash = &mut self.wash;
         let wash_active = matches!(
             crate::paintops::pixel::dynamics::effective_painting_mode(&params),
@@ -1012,6 +1040,7 @@ impl PaintOp for PixelBrush {
                     mask_state.last_eff_opacity,
                     if wash_active { Some(&mut *wash) } else { None },
                     self.texture_stroke_offset,
+                    Some(&mut *mask_scratch),
                 );
                 *last_dab_color = Some(color);
                 *last_dab_pos = Some((dx, dy));
