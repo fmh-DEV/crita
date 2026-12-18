@@ -6,4 +6,13 @@ description = "Crita brush engine core: auto-brush mask, dab spacing, per-pixel 
 license = "GPL-3.0-or-later"
 
 [dependencies]
-# phase 1: zero dependencies on purpose. Serialization (.cbrush/.kpp) comes later.
+# phase 1: zero dependencies on purpose (default = []). Optional rayon powers
+# the `parallel` feature (per-row-band mask fill); the default build stays
+# zero-dep.
+rayon = { version = "1", optional = true }
+
+[features]
+default = []
+# Opt-in multi-threaded mask/band fill (rayon). Off by default so the library
+# stays dependency-free unless a caller asks for it.
+parallel = ["dep:rayon"]

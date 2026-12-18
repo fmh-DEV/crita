@@ -81,6 +81,11 @@ pub struct PixelBrush {
     /// hot paint path does not allocate a fresh `Vec<f32>` on every dab. Taken
     /// out (`mem::take`) around the dab and reclaimed via `into_data`.
     mask_scratch: Vec<f32>,
+    /// Reusable scratch for the Wash span fast path: per-row coverages and the
+    /// emitted (x, y, pixel) list. Cleared (not reallocated) each row/dab so the
+    /// fast path allocates nothing per dab.
+    wash_covs: Vec<f32>,
+    wash_out: Vec<(usize, usize, Rgba)>,
 }
 
 impl PixelBrush {
@@ -106,6 +111,8 @@ impl PixelBrush {
             wash: super::wash::WashBuffer::default(),
             texture_stroke_offset: (0.0, 0.0),
             mask_scratch: Vec::new(),
+            wash_covs: Vec::new(),
+            wash_out: Vec::new(),
         }
     }
 
@@ -271,6 +278,8 @@ impl PixelBrush {
             None,
             (0.0, 0.0),
             None,
+            None,
+            None,
         )
     }
 
@@ -299,6 +308,8 @@ impl PixelBrush {
         mut wash: Option<&mut super::wash::WashBuffer>,
         texture_offset: (f32, f32),
         scrub: Option<&mut Vec<f32>>,
+        wash_covs: Option<&mut Vec<f32>>,
+        wash_out: Option<&mut Vec<(usize, usize, Rgba)>>,
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
@@ -446,47 +457,131 @@ impl PixelBrush {
             && !masked_active
             && !tex_active;
         if wash_span {
-            let (iw, ih) = (surface.width(), surface.height());
-            let mut out: Vec<(usize, usize, Rgba)> = Vec::new();
-            let mut covs: Vec<f32> = Vec::with_capacity((mx1 - mx0).max(0) as usize);
-            let mut cols: Vec<Rgba> = Vec::with_capacity((mx1 - mx0).max(0) as usize);
             let uniform = Rgba {
                 r: src.r,
                 g: src.g,
                 b: src.b,
                 a: 1.0,
             };
+            // Reusable scratch (no per-dab allocation): taken out of `self` at
+            // the call sites, cleared here.
+            let mut covs_local = Vec::new();
+            let mut out_local = Vec::new();
+            let covs = wash_covs.unwrap_or(&mut covs_local);
+            let out = wash_out.unwrap_or(&mut out_local);
+            covs.clear();
+            out.clear();
             let w = wash.as_deref_mut().unwrap();
             for my in my0..my1 {
                 let py = top + my;
                 covs.clear();
-                cols.clear();
+                let mut any = false;
                 for mx in mx0..mx1 {
                     let msk = apply_sharpness(
                         mask.at(mx as usize, my as usize),
                         dyn_.sharpness,
                         params.sharpness_softness,
                     );
-                    covs.push((msk * opacity * src.a).clamp(0.0, 1.0));
-                    cols.push(uniform);
+                    let cov = (msk * opacity * src.a).clamp(0.0, 1.0);
+                    if cov > f32::EPSILON {
+                        any = true;
+                    }
+                    covs.push(cov);
                 }
-                w.paint_span_with_op(
+                // Skip fully-transparent rows (dab caps/tips) — no baseline tile
+                // allocated, no compose, no write.
+                if !any {
+                    continue;
+                }
+                w.paint_span_uniform_with_op(
+                    surface,
                     left + mx0,
                     left + mx1 - 1,
                     py,
-                    |qx, qy| {
-                        let x = (qx.max(0) as usize).min(iw - 1);
-                        let y = (qy.max(0) as usize).min(ih - 1);
-                        surface.get(x, y)
-                    },
-                    &covs,
-                    &cols,
+                    covs,
+                    uniform,
                     params.composite_op,
-                    &mut out,
+                    out,
                 );
             }
-            for (ux, uy, c) in out {
-                surface.set_pixel(ux, uy, c);
+            // Upload changed pixels: one row slice at a time when available.
+            if !out.is_empty() {
+                if let Some((slice, stride)) = surface.rows_mut(0, surface.height()) {
+                    for &(ux, uy, c) in out.iter() {
+                        slice[uy * stride + ux] = c;
+                    }
+                } else {
+                    for &(ux, uy, c) in out.iter() {
+                        surface.set_pixel(ux, uy, c);
+                    }
+                }
+            }
+            if let Some(slot) = scratch {
+                *slot = mask.into_data();
+            }
+            return;
+        }
+        // BuildUp row-slice fast path: direct (non-Wash, non-Erase) composition
+        // with a uniform colour, no per-pixel dynamics — paint each visible row
+        // straight into `surface.row_mut(py)` over `&mut dst[px0..px1]`, reading
+        // the matching mask row slice, with no per-pixel `get`/`set_pixel`.
+        // `Normal` stays bit-for-bit identical to the generic loop; non-Normal
+        // uses the full `blend_pixel_with_op` (including `out.a`).
+        let buildup_fast = wash.is_none()
+            && !erase
+            && !dither
+            && !per_pixel_source
+            && !blend_colour
+            && !masked_active
+            && !tex_active;
+        if buildup_fast && surface.row_mut(my0.max(0) as usize).is_some() {
+            let is_normal = params.composite_op == crate::composite::BrushCompositeOp::Normal;
+            for my in my0..my1 {
+                let py = top + my;
+                let Some(dst_row) = surface.row_mut(py as usize) else {
+                    continue;
+                };
+                for mx in mx0..mx1 {
+                    let px = left + mx;
+                    if px < 0 || (px as usize) >= dst_row.len() {
+                        continue;
+                    }
+                    let msk = apply_sharpness(
+                        mask.at(mx as usize, my as usize),
+                        dyn_.sharpness,
+                        params.sharpness_softness,
+                    );
+                    let cov = msk * opacity * src.a;
+                    if cov <= f32::EPSILON {
+                        continue;
+                    }
+                    let src_alpha = cov.clamp(0.0, 1.0);
+                    let dst = dst_row[px as usize];
+                    let out = if is_normal {
+                        let a = alpha_darken_alpha(
+                            flow,
+                            opacity,
+                            average_opacity,
+                            src_alpha,
+                            dst.a,
+                            msk,
+                        )
+                        .clamp(0.0, 1.0);
+                        let (r, g, b) = if dst.a > f32::EPSILON {
+                            (
+                                dst.r + (src.r - dst.r) * src_alpha,
+                                dst.g + (src.g - dst.g) * src_alpha,
+                                dst.b + (src.b - dst.b) * src_alpha,
+                            )
+                        } else {
+                            (src.r, src.g, src.b)
+                        };
+                        Rgba { r, g, b, a }
+                    } else {
+                        crate::blend::blend_pixel_with_op(params.composite_op, dst, src, src_alpha)
+                    };
+                    dst_row[px as usize] = out;
+                }
             }
             if let Some(slot) = scratch {
                 *slot = mask.into_data();
@@ -826,6 +921,8 @@ impl PixelBrush {
                 },
                 self.texture_stroke_offset,
                 Some(&mut self.mask_scratch),
+                Some(&mut self.wash_covs),
+                Some(&mut self.wash_out),
             );
             self.average_opacity = avg;
             let (min, max) = dab_bbox(&self.params, &dyn_, sample.pos, size);
@@ -933,6 +1030,8 @@ impl PaintOp for PixelBrush {
         let mask_buffer = &mut self.mask_buffer;
         let mask_state = &mut self.mask_state;
         let mask_scratch = &mut self.mask_scratch;
+        let wash_covs = &mut self.wash_covs;
+        let wash_out = &mut self.wash_out;
         let wash = &mut self.wash;
         let wash_active = matches!(
             crate::paintops::pixel::dynamics::effective_painting_mode(&params),
@@ -1131,6 +1230,8 @@ impl PaintOp for PixelBrush {
                     if wash_active { Some(&mut *wash) } else { None },
                     self.texture_stroke_offset,
                     Some(&mut *mask_scratch),
+                    Some(&mut *wash_covs),
+                    Some(&mut *wash_out),
                 );
                 *last_dab_color = Some(color);
                 *last_dab_pos = Some((dx, dy));

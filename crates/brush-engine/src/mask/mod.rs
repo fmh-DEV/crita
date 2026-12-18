@@ -38,6 +38,11 @@ pub use tip::{
 use gaussian::*;
 use tip::*;
 
+/// Above this many dab pixels the `parallel` feature splits the mask fill into
+/// per-row-band rayon chunks (below it, the thread-pool hop costs more than it
+/// saves — stays single-thread). ~128x128 px.
+pub const PARALLEL_PIXEL_THRESHOLD: usize = 16_384;
+
 pub struct AutoBrushMask {
     /// Meias-extensões do dab em px após ratio e rotação (centro da grade;
     /// Krita: metade do bounding box transformado).
@@ -121,6 +126,33 @@ impl AutoBrushMask {
         seed: u64,
         subpixel: [f32; 2],
     ) -> AutoBrushMask {
+        Self::with_tip_into_impl(buf, radius, geom, tip, seed, subpixel, false)
+    }
+
+    #[allow(dead_code)]
+    /// Test-only: force the sequential fill even above the parallel threshold,
+    /// to compare bit-for-bit against the parallel path.
+    #[cfg(test)]
+    pub(crate) fn with_tip_sequential_for_test(
+        radius: f32,
+        geom: &DabGeometry,
+        tip: &BrushTip,
+        seed: u64,
+        subpixel: [f32; 2],
+    ) -> AutoBrushMask {
+        let mut buf = Vec::new();
+        Self::with_tip_into_impl(&mut buf, radius, geom, tip, seed, subpixel, true)
+    }
+
+    fn with_tip_into_impl(
+        buf: &mut Vec<f32>,
+        radius: f32,
+        geom: &DabGeometry,
+        tip: &BrushTip,
+        seed: u64,
+        subpixel: [f32; 2],
+        force_sequential: bool,
+    ) -> AutoBrushMask {
         assert!(radius > 0.0, "raio deve ser positivo");
         let fade_h = tip.fade_h.clamp(0.0, 1.0);
         let fade_v = tip.fade_v.clamp(0.0, 1.0);
@@ -199,127 +231,65 @@ impl AutoBrushMask {
         let supersample = (supersample_factor(src_w, src_h, aa) * tip.supersample.max(1)).min(16);
         let inv = 1.0 / supersample as f32;
 
-        // Hoist every loop-invariant out of the per-pixel / per-subsample
-        // loops: the dab centre (constant for the whole mask!), the fold mode,
-        // and the (mask_type, shape) specialization. Previously `center_x/
-        // center_y` were recomputed for every supersample (supersample² per
-        // pixel) and the `mask_type`/`shape` matched in the innermost loop.
-        let center_x = hx - 0.5 + subpixel[0];
-        let center_y = hy - 0.5 + subpixel[1];
-        // Krita's fixRotation folds differently for the default rectangle
-        // (qAbs both axes) vs circle/soft/gauss (signed x, qAbs y). Precompute.
-        let fold_both_abs = tip.mask_type == MaskType::Default && tip.shape == TipShape::Rectangle;
-        // A small enum so the hot loop has one `match` (no nested match).
-        #[derive(Clone, Copy)]
-        enum Kind {
-            DefCircle,
-            DefRect,
-            SoftCircle,
-            SoftRect,
-            GaussCircle,
-            GaussRect,
-        }
-        let kind = match (tip.mask_type, tip.shape) {
-            (MaskType::Default, TipShape::Circle) => Kind::DefCircle,
-            (MaskType::Default, TipShape::Rectangle) => Kind::DefRect,
-            (MaskType::Soft, TipShape::Rectangle) => Kind::SoftRect,
-            (MaskType::Soft, TipShape::Circle) => Kind::SoftCircle,
-            (MaskType::Gaussian, TipShape::Rectangle) => Kind::GaussRect,
-            (MaskType::Gaussian, TipShape::Circle) => Kind::GaussCircle,
+        // All the per-pixel coefficients are bundled into a `MaskGen` so the
+        // fill can be a pure function of (rows, y0) — reused by the sequential
+        // path now and (behind the `parallel` feature) by per-band chunks later.
+        let gen = MaskGen {
+            width,
+            center_x: hx - 0.5 + subpixel[0],
+            center_y: hy - 0.5 + subpixel[1],
+            sin,
+            cos,
+            spike_count: tip.spikes,
+            fold_both_abs: tip.mask_type == MaskType::Default && tip.shape == TipShape::Rectangle,
+            kind: Kind::of(tip.mask_type, tip.shape),
+            xcoef,
+            ycoef,
+            tfade_x,
+            tfade_y,
+            aa,
+            aa_rect,
+            rect_hw,
+            rect_hh,
+            soft_curve,
+            soft_fade,
+            gauss_fade,
+            gauss_rect,
+            gauss,
+            shape_ratio,
+            ss: supersample as usize,
+            inv,
+            seed,
+            randomness: tip.randomness,
+            density: tip.density,
+            rotation: geom.rotation,
         };
-        // Precompute the separable per-subsample offsets so the inner loop is a
-        // few multiply-adds.
-        let mut sx_off = [0.0f32; 16];
-        let mut sy_off = [0.0f32; 16];
-        let ss = supersample as usize;
-        for i in 0..ss {
-            sx_off[i] = i as f32 * inv - center_x;
-            sy_off[i] = i as f32 * inv - center_y;
-        }
-
-        for my in 0..height {
-            let base_y = my as f32;
-            for mx in 0..width {
-                let base_x = mx as f32;
-                let mut sum = 0.0;
-                for &sy in sy_off.iter().take(ss) {
-                    let dy = base_y + sy;
-                    for &sx in sx_off.iter().take(ss) {
-                        let dx = base_x + sx;
-                        // rotação do dab (Krita: MaskProcessingData cosa/sina)
-                        let rx_ = cos * dx - sin * dy;
-                        let ry_ = sin * dx + cos * dy;
-                        let (x, y) = if fold_both_abs {
-                            fold_spikes(rx_.abs(), ry_.abs(), tip.spikes)
-                        } else {
-                            fold_spikes(rx_, ry_.abs(), tip.spikes)
-                        };
-                        sum += match kind {
-                            Kind::DefCircle => {
-                                circle_value(x, y, xcoef, ycoef, tfade_x, tfade_y, aa)
-                            }
-                            Kind::DefRect => rect_value(x, y, xcoef, ycoef, tfade_x, tfade_y, aa),
-                            // Krita: KisCurveRectangleMaskGenerator — perfil
-                            // separável por eixo (cantos e lados retos
-                            // preservados) + fade 2D na borda.
-                            Kind::SoftRect => {
-                                let curve = |sv: f32| soft_curve.value(f64::from(sv)) as f32;
-                                let base =
-                                    |bx: f32, by: f32| soft_rect_value(bx, by, xcoef, ycoef, curve);
-                                if aa_rect > 0.0 {
-                                    match rect_fade_2d(x, y, rect_hw, rect_hh, base) {
-                                        Some(v) => v,
-                                        None => base(x, y),
-                                    }
-                                } else {
-                                    base(x, y)
-                                }
-                            }
-                            // Krita: KisCurveCircleMaskGenerator — o fade maker
-                            // usa a norma ao quadrado e a curva em sqrt(dist).
-                            Kind::SoftCircle => {
-                                let n = (x * xcoef) * (x * xcoef) + (y * ycoef) * (y * ycoef);
-                                soft_fade.alpha(n, |d| {
-                                    soft_curve.value(f64::from(d.max(0.0).sqrt())) as f32
-                                })
-                            }
-                            // Krita: KisGaussRectangleMaskGenerator — erf
-                            // separável por eixo + fade 2D na borda.
-                            Kind::GaussRect => {
-                                let base = |bx: f32, by: f32| gauss_rect.value(bx, by);
-                                if aa_rect > 0.0 {
-                                    match rect_fade_2d(x, y, rect_hw, rect_hh, base) {
-                                        Some(v) => v,
-                                        None => base(x, y),
-                                    }
-                                } else {
-                                    base(x, y)
-                                }
-                            }
-                            // Krita: dist em px — sqrt(x² + (y/ratio)²), depois
-                            // escalado por distfactor.
-                            Kind::GaussCircle => {
-                                let ycoef_px = 1.0 / shape_ratio.max(1e-6);
-                                let dist = (x * x + (y * ycoef_px) * (y * ycoef_px)).sqrt();
-                                gauss_fade.alpha(dist, |d| gauss.value(d))
-                            }
-                        };
-                    }
-                }
-                let mut alpha = sum / (supersample * supersample) as f32;
-                let cell = (my * width + mx) as u64;
-                if tip.randomness > 0.0 {
-                    let r = tip.randomness.clamp(0.0, 1.0);
-                    alpha *= (1.0 - r) + r * rand01(seed, cell);
-                }
-                if tip.density < 1.0
-                    && alpha > 0.0
-                    && tip.density.clamp(0.0, 1.0) < rand01(seed ^ 0xdead_beef, cell)
-                {
-                    alpha = 0.0;
-                }
-                data[my * width + mx] = alpha;
+        // Parallel band fill (opt-in `parallel` feature) when the dab is large
+        // enough to amortise the thread-pool hop. Each chunk is a disjoint row
+        // range written to the same `&mut data` via `par_chunks_mut`, and every
+        // cell's randomness/density is keyed on its GLOBAL index (`my*width+mx`)
+        // — so the result is bit-for-bit identical to the sequential fill.
+        #[cfg(feature = "parallel")]
+        {
+            const ROWS_PER_CHUNK: usize = 16;
+            if width * height >= PARALLEL_PIXEL_THRESHOLD && !force_sequential {
+                use rayon::prelude::*;
+                let chunk_len = width * ROWS_PER_CHUNK;
+                data.par_chunks_mut(chunk_len)
+                    .enumerate()
+                    .for_each(|(ci, chunk)| {
+                        let y_base = ci * ROWS_PER_CHUNK;
+                        let rows = chunk.len() / width;
+                        gen.fill_band_at(chunk, y_base, 0, rows);
+                    });
+            } else {
+                gen.fill_range(&mut data, 0, height);
             }
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            let _ = force_sequential;
+            gen.fill_range(&mut data, 0, height);
         }
         if geom.mirror_h || geom.mirror_v {
             mirror(&mut data, width, height, geom.mirror_h, geom.mirror_v);
@@ -421,6 +391,262 @@ impl AutoBrushMask {
             width,
             height,
             data,
+        }
+    }
+}
+
+/// The six mask generators the auto-brush port supports, resolved once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    DefCircle,
+    DefRect,
+    SoftCircle,
+    SoftRect,
+    GaussCircle,
+    GaussRect,
+}
+
+impl Kind {
+    fn of(mask_type: MaskType, shape: TipShape) -> Kind {
+        match (mask_type, shape) {
+            (MaskType::Default, TipShape::Circle) => Kind::DefCircle,
+            (MaskType::Default, TipShape::Rectangle) => Kind::DefRect,
+            (MaskType::Soft, TipShape::Rectangle) => Kind::SoftRect,
+            (MaskType::Soft, TipShape::Circle) => Kind::SoftCircle,
+            (MaskType::Gaussian, TipShape::Rectangle) => Kind::GaussRect,
+            (MaskType::Gaussian, TipShape::Circle) => Kind::GaussCircle,
+        }
+    }
+}
+
+/// All the per-dab, per-pixel coefficients of one mask, bundled so the fill is
+/// a pure function of `(rows, y0)` — no `&mut self`, no brush state. This is
+/// what lets the same code fill a band sequentially (now) or by rayon chunks
+/// (behind the `parallel` feature). `fill_range` writes rows `y0..y0+rows/width`.
+struct MaskGen {
+    width: usize,
+    center_x: f32,
+    center_y: f32,
+    sin: f32,
+    cos: f32,
+    spike_count: u32,
+    fold_both_abs: bool,
+    kind: Kind,
+    xcoef: f32,
+    ycoef: f32,
+    tfade_x: f32,
+    tfade_y: f32,
+    aa: f32,
+    aa_rect: f32,
+    rect_hw: f32,
+    rect_hh: f32,
+    soft_curve: crate::curve::CubicCurve,
+    soft_fade: Fade1D,
+    gauss_fade: Fade1D,
+    gauss_rect: GaussRect,
+    gauss: GaussCircle,
+    shape_ratio: f32,
+    ss: usize,
+    inv: f32,
+    seed: u64,
+    randomness: f32,
+    density: f32,
+    rotation: f32,
+}
+
+impl MaskGen {
+    /// Fill all rows of `data` (length `width*height`), then apply the per-pixel
+    /// randomness/density. `data` is the full mask buffer (the sequential case);
+    /// the parallel path calls [`fill_band`](Self::fill_band) per chunk instead.
+    fn fill_range(&self, data: &mut [f32], y0: usize, y1: usize) {
+        self.fill_band_at(data, 0, y0, y1);
+    }
+
+    /// Pure band fill: writes rows `y0..y1` of the **full** buffer `data`
+    /// (indexed `my*width+mx`). `with_rng` applies randomness/density (always
+    /// done for the whole mask; kept as a flag so a caller could split the
+    /// deterministic mask from the RNG pass). Deterministic per global cell, so
+    /// chunked calls over disjoint `y0..y1` reconstruct the identical buffer.
+    fn fill_band_at(&self, data: &mut [f32], y_base: usize, y0: usize, y1: usize) {
+        let w = self.width;
+        // --- Specialized hot paths: no supersampling, single spike pair ---
+        if self.ss == 1 && self.spike_count == 2 {
+            let center_x = self.center_x;
+            let center_y = self.center_y;
+            let no_rot = self.rotation == 0.0;
+            match self.kind {
+                Kind::DefCircle => {
+                    for my in y0..y1 {
+                        let dy = (y_base + my) as f32 - center_y;
+                        let row = &mut data[my * w..my * w + w];
+                        for (mx, out) in row.iter_mut().enumerate() {
+                            let dx = mx as f32 - center_x;
+                            let (rx_, ry_) = if no_rot {
+                                (dx, dy)
+                            } else {
+                                (self.cos * dx - self.sin * dy, self.sin * dx + self.cos * dy)
+                            };
+                            let v = circle_value(
+                                rx_,
+                                ry_.abs(),
+                                self.xcoef,
+                                self.ycoef,
+                                self.tfade_x,
+                                self.tfade_y,
+                                self.aa,
+                            );
+                            *out = v;
+                        }
+                    }
+                    self.apply_rng(data, y_base, y0, y1);
+                    return;
+                }
+                Kind::DefRect => {
+                    for my in y0..y1 {
+                        let dy = (y_base + my) as f32 - center_y;
+                        let row = &mut data[my * w..my * w + w];
+                        for (mx, out) in row.iter_mut().enumerate() {
+                            let dx = mx as f32 - center_x;
+                            let (rx_, ry_) = if no_rot {
+                                (dx, dy)
+                            } else {
+                                (self.cos * dx - self.sin * dy, self.sin * dx + self.cos * dy)
+                            };
+                            let v = rect_value(
+                                rx_.abs(),
+                                ry_.abs(),
+                                self.xcoef,
+                                self.ycoef,
+                                self.tfade_x,
+                                self.tfade_y,
+                                self.aa,
+                            );
+                            *out = v;
+                        }
+                    }
+                    self.apply_rng(data, y_base, y0, y1);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // --- Generic fallback (supersampling, multi-spike, soft/gauss) ---
+        let ss = self.ss;
+        let mut sx_off = [0.0f32; 16];
+        let mut sy_off = [0.0f32; 16];
+        for i in 0..ss {
+            sx_off[i] = i as f32 * self.inv - self.center_x;
+            sy_off[i] = i as f32 * self.inv - self.center_y;
+        }
+        let inv_area = 1.0 / (ss * ss) as f32;
+        for my in y0..y1 {
+            let base_y = (y_base + my) as f32;
+            let row = &mut data[my * w..my * w + w];
+            for (mx, out) in row.iter_mut().enumerate() {
+                let base_x = mx as f32;
+                let mut sum = 0.0;
+                for &sy in sy_off.iter().take(ss) {
+                    let dy = base_y + sy;
+                    for &sx in sx_off.iter().take(ss) {
+                        let dx = base_x + sx;
+                        let rx_ = self.cos * dx - self.sin * dy;
+                        let ry_ = self.sin * dx + self.cos * dy;
+                        let (x, y) = if self.fold_both_abs {
+                            fold_spikes(rx_.abs(), ry_.abs(), self.spike_count)
+                        } else {
+                            fold_spikes(rx_, ry_.abs(), self.spike_count)
+                        };
+                        sum += self.eval_kind(x, y);
+                    }
+                }
+                *out = sum * inv_area;
+            }
+        }
+        self.apply_rng(data, y_base, y0, y1);
+    }
+
+    #[inline]
+    fn eval_kind(&self, x: f32, y: f32) -> f32 {
+        match self.kind {
+            Kind::DefCircle => circle_value(
+                x,
+                y,
+                self.xcoef,
+                self.ycoef,
+                self.tfade_x,
+                self.tfade_y,
+                self.aa,
+            ),
+            Kind::DefRect => rect_value(
+                x,
+                y,
+                self.xcoef,
+                self.ycoef,
+                self.tfade_x,
+                self.tfade_y,
+                self.aa,
+            ),
+            Kind::SoftRect => {
+                let curve = |sv: f32| self.soft_curve.value(f64::from(sv)) as f32;
+                let base =
+                    |bx: f32, by: f32| soft_rect_value(bx, by, self.xcoef, self.ycoef, curve);
+                if self.aa_rect > 0.0 {
+                    match rect_fade_2d(x, y, self.rect_hw, self.rect_hh, base) {
+                        Some(v) => v,
+                        None => base(x, y),
+                    }
+                } else {
+                    base(x, y)
+                }
+            }
+            Kind::SoftCircle => {
+                let n = (x * self.xcoef) * (x * self.xcoef) + (y * self.ycoef) * (y * self.ycoef);
+                self.soft_fade.alpha(n, |d| {
+                    self.soft_curve.value(f64::from(d.max(0.0).sqrt())) as f32
+                })
+            }
+            Kind::GaussRect => {
+                let base = |bx: f32, by: f32| self.gauss_rect.value(bx, by);
+                if self.aa_rect > 0.0 {
+                    match rect_fade_2d(x, y, self.rect_hw, self.rect_hh, base) {
+                        Some(v) => v,
+                        None => base(x, y),
+                    }
+                } else {
+                    base(x, y)
+                }
+            }
+            Kind::GaussCircle => {
+                let ycoef_px = 1.0 / self.shape_ratio.max(1e-6);
+                let dist = (x * x + (y * ycoef_px) * (y * ycoef_px)).sqrt();
+                self.gauss_fade.alpha(dist, |d| self.gauss.value(d))
+            }
+        }
+    }
+
+    /// Applies the per-pixel randomness and density (kept OUT of the pure mask
+    /// fill: only runs when a knob is active, avoiding RNG/branch per pixel in
+    /// the common Opaque-Brush case). Deterministic per global cell index.
+    fn apply_rng(&self, data: &mut [f32], y_base: usize, y0: usize, y1: usize) {
+        let w = self.width;
+        let random = self.randomness > 0.0;
+        let dense = self.density < 1.0;
+        if !random && !dense {
+            return;
+        }
+        let r = self.randomness.clamp(0.0, 1.0);
+        let dens = self.density.clamp(0.0, 1.0);
+        for my in y0..y1 {
+            let row = &mut data[my * w..my * w + w];
+            for (mx, out) in row.iter_mut().enumerate() {
+                let cell = ((y_base + my) * w + mx) as u64;
+                if random {
+                    *out *= (1.0 - r) + r * rand01(self.seed, cell);
+                }
+                if dense && *out > 0.0 && dens < rand01(self.seed ^ 0xdead_beef, cell) {
+                    *out = 0.0;
+                }
+            }
         }
     }
 }

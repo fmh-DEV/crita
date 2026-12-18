@@ -55,6 +55,27 @@ pub trait Surface {
     /// Escreve o pixel diretamente (sem composição).
     fn set_pixel(&mut self, x: usize, y: usize, c: Rgba);
 
+    /// Immutable view of one row's pixels (`width` entries), if the surface is
+    /// contiguous (a flat `Vec<Rgba>`). The default returns `None`, so custom
+    /// surfaces keep working; hot paths use it to copy/paint whole rows in
+    /// slices instead of per-pixel `get`/`set_pixel`.
+    fn row(&self, _y: usize) -> Option<&[Rgba]> {
+        None
+    }
+
+    /// Mutable view of one row's pixels (`width` entries). Default `None` (see
+    /// [`Surface::row`]).
+    fn row_mut(&mut self, _y: usize) -> Option<&mut [Rgba]> {
+        None
+    }
+
+    /// A contiguous, mutable slice of rows `y0..y1` plus the row `stride` (in
+    /// pixels), for bulk/parallel painting. Default `None`; `Image` returns its
+    /// flat backing slice zero-copy.
+    fn rows_mut(&mut self, _y0: usize, _y1: usize) -> Option<(&mut [Rgba], usize)> {
+        None
+    }
+
     /// Compõe `src` sobre o pixel atual (src-over; ver `blend::src_over`).
     fn blend_pixel(&mut self, x: usize, y: usize, src: Rgba) {
         let dst = self.get(x, y);
@@ -245,5 +266,25 @@ impl Surface for Image {
     fn set_pixel(&mut self, x: usize, y: usize, c: Rgba) {
         let i = self.idx(x, y);
         self.data[i] = c;
+    }
+    fn row(&self, y: usize) -> Option<&[Rgba]> {
+        if y >= self.height {
+            return None;
+        }
+        Some(&self.data[y * self.width..(y + 1) * self.width])
+    }
+    fn row_mut(&mut self, y: usize) -> Option<&mut [Rgba]> {
+        if y >= self.height {
+            return None;
+        }
+        let w = self.width;
+        Some(&mut self.data[y * w..(y + 1) * w])
+    }
+    fn rows_mut(&mut self, y0: usize, y1: usize) -> Option<(&mut [Rgba], usize)> {
+        if y0 >= y1 || y1 > self.height {
+            return None;
+        }
+        let w = self.width;
+        Some((&mut self.data[y0 * w..y1 * w], w))
     }
 }

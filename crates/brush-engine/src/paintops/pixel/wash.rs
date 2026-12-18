@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::surface::Rgba;
+use crate::surface::{Rgba, Surface};
 
 const TILE: usize = 64;
 const TILE_AREA: usize = TILE * TILE;
@@ -168,7 +168,7 @@ impl WashBuffer {
     /// colour; changed pixels are pushed to `out` (the caller uploads them, so
     /// the surface is borrowed immutably only while this runs — no alias with
     /// the later writes). `touched` is set on any real change.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn paint_span_with_op(
         &mut self,
         px0: i32,
@@ -206,6 +206,99 @@ impl WashBuffer {
             }
             px = tile_end + 1;
         }
+    }
+
+    /// Uniform-colour variant of [`paint_span_with_op`](Self::paint_span_with_op):
+    /// takes one scalar `color` (the common case — a solid brush colour) instead
+    /// of a per-pixel `cols` slice, and reads the baseline via `Surface::row`
+    /// (row-slice copy) when the surface exposes it, instead of `orig_at` per
+    /// pixel. Uses the same [`compose_texel`] core, so the output is bit-for-bit
+    /// identical to the other span/texel paths. Results are pushed to `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_span_uniform_with_op<S: Surface + ?Sized>(
+        &mut self,
+        surface: &S,
+        px0: i32,
+        px1: i32,
+        py: i32,
+        covs: &[f32],
+        color: Rgba,
+        op: crate::composite::BrushCompositeOp,
+        out: &mut Vec<(usize, usize, Rgba)>,
+    ) {
+        if px1 < px0 {
+            return;
+        }
+        let ty = py >> 6;
+        let mut px = px0;
+        while px <= px1 {
+            let tx = px >> 6;
+            let tile_end = ((tx << 6) + 63).min(px1);
+            self.ensure_tiles_surface(tx, ty, surface);
+            let base_tile = &self.baseline[&(tx, ty)];
+            let stroke_tile = self.stroke.get_mut(&(tx, ty)).expect("ensured");
+            let mut x = px;
+            while x <= tile_end {
+                let idx = local_slot(x, py);
+                let k = (x - px0) as usize;
+                let base = base_tile[idx];
+                if let Some(res) = compose_texel(base, &mut stroke_tile[idx], color, covs[k], op) {
+                    self.touched = true;
+                    out.push((x as usize, py as usize, res));
+                }
+                x += 1;
+            }
+            px = tile_end + 1;
+        }
+    }
+
+    /// Like [`ensure_tiles`](Self::ensure_tiles) but fills the baseline tile
+    /// from `Surface::row` (whole-row slice copy) when available, falling back
+    /// to per-pixel `get` otherwise. Off-canvas tile pixels are stored as
+    /// transparent — they are never read (only in-canvas span pixels compose).
+    #[inline]
+    fn ensure_tiles_surface<S: Surface + ?Sized>(&mut self, tx: i32, ty: i32, surface: &S) {
+        if !self.baseline.contains_key(&(tx, ty)) {
+            let mut tile = self
+                .free_rgba
+                .pop()
+                .unwrap_or_else(|| Box::new([Rgba::TRANSPARENT; TILE_AREA]));
+            let ox = tx * TILE as i32;
+            let oy = ty * TILE as i32;
+            let (iw, ih) = (surface.width(), surface.height());
+            for ly in 0..TILE {
+                let gy = oy + ly as i32;
+                let base = ly * TILE;
+                if let Some(row) = surface.row(gy.max(0) as usize) {
+                    // Row-slice copy; clamp x per pixel against the row length.
+                    let row_len = row.len();
+                    for lx in 0..TILE {
+                        let gx = ox + lx as i32;
+                        tile[base + lx] = if gx >= 0 && (gx as usize) < row_len {
+                            row[gx as usize]
+                        } else {
+                            Rgba::TRANSPARENT
+                        };
+                    }
+                } else {
+                    for lx in 0..TILE {
+                        let gx = ox + lx as i32;
+                        tile[base + lx] =
+                            if gx >= 0 && gy >= 0 && (gx as usize) < iw && (gy as usize) < ih {
+                                surface.get(gx as usize, gy as usize)
+                            } else {
+                                Rgba::TRANSPARENT
+                            };
+                    }
+                }
+            }
+            self.baseline.insert((tx, ty), tile);
+        }
+        self.stroke.entry((tx, ty)).or_insert_with(|| {
+            self.free_texel
+                .pop()
+                .unwrap_or_else(|| Box::new([WashTexel::default(); TILE_AREA]))
+        });
     }
 
     /// Creates (and fully fills from `orig_at`) the baseline tile and the empty
@@ -379,6 +472,93 @@ mod span_tests {
                     && (c.b - w.b).abs() < 1e-6
                     && (c.a - w.a).abs() < 1e-6,
                 "pixel ({x},{y}) difere: span {c:?} vs per-texel {w:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod uniform_span_tests {
+    use super::*;
+    use crate::composite::BrushCompositeOp;
+    use crate::surface::{Image, Surface};
+
+    /// `paint_span_uniform_with_op` must match `paint_span_with_op` (and thus
+    /// `paint_texel_with_op`) bit-for-bit — it is only a colour-hoist + row-copy
+    /// optimisation of the same per-texel core.
+    #[test]
+    fn uniform_span_matches_per_texel() {
+        let cover = |x: i32| (((x * 13 + 5) % 19) as f32) / 19.0;
+        let col = Rgba {
+            r: 0.9,
+            g: 0.1,
+            b: 0.2,
+            a: 1.0,
+        };
+        let (px0, px1, py) = (37, 105, 70);
+
+        // Reference: a real Image, per-texel path.
+        let base_img = Image::new(
+            160,
+            120,
+            Rgba {
+                r: 0.2,
+                g: 0.4,
+                b: 0.8,
+                a: 1.0,
+            },
+        );
+        let orig = |x: i32, y: i32| {
+            if x >= 0 && y >= 0 && (x as usize) < 160 && (y as usize) < 120 {
+                base_img.get(x as usize, y as usize)
+            } else {
+                Rgba::TRANSPARENT
+            }
+        };
+        let mut a = WashBuffer::default();
+        let mut want: std::collections::BTreeMap<(i32, i32), Rgba> = Default::default();
+        for x in px0..=px1 {
+            if let Some(out) =
+                a.paint_texel_with_op(x, py, orig, col, cover(x), BrushCompositeOp::Normal)
+            {
+                want.insert((x, py), out);
+            }
+        }
+
+        // Uniform-span path with an Image (uses Surface::row for the baseline).
+        let surf = Image::new(
+            160,
+            120,
+            Rgba {
+                r: 0.2,
+                g: 0.4,
+                b: 0.8,
+                a: 1.0,
+            },
+        );
+        let mut b = WashBuffer::default();
+        let covs: Vec<f32> = (px0..=px1).map(cover).collect();
+        let mut got: Vec<(usize, usize, Rgba)> = Vec::new();
+        b.paint_span_uniform_with_op(
+            &surf,
+            px0,
+            px1,
+            py,
+            &covs,
+            col,
+            BrushCompositeOp::Normal,
+            &mut got,
+        );
+
+        assert_eq!(got.len(), want.len());
+        for (x, y, c) in got {
+            let w = want[&(x as i32, y as i32)];
+            assert!(
+                (c.r - w.r).abs() < 1e-6
+                    && (c.g - w.g).abs() < 1e-6
+                    && (c.b - w.b).abs() < 1e-6
+                    && (c.a - w.a).abs() < 1e-6,
+                "pixel ({x},{y}) difere: uniform {c:?} vs per-texel {w:?}"
             );
         }
     }
