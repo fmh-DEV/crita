@@ -359,6 +359,7 @@ mod airbrush_app_tests {
         draft.stabilization = Stabilization::off();
         app.tools.set_brush(&mut app.journal, draft, None);
         app.brush_editor.opts = app.tools.brush.clone();
+        app.brush_editor.live_preview = true; // default is off; this test needs it
         app.brush_color = Srgba::rgb(1.0, 0.0, 0.0); // red stroke
 
         let ctx = egui::Context::default();

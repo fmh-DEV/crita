@@ -340,7 +340,10 @@ impl Default for BrushEditor {
             selected_color: None,
             selected_masked: None,
             saved_painting_mode: None,
-            live_preview: true,
+            // Off by default: live re-render of the last stroke on brush edits
+            // is opt-in (it re-executes the whole stroke; the user enables it
+            // when they want the preview).
+            live_preview: false,
             precision_ui: PrecisionUi::default(),
             text: TextUi::default(),
             pending_import: None,

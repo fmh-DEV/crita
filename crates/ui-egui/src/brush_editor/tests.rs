@@ -862,8 +862,7 @@ mod craft_tree_tests {
         // The Live Preview checkbox is back in the left column; toggling it
         // flips `BrushEditor::live_preview` (read by app/state.rs).
         let mut ed = BrushEditor::default();
-        assert!(ed.live_preview, "Live Preview ligado por padrão");
-        ed.live_preview = false;
+        assert!(!ed.live_preview, "Live Preview desligado por padrão");
         let h = harness(ed);
         assert!(
             h.query_by_label("Live Preview").is_some(),
@@ -1205,13 +1204,13 @@ mod craft_tree_tests {
         // Clicking the "Live Preview" checkbox flips `BrushEditor::live_preview`
         // (the flag app/state.rs reads to re-render the last stroke).
         let mut h = harness(BrushEditor::default());
-        assert!(h.state().live_preview, "ligado por padrão");
+        assert!(!h.state().live_preview, "desligado por padrão");
+        h.get_by_label("Live Preview").click();
+        h.run();
+        assert!(h.state().live_preview, "liga no clique");
         h.get_by_label("Live Preview").click();
         h.run();
         assert!(!h.state().live_preview, "desliga no clique");
-        h.get_by_label("Live Preview").click();
-        h.run();
-        assert!(h.state().live_preview, "religa no clique");
     }
 
     #[test]
