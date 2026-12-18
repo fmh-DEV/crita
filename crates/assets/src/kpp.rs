@@ -772,6 +772,12 @@ fn map_brush_definition(
 
     // auto_brush (or a MaskGenerator-bearing Brush): map the generator.
     p.brush_type = BrushType::Auto;
+    // Krita's per-MaskGenerator default for `antialiasEdges` is FALSE (the
+    // attribute is only written when on). `BrushTip::default()` is `true` (a
+    // sensible app default for a NEW brush), so reset it here before reading the
+    // generator — otherwise a preset with no `antialiasEdges` (e.g. the Opaque
+    // Brush) shows Anti-alias checked when Krita shows it off.
+    p.tip.antialias = false;
     if let Some(mg) = brush
         .descendants()
         .find(|n| n.tag_name().name() == "MaskGenerator")
@@ -1296,6 +1302,25 @@ mod tests {
         let h2 =
             read_kpp_header(Path::new("x.kpp"), &kpp_png("<Preset name=\"N\"></Preset>")).unwrap();
         assert_eq!(h2.paintop_id, None);
+    }
+
+    #[test]
+    fn missing_antialias_edges_defaults_off() {
+        // Krita writes `antialiasEdges` only when ON; a MaskGenerator without it
+        // (e.g. the Opaque Brush) must yield `antialias = false`, NOT inherit
+        // `BrushTip::default()`'s true.
+        let no_aa = r#"<Preset paintopid="paintbrush" name="Opaque">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.03" angle="0.174533"><MaskGenerator type="rect" ratio="0.5" diameter="50" spikes="2" hfade="0.89" vfade="0.89"/></Brush>]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(no_aa, &mut cat, Some("Opaque")).unwrap();
+        assert!(!p.tip.antialias, "ausência de antialiasEdges = OFF");
+
+        let aa = r#"<Preset paintopid="paintbrush" name="Eraser">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator type="circle" diameter="50" ratio="1" spikes="2" hfade="1" vfade="1" antialiasEdges="1"/></Brush>]]></param>
+        </Preset>"#;
+        let (p2, _) = map_preset_xml(aa, &mut cat, Some("Eraser")).unwrap();
+        assert!(p2.tip.antialias, "antialiasEdges=1 = ON");
     }
 
     #[test]
