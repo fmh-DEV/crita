@@ -257,26 +257,52 @@ impl BrushAssets {
             return;
         }
         let stamp = self.data.root().join("krita_bundles.stamp");
-        let imported: std::collections::HashSet<String> = std::fs::read_to_string(&stamp)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        let mut now: Vec<String> = imported.iter().cloned().collect();
+        // Each line is `path|len|mtime_secs`, so a bundle the Krita replaces at
+        // the same path (updated content) is reimported; unchanged ones are
+        // skipped. Older stamps (bare `path` lines) are accepted: they match any
+        // current metadata (best-effort, so no one is reimported after upgrade).
+        let mut imported: std::collections::HashMap<String, Option<(u64, u64)>> =
+            std::collections::HashMap::new();
+        for line in std::fs::read_to_string(&stamp).unwrap_or_default().lines() {
+            let mut parts = line.rsplitn(3, '|');
+            // Parse from the right so a path containing '|' is preserved.
+            let mtime = parts.next().and_then(|s| s.parse::<u64>().ok());
+            let len = parts.next().and_then(|s| s.parse::<u64>().ok());
+            let path = parts.next().unwrap_or(line).to_owned();
+            let meta = match (len, mtime) {
+                (Some(l), Some(m)) => Some((l, m)),
+                _ => None,
+            };
+            imported.insert(path, meta);
+        }
+        let mut now: Vec<String> = Vec::new();
         let mut changed = false;
         for bundle in &bundles {
             let key = bundle.to_string_lossy().to_string();
-            if imported.contains(&key) {
+            let current = file_meta(bundle);
+            let unchanged = match (imported.get(&key), current) {
+                (Some(Some(prev)), Some(cur)) => *prev == cur,
+                // Legacy (bare path) line: treat as imported (no metadata).
+                (Some(None), _) => true,
+                _ => false,
+            };
+            if unchanged {
+                if let Some(m) = current {
+                    now.push(format!("{key}|{}|{}", m.0, m.1));
+                } else {
+                    now.push(key);
+                }
                 continue;
             }
             match crita_assets::import_bundle(&self.data, &mut self.catalog, bundle) {
                 Ok(_) => {
-                    now.push(key);
+                    match current {
+                        Some((l, m)) => now.push(format!("{key}|{l}|{m}")),
+                        None => now.push(key),
+                    }
                     changed = true;
                 }
-                Err(e) => {
-                    eprintln!("krita bundle {:?}: {e}", bundle.file_name());
-                }
+                Err(e) => eprintln!("krita bundle {:?}: {e}", bundle.file_name()),
             }
         }
         if changed {
@@ -646,6 +672,19 @@ fn krita_bundles() -> Vec<PathBuf> {
     out.sort();
     out.dedup();
     out
+}
+
+/// `(len, mtime_secs)` of a file — a cheap change fingerprint for the bundle
+/// stamp. `None` when the metadata is unreadable (treated as "changed").
+fn file_meta(path: &Path) -> Option<(u64, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((md.len(), mtime))
 }
 
 fn krita_roots() -> Vec<PathBuf> {

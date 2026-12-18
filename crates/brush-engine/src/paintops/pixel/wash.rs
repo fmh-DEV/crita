@@ -180,8 +180,6 @@ impl WashBuffer {
         // on the canvas — so the caller can skip the `surface.set_pixel`. This
         // is the dominant cost of Wash (dabs overlap heavily), and skipping an
         // identical write is exact, not an approximation.
-        let prev_alpha = st.alpha;
-        let prev_color = st.color;
         let mut changed = false;
         if cov >= st.alpha {
             if cov > st.alpha + 1e-6
@@ -211,8 +209,6 @@ impl WashBuffer {
                 a: 1.0,
             };
         }
-        let _ = (prev_alpha, prev_color);
-        self.touched = true;
         let a = st.alpha.clamp(0.0, 1.0);
         let stc = st.color;
         // Compose the stroke colour over the baseline as a proper straight-alpha
@@ -226,6 +222,8 @@ impl WashBuffer {
         if !changed {
             return None;
         }
+        // Only a real texel change marks the buffer touched.
+        self.touched = true;
         let stroke = Rgba {
             r: stc.r,
             g: stc.g,

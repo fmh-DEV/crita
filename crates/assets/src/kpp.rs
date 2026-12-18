@@ -417,9 +417,9 @@ pub fn map_preset_xml(
         // defaults Size dynamics ON (`with_pressure_default`), so a preset with
         // `PressureSize=false` must explicitly turn it OFF — otherwise the brush
         // maps its size as pressure-driven when Krita shows the checkbox clear.
-        if let Some(on) = param(&format!("Pressure{opt_name}"))
-            .map(|t| t == "1" || t.eq_ignore_ascii_case("true"))
-        {
+        let explicit_on = param(&format!("Pressure{opt_name}"))
+            .map(|t| t == "1" || t.eq_ignore_ascii_case("true"));
+        if let Some(on) = explicit_on {
             let opt = slot_mut(&mut p, target);
             opt.is_checked = on;
             if !on {
@@ -441,6 +441,16 @@ pub fn map_preset_xml(
                 apply_curve_option(node, opt, opt_name);
                 report.mapped_fields.push(format!("{opt_name} dynamics"));
             }
+        }
+        // `Pressure<Opt>=false` is authoritative: a residual `<Sensor><Opt>`
+        // flag (e.g. `DrawingAngleSize="1"`) must NOT re-enable the option via
+        // `map_curve_option_params`/`apply_curve_option` (which set
+        // `is_checked = true` when they see any active sensor). Krita treats
+        // `Pressure<Opt>` as the master switch, so re-assert OFF last.
+        if explicit_on == Some(false) {
+            let opt = slot_mut(&mut p, target);
+            opt.is_checked = false;
+            opt.sensors.clear();
         }
     }
 
@@ -914,22 +924,39 @@ fn map_auto_tip(mg: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
     if let Some(v) = a("antialiasEdges").or_else(|| a("antialias")) {
         tip.antialias = v == "1" || v.eq_ignore_ascii_case("true");
     }
-    if let Some(shape) = a("type").or_else(|| a("shape")) {
-        let s = shape.to_ascii_lowercase();
-        // Krita mask generator types: circle, rect/rectangle, softrect,
-        // gaussrect. Any non-circle rect variant is a Rectangle footprint (the
-        // soft/gauss generators are also rectangles, distinguished by softness).
+    // Krita writes the generator family in `type` (and sometimes `id`, e.g.
+    // `id="gaussrect"` / `id="softrect"`); fall back to `shape`.
+    let kind = a("type")
+        .or_else(|| a("shape"))
+        .or_else(|| a("id"))
+        .map(|s| s.to_ascii_lowercase());
+    if let Some(s) = &kind {
+        // circle, rect/rectangle, softrect, gaussrect. Any non-circle rect
+        // variant is a Rectangle footprint (soft/gauss are rectangles,
+        // distinguished by the falloff below).
         if s.contains("rect") {
             tip.shape = TipShape::Rectangle;
         } else if s.contains("circle") {
             tip.shape = TipShape::Circle;
         }
     }
+    // `maskType`/`softness` take precedence; otherwise derive the falloff from
+    // the generator family: `gauss*` → Gaussian, `soft*` → Soft, else Default.
+    // This makes `type="softrect"`/`type="gaussrect"` (often with no `maskType`)
+    // map correctly instead of staying `Default`.
     if let Some(mask) = a("maskType").or_else(|| a("softness")) {
         tip.mask_type = match mask.to_ascii_lowercase().as_str() {
-            "gaussian" => MaskType::Gaussian,
+            "gaussian" | "gauss" => MaskType::Gaussian,
             "soft" => MaskType::Soft,
             _ => MaskType::Default,
+        };
+    } else if let Some(s) = &kind {
+        tip.mask_type = if s.contains("gauss") {
+            MaskType::Gaussian
+        } else if s.contains("soft") {
+            MaskType::Soft
+        } else {
+            MaskType::Default
         };
     }
 }
@@ -1373,6 +1400,56 @@ mod tests {
             1,
             "um único sensor de pressão (deduplicado)"
         );
+    }
+
+    #[test]
+    fn pressure_size_false_survives_residual_sensor_flags() {
+        // A residual `<Sensor>` flag (e.g. `DrawingAngleSize="1"`) must NOT
+        // re-enable Size when `PressureSize="false"`: Krita's `PressureSize`
+        // is the master switch. Regression for the re-assert-OFF ordering.
+        let xml = r#"<Preset paintopid="paintbrush" name="Opaque">
+            <param name="PressureSize" type="string"><![CDATA[false]]></param>
+            <param name="DrawingAngleSize" type="string"><![CDATA[true]]></param>
+            <param name="SizeUseCurve" type="string"><![CDATA[true]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("Opaque")).unwrap();
+        assert!(
+            !p.size_option.is_checked,
+            "PressureSize=false vence o sensor residual DrawingAngleSize=1"
+        );
+        assert!(
+            p.size_option.sensors.is_empty(),
+            "sem sensores quando PressureSize=false"
+        );
+    }
+
+    #[test]
+    fn softrect_and_gaussrect_derive_shape_and_mask_type() {
+        // `type="softrect"` sem `maskType` → Rectangle + Soft.
+        let soft = r#"<Preset paintopid="paintbrush" name="S"><param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator type="softrect" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param></Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(soft, &mut cat, Some("S")).unwrap();
+        assert_eq!(p.tip.shape, TipShape::Rectangle);
+        assert_eq!(p.tip.mask_type, MaskType::Soft);
+
+        // `type="gaussrect"` sem `maskType` → Rectangle + Gaussian.
+        let gauss = r#"<Preset paintopid="paintbrush" name="G"><param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator type="gaussrect" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param></Preset>"#;
+        let (g, _) = map_preset_xml(gauss, &mut cat, Some("G")).unwrap();
+        assert_eq!(g.tip.shape, TipShape::Rectangle);
+        assert_eq!(g.tip.mask_type, MaskType::Gaussian);
+
+        // `id="gaussrect"` (sem type/shape/maskType) → Rectangle + Gaussian.
+        let by_id = r#"<Preset paintopid="paintbrush" name="I"><param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator id="gaussrect" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param></Preset>"#;
+        let (i, _) = map_preset_xml(by_id, &mut cat, Some("I")).unwrap();
+        assert_eq!(i.tip.shape, TipShape::Rectangle);
+        assert_eq!(i.tip.mask_type, MaskType::Gaussian);
+
+        // `type="rect"` com `maskType="gaussian"` → o explicito vence.
+        let explicit = r#"<Preset paintopid="paintbrush" name="E"><param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator type="rect" maskType="gaussian" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param></Preset>"#;
+        let (e, _) = map_preset_xml(explicit, &mut cat, Some("E")).unwrap();
+        assert_eq!(e.tip.shape, TipShape::Rectangle);
+        assert_eq!(e.tip.mask_type, MaskType::Gaussian);
     }
 
     #[test]

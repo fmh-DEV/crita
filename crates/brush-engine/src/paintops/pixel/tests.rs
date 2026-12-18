@@ -2957,6 +2957,76 @@ mod composite_op_tests {
     }
 
     #[test]
+    fn buildup_non_normal_uses_porter_duff_alpha() {
+        // In BuildUp with a non-Normal op the result must adopt the Porter-Duff
+        // `out.a` from `blend_pixel_with_op`, not the alpha-darken union — so a
+        // full-opacity dab over a TRANSPARENT canvas yields alpha 1.0 (Porter-
+        // Duff over) rather than the union-only path. Verify RGB and alpha on
+        // both a transparent and a semi-transparent destination.
+        let src = Rgba {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+
+        // Transparent destination: out.a = sa + 0·(1-sa) = sa ≈ dab coverage.
+        let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+        let mut p = base();
+        p.composite_op = BrushCompositeOp::Multiply;
+        paint_on(p, &mut img, PaintingMode::BuildUp);
+        let c = center(&img);
+        // Over transparent, `blend_pixel_with_op` places the src as-is (dst.a≈0
+        // returns `{src.rgb, a: sa}`), so the centre is the source red at full
+        // coverage — and the alpha equals the coverage.
+        let want = crate::blend::blend_pixel_with_op(
+            BrushCompositeOp::Multiply,
+            Rgba::TRANSPARENT,
+            src,
+            1.0,
+        );
+        assert!(
+            (c.r - want.r).abs() < 0.05,
+            "transparent r {} vs {}",
+            c.r,
+            want.r
+        );
+        assert!(
+            (c.a - want.a).abs() < 0.05,
+            "transparent a {} vs {}",
+            c.a,
+            want.a
+        );
+
+        // Semi-transparent destination: out.a = sa + da·(1-sa) (Porter-Duff).
+        let da = 0.5f32;
+        let mut img2 = Image::new(
+            80,
+            80,
+            Rgba {
+                r: 0.2,
+                g: 0.4,
+                b: 0.8,
+                a: da,
+            },
+        );
+        let mut p2 = base();
+        p2.composite_op = BrushCompositeOp::Screen;
+        paint_on(p2, &mut img2, PaintingMode::BuildUp);
+        let c2 = center(&img2);
+        // Centre coverage ~1 → out.a = 1 + 0.5·0 = 1, but at full dab coverage
+        // the centre alpha should approach 1.0 via Porter-Duff (not the union
+        // 0.5-only path). Assert it is clearly above the bare destination alpha.
+        assert!(
+            c2.a > da + 0.2,
+            "semi-transparent dest alpha should rise via Porter-Duff: {} (da {})",
+            c2.a,
+            da
+        );
+        assert!(c2.r.is_finite() && c2.g.is_finite() && c2.b.is_finite());
+    }
+
+    #[test]
     fn multiply_darkens_buildup_and_wash() {
         for mode in [PaintingMode::BuildUp, PaintingMode::Wash] {
             let mut img = filled();

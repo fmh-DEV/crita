@@ -563,16 +563,19 @@ impl PixelBrush {
                     continue;
                 }
                 let dst = surface.get(px as usize, py as usize);
-                // Alfa: alpha-darken Creamy (união), não máx-cobertura (o modo
-                // Normal preserva bit-a-bit o caminho anterior).
-                let a = alpha_darken_alpha(flow, opacity, average_opacity, src_alpha, dst.a, msk)
-                    .clamp(0.0, 1.0);
-                // Cor por modo de blending. `Normal` mantém exatamente o lerp
-                // `dst -> src` por cobertura (fast path idêntico); os demais
-                // usam o blend funcional + Porter-Duff com `src_alpha`.
-                let (r, g, b) = if params.composite_op == crate::composite::BrushCompositeOp::Normal
+                // Alfa + cor por modo. `Normal` mantém o caminho anterior
+                // bit-a-bit: lerp `dst -> src` por cobertura, alfa por
+                // alpha-darken Creamy (união). Os demais modos usam o blend
+                // funcional + Porter-Duff completo — inclusive `out.a` — para que
+                // o alfa reflita a composição real do modo (não só a união), como
+                // no Krita. (O caminho Normal NÃO muda.)
+                let (r, g, b, a) = if params.composite_op
+                    == crate::composite::BrushCompositeOp::Normal
                 {
-                    if dst.a > f32::EPSILON {
+                    let a =
+                        alpha_darken_alpha(flow, opacity, average_opacity, src_alpha, dst.a, msk)
+                            .clamp(0.0, 1.0);
+                    let (r, g, b) = if dst.a > f32::EPSILON {
                         (
                             dst.r + (src.r - dst.r) * src_alpha,
                             dst.g + (src.g - dst.g) * src_alpha,
@@ -580,11 +583,12 @@ impl PixelBrush {
                         )
                     } else {
                         (src.r, src.g, src.b)
-                    }
+                    };
+                    (r, g, b, a)
                 } else {
                     let out =
                         crate::blend::blend_pixel_with_op(params.composite_op, dst, src, src_alpha);
-                    (out.r, out.g, out.b)
+                    (out.r, out.g, out.b, out.a)
                 };
                 // Dithering sub-nível da cor (só com dinâmica ativa) para
                 // matar o banding de 8-bit no zoom; ±0.5 nível hashed/pixel.

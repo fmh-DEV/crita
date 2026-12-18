@@ -25,7 +25,7 @@ use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizin
 use craft::ui::list::ThumbAspect;
 use craft::ui::popover::Popover;
 use craft::ui::text::TextField;
-use craft::ui::tile_grid::{ThumbnailSlider, Tile, TileZoom};
+use craft::ui::tile_grid::{card_picture_side, ThumbnailSlider, Tile, TileZoom};
 use crita_assets::{AssetFilter, AssetKind, AssetOrigin, LibraryId};
 use eframe::egui;
 
@@ -75,6 +75,16 @@ impl Category {
             Category::Favorites => "Favorites",
             Category::Recent => "Recent",
         }
+    }
+
+    /// Whether this category can show `BrushPreset`s (so the engine-compat
+    /// checkbox is meaningful): `All`/`None`, `Presets`, `Favorites`, `Recent`.
+    /// Tips/textures/patterns/tones/gradients/comic never hold presets.
+    fn can_have_presets(self) -> bool {
+        matches!(
+            self,
+            Category::All | Category::Presets | Category::Favorites | Category::Recent
+        )
     }
 
     /// Whether an asset belongs in this category.
@@ -380,29 +390,31 @@ pub(crate) fn show(
                 });
             });
             // Engine-compatibility toggle (Krita: only presets for the active
-            // paint op). Dynamic label names the current engine.
+            // paint op). Only shown where presets can appear; in tips/patterns/
+            // textures/tones/gradients/comic it has no effect and would just
+            // clutter the panel. Dynamic label names the current engine.
             let mut only = state.only_compatible_presets;
-            let label = format!(
-                "{} ({})",
-                t("Compatible with active engine"),
-                crita_assets::paintop_display_name(active_engine_id)
-            );
-            let out = craft::ui::choice::Checkbox::new(Bind::bound(&mut only))
-                .label(label)
-                .size(craft::theme::ControlSize::Sm)
-                .show(ui);
-            if out.value().is_some() {
-                state.only_compatible_presets = only;
+            if state.category.unwrap_or(Category::All).can_have_presets() {
+                let label = format!(
+                    "{} ({})",
+                    t("Compatible with active engine"),
+                    crita_assets::paintop_display_name(active_engine_id)
+                );
+                let out = craft::ui::choice::Checkbox::new(Bind::bound(&mut only))
+                    .label(label)
+                    .size(craft::theme::ControlSize::Sm)
+                    .show(ui);
+                if out.value().is_some() {
+                    state.only_compatible_presets = only;
+                }
             }
             let grid_h = (avail - 260.0).max(120.0);
-            egui::ScrollArea::vertical()
-                .id_salt("am_grid")
-                .max_height(grid_h)
-                .show(ui, |ui| {
-                    if let Some(id) = grid(ui, state, assets, active_engine_id) {
-                        apply_asset(&id, assets, state, &mut apply, active_engine_id);
-                    }
-                });
+            // Single virtualized ScrollArea lives inside `grid()` (`show_rows`);
+            // no outer `ScrollArea` here — nesting it double-scrolled and
+            // defeated the row virtualization.
+            if let Some(id) = grid(ui, state, assets, active_engine_id, grid_h) {
+                apply_asset(&id, assets, state, &mut apply, active_engine_id);
+            }
             ui.separator();
             inspector(ui, state, assets, &mut apply, active_engine_id);
         });
@@ -594,6 +606,7 @@ fn grid(
     state: &mut AssetManagerState,
     assets: &mut BrushAssets,
     active_engine_id: &str,
+    grid_h: f32,
 ) -> Option<crita_assets::AssetId> {
     let cat = state.category.unwrap_or(Category::All);
     // Cache the (filtered, category-accepted) entries.
@@ -614,19 +627,31 @@ fn grid(
         return None;
     }
 
-    let side = ((48.0 * state.zoom.max(0.5)) as u32).max(8);
-    // Cards-per-row from the available width, and the row height (the square
-    // thumbnail plus the caption/detail lines egui lays under it).
-    let avail = ui.available_width().max(side as f32);
+    // Real card metrics from craft, so `per_row`/`row_h` match the actual
+    // `Tile` footprint (its card width includes the picture plus the caption
+    // column/padding, and its height the detail/caption band — using the bare
+    // thumbnail `side` overestimated columns and clipped the rightmost card).
+    let side = ((card_picture_side(ui) * state.zoom.max(0.5) as f32) as u32).max(8);
+    let side_f = side as f32;
+    // What the tile adds around a `CaptionPlace::None` picture with a detail
+    // line (the grid uses `.detail(...)`), straight from the same style source
+    // the `Tile` uses — so the layout cannot drift from the widget.
+    let env = craft::ui::runtime::env::Env::of(ui);
+    let cx = craft::ui::style::StyleCx::of_env(ui.ctx(), &env);
+    let around = Tile::around_picture(&cx, craft::ui::tile_grid::CaptionPlace::None, true);
+    let card_w = side_f + around.width();
+    let card_h = side_f + around.top + around.bottom;
+    let avail = ui.available_width().max(card_w);
     let spacing = 8.0;
-    let per_row = (((avail + spacing) / (side as f32 + spacing)).floor() as usize).max(1);
-    let row_h = side as f32 + 44.0; // thumb + two text lines + padding
+    let per_row = (((avail + spacing) / (card_w + spacing)).floor() as usize).max(1);
+    let row_h = card_h + spacing;
     let rows = entries.len().div_ceil(per_row);
 
     let mut double_clicked = None;
     let mut clicked: Option<crita_assets::AssetId> = None;
     egui::ScrollArea::vertical()
         .id_salt("am_grid_rows")
+        .max_height(grid_h)
         .show_rows(ui, row_h, rows, |ui, row_range| {
             for row in row_range {
                 ui.horizontal(|ui| {
@@ -928,4 +953,36 @@ pub(crate) fn apply_for_test_with_engine(
     active_engine_id: &str,
 ) {
     apply_asset(id, assets, state, apply, active_engine_id);
+}
+
+#[cfg(test)]
+mod category_tests {
+    use super::Category;
+
+    #[test]
+    fn can_have_presets_only_for_preset_categories() {
+        // Categories that can show BrushPresets → the engine-compat checkbox
+        // is meaningful.
+        for c in [
+            Category::All,
+            Category::Presets,
+            Category::Favorites,
+            Category::Recent,
+        ] {
+            assert!(c.can_have_presets(), "{c:?} should allow presets");
+        }
+        // Categories that never hold presets → checkbox hidden (no effect).
+        for c in [
+            Category::Tips,
+            Category::TexturesAndPaper,
+            Category::Patterns,
+            Category::Tones,
+            Category::Gradients,
+            Category::Comic,
+        ] {
+            assert!(!c.can_have_presets(), "{c:?} must not allow presets");
+        }
+        // `None` (no category chosen) defaults to All → allowed.
+        assert!(Category::All.can_have_presets());
+    }
 }

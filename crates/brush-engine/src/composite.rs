@@ -211,7 +211,11 @@ impl BrushCompositeOp {
     pub fn from_krita_id(id: &str) -> Option<Self> {
         let id = id.trim().to_ascii_lowercase();
         Some(match id.as_str() {
-            "normal" => BrushCompositeOp::Normal,
+            // `alphadarken`/`alpha_darken` is Krita's legacy "Normal" blend: the
+            // colour is the source and alpha is the Creamy union — exactly the
+            // `Normal` path in this engine (BuildUp uses `alpha_darken_alpha`),
+            // so map it to `Normal` rather than reporting it unsupported.
+            "normal" | "alphadarken" | "alpha_darken" => BrushCompositeOp::Normal,
             "erase" => BrushCompositeOp::Erase,
             "multiply" => BrushCompositeOp::Multiply,
             "screen" => BrushCompositeOp::Screen,
@@ -222,10 +226,19 @@ impl BrushCompositeOp {
             "burn" | "color_burn" | "colorburn" => BrushCompositeOp::Burn,
             "add" | "addition" | "plus" => BrushCompositeOp::Addition,
             "divide" => BrushCompositeOp::Divide,
-            "color" | "color_hsl" => BrushCompositeOp::Color,
-            "luminize" | "luminosity" => BrushCompositeOp::Luminosity,
-            "hue" | "hue_hsl" => BrushCompositeOp::Hue,
-            "saturation" | "saturation_hsl" => BrushCompositeOp::Saturation,
+            // Non-separable colour modes: the engine implements the HSL set;
+            // Krita's HSY/HSV variants are accepted as the corresponding
+            // HSL mode (the perceptual result is close and it avoids dumping a
+            // familiar mode into `unsupported`). HSY/HSV `value` has no direct
+            // analogue and is left unmapped on purpose (see tests).
+            "color" | "color_hsl" | "color_hsy" | "color_hsv" => BrushCompositeOp::Color,
+            "luminize" | "luminosity" | "luminosity_hsy" | "luminosity_hsv" => {
+                BrushCompositeOp::Luminosity
+            }
+            "hue" | "hue_hsl" | "hue_hsy" | "hue_hsv" => BrushCompositeOp::Hue,
+            "saturation" | "saturation_hsl" | "saturation_hsy" | "saturation_hsv" => {
+                BrushCompositeOp::Saturation
+            }
             "soft_light_svg" | "soft_light" | "softlight" => BrushCompositeOp::SoftLightSvg,
             "linear_burn" => BrushCompositeOp::LinearBurn,
             "linear_dodge" | "lighter" => BrushCompositeOp::LinearDodge,
@@ -558,6 +571,39 @@ mod tests {
             Some(BrushCompositeOp::ColorDodge)
         );
         assert_eq!(BrushCompositeOp::from_krita_id("nope"), None);
+    }
+
+    #[test]
+    fn from_krita_id_accepts_hsy_hsv_and_alpha_darken_aliases() {
+        // `alphadarken`/`alpha_darken` is Krita's legacy Normal (colour = src,
+        // alpha = Creamy union) → maps to Normal.
+        assert_eq!(
+            BrushCompositeOp::from_krita_id("alphadarken"),
+            Some(BrushCompositeOp::Normal)
+        );
+        assert_eq!(
+            BrushCompositeOp::from_krita_id("alpha_darken"),
+            Some(BrushCompositeOp::Normal)
+        );
+        // HSY/HSV variants map to the corresponding HSL mode.
+        for (id, want) in [
+            ("color_hsy", BrushCompositeOp::Color),
+            ("color_hsv", BrushCompositeOp::Color),
+            ("luminosity_hsy", BrushCompositeOp::Luminosity),
+            ("luminosity_hsv", BrushCompositeOp::Luminosity),
+            ("hue_hsy", BrushCompositeOp::Hue),
+            ("hue_hsv", BrushCompositeOp::Hue),
+            ("saturation_hsy", BrushCompositeOp::Saturation),
+            ("saturation_hsv", BrushCompositeOp::Saturation),
+        ] {
+            assert_eq!(
+                BrushCompositeOp::from_krita_id(id),
+                Some(want),
+                "{id} → {want:?}"
+            );
+        }
+        // `value_hsv` has no direct analogue here: left unmapped on purpose.
+        assert_eq!(BrushCompositeOp::from_krita_id("value_hsv"), None);
     }
 
     #[test]
