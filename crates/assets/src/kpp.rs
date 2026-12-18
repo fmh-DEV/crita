@@ -409,8 +409,12 @@ pub fn map_preset_xml(
         ("Size", OptSlot::Size),
         ("Opacity", OptSlot::Opacity),
         ("Flow", OptSlot::Flow),
+        ("Spacing", OptSlot::Spacing),
+        ("Ratio", OptSlot::Ratio),
+        ("Softness", OptSlot::Softness),
         ("Rotation", OptSlot::Rotation),
         ("Scatter", OptSlot::Scatter),
+        ("Sharpness", OptSlot::Sharpness),
     ] {
         // Krita's on/off flag for a curve option is `Pressure<Opt>` (e.g.
         // `PressureSize`), NOT the sensor blob or the default. `PixelBrushParams`
@@ -451,6 +455,33 @@ pub fn map_preset_xml(
             let opt = slot_mut(&mut p, target);
             opt.is_checked = false;
             opt.sensors.clear();
+        }
+    }
+    // Mirror (a `MirrorOption`, not a plain CurveOption): its checkbox is
+    // `PressureMirror` (master switch); the horizontal/vertical axes ride along.
+    {
+        let param = |k: &str| -> Option<&str> {
+            params
+                .iter()
+                .rev()
+                .find(|(kk, _)| kk == k)
+                .map(|(_, v)| v.as_str())
+        };
+        let as_bool = |t: &str| t == "1" || t.eq_ignore_ascii_case("true");
+        if let Some(on) = param("PressureMirror").map(as_bool) {
+            p.mirror_option.option.is_checked = on;
+            if !on {
+                p.mirror_option.option.sensors.clear();
+            }
+        }
+        if let Some(v) = param("HorizontalMirrorEnabled").map(as_bool) {
+            p.mirror_option.enable_horizontal = v;
+        }
+        if let Some(v) = param("VerticalMirrorEnabled").map(as_bool) {
+            p.mirror_option.enable_vertical = v;
+        }
+        if p.mirror_option.option.is_checked {
+            map_curve_option_params_into(&mut p.mirror_option.option, &params, "Mirror", "");
         }
     }
 
@@ -652,27 +683,20 @@ pub fn map_preset_xml(
         if let Some(v) = param("Texture/Pattern/CutoffRight").and_then(|t| t.parse::<f32>().ok()) {
             p.texture.cutoff_right = v.clamp(0.0, 255.0) as u8;
         }
-        // Offsets: the fixed `OffsetX/Y`, and the random per-stroke ranges
-        // (`MaximumOffsetX/Y` with `isRandomOffsetX/Y`). Krita stores the max
-        // offset even when the axis is not random; when the axis IS random the
-        // max is what the field means, so prefer it over the fixed offset.
-        let ox = f32_param("Texture/Pattern/OffsetX").unwrap_or(0.0);
-        let oy = f32_param("Texture/Pattern/OffsetY").unwrap_or(0.0);
-        p.texture.offset = (ox, oy);
-        let rnd_x = bool_param("Texture/Pattern/isRandomOffsetX").unwrap_or(false);
-        let rnd_y = bool_param("Texture/Pattern/isRandomOffsetY").unwrap_or(false);
-        p.texture.random_offset_x = rnd_x;
-        p.texture.random_offset_y = rnd_y;
-        if rnd_x {
-            if let Some(max) = f32_param("Texture/Pattern/MaximumOffsetX") {
-                p.texture.offset.0 = max;
-            }
-        }
-        if rnd_y {
-            if let Some(max) = f32_param("Texture/Pattern/MaximumOffsetY") {
-                p.texture.offset.1 = max;
-            }
-        }
+        // Offsets: two DISTINCT fields in Krita. `Texture/Pattern/OffsetX/Y` is
+        // the slider value (fixed offset); `Texture/Pattern/MaximumOffsetX/Y` is
+        // the per-stroke random spread used only when `isRandomOffsetX/Y` is on.
+        // Keep them separate (the old code overwrote the slider with the max).
+        p.texture.offset = (
+            f32_param("Texture/Pattern/OffsetX").unwrap_or(0.0),
+            f32_param("Texture/Pattern/OffsetY").unwrap_or(0.0),
+        );
+        p.texture.max_offset = (
+            f32_param("Texture/Pattern/MaximumOffsetX").unwrap_or(0.0),
+            f32_param("Texture/Pattern/MaximumOffsetY").unwrap_or(0.0),
+        );
+        p.texture.random_offset_x = bool_param("Texture/Pattern/isRandomOffsetX").unwrap_or(false);
+        p.texture.random_offset_y = bool_param("Texture/Pattern/isRandomOffsetY").unwrap_or(false);
         if let Some(v) = bool_param("Texture/Pattern/Invert") {
             p.texture.invert = v;
         }
@@ -749,8 +773,12 @@ enum OptSlot {
     Size,
     Opacity,
     Flow,
+    Spacing,
+    Ratio,
+    Softness,
     Rotation,
     Scatter,
+    Sharpness,
 }
 
 fn slot_mut(p: &mut PixelBrushParams, slot: OptSlot) -> &mut CurveOption {
@@ -758,8 +786,12 @@ fn slot_mut(p: &mut PixelBrushParams, slot: OptSlot) -> &mut CurveOption {
         OptSlot::Size => &mut p.size_option,
         OptSlot::Opacity => &mut p.opacity_option,
         OptSlot::Flow => &mut p.flow_option,
+        OptSlot::Spacing => &mut p.spacing_option,
+        OptSlot::Ratio => &mut p.ratio_option,
+        OptSlot::Softness => &mut p.softness_option,
         OptSlot::Rotation => &mut p.rotation_option,
         OptSlot::Scatter => &mut p.scatter_option,
+        OptSlot::Sharpness => &mut p.sharpness_option,
     }
 }
 
@@ -1041,6 +1073,22 @@ fn map_brush_definition(
     // generator — otherwise a preset with no `antialiasEdges` (e.g. the Opaque
     // Brush) shows Anti-alias checked when Krita shows it off.
     p.tip.antialias = false;
+    // Krita keeps `density`/`randomness` on the `<Brush>` element (not the
+    // MaskGenerator): `density` (0..1, e.g. 0.7 = 70%) gives the grainy tip and
+    // `randomness` (0..1) randomises coverage per cell. Map both so a preset
+    // like SK2-03 (density 0.7) reproduces the granular tip.
+    if let Some(v) = brush
+        .attribute("density")
+        .and_then(|s| s.parse::<f32>().ok())
+    {
+        p.tip.density = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = brush
+        .attribute("randomness")
+        .and_then(|s| s.parse::<f32>().ok())
+    {
+        p.tip.randomness = v.clamp(0.0, 1.0);
+    }
     if let Some(mg) = brush
         .descendants()
         .find(|n| n.tag_name().name() == "MaskGenerator")
@@ -1048,6 +1096,16 @@ fn map_brush_definition(
         map_auto_tip(mg, &mut p.tip);
         if let Some(d) = mg.attribute("diameter").and_then(|s| s.parse::<f32>().ok()) {
             p.size = d.clamp(1.0, 1000.0);
+        }
+        // Some presets put density/randomness on the MaskGenerator instead.
+        if let Some(v) = mg.attribute("density").and_then(|s| s.parse::<f32>().ok()) {
+            p.tip.density = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = mg
+            .attribute("randomness")
+            .and_then(|s| s.parse::<f32>().ok())
+        {
+            p.tip.randomness = v.clamp(0.0, 1.0);
         }
     }
     if let Some(sp) = spacing {
@@ -1246,6 +1304,12 @@ fn map_auto_attrs(def: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
             TipShape::Circle
         };
     }
+    if let Some(v) = a("density").and_then(|s| s.parse::<f32>().ok()) {
+        tip.density = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = a("randomness").and_then(|s| s.parse::<f32>().ok()) {
+        tip.randomness = v.clamp(0.0, 1.0);
+    }
     if let Some(mask) = a("maskType") {
         tip.mask_type = match mask.to_ascii_lowercase().as_str() {
             "gaussian" => MaskType::Gaussian,
@@ -1299,12 +1363,11 @@ fn report_unsupported(
         ("SmudgeRadius", "SmudgeRadius"),
         ("SmudgeLength", "SmudgeLength"),
         ("ColorRate", "ColorRate"),
-        ("Mirror", "Mirror"),
-        ("Sharpness", "Sharpness"),
         ("BrushPrecision", "BrushPrecision"),
         ("Texture/Pattern/Mode", "Texture mode"),
-        ("Texture/Pattern/OffsetX", "Texture offset"),
-        ("Texture/Pattern/OffsetY", "Texture offset"),
+        // `Mirror`, `Sharpness` and `Texture/Pattern/OffsetX/Y` are mapped now
+        // (see the curve-option loop and the texture offset block), so they are
+        // no longer reported as unsupported.
     ];
     let mut push = |name: &str| {
         if !report.unsupported_fields.iter().any(|f| f == name) {
@@ -1708,6 +1771,61 @@ mod tests {
     }
 
     #[test]
+    fn auto_brush_imports_density_and_randomness() {
+        // SK2-03-like: `density="0.7"` on the `<Brush>` (not the MaskGenerator),
+        // `randomness="0"`.
+        let xml = r#"<Preset paintopid="paintbrush" name="SK2-03">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush BrushVersion="2" type="auto_brush" useAutoSpacing="1" autoSpacingCoeff="0.63" angle="1.5708" randomness="0.3" spacing="0.1" density="0.7"><MaskGenerator vfade="0.5" type="circle" ratio="0.32" antialiasEdges="1" spikes="2" id="default" hfade="0.5" diameter="100"/></Brush>]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("SK2-03")).unwrap();
+        assert!((p.tip.density - 0.7).abs() < 1e-6, "density 0.7");
+        assert!((p.tip.randomness - 0.3).abs() < 1e-6, "randomness 0.3");
+        assert!((p.size - 100.0).abs() < 1e-6, "diameter 100");
+    }
+
+    #[test]
+    fn pressure_spacing_toggles_spacing_option() {
+        // `PressureSpacing=true` enables spacing_option; `=false` keeps it off
+        // even with a residual sensor flag.
+        let on = r#"<Preset paintopid="paintbrush" name="S">
+            <param name="PressureSpacing" type="bool">true</param>
+            <param name="SpacingUseCurve" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(on, &mut cat, Some("S")).unwrap();
+        assert!(p.spacing_option.is_checked, "PressureSpacing=true liga");
+
+        let off = r#"<Preset paintopid="paintbrush" name="S">
+            <param name="PressureSpacing" type="bool">false</param>
+            <param name="DrawingAngleSpacing" type="bool">true</param>
+        </Preset>"#;
+        let (p2, _) = map_preset_xml(off, &mut cat, Some("S")).unwrap();
+        assert!(!p2.spacing_option.is_checked, "PressureSpacing=false vence");
+        assert!(p2.spacing_option.sensors.is_empty());
+    }
+
+    #[test]
+    fn texture_offset_and_max_offset_are_distinct() {
+        // SK2-03: OffsetX/Y are the slider values; MaximumOffsetX/Y the spread.
+        let xml = r#"<Preset paintopid="paintbrush" name="SK2-03">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/OffsetX" type="float">35</param>
+            <param name="Texture/Pattern/OffsetY" type="float">121</param>
+            <param name="Texture/Pattern/MaximumOffsetX" type="float">256</param>
+            <param name="Texture/Pattern/MaximumOffsetY" type="float">256</param>
+            <param name="Texture/Pattern/isRandomOffsetX" type="bool">true</param>
+            <param name="Texture/Pattern/isRandomOffsetY" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(xml, &mut cat, Some("SK2-03")).unwrap();
+        assert_eq!(p.texture.offset, (35.0, 121.0));
+        assert_eq!(p.texture.max_offset, (256.0, 256.0));
+        assert!(p.texture.random_offset_x && p.texture.random_offset_y);
+        assert!(!rep.unsupported_fields.iter().any(|f| f == "Texture offset"));
+    }
+
+    #[test]
     fn use_auto_spacing_is_read_from_its_own_attribute() {
         // `useAutoSpacing="0"` must NOT enable auto spacing (the old bug read
         // `spacing != 0`), and the coefficient comes from `autoSpacingCoeff`.
@@ -2074,10 +2192,12 @@ mod tests {
         );
         assert_eq!(p.texture.cutoff_left, 91);
         assert_eq!(p.texture.cutoff_right, 255);
-        // X axis is random → offset.0 is the MaximumOffsetX (256), not the
-        // fixed OffsetX (3). Y axis is not random → keeps the fixed OffsetY (4).
-        assert!((p.texture.offset.0 - 256.0).abs() < 1e-6);
+        // `offset` keeps the slider values (OffsetX=3, OffsetY=4); the random
+        // spread is `max_offset` (MaximumOffsetX=256, MaximumOffsetY=128).
+        assert!((p.texture.offset.0 - 3.0).abs() < 1e-6);
         assert!((p.texture.offset.1 - 4.0).abs() < 1e-6);
+        assert!((p.texture.max_offset.0 - 256.0).abs() < 1e-6);
+        assert!((p.texture.max_offset.1 - 128.0).abs() < 1e-6);
         assert!(p.texture.random_offset_x);
         assert!(!p.texture.random_offset_y);
         assert!(p.texture.invert);
@@ -2095,10 +2215,12 @@ mod tests {
         // `name="MaskedBrush"` param carries no data and is correctly not
         // reported. Genuinely unsupported fields are still surfaced.
         assert!(!report.unsupported_fields.iter().any(|f| f == "MaskedBrush"));
-        assert!(report
+        // `OffsetX/Y` is mapped now (into `texture.offset`), not unsupported.
+        assert!(!report
             .unsupported_fields
             .iter()
             .any(|f| f == "Texture offset"));
+        assert!((p.texture.offset.0 - 3.0).abs() < 1e-6);
     }
 
     #[test]

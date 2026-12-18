@@ -2852,15 +2852,17 @@ mod texture_mode_tests {
     }
 
     #[test]
-    fn random_offset_uses_offset_as_max_not_added() {
-        // With `random_offset_x` and offset.0 = 40, the per-stroke draw is the
-        // only offset and never exceeds 40 (no double-add of the fixed offset).
+    fn random_offset_uses_max_offset_not_the_fixed_offset() {
+        // The random draw uses `max_offset` (Krita `MaximumOffsetX/Y`), NOT the
+        // fixed `offset` (the slider value `OffsetX/Y`). Setting offset=35 and
+        // max_offset=40: draws stay in 0..=40 and do not depend on the 35.
         let mut t = Texture {
             random_offset_x: true,
             random_offset_y: false,
             ..Texture::default()
         };
-        t.offset = (40.0, 0.0);
+        t.offset = (35.0, 0.0);
+        t.max_offset = (40.0, 0.0);
         // Deterministic and within 0..=40 for several seeds.
         for seed in 0..16u64 {
             let (dx, dy) = stroke_texture_offset(&t, seed);
@@ -2869,6 +2871,14 @@ mod texture_mode_tests {
             assert!((0.0..=40.0 + 1e-4).contains(&dx), "dx in 0..=40: {dx}");
             assert_eq!(dy, 0.0);
         }
+        // Changing only the fixed `offset` does NOT change the random draw.
+        let mut t2 = t.clone();
+        t2.offset = (999.0, 0.0);
+        assert_eq!(
+            stroke_texture_offset(&t, 7),
+            stroke_texture_offset(&t2, 7),
+            "offset fixo não afeta o sorteio (só max_offset)"
+        );
         // A sample point: random axis uses only the draw, ignoring texture.offset.
         let bitmap = GrayTile::from_fn(8, 8, |x, y| ((x + y) % 8) as f32 / 7.0);
         let mut tb = t.clone();

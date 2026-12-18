@@ -649,6 +649,51 @@ mod craft_tree_tests {
         );
     }
 
+    #[test]
+    fn texture_options_offsets_render_in_narrow_panel() {
+        // SK2-03 bug: slider in a horizontal row next to the checkbox overflowed
+        // and hid the checkbox. Now each offset slider is a full-width row with
+        // its Random Offset checkbox on its own line — both visible at 380 px.
+        use super::super::tree::{TextureItem, TreeNodeKey};
+        let mut ed = BrushEditor::default();
+        ed.opts.texture.enabled = true;
+        ed.opts.texture.offset = (35.0, 121.0);
+        ed.opts.texture.max_offset = (256.0, 256.0);
+        ed.opts.texture.random_offset_x = true;
+        ed.opts.texture.random_offset_y = true;
+        ed.select_node(TreeNodeKey::TextureItem(TextureItem::Pattern));
+        ed.set_texture_subtab_for_test(crate::brush_editor::TextureSubtab::Options);
+        let h = harness(ed);
+        // Both offset sliders present with their labels.
+        for label in ["Horizontal Offset:", "Vertical Offset:"] {
+            assert!(
+                h.query_all(By::new().label_contains(label)).count() >= 1,
+                "{label} visível"
+            );
+        }
+        // Both Random Offset checkboxes present (own lines, not clipped).
+        assert!(
+            h.query_all(
+                By::new()
+                    .role(Role::CheckBox)
+                    .label_contains("Horizontal Random Offset")
+            )
+            .count()
+                >= 1,
+            "checkbox Horizontal Random Offset visível"
+        );
+        assert!(
+            h.query_all(
+                By::new()
+                    .role(Role::CheckBox)
+                    .label_contains("Vertical Random Offset")
+            )
+            .count()
+                >= 1,
+            "checkbox Vertical Random Offset visível"
+        );
+    }
+
     /// The `Slider` node whose label contains `label`.
     fn slider_node<'a>(
         h: &'a egui_kittest::Harness<'static, BrushEditor>,

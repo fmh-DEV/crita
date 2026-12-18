@@ -54,14 +54,20 @@ pub struct Texture {
     pub cutoff_left: u8,
     /// Fim do corte, `0..=255` (Krita: `CutoffRight`).
     pub cutoff_right: u8,
-    /// Deslocamento do padrão em px (Krita: `MaximumOffsetX/Y` / `OffsetX/Y`).
-    /// Com o eixo **não aleatório** é o offset fixo aplicado direto; com
-    /// `random_offset_*` ligado é o **máximo** (magnitude) do sorteio por traço.
+    /// Deslocamento fixo do padrão em px (Krita: `Texture/Pattern/OffsetX/Y`) —
+    /// o valor mostrado pelos sliders `Horizontal/Vertical Offset`, usado como
+    /// offset direto quando o eixo **não** é aleatório.
     pub offset: (f32, f32),
-    /// Sorteia um deslocamento X por traço em `0..=offset.0.abs()` (Krita:
-    /// `isRandomOffsetX`).
+    /// Limite máximo do sorteio por traço em px (Krita:
+    /// `Texture/Pattern/MaximumOffsetX/Y`), usado **só** quando `random_offset_*`
+    /// está ligado (`0` = usa a largura/altura do bitmap, ou 256 p/ procedural).
+    /// Separado de `offset` — Krita guarda os dois em campos distintos.
+    pub max_offset: (f32, f32),
+    /// Sorteia um deslocamento X por traço em `0..=max_offset.0` (Krita:
+    /// `isRandomOffsetX`). O slider mostra `offset.0` enquanto o sorteio usa
+    /// `max_offset.0`, como no Krita.
     pub random_offset_x: bool,
-    /// Sorteia um deslocamento Y por traço em `0..=offset.1.abs()` (Krita:
+    /// Sorteia um deslocamento Y por traço em `0..=max_offset.1` (Krita:
     /// `isRandomOffsetY`).
     pub random_offset_y: bool,
     /// Inverte a amostra (`t = 1 - t`) (Krita: `Invert`).
@@ -91,6 +97,7 @@ impl Default for Texture {
             cutoff_left: 0,
             cutoff_right: 255,
             offset: (0.0, 0.0),
+            max_offset: (0.0, 0.0),
             random_offset_x: false,
             random_offset_y: false,
             invert: false,

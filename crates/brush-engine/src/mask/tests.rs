@@ -1655,3 +1655,46 @@ mod parallel_parity_tests {
         assert_eq!(got, seq, "paralelo == sequencial bit-a-bit (com RNG)");
     }
 }
+
+#[cfg(test)]
+mod density_tests {
+    use super::super::*;
+
+    /// `density < 1.0` must produce a granular (non-uniform) mask: some texels
+    /// zeroed, not a solid tip — the SK2-03 "70% density" look.
+    #[test]
+    fn density_below_one_produces_granular_mask() {
+        let geom = DabGeometry::default();
+        let solid_tip = BrushTip {
+            shape: TipShape::Circle,
+            mask_type: MaskType::Default,
+            antialias: false,
+            spikes: 2,
+            ratio: 1.0,
+            ..Default::default()
+        };
+        let r = 24.0;
+        let solid = AutoBrushMask::with_tip(r, &geom, &solid_tip, 0, [0.0, 0.0]).into_data();
+        // Solid: every interior texel is fully opaque.
+        let solid_full = solid.iter().filter(|v| **v > 0.99).count();
+
+        let sparse_tip = BrushTip {
+            density: 0.7,
+            ..solid_tip.clone()
+        };
+        let sparse = AutoBrushMask::with_tip(r, &geom, &sparse_tip, 0, [0.0, 0.0]).into_data();
+        let sparse_full = sparse.iter().filter(|v| **v > 0.99).count();
+        let sparse_zero = sparse.iter().filter(|v| **v < 0.01).count();
+
+        assert!(
+            sparse_full < solid_full,
+            "density 0.7 reduz texels cheios ({sparse_full} < {solid_full})"
+        );
+        assert!(
+            sparse_zero > 0,
+            "density 0.7 zera alguns texels (granulado)"
+        );
+        // Not fully empty either.
+        assert!(sparse.iter().any(|v| *v > 0.01), "ainda pinta algo");
+    }
+}

@@ -343,34 +343,28 @@ impl BrushEditor {
             tex.cutoff_left = left.min(right);
             tex.cutoff_right = left.max(right);
         }
-        // 8-9. Horizontal / Vertical offset. Krita: the field is the **maximum**
-        // offset used when `Random Offset` is on (disabled while the axis is not
-        // random) and the fixed offset when it is off. The magnitude is what
-        // `stroke_texture_offset` draws from, so the range is `0..=512`.
-        ui.horizontal(|ui| {
-            let mut ox = tex.offset.0.abs().round() as i32;
-            crate::widgets::slider_i32(
-                ui,
-                &mut ox,
-                0..=512,
-                t("Horizontal Offset:"),
-                tex.random_offset_x,
-            );
-            tex.offset.0 = ox as f32;
-            crate::widgets::checkbox_sm(ui, &mut tex.random_offset_x, t("Random Offset"));
-        });
-        ui.horizontal(|ui| {
-            let mut oy = tex.offset.1.abs().round() as i32;
-            crate::widgets::slider_i32(
-                ui,
-                &mut oy,
-                0..=512,
-                t("Vertical Offset:"),
-                tex.random_offset_y,
-            );
-            tex.offset.1 = oy as f32;
-            crate::widgets::checkbox_sm(ui, &mut tex.random_offset_y, t("Random Offset"));
-        });
+        // 8-9. Horizontal / Vertical offset + Random Offset. Krita shows the
+        // `OffsetX/Y` value in the slider and a `Random Offset` checkbox; the
+        // slider stays visible/editable and the random draw uses
+        // `MaximumOffsetX/Y` when checked. Layout: the slider gets its own
+        // FULL-WIDTH row (craft `SliderField` renders in a full-width vertical,
+        // so putting it in a `ui.horizontal` next to the checkbox overflowed and
+        // stretched the row height); the checkbox sits on its own line above it.
+        // Range covers the imported offset/max so nothing is clipped.
+        let range_x = 0..=512
+            .max(tex.offset.0.abs() as i32)
+            .max(tex.max_offset.0.abs() as i32);
+        let range_y = 0..=512
+            .max(tex.offset.1.abs() as i32)
+            .max(tex.max_offset.1.abs() as i32);
+        crate::widgets::checkbox_sm(ui, &mut tex.random_offset_x, t("Horizontal Random Offset"));
+        let mut ox = tex.offset.0.abs().round() as i32;
+        crate::widgets::slider_i32(ui, &mut ox, range_x, t("Horizontal Offset:"), true);
+        tex.offset.0 = ox as f32;
+        crate::widgets::checkbox_sm(ui, &mut tex.random_offset_y, t("Vertical Random Offset"));
+        let mut oy = tex.offset.1.abs().round() as i32;
+        crate::widgets::slider_i32(ui, &mut oy, range_y, t("Vertical Offset:"), true);
+        tex.offset.1 = oy as f32;
         // 10-11. Invert / Auto invert for eraser.
         crate::widgets::checkbox_sm(ui, &mut tex.invert, t("Invert Pattern"));
         crate::widgets::checkbox_sm(

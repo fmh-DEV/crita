@@ -775,12 +775,14 @@ pub(crate) fn texture_pattern_value_at(
 }
 
 /// The per-stroke random texture offset (Krita: `isRandomOffsetX/Y` with
-/// `MaximumOffsetX/Y`). When an axis is random, `texture.offset.*` is the
+/// `MaximumOffsetX/Y`). When an axis is random, `texture.max_offset.*` is the
 /// **maximum** magnitude of the draw: a deterministic value in
-/// `0.0..=offset.abs()` is drawn from `seed` (using the bitmap's own
-/// width/height, or 256 px for a procedural pattern, when the configured
-/// offset is 0). A non-random axis contributes `0.0` (the fixed `texture.offset`
-/// is applied directly by `texture_pattern_value_at`). Pure, allocation-free.
+/// `0.0..=max_offset.abs()` is drawn from `seed` (using the bitmap's own
+/// width/height, or 256 px for a procedural pattern, when `max_offset` is 0).
+/// `max_offset` is a distinct field from `offset` (Krita keeps `OffsetX/Y` —
+/// the slider value — separate from `MaximumOffsetX/Y` — the random spread).
+/// A non-random axis contributes `0.0` (the fixed `texture.offset` is applied
+/// directly by `texture_pattern_value_at`). Pure, allocation-free.
 pub(crate) fn stroke_texture_offset(texture: &Texture, seed: u64) -> (f32, f32) {
     if !texture.random_offset_x && !texture.random_offset_y {
         return (0.0, 0.0);
@@ -791,14 +793,14 @@ pub(crate) fn stroke_texture_offset(texture: &Texture, seed: u64) -> (f32, f32) 
         .filter(|b| b.is_valid())
         .map(|b| (b.width as f32, b.height as f32))
         .unwrap_or((256.0, 256.0));
-    // The axis max is the configured offset magnitude, or the draw span when 0.
-    let max_x = if texture.offset.0.abs() > 0.0 {
-        texture.offset.0.abs()
+    // The axis max is `MaximumOffsetX/Y` (max_offset), or the draw span when 0.
+    let max_x = if texture.max_offset.0.abs() > 0.0 {
+        texture.max_offset.0.abs()
     } else {
         dw
     };
-    let max_y = if texture.offset.1.abs() > 0.0 {
-        texture.offset.1.abs()
+    let max_y = if texture.max_offset.1.abs() > 0.0 {
+        texture.max_offset.1.abs()
     } else {
         dh
     };
