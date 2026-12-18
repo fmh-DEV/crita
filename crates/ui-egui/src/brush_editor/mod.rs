@@ -169,8 +169,9 @@ pub struct BrushEditor {
     pub exposed: ExposedSettings,
     /// Which tree groups are open (craft `OpenSet`); General open by default.
     pub tree_open: craft::ui::list::OpenSet<tree::TreeNodeKey>,
-    /// Texture section shown in the right panel.
-    pub selected_texture: bool,
+    /// Texture section shown in the right panel (`Pattern` = the texture UI,
+    /// `Strength` = Strength % + Pen Settings curve panel).
+    pub selected_texture: Option<tree::TextureItem>,
     /// Blending Mode panel shown in the right panel.
     pub selected_blending: bool,
     /// The last non-Erase blending mode, restored when the Eraser toggle is
@@ -323,7 +324,7 @@ impl Default for BrushEditor {
             soft_drag: None,
             tip_size_locked: false,
             exposed: ExposedSettings::default(),
-            selected_texture: false,
+            selected_texture: None,
             selected_blending: false,
             last_non_erase_blend: crita_brush_engine::BrushCompositeOp::Normal,
             blend_open: {
@@ -455,7 +456,12 @@ impl BrushEditor {
                         match self.selected_node() {
                             tree::TreeNodeKey::MaskedItem(mi) => self.masked_item_panel(ui, mi),
                             tree::TreeNodeKey::ColorItem(item) => self.color_item_panel(ui, item),
-                            tree::TreeNodeKey::Texture => self.texture_ui(ui),
+                            tree::TreeNodeKey::TextureItem(tree::TextureItem::Pattern) => {
+                                self.texture_ui(ui)
+                            }
+                            tree::TreeNodeKey::TextureItem(tree::TextureItem::Strength) => {
+                                self.texture_strength_panel(ui)
+                            }
                             tree::TreeNodeKey::BlendingMode => self.blending_mode_panel(ui),
                             tree::TreeNodeKey::Option(id) => {
                                 self.selected = id;
@@ -636,8 +642,8 @@ impl BrushEditor {
     pub(crate) fn selected_node(&self) -> tree::TreeNodeKey {
         if self.selected_blending {
             tree::TreeNodeKey::BlendingMode
-        } else if self.selected_texture {
-            tree::TreeNodeKey::Texture
+        } else if let Some(ti) = self.selected_texture {
+            tree::TreeNodeKey::TextureItem(ti)
         } else if let Some(mi) = self.selected_masked {
             tree::TreeNodeKey::MaskedItem(mi)
         } else if let Some(ci) = self.selected_color {
@@ -653,32 +659,35 @@ impl BrushEditor {
         match node {
             tree::TreeNodeKey::Option(id) => {
                 self.selected = id;
-                self.selected_texture = false;
+                self.selected_texture = None;
                 self.selected_color = None;
                 self.selected_masked = None;
                 self.selected_blending = false;
             }
             tree::TreeNodeKey::ColorItem(ci) => {
                 self.selected_color = Some(ci);
-                self.selected_texture = false;
+                self.selected_texture = None;
                 self.selected_masked = None;
                 self.selected_blending = false;
             }
             tree::TreeNodeKey::MaskedItem(mi) => {
                 self.selected_masked = Some(mi);
-                self.selected_texture = false;
+                self.selected_texture = None;
                 self.selected_color = None;
                 self.selected_blending = false;
             }
-            tree::TreeNodeKey::Texture => {
-                self.selected_texture = true;
+            tree::TreeNodeKey::TextureItem(item) => {
+                self.selected_texture = Some(item);
                 self.selected_color = None;
                 self.selected_masked = None;
                 self.selected_blending = false;
             }
+            // Pressing the Texture group header keeps the current child panel
+            // (it is a pure group header now, like General).
+            tree::TreeNodeKey::Texture => {}
             tree::TreeNodeKey::BlendingMode => {
                 self.selected_blending = true;
-                self.selected_texture = false;
+                self.selected_texture = None;
                 self.selected_color = None;
                 self.selected_masked = None;
             }

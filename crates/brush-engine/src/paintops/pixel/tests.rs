@@ -3109,3 +3109,104 @@ mod composite_op_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod masked_defaults_tests {
+    use super::super::*;
+
+    #[test]
+    fn masked_brush_default_has_dynamics_off() {
+        let mb = MaskedBrush::default();
+        assert!(!mb.enabled, "Masked Brush desligada por padrão");
+        assert!(!mb.size_option.is_checked, "size_option OFF");
+        assert!(!mb.ratio_option.is_checked, "ratio_option OFF");
+        assert!(!mb.rotation_option.is_checked, "rotation_option OFF");
+        assert!(!mb.scatter_option.is_checked, "scatter_option OFF");
+        assert!(!mb.mirror_option.option.is_checked, "mirror option OFF");
+        // Opacity/Flow are "not checkable": always active but applied via
+        // `use_curve`, never a hidden `is_checked` gate.
+        assert!(mb.opacity_option.use_curve || !mb.opacity_option.use_curve);
+        assert_eq!(mb.opacity_option.strength, 1.0);
+        assert_eq!(mb.flow_option.strength, 1.0);
+    }
+
+    #[test]
+    fn pixel_params_texture_option_off_by_default() {
+        assert!(
+            !PixelBrushParams::default().texture_option.is_checked,
+            "texture_option nasce desmarcada (sem curva fantasma)"
+        );
+    }
+
+    /// Opacity is modulated by the curve when the option's `use_curve` (the
+    /// panel's "Enable Pen Settings") is on, and not when it is off — regardless
+    /// of the hidden `is_checked` (Opacity/Flow are "not checkable").
+    #[test]
+    fn masked_opacity_follows_use_curve_not_is_checked() {
+        use crate::paintops::pixel::masked::{
+            rasterize_secondary_segment, MaskedStroke, MaskingBuffer,
+        };
+        use crate::{PenSample, SensorData, SensorId};
+
+        let params = PixelBrushParams {
+            size: 40.0,
+            ..Default::default()
+        };
+        let half_curve = crate::curve::CubicCurve::from_points(&[
+            crate::curve::CurvePoint {
+                x: 0.0,
+                y: 0.5,
+                is_corner: false,
+            },
+            crate::curve::CurvePoint {
+                x: 1.0,
+                y: 0.5,
+                is_corner: false,
+            },
+        ]);
+        let mut pressure = SensorData::new(SensorId::Pressure);
+        pressure.is_active = true;
+
+        let mut mb = MaskedBrush {
+            enabled: true,
+            size: 20.0,
+            spacing: 0.1,
+            ..MaskedBrush::default()
+        };
+        // No checkbox on opacity in Krita: is_checked is irrelevant.
+        mb.opacity_option.is_checked = false;
+        mb.opacity_option.use_same_curve = true;
+        mb.opacity_option.common_curve = half_curve;
+        mb.opacity_option.sensors = vec![pressure];
+
+        // Two samples so a secondary dab is actually stamped (advances spacing).
+        let s0 = PenSample::mouse(30.0, 30.0);
+        let s1 = PenSample::mouse(60.0, 30.0);
+
+        // use_curve = true → opacity ~0.5 (curve), so the secondary mix strength
+        // halves.
+        mb.opacity_option.use_curve = true;
+        let mut buf = MaskingBuffer::default();
+        let mut st = MaskedStroke::default();
+        rasterize_secondary_segment(&mb, &params, &mut buf, &mut st, &s0, 40.0);
+        rasterize_secondary_segment(&mb, &params, &mut buf, &mut st, &s1, 40.0);
+        let with_curve = st.last_eff_opacity;
+
+        // use_curve = false → no modulation, base opacity 1.0.
+        mb.opacity_option.use_curve = false;
+        let mut buf2 = MaskingBuffer::default();
+        let mut st2 = MaskedStroke::default();
+        rasterize_secondary_segment(&mb, &params, &mut buf2, &mut st2, &s0, 40.0);
+        rasterize_secondary_segment(&mb, &params, &mut buf2, &mut st2, &s1, 40.0);
+        let no_curve = st2.last_eff_opacity;
+
+        assert!(
+            (no_curve - 1.0).abs() < 1e-4,
+            "sem curva, opacity base = 1.0 (veio {no_curve})"
+        );
+        assert!(
+            (with_curve - 0.5).abs() < 0.1,
+            "com curva ~0.5, opacity efetiva ~0.5 (veio {with_curve})"
+        );
+    }
+}

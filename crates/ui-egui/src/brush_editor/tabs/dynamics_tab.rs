@@ -76,7 +76,9 @@ impl BrushEditor {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(t("Curves calculation mode"));
-            egui::ComboBox::from_id_salt("curve-mode-color")
+            // Stable per-option salt so the Texture->Strength / Masked / General
+            // panels do not share (and clobber) one combo's open/scroll state.
+            egui::ComboBox::from_id_salt(format!("curve-mode-{}", opt.id))
                 .selected_text(curve_mode_label(opt.curve_mode))
                 .show_ui(ui, |ui| {
                     for mode in [

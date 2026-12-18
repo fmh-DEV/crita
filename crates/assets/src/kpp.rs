@@ -17,8 +17,8 @@ use std::path::Path;
 
 use crita_brush_engine::{
     Airbrush, BrushApplication, BrushTip, BrushType, ColorMixMode, CubicCurve, CurveMode,
-    CurveOption, CutoffPolicy, MaskType, PaintingMode, PixelBrushParams, PrecisionMode, SensorData,
-    SensorId, Stabilization, TexturePattern, TexturingMode, TipShape,
+    CurveOption, CutoffPolicy, MaskType, MaskingCompositeOp, PaintingMode, PixelBrushParams,
+    PrecisionMode, SensorData, SensorId, Stabilization, TexturePattern, TexturingMode, TipShape,
 };
 
 use crate::{AssetId, Catalog};
@@ -454,6 +454,129 @@ pub fn map_preset_xml(
         }
     }
 
+    // ---- Masked Brush (secondary tip) ------------------------------------
+    // Real Krita 5 keys live under `MaskingBrush/*` (`MaskingBrush/Enabled`,
+    // `MaskingBrush/MaskingCompositeOp`, `MaskingBrush/UseMasterSize`,
+    // `MaskingBrush/MasterSizeCoeff`, and the secondary tip's option params
+    // under `MaskingBrush/Preset/*`). Map them faithfully; only options the
+    // preset marks on end up `is_checked`.
+    if let Some(enabled) = bool_param("MaskingBrush/Enabled") {
+        p.masked_brush.enabled = enabled;
+        report.mapped_fields.push(format!(
+            "masked brush {}",
+            if enabled { "on" } else { "off" }
+        ));
+    }
+    if let Some(op) = param("MaskingBrush/MaskingCompositeOp") {
+        match MaskingCompositeOp::from_krita_id(op) {
+            Some(m) => {
+                p.masked_brush.composite_op = m;
+                report.mapped_fields.push("masked composite".to_owned());
+            }
+            None => report
+                .unsupported_fields
+                .push(format!("MaskingBrush/MaskingCompositeOp ({op})")),
+        }
+    }
+    if let Some(v) = bool_param("MaskingBrush/UseMasterSize") {
+        p.masked_brush.use_master_size = v;
+    }
+    if let Some(v) = f32_param("MaskingBrush/MasterSizeCoeff") {
+        p.masked_brush.master_size_ratio = v.clamp(0.0, 8.0);
+    }
+    // Secondary tip definition, size/spacing when present.
+    if let Some(inner) = param("MaskingBrush/Preset/brush_definition") {
+        let mut scratch = PixelBrushParams::default();
+        map_brush_definition(inner, catalog, &mut scratch, &mut report);
+        p.masked_brush.brush_type = scratch.brush_type;
+        p.masked_brush.tip = scratch.tip;
+        p.masked_brush.sampled = scratch.sampled;
+        report.mapped_fields.push("masked brush tip".to_owned());
+    }
+    if let Some(v) = f32_param("MaskingBrush/Preset/Size") {
+        p.masked_brush.size = v.max(0.5);
+    }
+    if let Some(v) = f32_param("MaskingBrush/Preset/Spacing") {
+        p.masked_brush.spacing = v.clamp(0.01, 5.0);
+    }
+    // The secondary tip's dynamic options (Size/Ratio/Rotation/Mirror/Scatter
+    // and the always-on Opacity/Flow). Keys are under `MaskingBrush/Preset/`;
+    // each is enabled ONLY when the preset's `Pressure<Opt>` flag is true.
+    {
+        let mbp = "MaskingBrush/Preset/";
+        let mparam = |k: &str| -> Option<&str> {
+            let full = format!("{mbp}{k}");
+            params
+                .iter()
+                .rev()
+                .find(|(kk, _)| *kk == full)
+                .map(|(_, v)| v.as_str())
+        };
+        let mas_bool = |t: &str| t == "1" || t.eq_ignore_ascii_case("true");
+        // Sub-option on/off from `Pressure<Opt>` (Krita master switch).
+        let sub_on = |opt: &str| mparam(&format!("Pressure{opt}")).map(mas_bool);
+        // Sizes/ratios etc. each mapped into the masked option.
+        type MaskedOpt = (
+            &'static str,
+            fn(&mut crita_brush_engine::MaskedBrush) -> &mut CurveOption,
+        );
+        let masked_opts: [MaskedOpt; 5] = [
+            ("Size", |mb| &mut mb.size_option),
+            ("Ratio", |mb| &mut mb.ratio_option),
+            ("Rotation", |mb| &mut mb.rotation_option),
+            ("Scatter", |mb| &mut mb.scatter_option),
+            ("Opacity", |mb| &mut mb.opacity_option),
+        ];
+        for (opt, get) in masked_opts {
+            // Opacity is "not checkable": always active. Size/Ratio/Rotation/
+            // Scatter only when the preset marks `Pressure<Opt>` on.
+            let is_not_checkable = opt == "Opacity" || opt == "Flow";
+            let on = sub_on(opt);
+            // base opacity slider first (avoids a borrow conflict with `target`).
+            if opt == "Opacity" {
+                if let Some(v) = mparam("OpacityValue").and_then(|t| t.parse::<f32>().ok()) {
+                    p.masked_brush.opacity = norm01(v);
+                }
+            }
+            map_curve_option_params_into(get(&mut p.masked_brush), &params, opt, mbp);
+            let target = get(&mut p.masked_brush);
+            if is_not_checkable {
+                target.is_checked = true;
+                target.strength = 1.0;
+                target.strength_min = 0.0;
+                target.strength_max = 1.0;
+            } else if let Some(on) = on {
+                target.is_checked = on;
+                if !on {
+                    target.sensors.clear();
+                }
+            } else {
+                // Not marked in the preset → OFF (engine default is OFF now).
+                target.is_checked = false;
+            }
+        }
+        // Flow (not checkable in the tree, always active) + its base slider.
+        map_curve_option_params_into(&mut p.masked_brush.flow_option, &params, "Flow", mbp);
+        p.masked_brush.flow_option.is_checked = true;
+        p.masked_brush.flow_option.strength = 1.0;
+        p.masked_brush.flow_option.strength_min = 0.0;
+        p.masked_brush.flow_option.strength_max = 1.0;
+        if let Some(v) = mparam("FlowValue").and_then(|t| t.parse::<f32>().ok()) {
+            p.masked_brush.flow = norm01(v);
+        }
+        // Mirror is a MirrorOption (checkable), gated by `PressureMirror`.
+        if let Some(on) = sub_on("Mirror") {
+            p.masked_brush.mirror_option.option.is_checked = on;
+        }
+        // Scatter axes.
+        if let Some(v) = mparam("Scattering/AxisX").map(mas_bool) {
+            p.masked_brush.scatter_x = v;
+        }
+        if let Some(v) = mparam("Scattering/AxisY").map(mas_bool) {
+            p.masked_brush.scatter_y = v;
+        }
+    }
+
     // ---- texture (real Texture/Pattern/* params) -------------------------
     let tex_enabled = bool_param("Texture/Pattern/Enabled")
         .or_else(|| {
@@ -479,8 +602,22 @@ pub fn map_preset_xml(
             .unwrap_or(1.0)
             .clamp(0.0, 1.0);
         // Krita 5+: `Texture/Strength/Value`; legacy `<Texture><strength>`.
+        // The scalar slider is the BASE strength; `texture_option.strength` is
+        // pinned to 1.0 so the curve (below) does not multiply it a second time
+        // (`texture_strength = texture.strength * dynamic`).
         if let Some(v) = f32_param("Texture/Strength/Value") {
             p.texture.strength = norm01(v);
+        }
+        // Texture Strength curve option (Krita 5 `Texture/Strength/*`): sensors,
+        // curve, useSameCurve, curveMode. The preset's `Texture/Strength/Value`
+        // (above) is the base; the option's own `strength` stays 1.0.
+        if map_curve_option_params_into(&mut p.texture_option, &params, "Strength/", "Texture/") {
+            p.texture_option.strength = 1.0;
+            p.texture_option.strength_min = 0.0;
+            p.texture_option.strength_max = 1.0;
+            report
+                .mapped_fields
+                .push("texture strength dynamics".to_owned());
         }
         // Scale is a multiplier of the texture's native size (1.00 = 1 texel per
         // canvas px). Krita 5 stores `Texture/Pattern/Scale`, the legacy tag
@@ -654,25 +791,51 @@ fn map_curve_option_params(
     opt: &str,
     slot: OptSlot,
 ) -> bool {
+    map_curve_option_params_into(slot_mut(p, slot), params, opt, "")
+}
+
+/// Maps one option's curve params into `target`, reading keys under `key_prefix`
+/// (e.g. `"MaskingBrush/Preset/"` for the secondary tip; `""` for the primary).
+/// Handles real Krita 5 key shapes: `<key_prefix><Opt>UseCurve`,
+/// `<key_prefix><Opt>UseSameCurve`, `<key_prefix><Opt>curveMode`,
+/// `<key_prefix><Opt>Value`, `<key_prefix><Opt>commonCurve`,
+/// `<key_prefix><Sensor><Opt>` (per-sensor activity) and (when use_same_curve is
+/// false) `<key_prefix><Sensor><Opt>UseCurve` + `<key_prefix><Sensor><Opt>Curve`
+/// for the per-sensor curves. Returns true if anything was read.
+fn map_curve_option_params_into(
+    target: &mut CurveOption,
+    params: &[(String, String)],
+    opt: &str,
+    key_prefix: &str,
+) -> bool {
     let lookup = |key: &str| -> Option<&str> {
+        let full = format!("{key_prefix}{key}");
         params
             .iter()
             .rev()
-            .find(|(k, _)| k == key)
+            .find(|(k, _)| *k == full)
             .map(|(_, v)| v.as_str())
     };
     let param = |key: &str| lookup(key);
+    let as_bool = |t: &str| t == "1" || t.eq_ignore_ascii_case("true");
     let mut any = false;
-    let use_curve =
-        param(&format!("{opt}UseCurve")).map(|t| t == "1" || t.eq_ignore_ascii_case("true"));
-    let curve_mode = param(&format!("{opt}CurveMode")).and_then(|t| t.trim().parse::<i32>().ok());
-    let strength = param(&format!("{opt}Strength")).and_then(|t| t.parse::<f64>().ok());
-    let curve_key = format!("Curve{opt}");
-    let curve = param(&curve_key);
+    let use_curve = param(&format!("{opt}UseCurve")).map(as_bool);
+    let use_same = param(&format!("{opt}UseSameCurve")).map(as_bool);
+    let curve_mode = param(&format!("{opt}curveMode"))
+        .or_else(|| param(&format!("{opt}CurveMode")))
+        .and_then(|t| t.trim().parse::<i32>().ok());
+    // Real Krita 5 uses `<Opt>Value`; legacy used `<Opt>Strength`.
+    let strength = param(&format!("{opt}Value"))
+        .or_else(|| param(&format!("{opt}Strength")))
+        .and_then(|t| t.parse::<f64>().ok());
+    // The shared curve is `commonCurve` (Krita 5) or `Curve<Opt>` (legacy).
+    let common_curve =
+        param(&format!("{opt}commonCurve")).or_else(|| param(&format!("Curve{opt}")));
+    let sensor_blob = param(&format!("{opt}Sensor"));
     let mut sensors: Vec<SensorData> = Vec::new();
     for (prefix, sid) in SENSOR_PREFIXES {
         if let Some(v) = param(&format!("{prefix}{opt}")) {
-            if v == "1" || v.eq_ignore_ascii_case("true") {
+            if as_bool(v) {
                 let mut sd = SensorData::new(*sid);
                 sd.is_active = true;
                 sensors.push(sd);
@@ -680,9 +843,24 @@ fn map_curve_option_params(
             }
         }
     }
-    let target = slot_mut(p, slot);
+    // A `…Sensor` blob (e.g. `Texture/Strength/Sensor` = `<params id="pressure">`)
+    // names the driving sensor when no explicit `<Pressure><Opt>` flag exists.
+    if sensors.is_empty() {
+        if let Some(blob) = sensor_blob {
+            if let Some(id) = sensor_id_from_blob(blob) {
+                let mut sd = SensorData::new(id);
+                sd.is_active = true;
+                sensors.push(sd);
+                any = true;
+            }
+        }
+    }
     if let Some(u) = use_curve {
         target.use_curve = u;
+        any = true;
+    }
+    if let Some(u) = use_same {
+        target.use_same_curve = u;
         any = true;
     }
     if let Some(m) = curve_mode {
@@ -693,9 +871,23 @@ fn map_curve_option_params(
         target.strength = s;
         any = true;
     }
-    if let Some(c) = curve {
+    if let Some(c) = common_curve {
         if !c.is_empty() {
             target.common_curve = CubicCurve::from_string(c);
+            any = true;
+        }
+    }
+    // Per-sensor curves when not sharing one curve.
+    if let Some(blob) = param(&format!("{opt}Sensor")) {
+        for (sd, curve) in sensor_curves_from_blob(blob) {
+            if let Some(existing) = sensors.iter_mut().find(|e| e.id == sd) {
+                existing.curve = curve;
+            } else {
+                let mut s = SensorData::new(sd);
+                s.is_active = true;
+                s.curve = curve;
+                sensors.push(s);
+            }
             any = true;
         }
     }
@@ -703,13 +895,74 @@ fn map_curve_option_params(
         // Dedupe by sensor id: `PixelBrushParams` defaults Size to a Pressure
         // sensor, and the prefix loop would add a second one. Krita keeps one.
         for sd in sensors {
-            if !target.sensors.iter().any(|e| e.id == sd.id) {
+            if let Some(existing) = target.sensors.iter_mut().find(|e| e.id == sd.id) {
+                if !sd.curve.is_identity() {
+                    existing.curve = sd.curve;
+                }
+            } else {
                 target.sensors.push(sd);
             }
         }
         target.is_checked = true;
     }
     any
+}
+
+/// The primary `SensorId` named in a `<params id="pressure">…</params>` blob.
+fn sensor_id_from_blob(blob: &str) -> Option<SensorId> {
+    let lower = blob.to_ascii_lowercase();
+    // Krita ids: pressure, pressurein, tangentialpressure, drawingangle, xtilt,
+    // ytilt, tiltdirection, tiltelevation, rotation, fuzzy, speed, fade,
+    // distance, time, perspective.
+    let table = [
+        ("tangentialpressure", SensorId::TangentialPressure),
+        ("pressurein", SensorId::PressureIn),
+        ("drawingangle", SensorId::DrawingAngle),
+        ("tiltdirection", SensorId::TiltDirection),
+        ("tiltelevation", SensorId::TiltElevation),
+        ("xtilt", SensorId::XTilt),
+        ("ytilt", SensorId::YTilt),
+        ("pressure", SensorId::Pressure),
+        ("rotation", SensorId::Rotation),
+        ("distance", SensorId::Distance),
+        ("perspective", SensorId::Perspective),
+        ("speed", SensorId::Speed),
+        ("fade", SensorId::Fade),
+        ("time", SensorId::Time),
+    ];
+    if let Some(start) = lower.find("id=\"") {
+        let rest = &lower[start + 4..];
+        if let Some(end) = rest.find('"') {
+            let id = &rest[..end];
+            for (k, sid) in table {
+                if id == k {
+                    return Some(sid);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Per-sensor curves from a `<params id="pressure"><curve>…</curve></params>`
+/// blob (returns the sensor + its parsed curve). A blob with a single `<curve>`
+/// pairs it with the blob's `id` sensor.
+fn sensor_curves_from_blob(blob: &str) -> Vec<(SensorId, CubicCurve)> {
+    let mut out = Vec::new();
+    let Some(id) = sensor_id_from_blob(blob) else {
+        return out;
+    };
+    // Extract the first <curve>…</curve> text.
+    if let Some(cstart) = blob.find("<curve>") {
+        let after = &blob[cstart + 7..];
+        if let Some(cend) = after.find("</curve>") {
+            let text = after[..cend].trim();
+            if !text.is_empty() {
+                out.push((id, CubicCurve::from_string(text)));
+            }
+        }
+    }
+    out
 }
 
 /// Maps the escaped inner `<Brush>` XML of `brush_definition`.
@@ -1042,7 +1295,6 @@ fn report_unsupported(
 ) {
     // Real param prefixes/names known to be unported.
     const UNSUPPORTED_PARAMS: &[(&str, &str)] = &[
-        ("MaskedBrush", "MaskedBrush"),
         ("ColorSource", "ColorSource"),
         ("SmudgeRadius", "SmudgeRadius"),
         ("SmudgeLength", "SmudgeLength"),
@@ -1064,14 +1316,17 @@ fn report_unsupported(
             push(label);
         }
     }
-    // Legacy element tags.
-    for name in [
-        "MaskedBrush",
-        "ColorSource",
-        "Smudge",
-        "Mirror",
-        "Sharpness",
-    ] {
+    // Legacy element tags. `MaskedBrush` is mapped now (`MaskingBrush/*`), so a
+    // bare legacy `<MaskedBrush/>` stub with no data under `MaskingBrush/` is
+    // the only case worth flagging.
+    if !params.iter().any(|(k, _)| k.starts_with("MaskingBrush/"))
+        && doc
+            .descendants()
+            .any(|n| n.tag_name().name() == "MaskedBrush")
+    {
+        push("MaskedBrush");
+    }
+    for name in ["ColorSource", "Smudge", "Mirror", "Sharpness"] {
         if doc.descendants().any(|n| n.tag_name().name() == name) {
             push(name);
         }
@@ -1701,6 +1956,86 @@ mod tests {
     </Preset>"#;
 
     #[test]
+    fn texture_strength_option_maps_without_double_multiply() {
+        // Krita 5 `Texture/Strength/*`: base slider = `Texture/Strength/Value`;
+        // the curve option carries sensors/curve/useSameCurve/curveMode with its
+        // OWN strength pinned to 1.0 (so `texture.strength * dynamic` does not
+        // multiply 0.92 by itself).
+        let xml = r#"<Preset paintopid="paintbrush" name="T">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Strength/Value" type="float">0.92</param>
+            <param name="Texture/Strength/UseCurve" type="bool">true</param>
+            <param name="Texture/Strength/UseSameCurve" type="bool">false</param>
+            <param name="Texture/Strength/curveMode" type="int">2</param>
+            <param name="Texture/Strength/Sensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"> <curve>0,0.5;1,0.5;</curve> </params> ]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("T")).unwrap();
+        assert!((p.texture.strength - 0.92).abs() < 1e-6, "base slider 0.92");
+        assert!(p.texture_option.is_checked, "Strength curva presente");
+        assert_eq!(p.texture_option.strength, 1.0, "sem dupla multiplicação");
+        assert_eq!(p.texture_option.strength_min, 0.0);
+        assert_eq!(p.texture_option.strength_max, 1.0);
+        assert!(!p.texture_option.use_same_curve, "UseSameCurve=false");
+        assert_eq!(p.texture_option.sensors.len(), 1, "um sensor (pressure)");
+        assert!((p.texture_option.common_curve.value(0.5) - 0.5).abs() < 0.1);
+    }
+
+    #[test]
+    fn masked_brush_maps_real_krita_keys() {
+        // Real Krita 5 Masked Brush (SK2-02-like): Brush Tip off, Rotation +
+        // Scatter on, Size/Ratio/Mirror off; Size follows the master; dodge.
+        let xml = r#"<Preset paintopid="paintbrush" name="SK2">
+            <param name="MaskingBrush/Enabled" type="bool">false</param>
+            <param name="MaskingBrush/MaskingCompositeOp" type="string"><![CDATA[dodge]]></param>
+            <param name="MaskingBrush/UseMasterSize" type="bool">true</param>
+            <param name="MaskingBrush/MasterSizeCoeff" type="float">0.306</param>
+            <param name="MaskingBrush/Preset/PressureSize" type="bool">false</param>
+            <param name="MaskingBrush/Preset/PressureRatio" type="bool">false</param>
+            <param name="MaskingBrush/Preset/PressureRotation" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureMirror" type="bool">false</param>
+            <param name="MaskingBrush/Preset/RotationUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/OpacityUseCurve" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(xml, &mut cat, Some("SK2")).unwrap();
+        let mb = &p.masked_brush;
+        assert!(!mb.enabled, "Brush Tip OFF");
+        assert_eq!(
+            mb.composite_op,
+            crita_brush_engine::MaskingCompositeOp::ColorDodge
+        );
+        assert!(mb.use_master_size);
+        assert!((mb.master_size_ratio - 0.306).abs() < 1e-6);
+        // Only Rotation + Scatter checked; Size/Ratio/Mirror OFF.
+        assert!(!mb.size_option.is_checked, "Size OFF");
+        assert!(!mb.ratio_option.is_checked, "Ratio OFF");
+        assert!(mb.rotation_option.is_checked, "Rotation ON");
+        assert!(mb.scatter_option.is_checked, "Scatter ON");
+        assert!(!mb.mirror_option.option.is_checked, "Mirror OFF");
+        // Opacity "not checkable": always active, use_curve honored.
+        assert!(mb.opacity_option.is_checked);
+        assert!(mb.opacity_option.use_curve);
+        assert!(!rep.unsupported_fields.iter().any(|f| f == "MaskedBrush"));
+    }
+
+    #[test]
+    fn masked_unknown_composite_is_reported() {
+        let xml = r#"<Preset paintopid="paintbrush" name="X">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/MaskingCompositeOp" type="string"><![CDATA[bogus_mode]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (_, rep) = map_preset_xml(xml, &mut cat, Some("X")).unwrap();
+        assert!(rep
+            .unsupported_fields
+            .iter()
+            .any(|f| f.contains("MaskingCompositeOp (bogus_mode)")));
+    }
+
+    #[test]
     fn real_krita_param_xml_maps_core_fields() {
         let mut cat = Catalog::default();
         let (p, report) = map_preset_xml(REAL_PRESET, &mut cat, Some("Wet Ink")).unwrap();
@@ -1755,8 +2090,15 @@ mod tests {
         );
         assert!((p.stabilization.smoothness_distance_max - 80.0).abs() < 1e-6);
         assert!(p.airbrush.enabled);
-        // Unsupported surfaced.
-        assert!(report.unsupported_fields.iter().any(|f| f == "MaskedBrush"));
+        // `MaskedBrush` is no longer a blanket-unsupported field (Masked Brush is
+        // mapped from the real `MaskingBrush/*` keys); the fixture's bogus
+        // `name="MaskedBrush"` param carries no data and is correctly not
+        // reported. Genuinely unsupported fields are still surfaced.
+        assert!(!report.unsupported_fields.iter().any(|f| f == "MaskedBrush"));
+        assert!(report
+            .unsupported_fields
+            .iter()
+            .any(|f| f == "Texture offset"));
     }
 
     #[test]

@@ -619,6 +619,25 @@ pub enum MaskingCompositeOp {
 }
 
 impl MaskingCompositeOp {
+    /// Parses a Krita `MaskingCompositeOp` id (case-insensitive; accepts the
+    /// `.kpp` strings like `"dodge"`, `"multiply"`, `"linear_dodge"`, …).
+    /// Returns `None` for an unknown mode (caller reports it unsupported).
+    pub fn from_krita_id(id: &str) -> Option<MaskingCompositeOp> {
+        Some(match id.trim().to_ascii_lowercase().as_str() {
+            "mul" | "mult" | "multiply" => MaskingCompositeOp::Multiply,
+            "darken" => MaskingCompositeOp::Darken,
+            "overlay" => MaskingCompositeOp::Overlay,
+            "dodge" | "color_dodge" | "colordodge" => MaskingCompositeOp::ColorDodge,
+            "burn" | "color_burn" | "colorburn" => MaskingCompositeOp::Burn,
+            "linear_burn" => MaskingCompositeOp::LinearBurn,
+            "linear_dodge" | "lighter" => MaskingCompositeOp::LinearDodge,
+            "hard_mix" => MaskingCompositeOp::HardMix,
+            "hard_mix_softer" => MaskingCompositeOp::HardMixSofter,
+            "subtract" => MaskingCompositeOp::Subtract,
+            _ => return None,
+        })
+    }
+
     /// `blended(dst, src)` — the pure operator (both `0..=1`, clamped).
     #[inline]
     pub fn blended(self, dst: f32, src: f32) -> f32 {
@@ -768,11 +787,34 @@ impl Default for MaskedBrush {
             opacity_option: mask_not_checkable("maskopacity"),
             flow: 1.0,
             flow_option: mask_not_checkable("maskflow"),
-            size_option: CurveOption::new("masksize").with_pressure_default(),
-            ratio_option: CurveOption::new("maskratio"),
-            rotation_option: CurveOption::new("maskrotation"),
+            // Krita: the secondary tip's dynamics options are only ON when the
+            // .kpp marks them (e.g. `MaskingBrush/Preset/PressureSize`). The
+            // engine default has them all OFF — `CurveOption::new` starts
+            // `is_checked = true` (a sensible NEW-option default), so uncheck
+            // explicitly. `size_option` keeps a Pressure sensor as its initial
+            // seed for when the preset enables it, but stays `is_checked=false`
+            // until a preset turns it on.
+            size_option: {
+                let mut o = CurveOption::new("masksize").with_pressure_default();
+                o.is_checked = false;
+                o
+            },
+            ratio_option: {
+                let mut o = CurveOption::new("maskratio");
+                o.is_checked = false;
+                o
+            },
+            rotation_option: {
+                let mut o = CurveOption::new("maskrotation");
+                o.is_checked = false;
+                o
+            },
             mirror_option: MirrorOption::new(),
-            scatter_option: CurveOption::new("maskscatter"),
+            scatter_option: {
+                let mut o = CurveOption::new("maskscatter");
+                o.is_checked = false;
+                o
+            },
             scatter_x: false,
             scatter_y: false,
         }
@@ -784,9 +826,13 @@ impl Default for MaskedBrush {
 /// second strength multiply).
 fn mask_not_checkable(id: &str) -> CurveOption {
     let mut o = CurveOption::new(id);
+    // "Not checkable": always active. `strength = 1.0` so there is no second
+    // multiply (the base `mb.opacity`/`mb.flow` IS the strength). The MIN/MAX
+    // stay 0..1 so the curve CAN reduce the factor — pinning min=max=1.0 (the
+    // old code) clamped every curve to 1.0 and made Opacity/Flow dynamics inert.
     o.is_checked = true;
     o.strength = 1.0;
-    o.strength_min = 1.0;
+    o.strength_min = 0.0;
     o.strength_max = 1.0;
     o
 }
@@ -992,7 +1038,13 @@ impl Default for PixelBrushParams {
             device_scale: 1.0,
             stabilization: Stabilization::csp_default(),
             texture: Texture::default(),
-            texture_option: CurveOption::new("Texture"),
+            // Texture Strength dynamics are opt-in (a preset with only
+            // `Texture/Strength/Value` must not leave a phantom curve enabled).
+            texture_option: {
+                let mut o = CurveOption::new("Texture");
+                o.is_checked = false;
+                o
+            },
             color_dynamics: ColorDynamics::default(),
             airbrush: Airbrush::default(),
             masked_brush: MaskedBrush::default(),

@@ -32,6 +32,35 @@ impl BrushEditor {
         }
     }
 
+    /// The `Texture -> Strength` panel: the base `Strength %` slider (editing the
+    /// scalar `texture.strength`, no double multiply — `texture_option.strength`
+    /// stays 1.0) followed by the shared Pen Settings tail (16 sensors,
+    /// Enable Pen Settings, Share curve, Curve mode, curve editor) driven by
+    /// `texture_option`. Mirrors the Krita `Texture -> Strength` page.
+    pub(crate) fn texture_strength_panel(&mut self, ui: &mut egui::Ui) {
+        ui.label(t("Texture"));
+        ui.separator();
+        // Base strength slider (0..100%): the scalar the curve modulates.
+        let mut pct = self.opts.texture.strength * 100.0;
+        if crate::widgets::slider_f32_unit(
+            ui,
+            &mut pct,
+            0.0..=100.0,
+            t("Strength %"),
+            crate::widgets::Unit::Percent,
+            0,
+            false,
+            true,
+        ) {
+            self.opts.texture.strength = pct / 100.0;
+        }
+        // One Strength slider only: the curve option's own strength stays 1.0
+        // (avoid 0.92 * 0.92). The Pen Settings tail uses `texture_option`.
+        let mut opt = self.opts.texture_option.clone();
+        self.curve_sensors_panel(ui, &mut opt);
+        self.opts.texture_option = opt;
+    }
+
     /// The `Texture` sub-tab: enable checkbox, strength, the selected bitmap
     /// summary (48×48 preview, name, dims, Choose/Clear) and the procedural
     /// fallback when no bitmap is bound.
@@ -578,9 +607,13 @@ pub(crate) fn masked_item_checked(
 ) -> bool {
     use crate::brush_editor::MaskedItem;
     match item {
-        MaskedItem::BrushTip => true,
-        MaskedItem::Opacity => mb.opacity_option.is_checked,
-        MaskedItem::Flow => mb.flow_option.is_checked,
+        // Krita: `Brush Tip` has its own checkbox, bound to the masked brush's
+        // `enabled` (the section header no longer needs to duplicate it).
+        MaskedItem::BrushTip => mb.enabled,
+        // Opacity/Flow are "not checkable" (no tree checkbox); their dynamic
+        // modulation is the panel's `Enable Pen Settings` (`use_curve`).
+        MaskedItem::Opacity => mb.opacity_option.use_curve,
+        MaskedItem::Flow => mb.flow_option.use_curve,
         MaskedItem::Size => mb.size_option.is_checked,
         MaskedItem::Ratio => mb.ratio_option.is_checked,
         MaskedItem::Rotation => mb.rotation_option.is_checked,
@@ -591,9 +624,10 @@ pub(crate) fn masked_item_checked(
 
 pub(crate) fn masked_item_checkable(item: crate::brush_editor::MaskedItem) -> bool {
     use crate::brush_editor::MaskedItem;
-    // Every sub-item has an activation checkbox except BrushTip (the section's
-    // own `Enabled` row is its activation).
-    !matches!(item, MaskedItem::BrushTip)
+    // Krita parity: `Brush Tip`, `Size`, `Ratio`, `Rotation`, `Mirror`,
+    // `Scatter` have a tree checkbox; `Opacity` and `Flow` do NOT (their
+    // dynamic modulation is the panel's `Enable Pen Settings` / `use_curve`).
+    !matches!(item, MaskedItem::Opacity | MaskedItem::Flow)
 }
 
 pub(crate) fn masked_item_set_checked(
@@ -603,14 +637,16 @@ pub(crate) fn masked_item_set_checked(
 ) {
     use crate::brush_editor::MaskedItem;
     match item {
-        MaskedItem::Opacity => mb.opacity_option.is_checked = on,
-        MaskedItem::Flow => mb.flow_option.is_checked = on,
+        // `Brush Tip`'s checkbox is the masked brush's activation.
+        MaskedItem::BrushTip => mb.enabled = on,
+        // Opacity/Flow have no tree checkbox; if driven here, map to use_curve.
+        MaskedItem::Opacity => mb.opacity_option.use_curve = on,
+        MaskedItem::Flow => mb.flow_option.use_curve = on,
         MaskedItem::Size => mb.size_option.is_checked = on,
         MaskedItem::Ratio => mb.ratio_option.is_checked = on,
         MaskedItem::Rotation => mb.rotation_option.is_checked = on,
         MaskedItem::Mirror => mb.mirror_option.option.is_checked = on,
         MaskedItem::Scatter => mb.scatter_option.is_checked = on,
-        _ => {}
     }
 }
 

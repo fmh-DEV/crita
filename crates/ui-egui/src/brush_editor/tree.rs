@@ -38,8 +38,28 @@ pub enum TreeNodeKey {
     Color,
     ColorItem(ColorItem),
     Texture,
+    TextureItem(TextureItem),
     Masked,
     MaskedItem(MaskedItem),
+}
+
+/// Children of the `Texture` group (Krita: `Pattern` carries the texture
+/// enable + sampling options, `Strength` carries Strength % + the Pen Settings
+/// curve panel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureItem {
+    Pattern,
+    Strength,
+}
+
+impl TextureItem {
+    pub const ALL: [TextureItem; 2] = [TextureItem::Pattern, TextureItem::Strength];
+    pub fn label(self) -> &'static str {
+        match self {
+            TextureItem::Pattern => "Pattern",
+            TextureItem::Strength => "Strength",
+        }
+    }
 }
 
 impl TreeNodeKey {
@@ -50,6 +70,7 @@ impl TreeNodeKey {
             | TreeNodeKey::Texture
             | TreeNodeKey::Masked => 0,
             TreeNodeKey::BlendingMode => 1,
+            TreeNodeKey::TextureItem(_) => 1,
             _ => 1,
         }
     }
@@ -57,7 +78,7 @@ impl TreeNodeKey {
     fn is_group(self) -> bool {
         matches!(
             self,
-            TreeNodeKey::General | TreeNodeKey::Color | TreeNodeKey::Masked
+            TreeNodeKey::General | TreeNodeKey::Color | TreeNodeKey::Texture | TreeNodeKey::Masked
         )
     }
 
@@ -65,6 +86,7 @@ impl TreeNodeKey {
         match self {
             TreeNodeKey::BlendingMode | TreeNodeKey::Option(_) => Some(TreeNodeKey::General),
             TreeNodeKey::ColorItem(_) => Some(TreeNodeKey::Color),
+            TreeNodeKey::TextureItem(_) => Some(TreeNodeKey::Texture),
             TreeNodeKey::MaskedItem(_) => Some(TreeNodeKey::Masked),
             _ => None,
         }
@@ -76,6 +98,7 @@ impl TreeNodeKey {
             TreeNodeKey::BlendingMode => t("Blending Mode"),
             TreeNodeKey::Color => t("Color"),
             TreeNodeKey::Texture => t("Texture"),
+            TreeNodeKey::TextureItem(item) => t(item.label()),
             TreeNodeKey::Masked => t("Masked Brush"),
             TreeNodeKey::Option(id) => t(id.label()),
             TreeNodeKey::ColorItem(item) => t(item.label()),
@@ -98,6 +121,9 @@ fn all_nodes() -> Vec<TreeNodeKey> {
         nodes.push(TreeNodeKey::ColorItem(item));
     }
     nodes.push(TreeNodeKey::Texture);
+    for item in TextureItem::ALL {
+        nodes.push(TreeNodeKey::TextureItem(item));
+    }
     nodes.push(TreeNodeKey::Masked);
     for item in MaskedItem::ALL {
         nodes.push(TreeNodeKey::MaskedItem(item));
@@ -127,6 +153,8 @@ fn tool_setting(k: TreeNodeKey) -> Option<ToolSettingId> {
         TreeNodeKey::Option(id) => Some(ToolSettingId::General(id)),
         TreeNodeKey::ColorItem(item) => Some(ToolSettingId::Color(item)),
         TreeNodeKey::Texture => Some(ToolSettingId::Texture),
+        TreeNodeKey::TextureItem(TextureItem::Pattern) => Some(ToolSettingId::Texture),
+        TreeNodeKey::TextureItem(TextureItem::Strength) => None,
         TreeNodeKey::Masked => Some(ToolSettingId::MaskedEnabled),
         TreeNodeKey::MaskedItem(item) => Some(ToolSettingId::Masked(item)),
         _ => None,
@@ -190,6 +218,10 @@ fn node_checked(editor: &BrushEditor, k: TreeNodeKey) -> Option<bool> {
         }
         TreeNodeKey::ColorItem(item) if item.is_checkable() => Some(item.is_enabled(&editor.opts)),
         TreeNodeKey::Texture => Some(editor.opts.texture.enabled),
+        TreeNodeKey::TextureItem(TextureItem::Pattern) => Some(editor.opts.texture.enabled),
+        TreeNodeKey::TextureItem(TextureItem::Strength) => {
+            Some(editor.opts.texture_option.is_checked)
+        }
         TreeNodeKey::Masked => Some(editor.opts.masked_brush.enabled),
         TreeNodeKey::MaskedItem(item) => {
             if super::tabs::masked_item_checkable(item) {
@@ -346,6 +378,10 @@ pub(super) fn apply_check(editor: &mut BrushEditor, k: TreeNodeKey, on: bool) {
         TreeNodeKey::Option(id) => option_of_mut(&mut editor.opts, id).is_checked = on,
         TreeNodeKey::ColorItem(item) => item.set_enabled(&mut editor.opts, on),
         TreeNodeKey::Texture => editor.opts.texture.enabled = on,
+        TreeNodeKey::TextureItem(TextureItem::Pattern) => editor.opts.texture.enabled = on,
+        TreeNodeKey::TextureItem(TextureItem::Strength) => {
+            editor.opts.texture_option.is_checked = on
+        }
         TreeNodeKey::Masked => editor.opts.masked_brush.enabled = on,
         TreeNodeKey::MaskedItem(_) => {
             super::masked_set_checked(&mut editor.opts.masked_brush, k, on)
@@ -376,9 +412,20 @@ mod tests {
         select_editable(&mut ed, &TreeNodeKey::General, &mut act2);
         assert_eq!(ed.selected, OptionId::Flow, "cabeçalho não muda o painel");
         assert!(act2.is_none());
-        // Texture (leaf with a panel) selects.
-        select_editable(&mut ed, &TreeNodeKey::Texture, &mut activated);
-        assert_eq!(ed.selected_node(), TreeNodeKey::Texture);
+        // Texture is now a group header: a press does NOT change the panel.
+        let mut act_t = None;
+        select_editable(&mut ed, &TreeNodeKey::Texture, &mut act_t);
+        assert!(act_t.is_none(), "Texture é cabeçalho de grupo");
+        // Its Pattern child selects and routes the texture panel.
+        select_editable(
+            &mut ed,
+            &TreeNodeKey::TextureItem(TextureItem::Pattern),
+            &mut activated,
+        );
+        assert_eq!(
+            ed.selected_node(),
+            TreeNodeKey::TextureItem(TextureItem::Pattern)
+        );
         // Masked sub-item selects.
         let mut act3 = None;
         select_editable(

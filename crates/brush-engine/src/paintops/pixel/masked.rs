@@ -253,8 +253,13 @@ pub(crate) fn rasterize_secondary_segment(
         // Masked Opacity/Flow: the set value (mb.opacity / mb.flow) is the
         // base; the tree checkbox toggles the curve modulation. Strength stays
         // 1.0 (never a second multiply).
+        // `Opacity`/`Flow` are Krita "not checkable" options: they are ALWAYS
+        // active (never gated by the hidden `is_checked`); the curve modulates
+        // them only when the option's own `use_curve` (the "Enable Pen
+        // Settings" checkbox in the panel) is on. Strength stays 1.0, so there
+        // is no double multiply.
         let curve_factor = |opt: &crate::sensors::CurveOption| -> f32 {
-            if opt.is_checked {
+            if opt.use_curve {
                 opt.size_like_value(&input, &state.metrics, true) as f32
             } else {
                 1.0

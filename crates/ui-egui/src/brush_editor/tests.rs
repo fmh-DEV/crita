@@ -253,12 +253,19 @@ mod color_tree_tests {
         use super::super::tree::TreeNodeKey;
         use super::super::{BrushEditor, ColorItem, MaskedItem};
         let mut ed = BrushEditor::default();
-        ed.select_node(TreeNodeKey::Texture);
-        assert!(ed.selected_texture);
+        ed.select_node(TreeNodeKey::TextureItem(
+            super::super::tree::TextureItem::Pattern,
+        ));
+        assert_eq!(
+            ed.selected_texture,
+            Some(super::super::tree::TextureItem::Pattern)
+        );
         ed.select_node(TreeNodeKey::BlendingMode);
         assert!(ed.selected_blending, "Blending Mode seleciona");
         assert!(
-            !ed.selected_texture && ed.selected_color.is_none() && ed.selected_masked.is_none()
+            ed.selected_texture.is_none()
+                && ed.selected_color.is_none()
+                && ed.selected_masked.is_none()
         );
         assert_eq!(ed.selected_node(), TreeNodeKey::BlendingMode);
         // Selecting another node clears the blending panel.
@@ -306,18 +313,19 @@ mod color_tree_tests {
             ed.exposed.set_exposed(ToolSettingId::General(id), true);
             assert!(ed.exposed.is_exposed(ToolSettingId::General(id)));
         }
-        // Masked Opacity/Flow: checkable (checkbox) + eye.
+        // Krita parity: Masked Opacity/Flow have NO tree checkbox (only an
+        // eye); their dynamics are the panel's Enable Pen Settings.
         ed.opts.masked_brush.enabled = true;
         for item in [MaskedItem::Opacity, MaskedItem::Flow] {
             assert!(
-                super::super::tabs::masked_item_checkable(item),
-                "{item:?} checkable"
+                !super::super::tabs::masked_item_checkable(item),
+                "{item:?} NÃO tem checkbox"
             );
             ed.exposed.set_exposed(ToolSettingId::Masked(item), true);
             assert!(ed.exposed.is_exposed(ToolSettingId::Masked(item)));
         }
-        // BrushTip is NOT checkable (no checkbox).
-        assert!(!super::super::tabs::masked_item_checkable(
+        // BrushTip IS checkable now (owns the masked-brush activation).
+        assert!(super::super::tabs::masked_item_checkable(
             MaskedItem::BrushTip
         ));
         let _ = (
@@ -336,12 +344,35 @@ mod color_tree_tests {
             enabled: true,
             ..MaskedBrush::default()
         };
-        assert!(tabs::masked_item_checkable(MaskedItem::Opacity));
+        // Krita parity: Opacity/Flow have NO tree checkbox; their dynamics are
+        // the panel's "Enable Pen Settings" (`use_curve`). Setting them here
+        // maps to `use_curve`.
+        assert!(!tabs::masked_item_checkable(MaskedItem::Opacity));
+        assert!(!tabs::masked_item_checkable(MaskedItem::Flow));
+        mb.opacity_option.use_curve = false;
         tabs::masked_item_set_checked(&mut mb, MaskedItem::Opacity, true);
-        assert!(mb.opacity_option.is_checked);
-        assert!(tabs::masked_item_checkable(MaskedItem::Flow));
-        tabs::masked_item_set_checked(&mut mb, MaskedItem::Flow, true);
-        assert!(mb.flow_option.is_checked);
+        assert!(mb.opacity_option.use_curve);
+        // BrushTip now owns the masked-brush activation checkbox.
+        assert!(tabs::masked_item_checkable(MaskedItem::BrushTip));
+        tabs::masked_item_set_checked(&mut mb, MaskedItem::BrushTip, false);
+        assert!(!mb.enabled);
+    }
+
+    #[test]
+    fn texture_group_has_pattern_and_strength_children() {
+        use super::super::tree::{TextureItem, TreeNodeKey};
+        // Both children select and route to their own panels.
+        let mut ed = BrushEditor::default();
+        ed.select_node(TreeNodeKey::TextureItem(TextureItem::Pattern));
+        assert_eq!(
+            ed.selected_node(),
+            TreeNodeKey::TextureItem(TextureItem::Pattern)
+        );
+        ed.select_node(TreeNodeKey::TextureItem(TextureItem::Strength));
+        assert_eq!(
+            ed.selected_node(),
+            TreeNodeKey::TextureItem(TextureItem::Strength)
+        );
     }
 
     #[test]
@@ -351,8 +382,13 @@ mod color_tree_tests {
 
         // Selecting Texture routes to its panel (selected_node == Texture).
         let mut ed = BrushEditor::default();
-        ed.select_node(TreeNodeKey::Texture);
-        assert_eq!(ed.selected_node(), TreeNodeKey::Texture);
+        ed.select_node(TreeNodeKey::TextureItem(
+            super::super::tree::TextureItem::Pattern,
+        ));
+        assert_eq!(
+            ed.selected_node(),
+            TreeNodeKey::TextureItem(super::super::tree::TextureItem::Pattern)
+        );
 
         // OpenSet: closing General hides its option children from the shown set.
         ed.tree_open.set(&TreeNodeKey::General, false);
@@ -587,6 +623,30 @@ mod craft_tree_tests {
     fn slider_count(h: &egui_kittest::Harness<'static, BrushEditor>, label: &str) -> usize {
         h.query_all(By::new().role(Role::Slider).label_contains(label))
             .count()
+    }
+
+    #[test]
+    fn texture_strength_panel_has_one_slider_and_pen_settings() {
+        use super::super::tree::{TextureItem, TreeNodeKey};
+        let mut ed = BrushEditor::default();
+        ed.opts.texture.enabled = true;
+        ed.select_node(TreeNodeKey::TextureItem(TextureItem::Strength));
+        let h = harness(ed);
+        assert_eq!(slider_count(&h, "Strength %"), 1, "um slider Strength %");
+        assert!(
+            h.query_by_label_contains("Enable Pen Settings").is_some(),
+            "Enable Pen Settings"
+        );
+        assert!(
+            h.query_by_label_contains("Share curve across all settings")
+                .is_some(),
+            "Share curve"
+        );
+        assert!(
+            h.query_by_label_contains("Curves calculation mode")
+                .is_some(),
+            "Curves calculation mode"
+        );
     }
 
     /// The `Slider` node whose label contains `label`.
@@ -861,7 +921,7 @@ mod craft_tree_tests {
     fn live_preview_checkbox_present_and_toggles() {
         // The Live Preview checkbox is back in the left column; toggling it
         // flips `BrushEditor::live_preview` (read by app/state.rs).
-        let mut ed = BrushEditor::default();
+        let ed = BrushEditor::default();
         assert!(!ed.live_preview, "Live Preview desligado por padrão");
         let h = harness(ed);
         assert!(
@@ -931,8 +991,16 @@ mod craft_tree_tests {
             ed.selected_node(),
             TreeNodeKey::ColorItem(ColorItem::Source)
         );
-        super::super::tree::apply_events(&mut ed, &[lead_moved(TreeNodeKey::Texture)]);
-        assert_eq!(ed.selected_node(), TreeNodeKey::Texture);
+        super::super::tree::apply_events(
+            &mut ed,
+            &[lead_moved(TreeNodeKey::TextureItem(
+                super::super::tree::TextureItem::Pattern,
+            ))],
+        );
+        assert_eq!(
+            ed.selected_node(),
+            TreeNodeKey::TextureItem(super::super::tree::TextureItem::Pattern)
+        );
         super::super::tree::apply_events(
             &mut ed,
             &[lead_moved(TreeNodeKey::MaskedItem(MaskedItem::Opacity))],
@@ -1049,11 +1117,13 @@ mod craft_tree_tests {
                     >= 2,
                 "{name}: olhinho em General e Masked"
             );
-            assert!(
+            // Krita parity: only General Opacity/Flow carry a checkbox; the
+            // masked rows do not (their dynamics live in the panel).
+            assert_eq!(
                 h.query_all(By::new().role(Role::CheckBox).label_contains(name))
-                    .count()
-                    >= 2,
-                "{name}: checkbox em General e Masked"
+                    .count(),
+                1,
+                "{name}: só General tem checkbox (Masked não)"
             );
         }
     }
@@ -1095,7 +1165,9 @@ mod craft_tree_tests {
         // The Texture | Options sub-tabs are a craft `Segmented` (a labelled
         // group of exclusive segments), not a pair of selectable labels.
         let mut ed = BrushEditor::default();
-        ed.select_node(TreeNodeKey::Texture);
+        ed.select_node(TreeNodeKey::TextureItem(
+            super::super::tree::TextureItem::Pattern,
+        ));
         let h = harness(ed);
         assert!(
             h.query_by_label_contains("Texture section").is_some(),
@@ -1114,7 +1186,9 @@ mod craft_tree_tests {
         // thumbs over a black→white track), enabled only off the Disabled
         // policy.
         let mut ed = BrushEditor::default();
-        ed.select_node(TreeNodeKey::Texture);
+        ed.select_node(TreeNodeKey::TextureItem(
+            super::super::tree::TextureItem::Pattern,
+        ));
         ed.set_texture_subtab_for_test(crate::brush_editor::TextureSubtab::Options);
         ed.opts.texture.cutoff_policy = crita_brush_engine::CutoffPolicy::CutoffPattern;
         let h = harness(ed);
@@ -1130,8 +1204,16 @@ mod craft_tree_tests {
         // `Texture` sub-tab shows the source (Strength %), the `Options`
         // sub-tab shows the sampling options (Scale, Brightness, ...).
         let mut ed = BrushEditor::default();
-        super::super::tree::apply_events(&mut ed, &[lead_moved(TreeNodeKey::Texture)]);
-        assert_eq!(ed.selected_node(), TreeNodeKey::Texture);
+        super::super::tree::apply_events(
+            &mut ed,
+            &[lead_moved(TreeNodeKey::TextureItem(
+                super::super::tree::TextureItem::Pattern,
+            ))],
+        );
+        assert_eq!(
+            ed.selected_node(),
+            TreeNodeKey::TextureItem(super::super::tree::TextureItem::Pattern)
+        );
         let h = harness(ed);
         assert_eq!(slider_count(&h, "Strength %"), 1, "Texture: Strength %");
         assert_eq!(
@@ -1142,7 +1224,9 @@ mod craft_tree_tests {
 
         // Switch to the Options sub-tab and check the Krita option sliders.
         let mut ed = BrushEditor::default();
-        ed.select_node(TreeNodeKey::Texture);
+        ed.select_node(TreeNodeKey::TextureItem(
+            super::super::tree::TextureItem::Pattern,
+        ));
         ed.set_texture_subtab_for_test(crate::brush_editor::TextureSubtab::Options);
         let h = harness(ed);
         for name in ["Scale:", "Brightness:", "Contrast:", "Neutral point:"] {
