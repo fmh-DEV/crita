@@ -854,4 +854,70 @@ mod tests {
             assert!((m[1] - m[2]).abs() < 0.05, "a={a}: G≈B {m:?}");
         }
     }
+
+    #[test]
+    fn white_plus_dark_keeps_direction_and_hue() {
+        // White is a near-neutral high-contrast partner. Mixing it toward a dark
+        // pigment must preserve that pigment's dominant channel (never invert
+        // which channel wins) and vary monotonically in lightness with `a`,
+        // staying finite/in-gamut and exchange-symmetric. This is the only case
+        // of the reported list without a dedicated test.
+        let whitev = [1.0f32, 1.0, 1.0];
+        let darks = [
+            ([0.0f32, 0.0, 0.0], "preto"),
+            ([0.05f32, 0.05, 0.45], "azul-escuro"),
+            ([0.05f32, 0.35, 0.05], "verde-escuro"),
+        ];
+        let lum = |c: [f32; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        for (dark, name) in darks {
+            let mut prev = pbm_mix(whitev, dark, 0.0); // == white
+            for &a in &[0.25f32, 0.5, 0.75, 1.0] {
+                let m = pbm_mix(whitev, dark, a);
+                for c in m {
+                    assert!(
+                        c.is_finite() && (0.0..=1.0).contains(&c),
+                        "{name} a={a}: {m:?}"
+                    );
+                }
+                // Lightness moves monotonically from white toward the dark end.
+                assert!(
+                    lum(m) <= lum(prev) + 1e-4,
+                    "{name} a={a}: lightness subiu ({m:?})"
+                );
+                prev = m;
+            }
+            // At a=1 the mix IS the dark pigment: its dominant channel survives
+            // (never inverted toward the neutral white).
+            let end = pbm_mix(whitev, dark, 1.0);
+            assert!(
+                diff_f32(end, [dark[0], dark[1], dark[2]]) < 1e-3,
+                "{name}: a=1 deve ser o pigmento escuro, veio {end:?}"
+            );
+            if dark != [0.0f32, 0.0, 0.0] {
+                // The channel that dominates in the pigment must dominate in the
+                // mid mix too (white only lightens; it never flips the hue).
+                let dom = |c: [f32; 3]| {
+                    let mut idx = 0;
+                    for i in 1..3 {
+                        if c[i] > c[idx] {
+                            idx = i;
+                        }
+                    }
+                    idx
+                };
+                let d = dom([dark[0], dark[1], dark[2]]);
+                let m = pbm_mix(whitev, dark, 0.5);
+                assert_eq!(dom(m), d, "{name}: matiz invertida no meio {m:?}");
+            }
+            // Symmetry: mix(white, dark, a) == mix(dark, white, 1-a).
+            for &a in &[0.25f32, 0.5, 0.75] {
+                let ab = pbm_mix(whitev, dark, a);
+                let ba = pbm_mix(dark, whitev, 1.0 - a);
+                assert!(
+                    diff_f32(ab, ba) < 1e-4,
+                    "{name} a={a}: assimétrico {ab:?} vs {ba:?}"
+                );
+            }
+        }
+    }
 }
