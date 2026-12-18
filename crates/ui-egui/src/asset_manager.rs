@@ -604,8 +604,12 @@ fn grid(
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         state.entries_cache = Some((key, entries));
     }
-    let entries = &state.entries_cache.as_ref().expect("set above").1;
+    // Move the cached entries out (no per-frame clone): we need a mutable
+    // `state` inside `show_rows` (`cached_thumb`, `selected`), which conflicts
+    // with borrowing the cache. Take the Vec, use it, put it back.
+    let entries = std::mem::take(&mut state.entries_cache.as_mut().expect("set above").1);
     if entries.is_empty() {
+        state.entries_cache.as_mut().expect("present").1 = entries;
         ui.label(t("No assets. Adjust filters or import a file."));
         return None;
     }
@@ -621,15 +625,14 @@ fn grid(
 
     let mut double_clicked = None;
     let mut clicked: Option<crita_assets::AssetId> = None;
-    let entry_list = entries.clone();
     egui::ScrollArea::vertical()
         .id_salt("am_grid_rows")
         .show_rows(ui, row_h, rows, |ui, row_range| {
             for row in row_range {
                 ui.horizontal(|ui| {
                     let start = row * per_row;
-                    let end = (start + per_row).min(entry_list.len());
-                    for entry in &entry_list[start..end] {
+                    let end = (start + per_row).min(entries.len());
+                    for entry in &entries[start..end] {
                         let tex = cached_thumb(ui.ctx(), state, assets, &entry.id, side);
                         let selected = state.selected.as_ref() == Some(&entry.id);
                         let label = entry.name.clone();
@@ -673,6 +676,8 @@ fn grid(
                 });
             }
         });
+    // Put the entries back into the cache (we took them to avoid a clone).
+    state.entries_cache.as_mut().expect("present").1 = entries;
     if let Some(id) = clicked {
         state.selected = Some(id);
     }

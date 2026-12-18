@@ -755,8 +755,21 @@ fn map_brush_definition(
         }
     }
     if let Some(sp) = spacing {
-        p.tip.auto_spacing = sp > 0.0;
-        p.tip.auto_spacing_coeff = if sp > 0.0 { sp } else { 1.0 };
+        // Krita: `useAutoSpacing` is a SEPARATE boolean (default 0), not
+        // "spacing != 0". The auto-spacing coefficient is `autoSpacingCoeff`
+        // (default 1), not the spacing. Reading spacing as auto_spacing made
+        // every preset auto-space with a tiny coefficient and fire thousands of
+        // dabs per stroke (the freeze). Map both faithfully.
+        let use_auto = brush
+            .attribute("useAutoSpacing")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let coeff = brush
+            .attribute("autoSpacingCoeff")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(1.0)
+            .clamp(0.01, 10.0);
+        p.tip.auto_spacing = use_auto;
+        p.tip.auto_spacing_coeff = coeff;
         p.spacing = sp.clamp(0.01, 5.0);
     }
     if let Some(a) = angle_deg {
@@ -869,8 +882,14 @@ fn map_auto_tip(mg: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
         tip.antialias = v == "1" || v.eq_ignore_ascii_case("true");
     }
     if let Some(shape) = a("type").or_else(|| a("shape")) {
-        if shape.eq_ignore_ascii_case("rectangle") {
+        let s = shape.to_ascii_lowercase();
+        // Krita mask generator types: circle, rect/rectangle, softrect,
+        // gaussrect. Any non-circle rect variant is a Rectangle footprint (the
+        // soft/gauss generators are also rectangles, distinguished by softness).
+        if s.contains("rect") {
             tip.shape = TipShape::Rectangle;
+        } else if s.contains("circle") {
+            tip.shape = TipShape::Circle;
         }
     }
     if let Some(mask) = a("maskType").or_else(|| a("softness")) {
@@ -907,7 +926,7 @@ fn map_auto_attrs(def: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
         tip.auto_spacing_coeff = v;
     }
     if let Some(shape) = a("shape") {
-        tip.shape = if shape.eq_ignore_ascii_case("rectangle") {
+        tip.shape = if shape.to_ascii_lowercase().contains("rect") {
             TipShape::Rectangle
         } else {
             TipShape::Circle
@@ -1249,6 +1268,53 @@ mod tests {
         let h2 =
             read_kpp_header(Path::new("x.kpp"), &kpp_png("<Preset name=\"N\"></Preset>")).unwrap();
         assert_eq!(h2.paintop_id, None);
+    }
+
+    #[test]
+    fn use_auto_spacing_is_read_from_its_own_attribute() {
+        // `useAutoSpacing="0"` must NOT enable auto spacing (the old bug read
+        // `spacing != 0`), and the coefficient comes from `autoSpacingCoeff`.
+        let xml = r#"<Preset paintopid="paintbrush" name="Basic">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1" useAutoSpacing="0" autoSpacingCoeff="1"><MaskGenerator type="circle" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("Basic")).unwrap();
+        assert!(
+            !p.tip.auto_spacing,
+            "useAutoSpacing=0 não liga auto spacing"
+        );
+        assert!((p.spacing - 0.1).abs() < 1e-6);
+        assert!((p.tip.auto_spacing_coeff - 1.0).abs() < 1e-6);
+
+        // `useAutoSpacing="1"` enables it, with the real coefficient (0.8 here,
+        // NOT the spacing 0.1 — the old bug put spacing in the coeff).
+        let xml2 = r#"<Preset paintopid="paintbrush" name="Auto">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1" useAutoSpacing="1" autoSpacingCoeff="0.8"><MaskGenerator type="circle" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param>
+        </Preset>"#;
+        let (p2, _) = map_preset_xml(xml2, &mut cat, Some("Auto")).unwrap();
+        assert!(p2.tip.auto_spacing, "useAutoSpacing=1 liga auto spacing");
+        assert!(
+            (p2.tip.auto_spacing_coeff - 0.8).abs() < 1e-6,
+            "coeff = autoSpacingCoeff"
+        );
+    }
+
+    #[test]
+    fn rect_mask_generator_is_a_rectangle() {
+        // Real Krita `.kpp` use `type="rect"` (not "rectangle"), and the
+        // soft/gauss rect variants too — all must map to a Rectangle tip.
+        for ty in ["rect", "rectangle", "softrect", "gaussrect"] {
+            let xml = format!(
+                r#"<Preset paintopid="paintbrush" name="R"><param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator type="{ty}" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param></Preset>"#
+            );
+            let mut cat = Catalog::default();
+            let (p, _) = map_preset_xml(&xml, &mut cat, Some("R")).unwrap();
+            assert_eq!(
+                p.tip.shape,
+                TipShape::Rectangle,
+                "type=\"{ty}\" -> Rectangle"
+            );
+        }
     }
 
     #[test]

@@ -230,11 +230,10 @@ pub struct CritaApp {
     /// detect a colour change (from the colour wheel) and re-render, since the
     /// colour is not part of `tools.brush`.
     pub(crate) live_render_for_color: Option<Srgba>,
-    /// Cached brush-editor preview params (the draft + paint colour) and the
-    /// colour they were built for, so the panel does not clone
-    /// `PixelBrushParams` every idle frame: it only rebuilds when the draft or
-    /// the colour actually changed.
-    preview_cache: Option<(PixelBrushParams, Srgba)>,
+    /// Cached brush-editor preview: `(source draft, paint colour, recoloured
+    /// preview)`. The panel rebuilds only when the draft or colour changed, so
+    /// an idle frame does zero clones and zero recolours.
+    preview_cache: Option<(PixelBrushParams, Srgba, PixelBrushParams)>,
     /// Latest tablet feed sample (Some = pen in use, None = mouse). An `Arc` +
     /// `Mutex` because craft-tablet's X11 reader calls the sink from a
     /// background thread (the sink must be `Send + Sync`); reads take the lock
@@ -830,8 +829,19 @@ impl CritaApp {
         //
         // Rebuild the recoloured preview params only when the draft or the paint
         // colour changed (an idle frame reuses the cache, no clone).
+        // Compare the cached preview's brush AND colour against the current
+        // draft/content. `preview.color` was set to the paint colour, so we must
+        // compare against `opts` with that same colour applied (a raw
+        // `*brush != opts` always differed because `opts.color` is BLACK — the
+        // stroke colour comes from `foreground`/the picker, not `opts.color`).
+        // Compare the cached *source* draft + colour against the current ones:
+        // no clone when unchanged (an idle frame is a cheap struct compare). The
+        // earlier version compared the recoloured preview against `opts` and
+        // always differed, rebuilding every frame.
         let need = match &self.preview_cache {
-            Some((brush, color)) => *brush != self.brush_editor.opts || *color != self.brush_color,
+            Some((draft, color, _)) => {
+                *draft != self.brush_editor.opts || *color != self.brush_color
+            }
             None => true,
         };
         if need {
@@ -842,9 +852,9 @@ impl CritaApp {
                 b: self.brush_color.b,
                 a: 1.0,
             };
-            self.preview_cache = Some((preview, self.brush_color));
+            self.preview_cache = Some((self.brush_editor.opts.clone(), self.brush_color, preview));
         }
-        let preview = &self.preview_cache.as_ref().expect("built above").0;
+        let preview = &self.preview_cache.as_ref().expect("built above").2;
         self.brush_editor.show(ui, preview);
     }
 
