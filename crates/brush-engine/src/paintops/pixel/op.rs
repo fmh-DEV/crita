@@ -500,10 +500,10 @@ impl PixelBrush {
                 if msk * opacity * src.a <= f32::EPSILON {
                     continue;
                 }
-                let dst = surface.get(px as usize, py as usize);
                 // Cor: lerp(dst, src, msk·opacity·src.a)
                 let src_alpha = (msk * opacity * src.a).clamp(0.0, 1.0);
                 if erase {
+                    let dst = surface.get(px as usize, py as usize);
                     // Transparent color (CSP): destination-out. Subtract coverage
                     // by `src_alpha`; keep the destination colour (straight alpha
                     // surface, so only `a` shrinks). Nothing on empty canvas.
@@ -553,9 +553,16 @@ impl PixelBrush {
                         src_alpha,
                         params.composite_op,
                     );
-                    surface.set_pixel(px as usize, py as usize, out);
+                    // `None` = the composed pixel is byte-identical to what is
+                    // already on the canvas (a dab overlapping a saturated area):
+                    // skip the store entirely — the exact, cheap fast path for
+                    // Wash, whose dabs overlap heavily.
+                    if let Some(out) = out {
+                        surface.set_pixel(px as usize, py as usize, out);
+                    }
                     continue;
                 }
+                let dst = surface.get(px as usize, py as usize);
                 // Alfa: alpha-darken Creamy (união), não máx-cobertura (o modo
                 // Normal preserva bit-a-bit o caminho anterior).
                 let a = alpha_darken_alpha(flow, opacity, average_opacity, src_alpha, dst.a, msk)

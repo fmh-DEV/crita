@@ -412,6 +412,25 @@ pub fn map_preset_xml(
         ("Rotation", OptSlot::Rotation),
         ("Scatter", OptSlot::Scatter),
     ] {
+        // Krita's on/off flag for a curve option is `Pressure<Opt>` (e.g.
+        // `PressureSize`), NOT the sensor blob or the default. `PixelBrushParams`
+        // defaults Size dynamics ON (`with_pressure_default`), so a preset with
+        // `PressureSize=false` must explicitly turn it OFF — otherwise the brush
+        // maps its size as pressure-driven when Krita shows the checkbox clear.
+        if let Some(on) = param(&format!("Pressure{opt_name}"))
+            .map(|t| t == "1" || t.eq_ignore_ascii_case("true"))
+        {
+            let opt = slot_mut(&mut p, target);
+            opt.is_checked = on;
+            if !on {
+                // A disabled option carries no active sensor/curve.
+                opt.sensors.clear();
+            }
+            report.mapped_fields.push(format!(
+                "{opt_name} dynamics {}",
+                if on { "on" } else { "off" }
+            ));
+        }
         if map_curve_option_params(&params, &mut p, opt_name, target) {
             report.mapped_fields.push(format!("{opt_name} dynamics"));
         }
@@ -671,7 +690,13 @@ fn map_curve_option_params(
         }
     }
     if !sensors.is_empty() {
-        target.sensors.extend(sensors);
+        // Dedupe by sensor id: `PixelBrushParams` defaults Size to a Pressure
+        // sensor, and the prefix loop would add a second one. Krita keeps one.
+        for sd in sensors {
+            if !target.sensors.iter().any(|e| e.id == sd.id) {
+                target.sensors.push(sd);
+            }
+        }
         target.is_checked = true;
     }
     any
@@ -704,7 +729,9 @@ fn map_brush_definition(
     let spacing = brush
         .attribute("spacing")
         .and_then(|s| s.parse::<f32>().ok());
-    let angle_deg = brush.attribute("angle").and_then(|s| s.parse::<f32>().ok());
+    // Krita stores `<Brush angle>` in RADIANS (e.g. 0.174533 = 10°, 1.5708 = 90°),
+    // not degrees — so it is assigned to `tip.angle` (already radians) as-is.
+    let angle_rad = brush.attribute("angle").and_then(|s| s.parse::<f32>().ok());
     let scale = brush.attribute("scale").and_then(|s| s.parse::<f32>().ok());
 
     let is_gbr = filename.to_ascii_lowercase().ends_with(".gbr");
@@ -737,8 +764,8 @@ fn map_brush_definition(
                 p.size = (p.size * sc).clamp(1.0, 1000.0);
             }
         }
-        if let Some(a) = angle_deg {
-            p.tip.angle = a.to_radians();
+        if let Some(a) = angle_rad {
+            p.tip.angle = a;
         }
         return;
     }
@@ -772,8 +799,8 @@ fn map_brush_definition(
         p.tip.auto_spacing_coeff = coeff;
         p.spacing = sp.clamp(0.01, 5.0);
     }
-    if let Some(a) = angle_deg {
-        p.tip.angle = a.to_radians();
+    if let Some(a) = angle_rad {
+        p.tip.angle = a;
     }
     report.mapped_fields.push("tip: Auto".to_owned());
 }
@@ -908,7 +935,8 @@ fn map_auto_attrs(def: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
         tip.ratio = v.clamp(0.01, 1.0);
     }
     if let Some(v) = a("angle").and_then(|s| s.parse::<f32>().ok()) {
-        tip.angle = v.to_radians();
+        // Radians in Krita's `<Brush angle>` (see map_brush_definition).
+        tip.angle = v;
     }
     if let Some(v) = a("spikes").and_then(|s| s.parse::<u32>().ok()) {
         tip.spikes = v.max(2);
@@ -1271,6 +1299,58 @@ mod tests {
     }
 
     #[test]
+    fn brush_angle_is_read_as_radians_not_degrees() {
+        // Krita's `<Brush angle>` is in RADIANS: 0.174533 rad = 10°, 1.5708 = 90°.
+        // The parser must store it as-is (previously it did `.to_radians()`, a
+        // second conversion that collapsed 10° to ~0.18° — the Opaque Brush bug).
+        let xml = r#"<Preset paintopid="paintbrush" name="Opaque">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.03" angle="0.174533"><MaskGenerator type="rect" ratio="0.5" diameter="50" spikes="2" hfade="0.89" vfade="0.89"/></Brush>]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("Opaque")).unwrap();
+        assert!(
+            (p.tip.angle.to_degrees() - 10.0).abs() < 0.05,
+            "angle = 10°, veio {:.2}°",
+            p.tip.angle.to_degrees()
+        );
+    }
+
+    #[test]
+    fn pressure_size_false_turns_size_dynamics_off() {
+        // Krita's `PressureSize` is the on/off flag. The default params enable
+        // Size dynamics, so a preset with `PressureSize=false` (like the Opaque
+        // Brush) must end with Size OFF and no sensors — matching Krita.
+        let xml = r#"<Preset paintopid="paintbrush" name="Opaque">
+            <param name="PressureSize" type="string"><![CDATA[false]]></param>
+            <param name="SizeUseCurve" type="string"><![CDATA[true]]></param>
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.03"><MaskGenerator type="rect" ratio="0.5" diameter="50" spikes="2" hfade="0.89" vfade="0.89"/></Brush>]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("Opaque")).unwrap();
+        assert!(!p.size_option.is_checked, "PressureSize=false desliga Size");
+        assert!(
+            p.size_option.sensors.is_empty(),
+            "sem sensoriamento de pressão"
+        );
+
+        // `PressureSize=true` keeps it on, with a single (deduped) Pressure sensor.
+        let xml2 = r#"<Preset paintopid="paintbrush" name="Pencil">
+            <param name="PressureSize" type="string"><![CDATA[true]]></param>
+        </Preset>"#;
+        let (p2, _) = map_preset_xml(xml2, &mut cat, Some("Pencil")).unwrap();
+        assert!(p2.size_option.is_checked);
+        assert_eq!(
+            p2.size_option
+                .sensors
+                .iter()
+                .filter(|s| s.id == crita_brush_engine::SensorId::Pressure)
+                .count(),
+            1,
+            "um único sensor de pressão (deduplicado)"
+        );
+    }
+
+    #[test]
     fn use_auto_spacing_is_read_from_its_own_attribute() {
         // `useAutoSpacing="0"` must NOT enable auto spacing (the old bug read
         // `spacing != 0`), and the coefficient comes from `autoSpacingCoeff`.
@@ -1442,14 +1522,15 @@ mod tests {
     #[test]
     fn auto_tip_maps_inline_attributes() {
         let xml = r#"<Preset name="A" paintopid="paintbrush">
-            <brush_definition ratio="0.5" angle="45" spikes="6" hfade="0.8" vfade="0.7" antialias="true" shape="rectangle"/>
+            <brush_definition ratio="0.5" angle="0.785398" spikes="6" hfade="0.8" vfade="0.7" antialias="true" shape="rectangle"/>
             <Opacity>1.0</Opacity>
         </Preset>"#;
         let mut cat = Catalog::default();
         let (p, _r) = map_preset_xml(xml, &mut cat, None).unwrap();
         assert_eq!(p.brush_type, BrushType::Auto);
         assert!((p.tip.ratio - 0.5).abs() < 1e-6);
-        assert!((p.tip.angle - 45f32.to_radians()).abs() < 1e-5);
+        // Krita angle is radians (0.785398 rad = 45°); stored as-is.
+        assert!((p.tip.angle - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
         assert_eq!(p.tip.spikes, 6);
         assert_eq!(p.tip.shape, TipShape::Rectangle);
         assert!(p.tip.antialias);
@@ -1488,7 +1569,7 @@ mod tests {
         <param name="SizeUseCurve" type="bool">true</param>
         <param name="SizeCurveMode" type="int">0</param>
         <param name="SizeStrength" type="float">1.0</param>
-        <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.15" angle="30"><MaskGenerator type="circle" diameter="40" ratio="0.5" spikes="4" hfade="0.9" vfade="0.8" antialiasEdges="1"/></Brush>]]></param>
+        <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.15" angle="0.523599"><MaskGenerator type="circle" diameter="40" ratio="0.5" spikes="4" hfade="0.9" vfade="0.8" antialiasEdges="1"/></Brush>]]></param>
         <param name="Texture/Pattern/Enabled" type="bool">true</param>
         <param name="Texture/Pattern/PatternFileName" type="string">paper.pat</param>
         <param name="Texture/Pattern/Strength" type="float">0.4</param>
@@ -1533,7 +1614,10 @@ mod tests {
         assert!((p.tip.ratio - 0.5).abs() < 1e-6);
         assert_eq!(p.tip.spikes, 4);
         assert!(p.tip.antialias, "antialiasEdges=1");
-        assert!((p.tip.angle - 30f32.to_radians()).abs() < 1e-5);
+        assert!(
+            (p.tip.angle - std::f32::consts::FRAC_PI_6).abs() < 1e-5,
+            "angle em radianos (π/6=30°)"
+        );
         // Size dynamics from prefix params.
         assert!(p.size_option.use_curve);
         assert!(!p.size_option.sensors.is_empty(), "PressureSize sensor");
@@ -1589,7 +1673,7 @@ mod tests {
         let (mut cat, _) = Catalog::scan(&dir);
 
         let xml = r#"<Preset paintopid="paintbrush" name="Gbr">
-            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="gbr_brush" filename="ink.gbr" spacing="0.2" angle="10" BrushApplication="1"/>]]></param>
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="gbr_brush" filename="ink.gbr" spacing="0.2" angle="0.174533" BrushApplication="1"/>]]></param>
             <param name="OpacityValue" type="float">1.0</param>
         </Preset>"#;
         let (p, report) = map_preset_xml(xml, &mut cat, None).unwrap();

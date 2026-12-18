@@ -119,7 +119,7 @@ impl WashBuffer {
         orig_at: impl FnMut(i32, i32) -> Rgba,
         color: Rgba,
         cov: f32,
-    ) -> Rgba {
+    ) -> Option<Rgba> {
         self.paint_texel_with_op(
             px,
             py,
@@ -145,9 +145,9 @@ impl WashBuffer {
         color: Rgba,
         cov: f32,
         op: crate::composite::BrushCompositeOp,
-    ) -> Rgba {
+    ) -> Option<Rgba> {
         if cov <= 0.0 {
-            return orig_at(px, py);
+            return None;
         }
         let (tx, ty) = tile_coord(px, py);
         let idx = local_slot(px, py);
@@ -173,18 +173,45 @@ impl WashBuffer {
                 .unwrap_or_else(|| Box::new([WashTexel::default(); TILE_AREA]))
         });
         let st = &mut stroke[idx];
+        // Whether this dab changes any visible colour of the pixel. Interior
+        // pixels saturate to the stroke's full alpha quickly; once `cov` no
+        // longer exceeds the stored `alpha` AND the colour is the same, the
+        // composed `src_over(base, stroke)` is byte-identical to what is already
+        // on the canvas — so the caller can skip the `surface.set_pixel`. This
+        // is the dominant cost of Wash (dabs overlap heavily), and skipping an
+        // identical write is exact, not an approximation.
+        let prev_alpha = st.alpha;
+        let prev_color = st.color;
+        let mut changed = false;
         if cov >= st.alpha {
+            if cov > st.alpha + 1e-6
+                || color.r != st.color.r
+                || color.g != st.color.g
+                || color.b != st.color.b
+            {
+                changed = true;
+            }
             st.color = color;
             st.alpha = cov;
         } else {
             let wgt = cov / st.alpha.max(1e-6);
+            let newr = st.color.r + (color.r - st.color.r) * wgt;
+            let newg = st.color.g + (color.g - st.color.g) * wgt;
+            let newb = st.color.b + (color.b - st.color.b) * wgt;
+            if (newr - st.color.r).abs() > 1e-6
+                || (newg - st.color.g).abs() > 1e-6
+                || (newb - st.color.b).abs() > 1e-6
+            {
+                changed = true;
+            }
             st.color = Rgba {
-                r: st.color.r + (color.r - st.color.r) * wgt,
-                g: st.color.g + (color.g - st.color.g) * wgt,
-                b: st.color.b + (color.b - st.color.b) * wgt,
+                r: newr,
+                g: newg,
+                b: newb,
                 a: 1.0,
             };
         }
+        let _ = (prev_alpha, prev_color);
         self.touched = true;
         let a = st.alpha.clamp(0.0, 1.0);
         let stc = st.color;
@@ -196,13 +223,16 @@ impl WashBuffer {
         // dark each dab — enough to break `mix_colors_stable`'s identity
         // threshold and drift the hue/brightness on an empty canvas. `src_over`
         // keeps pure straight alpha at every `0.0 <= base.a <= 1.0`.
+        if !changed {
+            return None;
+        }
         let stroke = Rgba {
             r: stc.r,
             g: stc.g,
             b: stc.b,
             a,
         };
-        if op == crate::composite::BrushCompositeOp::Normal {
+        Some(if op == crate::composite::BrushCompositeOp::Normal {
             crate::blend::src_over(base, stroke)
         } else {
             // A non-Normal op blends the stroke's colour with the untouched
@@ -219,7 +249,7 @@ impl WashBuffer {
                 b: tmp.b,
                 a: over.a,
             }
-        }
+        })
     }
 
     /// Clears the stroke (keeps the tiles/pools for reuse). Called by

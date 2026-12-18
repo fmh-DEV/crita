@@ -116,6 +116,13 @@ impl BrushAssets {
                 report.errors.len()
             );
         }
+        // Krita's per-profile `.bundle` files (the bulk of the brush presets:
+        // Krita 3/4/5 default resources + artist packs) are zip bundles. Krita
+        // loads them natively; we mirror that by importing each once into
+        // `<data>/packs/` (idempotent, marked by a stamp file), then the normal
+        // load_installed_packs() below indexes them. Without this Crita only
+        // saw the loose `paintoppresets/*.kpp` (~2% of the library).
+        assets.bootstrap_krita_bundles();
         // Installed packs (each sub-folder of packs/ is a bundle library).
         assets.load_installed_packs();
         // Internal bundle.
@@ -235,6 +242,47 @@ impl BrushAssets {
         dirs.sort();
         for dir in dirs {
             crita_assets::index_installed_bundle(&mut self.catalog, &dir);
+        }
+    }
+
+    /// Imports the Krita profile's `.bundle` files (default resources + artist
+    /// packs) into `<data>/packs/` once, so the catalog shows the full brush
+    /// library Krita does. Idempotent: after a successful pass a stamp file
+    /// records the set of bundle names imported; a re-run only imports bundles
+    /// not seen before (a new artist pack appears → it gets picked up). Errors
+    /// per-bundle are logged and skipped (one bad bundle never blocks startup).
+    fn bootstrap_krita_bundles(&mut self) {
+        let bundles = krita_bundles();
+        if bundles.is_empty() {
+            return;
+        }
+        let stamp = self.data.root().join("krita_bundles.stamp");
+        let imported: std::collections::HashSet<String> = std::fs::read_to_string(&stamp)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let mut now: Vec<String> = imported.iter().cloned().collect();
+        let mut changed = false;
+        for bundle in &bundles {
+            let key = bundle.to_string_lossy().to_string();
+            if imported.contains(&key) {
+                continue;
+            }
+            match crita_assets::import_bundle(&self.data, &mut self.catalog, bundle) {
+                Ok(_) => {
+                    now.push(key);
+                    changed = true;
+                }
+                Err(e) => {
+                    eprintln!("krita bundle {:?}: {e}", bundle.file_name());
+                }
+            }
+        }
+        if changed {
+            now.sort();
+            let _ = std::fs::write(&stamp, now.join("\n"));
+            self.bump();
         }
     }
 
@@ -559,6 +607,47 @@ fn now_unix() -> u64 {
 }
 
 /// Well-known Krita resource roots (`brushes/` and `patterns/`), if present.
+/// The Krita profile's `.bundle` files (default resources + artist packs). Krita
+/// ships its whole brush library as `.bundle` zips under the user profile
+/// (`~/Library/Application Support/Krita/*.bundle` on macOS,
+/// `~/.local/share/krita/*.bundle` on Linux, `%APPDATA%\\krita\\*.bundle` on
+/// Windows) and the app-bundle share dir. Sorted; empty when none.
+fn krita_bundles() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        dirs.push(home.join("Library/Application Support/Krita"));
+        dirs.push(home.join(".local/share/krita"));
+    }
+    for env in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env) {
+            dirs.push(PathBuf::from(base).join("krita"));
+        }
+    }
+    dirs.push(PathBuf::from(
+        "/Applications/krita.app/Contents/Resources/krita",
+    ));
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bundle"))
+            {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn krita_roots() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("CRITA_KRITA_DIR") {
         let base = PathBuf::from(dir);
