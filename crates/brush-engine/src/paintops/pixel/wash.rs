@@ -151,7 +151,67 @@ impl WashBuffer {
         }
         let (tx, ty) = tile_coord(px, py);
         let idx = local_slot(px, py);
-        // Baseline tile (created + fully filled on first touch).
+        self.ensure_tiles(tx, ty, &mut orig_at);
+        let base = self.baseline[&(tx, ty)][idx];
+        let stroke = self.stroke.get_mut(&(tx, ty)).expect("ensured");
+        let out = compose_texel(base, &mut stroke[idx], color, cov, op);
+        if out.is_some() {
+            self.touched = true;
+        }
+        out
+    }
+
+    /// Paints a horizontal span `px0..=px1` on row `py` in one pass, resolving
+    /// each 64-px tile's baseline/stroke ONCE per tile instead of per pixel
+    /// (`paint_texel_with_op` does 3 hash lookups per pixel; this does 2 per
+    /// tile). `covs[x - px0]` / `cols[x - px0]` give the per-pixel coverage and
+    /// colour; changed pixels are pushed to `out` (the caller uploads them, so
+    /// the surface is borrowed immutably only while this runs — no alias with
+    /// the later writes). `touched` is set on any real change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_span_with_op(
+        &mut self,
+        px0: i32,
+        px1: i32,
+        py: i32,
+        mut orig_at: impl FnMut(i32, i32) -> Rgba,
+        covs: &[f32],
+        cols: &[Rgba],
+        op: crate::composite::BrushCompositeOp,
+        out: &mut Vec<(usize, usize, Rgba)>,
+    ) {
+        if px1 < px0 {
+            return;
+        }
+        let ty = py >> 6;
+        let mut px = px0;
+        while px <= px1 {
+            let tx = px >> 6;
+            // Last column of this tile within the span.
+            let tile_end = ((tx << 6) + 63).min(px1);
+            self.ensure_tiles(tx, ty, &mut orig_at);
+            let base_tile = &self.baseline[&(tx, ty)];
+            let stroke_tile = self.stroke.get_mut(&(tx, ty)).expect("ensured");
+            let mut x = px;
+            while x <= tile_end {
+                let idx = local_slot(x, py);
+                let k = (x - px0) as usize;
+                let base = base_tile[idx];
+                if let Some(res) = compose_texel(base, &mut stroke_tile[idx], cols[k], covs[k], op)
+                {
+                    self.touched = true;
+                    out.push((x as usize, py as usize, res));
+                }
+                x += 1;
+            }
+            px = tile_end + 1;
+        }
+    }
+
+    /// Creates (and fully fills from `orig_at`) the baseline tile and the empty
+    /// stroke tile for `(tx, ty)` if not yet present. Called once per tile.
+    #[inline]
+    fn ensure_tiles(&mut self, tx: i32, ty: i32, orig_at: &mut impl FnMut(i32, i32) -> Rgba) {
         if !self.baseline.contains_key(&(tx, ty)) {
             let mut tile = self
                 .free_rgba
@@ -166,88 +226,11 @@ impl WashBuffer {
             }
             self.baseline.insert((tx, ty), tile);
         }
-        let base = self.baseline[&(tx, ty)][idx];
-        let stroke = self.stroke.entry((tx, ty)).or_insert_with(|| {
+        self.stroke.entry((tx, ty)).or_insert_with(|| {
             self.free_texel
                 .pop()
                 .unwrap_or_else(|| Box::new([WashTexel::default(); TILE_AREA]))
         });
-        let st = &mut stroke[idx];
-        // Whether this dab changes any visible colour of the pixel. Interior
-        // pixels saturate to the stroke's full alpha quickly; once `cov` no
-        // longer exceeds the stored `alpha` AND the colour is the same, the
-        // composed `src_over(base, stroke)` is byte-identical to what is already
-        // on the canvas — so the caller can skip the `surface.set_pixel`. This
-        // is the dominant cost of Wash (dabs overlap heavily), and skipping an
-        // identical write is exact, not an approximation.
-        let mut changed = false;
-        if cov >= st.alpha {
-            if cov > st.alpha + 1e-6
-                || color.r != st.color.r
-                || color.g != st.color.g
-                || color.b != st.color.b
-            {
-                changed = true;
-            }
-            st.color = color;
-            st.alpha = cov;
-        } else {
-            let wgt = cov / st.alpha.max(1e-6);
-            let newr = st.color.r + (color.r - st.color.r) * wgt;
-            let newg = st.color.g + (color.g - st.color.g) * wgt;
-            let newb = st.color.b + (color.b - st.color.b) * wgt;
-            if (newr - st.color.r).abs() > 1e-6
-                || (newg - st.color.g).abs() > 1e-6
-                || (newb - st.color.b).abs() > 1e-6
-            {
-                changed = true;
-            }
-            st.color = Rgba {
-                r: newr,
-                g: newg,
-                b: newb,
-                a: 1.0,
-            };
-        }
-        let a = st.alpha.clamp(0.0, 1.0);
-        let stc = st.color;
-        // Compose the stroke colour over the baseline as a proper straight-alpha
-        // `src_over`. The previous manual lerp `base.rgb + (stc.rgb - base.rgb)*a`
-        // ignored `base.a`: over a transparent/semi-transparent baseline it wrote
-        // premultiplied RGB (`stc.rgb * a`) into the straight-alpha `Image`,
-        // darkening the anti-aliased edges and biasing `sampled_color` ~2–5%
-        // dark each dab — enough to break `mix_colors_stable`'s identity
-        // threshold and drift the hue/brightness on an empty canvas. `src_over`
-        // keeps pure straight alpha at every `0.0 <= base.a <= 1.0`.
-        if !changed {
-            return None;
-        }
-        // Only a real texel change marks the buffer touched.
-        self.touched = true;
-        let stroke = Rgba {
-            r: stc.r,
-            g: stc.g,
-            b: stc.b,
-            a,
-        };
-        Some(if op == crate::composite::BrushCompositeOp::Normal {
-            crate::blend::src_over(base, stroke)
-        } else {
-            // A non-Normal op blends the stroke's colour with the untouched
-            // canvas baseline once (the baseline is fixed per stroke), so
-            // overlapping dabs of the same stroke do not self-compose.
-            let tmp = crate::blend::blend_pixel_with_op(op, base, stroke, a);
-            // Keep the stroke's coverage curve: the alpha is `src_over`'s, the
-            // colour comes from the blend (over transparent, `paint_texel`'s own
-            // path already did it).
-            let over = crate::blend::src_over(base, stroke);
-            Rgba {
-                r: tmp.r,
-                g: tmp.g,
-                b: tmp.b,
-                a: over.a,
-            }
-        })
     }
 
     /// Clears the stroke (keeps the tiles/pools for reuse). Called by
@@ -262,5 +245,141 @@ impl WashBuffer {
             self.free_texel.push(t);
         }
         self.touched = false;
+    }
+}
+
+/// The per-texel core shared by [`WashBuffer::paint_texel_with_op`] and
+/// [`WashBuffer::paint_span_with_op`]: accumulate the stroke coverage/colour
+/// into `st` and, if the visible pixel actually changes, return the recomposed
+/// straight-alpha result (else `None` — the caller skips the store).
+#[inline]
+fn compose_texel(
+    base: Rgba,
+    st: &mut WashTexel,
+    color: Rgba,
+    cov: f32,
+    op: crate::composite::BrushCompositeOp,
+) -> Option<Rgba> {
+    if cov <= 0.0 {
+        return None;
+    }
+    let mut changed = false;
+    if cov >= st.alpha {
+        if cov > st.alpha + 1e-6
+            || color.r != st.color.r
+            || color.g != st.color.g
+            || color.b != st.color.b
+        {
+            changed = true;
+        }
+        st.color = color;
+        st.alpha = cov;
+    } else {
+        let wgt = cov / st.alpha.max(1e-6);
+        let newr = st.color.r + (color.r - st.color.r) * wgt;
+        let newg = st.color.g + (color.g - st.color.g) * wgt;
+        let newb = st.color.b + (color.b - st.color.b) * wgt;
+        if (newr - st.color.r).abs() > 1e-6
+            || (newg - st.color.g).abs() > 1e-6
+            || (newb - st.color.b).abs() > 1e-6
+        {
+            changed = true;
+        }
+        st.color = Rgba {
+            r: newr,
+            g: newg,
+            b: newb,
+            a: 1.0,
+        };
+    }
+    if !changed {
+        return None;
+    }
+    let a = st.alpha.clamp(0.0, 1.0);
+    let stc = st.color;
+    let stroke = Rgba {
+        r: stc.r,
+        g: stc.g,
+        b: stc.b,
+        a,
+    };
+    Some(if op == crate::composite::BrushCompositeOp::Normal {
+        crate::blend::src_over(base, stroke)
+    } else {
+        let tmp = crate::blend::blend_pixel_with_op(op, base, stroke, a);
+        let over = crate::blend::src_over(base, stroke);
+        Rgba {
+            r: tmp.r,
+            g: tmp.g,
+            b: tmp.b,
+            a: over.a,
+        }
+    })
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+    use crate::composite::BrushCompositeOp;
+
+    /// The span path must produce exactly the same visible pixels as the
+    /// per-texel path for the same per-pixel coverage/colour — it is only a
+    /// tile-lookup batching, not a different composition.
+    #[test]
+    fn span_matches_per_texel() {
+        let orig = |x: i32, y: i32| Rgba {
+            r: ((x * 3 + y) as f32 % 7.0) / 7.0,
+            g: 0.4,
+            b: 0.6,
+            a: 1.0,
+        };
+        let cover = |x: i32| (((x * 13) % 17) as f32) / 17.0;
+        let col = Rgba {
+            r: 0.9,
+            g: 0.1,
+            b: 0.2,
+            a: 1.0,
+        };
+        // A span crossing a 64-px tile boundary on the same row.
+        let (px0, px1, py) = (40, 100, 70);
+
+        // Per-texel reference.
+        let mut a = WashBuffer::default();
+        let mut want: std::collections::BTreeMap<(i32, i32), Rgba> = Default::default();
+        for x in px0..=px1 {
+            if let Some(out) =
+                a.paint_texel_with_op(x, py, orig, col, cover(x), BrushCompositeOp::Normal)
+            {
+                want.insert((x, py), out);
+            }
+        }
+
+        // Span path.
+        let mut b = WashBuffer::default();
+        let covs: Vec<f32> = (px0..=px1).map(cover).collect();
+        let cols: Vec<Rgba> = (px0..=px1).map(|_| col).collect();
+        let mut got: Vec<(usize, usize, Rgba)> = Vec::new();
+        b.paint_span_with_op(
+            px0,
+            px1,
+            py,
+            orig,
+            &covs,
+            &cols,
+            BrushCompositeOp::Normal,
+            &mut got,
+        );
+
+        assert_eq!(got.len(), want.len(), "mesmo número de pixels alterados");
+        for (x, y, c) in got {
+            let w = want[&(x as i32, y as i32)];
+            assert!(
+                (c.r - w.r).abs() < 1e-6
+                    && (c.g - w.g).abs() < 1e-6
+                    && (c.b - w.b).abs() < 1e-6
+                    && (c.a - w.a).abs() < 1e-6,
+                "pixel ({x},{y}) difere: span {c:?} vs per-texel {w:?}"
+            );
+        }
     }
 }

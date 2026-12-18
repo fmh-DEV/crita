@@ -199,95 +199,110 @@ impl AutoBrushMask {
         let supersample = (supersample_factor(src_w, src_h, aa) * tip.supersample.max(1)).min(16);
         let inv = 1.0 / supersample as f32;
 
+        // Hoist every loop-invariant out of the per-pixel / per-subsample
+        // loops: the dab centre (constant for the whole mask!), the fold mode,
+        // and the (mask_type, shape) specialization. Previously `center_x/
+        // center_y` were recomputed for every supersample (supersample² per
+        // pixel) and the `mask_type`/`shape` matched in the innermost loop.
+        let center_x = hx - 0.5 + subpixel[0];
+        let center_y = hy - 0.5 + subpixel[1];
+        // Krita's fixRotation folds differently for the default rectangle
+        // (qAbs both axes) vs circle/soft/gauss (signed x, qAbs y). Precompute.
+        let fold_both_abs = tip.mask_type == MaskType::Default && tip.shape == TipShape::Rectangle;
+        // A small enum so the hot loop has one `match` (no nested match).
+        #[derive(Clone, Copy)]
+        enum Kind {
+            DefCircle,
+            DefRect,
+            SoftCircle,
+            SoftRect,
+            GaussCircle,
+            GaussRect,
+        }
+        let kind = match (tip.mask_type, tip.shape) {
+            (MaskType::Default, TipShape::Circle) => Kind::DefCircle,
+            (MaskType::Default, TipShape::Rectangle) => Kind::DefRect,
+            (MaskType::Soft, TipShape::Rectangle) => Kind::SoftRect,
+            (MaskType::Soft, TipShape::Circle) => Kind::SoftCircle,
+            (MaskType::Gaussian, TipShape::Rectangle) => Kind::GaussRect,
+            (MaskType::Gaussian, TipShape::Circle) => Kind::GaussCircle,
+        };
+        // Precompute the separable per-subsample offsets so the inner loop is a
+        // few multiply-adds.
+        let mut sx_off = [0.0f32; 16];
+        let mut sy_off = [0.0f32; 16];
+        let ss = supersample as usize;
+        for i in 0..ss {
+            sx_off[i] = i as f32 * inv - center_x;
+            sy_off[i] = i as f32 * inv - center_y;
+        }
+
         for my in 0..height {
+            let base_y = my as f32;
             for mx in 0..width {
+                let base_x = mx as f32;
                 let mut sum = 0.0;
-                for sy in 0..supersample {
-                    for sx in 0..supersample {
-                        // Krita (kis_brush_mask_scalar_applicator.h):
-                        //   x + sx·invss − centerX,  centerX = hotSpot − 0.5 + subPixel
-                        // so the sub-sample offset is `sx/n`, with the −0.5
-                        // living in the center. `hx` is hotSpot in device px.
-                        let center_x = hx - 0.5 + subpixel[0];
-                        let center_y = hy - 0.5 + subpixel[1];
-                        let dx = mx as f32 + sx as f32 * inv - center_x;
-                        let dy = my as f32 + sy as f32 * inv - center_y;
+                for &sy in sy_off.iter().take(ss) {
+                    let dy = base_y + sy;
+                    for &sx in sx_off.iter().take(ss) {
+                        let dx = base_x + sx;
                         // rotação do dab (Krita: MaskProcessingData cosa/sina)
                         let rx_ = cos * dx - sin * dy;
                         let ry_ = sin * dx + cos * dy;
-                        // Krita's fixRotation is fed differently per mask:
-                        // - default rectangle: qAbs(x), qAbs(y) before folding
-                        // - circle and soft/gauss masks: signed x, qAbs(y)
-                        // Folding with signed x in the default rectangle left
-                        // the polygon asymmetric (a square with a bite).
-                        let (x, y) = if tip.mask_type == MaskType::Default
-                            && tip.shape == TipShape::Rectangle
-                        {
+                        let (x, y) = if fold_both_abs {
                             fold_spikes(rx_.abs(), ry_.abs(), tip.spikes)
                         } else {
                             fold_spikes(rx_, ry_.abs(), tip.spikes)
                         };
-                        sum += match tip.mask_type {
-                            MaskType::Default => match tip.shape {
-                                TipShape::Circle => {
-                                    circle_value(x, y, xcoef, ycoef, tfade_x, tfade_y, aa)
-                                }
-                                TipShape::Rectangle => {
-                                    rect_value(x, y, xcoef, ycoef, tfade_x, tfade_y, aa)
-                                }
-                            },
-                            MaskType::Soft => match tip.shape {
-                                // Krita: KisCurveRectangleMaskGenerator —
-                                // perfil separável por eixo (cantos e lados
-                                // retos preservados) + fade 2D na borda.
-                                TipShape::Rectangle => {
-                                    // `curveData` = curva descendente (softness
-                                    // aplicado), exatamente o `softness_curve`.
-                                    let curve = |sv: f32| soft_curve.value(f64::from(sv)) as f32;
-                                    let base = |bx: f32, by: f32| {
-                                        soft_rect_value(bx, by, xcoef, ycoef, curve)
-                                    };
-                                    if aa_rect > 0.0 {
-                                        match rect_fade_2d(x, y, rect_hw, rect_hh, base) {
-                                            Some(v) => v,
-                                            None => base(x, y),
-                                        }
-                                    } else {
-                                        base(x, y)
+                        sum += match kind {
+                            Kind::DefCircle => {
+                                circle_value(x, y, xcoef, ycoef, tfade_x, tfade_y, aa)
+                            }
+                            Kind::DefRect => rect_value(x, y, xcoef, ycoef, tfade_x, tfade_y, aa),
+                            // Krita: KisCurveRectangleMaskGenerator — perfil
+                            // separável por eixo (cantos e lados retos
+                            // preservados) + fade 2D na borda.
+                            Kind::SoftRect => {
+                                let curve = |sv: f32| soft_curve.value(f64::from(sv)) as f32;
+                                let base =
+                                    |bx: f32, by: f32| soft_rect_value(bx, by, xcoef, ycoef, curve);
+                                if aa_rect > 0.0 {
+                                    match rect_fade_2d(x, y, rect_hw, rect_hh, base) {
+                                        Some(v) => v,
+                                        None => base(x, y),
                                     }
+                                } else {
+                                    base(x, y)
                                 }
-                                // Krita: KisCurveCircleMaskGenerator — o fade
-                                // maker usa a norma ao quadrado (dist = n) e
-                                // a curva é avaliada em sqrt(dist).
-                                TipShape::Circle => {
-                                    let n = (x * xcoef) * (x * xcoef) + (y * ycoef) * (y * ycoef);
-                                    soft_fade.alpha(n, |d| {
-                                        soft_curve.value(f64::from(d.max(0.0).sqrt())) as f32
-                                    })
-                                }
-                            },
-                            MaskType::Gaussian => match tip.shape {
-                                // Krita: KisGaussRectangleMaskGenerator —
-                                // erf separável por eixo + fade 2D na borda.
-                                TipShape::Rectangle => {
-                                    let base = |bx: f32, by: f32| gauss_rect.value(bx, by);
-                                    if aa_rect > 0.0 {
-                                        match rect_fade_2d(x, y, rect_hw, rect_hh, base) {
-                                            Some(v) => v,
-                                            None => base(x, y),
-                                        }
-                                    } else {
-                                        base(x, y)
+                            }
+                            // Krita: KisCurveCircleMaskGenerator — o fade maker
+                            // usa a norma ao quadrado e a curva em sqrt(dist).
+                            Kind::SoftCircle => {
+                                let n = (x * xcoef) * (x * xcoef) + (y * ycoef) * (y * ycoef);
+                                soft_fade.alpha(n, |d| {
+                                    soft_curve.value(f64::from(d.max(0.0).sqrt())) as f32
+                                })
+                            }
+                            // Krita: KisGaussRectangleMaskGenerator — erf
+                            // separável por eixo + fade 2D na borda.
+                            Kind::GaussRect => {
+                                let base = |bx: f32, by: f32| gauss_rect.value(bx, by);
+                                if aa_rect > 0.0 {
+                                    match rect_fade_2d(x, y, rect_hw, rect_hh, base) {
+                                        Some(v) => v,
+                                        None => base(x, y),
                                     }
+                                } else {
+                                    base(x, y)
                                 }
-                                // Krita: dist em px — sqrt(x² + (y/ratio)²),
-                                // depois escalado por distfactor.
-                                TipShape::Circle => {
-                                    let ycoef_px = 1.0 / shape_ratio.max(1e-6);
-                                    let dist = (x * x + (y * ycoef_px) * (y * ycoef_px)).sqrt();
-                                    gauss_fade.alpha(dist, |d| gauss.value(d))
-                                }
-                            },
+                            }
+                            // Krita: dist em px — sqrt(x² + (y/ratio)²), depois
+                            // escalado por distfactor.
+                            Kind::GaussCircle => {
+                                let ycoef_px = 1.0 / shape_ratio.max(1e-6);
+                                let dist = (x * x + (y * ycoef_px) * (y * ycoef_px)).sqrt();
+                                gauss_fade.alpha(dist, |d| gauss.value(d))
+                            }
                         };
                     }
                 }

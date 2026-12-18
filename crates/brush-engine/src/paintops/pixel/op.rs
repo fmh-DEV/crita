@@ -414,15 +414,94 @@ impl PixelBrush {
         let masked_active = masked.is_active() && mask_buffer.is_some();
         let mask_opacity = mask_opacity_hint;
 
-        for my in 0..mask.height {
-            for mx in 0..mask.width {
-                let px = left + mx as i32;
-                let py = top + my as i32;
-                if px < 0 || py < 0 || px >= sw || py >= sh {
-                    continue;
+        // Clip the dab's mask bbox to the canvas ONCE, then iterate only the
+        // visible sub-rectangle. Previously every pixel of the (unclipped) grid
+        // tested `px/py` bounds and `continue`d — for a brush near the canvas
+        // edge most of the mask was skipped one pixel at a time, and the bounds
+        // check ran for the whole grid. Here `mx0..mx1`/`my0..my1` are the
+        // mask-local indices that land inside the canvas, so the loop has no
+        // per-pixel bounds branch.
+        let (mw_i, mh_i) = (mask.width as i32, mask.height as i32);
+        let mx0 = (0 - left).max(0);
+        let my0 = (0 - top).max(0);
+        let mx1 = ((sw - left).min(mw_i)).max(mx0);
+        let my1 = ((sh - top).min(mh_i)).max(my0);
+        if mx1 <= mx0 || my1 <= my0 {
+            // Dab entirely off-canvas: nothing to paint, reclaim the buffer.
+            if let Some(slot) = scratch {
+                *slot = mask.into_data();
+            }
+            return;
+        }
+        // Fast Wash path: when the dab colour is uniform (no per-pixel source,
+        // no per-position hue blending, no dither, not erasing, no masked brush)
+        // and a wash buffer is bound, paint each visible row as ONE span — the
+        // tile map is resolved once per 64-px tile instead of 3× per pixel.
+        // Otherwise fall back to the general per-pixel loop below.
+        let wash_span = wash.is_some()
+            && !erase
+            && !dither
+            && !per_pixel_source
+            && !blend_colour
+            && !masked_active
+            && !tex_active;
+        if wash_span {
+            let (iw, ih) = (surface.width(), surface.height());
+            let mut out: Vec<(usize, usize, Rgba)> = Vec::new();
+            let mut covs: Vec<f32> = Vec::with_capacity((mx1 - mx0).max(0) as usize);
+            let mut cols: Vec<Rgba> = Vec::with_capacity((mx1 - mx0).max(0) as usize);
+            let uniform = Rgba {
+                r: src.r,
+                g: src.g,
+                b: src.b,
+                a: 1.0,
+            };
+            let w = wash.as_deref_mut().unwrap();
+            for my in my0..my1 {
+                let py = top + my;
+                covs.clear();
+                cols.clear();
+                for mx in mx0..mx1 {
+                    let msk = apply_sharpness(
+                        mask.at(mx as usize, my as usize),
+                        dyn_.sharpness,
+                        params.sharpness_softness,
+                    );
+                    covs.push((msk * opacity * src.a).clamp(0.0, 1.0));
+                    cols.push(uniform);
                 }
-                let mut msk =
-                    apply_sharpness(mask.at(mx, my), dyn_.sharpness, params.sharpness_softness);
+                w.paint_span_with_op(
+                    left + mx0,
+                    left + mx1 - 1,
+                    py,
+                    |qx, qy| {
+                        let x = (qx.max(0) as usize).min(iw - 1);
+                        let y = (qy.max(0) as usize).min(ih - 1);
+                        surface.get(x, y)
+                    },
+                    &covs,
+                    &cols,
+                    params.composite_op,
+                    &mut out,
+                );
+            }
+            for (ux, uy, c) in out {
+                surface.set_pixel(ux, uy, c);
+            }
+            if let Some(slot) = scratch {
+                *slot = mask.into_data();
+            }
+            return;
+        }
+        for my in my0..my1 {
+            let py = top + my;
+            for mx in mx0..mx1 {
+                let px = left + mx;
+                let mut msk = apply_sharpness(
+                    mask.at(mx as usize, my as usize),
+                    dyn_.sharpness,
+                    params.sharpness_softness,
+                );
                 if masked_active {
                     let buf = mask_buffer.unwrap();
                     msk = super::masked::compose_masked(masked, buf, px, py, msk, mask_opacity);
