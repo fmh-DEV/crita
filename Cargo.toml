@@ -49,13 +49,29 @@ egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b
 egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
 
-# Otimiza as dependências (incl. brush-engine) mesmo no build de dev: o
-# `cargo run` de debug ficava ~13× mais lento no caminho de pintura (medido no
-# bench do brush-engine: ~0.35ms/amostra vs ~0.03ms em release). Com isto o
-# próprio código fica com `opt-level = 1` e as deps com `3`, mantendo o build
-# rápido e o traço responsivo para uso manual.
+# Otimiza as dependências mesmo no build de dev: o `cargo run` de debug ficava
+# ~13× mais lento no caminho de pintura (medido no bench do brush-engine:
+# ~0.35ms/amostra vs ~0.03ms em release). `[profile.dev.package."*"]` só vale
+# para **dependências externas** — NÃO para os membros do próprio workspace —,
+# então os crates pesados do workspace recebem override explícito abaixo. Assim
+# o código da UI fica em `opt-level = 1` (build rápido) e o engine/render/assets
+# rodam otimizados (traço/zoom responsivos para uso manual).
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package."*"]
+opt-level = 3
+
+# Membros do workspace no caminho quente da pintura: `opt-level = 3` mesmo em
+# dev (o `*` acima não os cobre).
+[profile.dev.package.crita-brush-engine]
+opt-level = 3
+
+[profile.dev.package.crita-render]
+opt-level = 3
+
+[profile.dev.package.crita-engine]
+opt-level = 3
+
+[profile.dev.package.crita-assets]
 opt-level = 3

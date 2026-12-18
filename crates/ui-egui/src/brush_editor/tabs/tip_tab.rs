@@ -410,21 +410,31 @@ impl BrushEditor {
         let disk_tips = self.assets.tips();
         if !disk_tips.is_empty() {
             let mut clicked: Option<crita_assets::AssetId> = None;
-            // Krita-style compact grid via craft `Tile` with `CaptionPlace::None`:
-            // square thumbnails in five columns, the selected tip ringed, the
-            // name/dimensions on the tooltip (built-ins always follow below).
-            // Thumbs are cached (and regenerated once their size is known), so
-            // no texture is loaded per frame.
+            // Krita-style compact grid via craft `Tile` with `CaptionPlace::None`.
+            // VIRTUALIZED: only the rows in view are built (`show_rows`), and
+            // `gallery_thumb` respects the per-frame decode budget, so a folder
+            // with hundreds of tips does not decode them all on one frame.
+            let side = 48u32;
+            let per_row = 5usize;
+            let spacing = 4.0f32;
+            let avail = ui.available_width().max(side as f32);
+            let per_row = (((avail + spacing) / (side as f32 + spacing)).floor() as usize)
+                .clamp(1, per_row)
+                .max(1);
+            let row_h = side as f32 + spacing;
+            let rows = disk_tips.len().div_ceil(per_row);
+            let tips = disk_tips.clone();
             egui::ScrollArea::vertical()
                 .id_salt("predefined-gallery-scroll")
                 .max_height(200.0)
-                .show(ui, |ui| {
-                    let per_row = 5usize;
-                    for chunk in disk_tips.chunks(per_row) {
+                .show_rows(ui, row_h, rows, |ui, row_range| {
+                    for row in row_range {
+                        let start = row * per_row;
+                        let end = (start + per_row).min(tips.len());
                         ui.horizontal(|ui| {
-                            for entry in chunk {
+                            for entry in &tips[start..end] {
                                 let selected = self.selected_tip_id.as_ref() == Some(&entry.id);
-                                let tex = self.gallery_thumb(ui.ctx(), &entry.id, 48);
+                                let tex = self.gallery_thumb(ui.ctx(), &entry.id, side);
                                 let label = entry.name.clone();
                                 let dims = format!("{} × {}", entry.width, entry.height);
                                 let mut tile = Tile::new(label.clone())

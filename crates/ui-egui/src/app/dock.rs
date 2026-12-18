@@ -109,16 +109,26 @@ impl eframe::App for CritaApp {
         }
         // UI edits the draft; commit it as one `tools.setBrush` command per
         // gesture (a drag = one command, like PhotoCraft's coalesce).
-        let coalesce = if ui.input(|i| i.pointer.any_down()) {
-            Some("brush")
-        } else {
-            None
-        };
-        let brush_before = self.tools.brush.clone();
-        self.tools
-            .set_brush(&mut self.journal, self.brush_editor.opts.clone(), coalesce);
-        let brush_changed = self.tools.brush != brush_before;
-        self.brush_editor.opts = self.tools.brush.clone();
+        //
+        // Idle-frame fast path: if the editor's draft already equals the tool's
+        // brush (the common case when nothing was edited), `set_brush` would be
+        // a no-op — skip the clones/compare/copy-back entirely. The pointer-down
+        // check keeps mid-gesture updates flowing (an edit is only committed
+        // once it differs, which the equality check catches next frame).
+        let mut brush_changed = false;
+        if self.brush_editor.opts != self.tools.brush {
+            let coalesce = if ui.input(|i| i.pointer.any_down()) {
+                Some("brush")
+            } else {
+                None
+            };
+            let brush_before = self.tools.brush.clone();
+            self.tools
+                .set_brush(&mut self.journal, self.brush_editor.opts.clone(), coalesce);
+            brush_changed = self.tools.brush != brush_before;
+            // Adopt the validated/normalized brush back into the draft.
+            self.brush_editor.opts = self.tools.brush.clone();
+        }
         // Live preview: re-render the last stroke when a brush parameter changed
         // OR the paint colour changed (the colour lives in `brush_color`, outside
         // `tools.brush`, so it needs its own check). Only if the user enabled it.

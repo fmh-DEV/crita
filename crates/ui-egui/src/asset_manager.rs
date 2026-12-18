@@ -128,7 +128,42 @@ pub(crate) struct AssetManagerState {
     /// Hide presets whose engine differs from the active engine (ADR-0002).
     /// On by default so the grid only shows applicable presets.
     only_compatible_presets: bool,
+    /// Cached tag chips for the active category/kind, keyed by the cache key so
+    /// an idle frame never re-walks `assets.tags(...)`.
+    tags_cache: Option<(TagsKey, Vec<String>)>,
+    /// Cached grid entries, keyed by the full filter state + catalog generation,
+    /// so an idle frame never re-runs `assets.query(...)`.
+    entries_cache: Option<(EntriesKey, Vec<crate::brush_assets::AssetEntry>)>,
+    /// Synchronous-thumbnail decode budget for the current frame (reset each
+    /// frame): at most `THUMB_BUDGET` new thumbnails are loaded from disk.
+    thumb_budget: u32,
 }
+
+/// Cache key for the tag chips: the catalog generation + the category (which
+/// selects the kind) is enough because the left column's tags only depend on
+/// those.
+#[derive(Clone, PartialEq, Eq)]
+struct TagsKey {
+    generation: u64,
+    category: Option<Category>,
+}
+
+/// Cache key for the grid entries: everything `filter()` depends on, plus the
+/// catalog generation.
+#[derive(Clone, PartialEq, Eq)]
+struct EntriesKey {
+    generation: u64,
+    category: Option<Category>,
+    origin: Option<AssetOrigin>,
+    library: Option<crita_assets::LibraryId>,
+    tag: Option<String>,
+    query: String,
+    compatible: Option<String>,
+}
+
+/// Max new thumbnails decoded from disk per frame (the rest load next frame,
+/// which `request_repaint`s).
+const THUMB_BUDGET: u32 = 6;
 
 impl Default for AssetManagerState {
     fn default() -> Self {
@@ -148,6 +183,9 @@ impl Default for AssetManagerState {
             thumbs: std::collections::HashMap::new(),
             preset_to_apply: None,
             only_compatible_presets: true,
+            tags_cache: None,
+            entries_cache: None,
+            thumb_budget: THUMB_BUDGET,
         }
     }
 }
@@ -190,6 +228,24 @@ impl AssetManagerState {
             if assets.entry(id).is_none() {
                 self.selected = None;
             }
+        }
+    }
+
+    /// The cache key for the grid's filtered entries: everything `filter()`
+    /// reads plus the catalog generation.
+    fn entries_key(&self, generation: u64, engine_id: &str) -> EntriesKey {
+        EntriesKey {
+            generation,
+            category: self.category,
+            origin: self.origin,
+            library: self.library.clone(),
+            tag: self.tag.clone(),
+            query: self.query.clone(),
+            compatible: if self.only_compatible_presets {
+                Some(engine_id.to_owned())
+            } else {
+                None
+            },
         }
     }
 
@@ -263,6 +319,8 @@ pub(crate) fn show(
     assets: &mut BrushAssets,
     active_engine_id: &str,
 ) -> AssetApply {
+    // Reset the per-frame thumbnail decode budget (a new frame, a fresh budget).
+    state.thumb_budget = THUMB_BUDGET;
     state.refresh(assets);
     let mut apply = AssetApply::None;
 
@@ -432,22 +490,32 @@ fn left_column(ui: &mut egui::Ui, state: &mut AssetManagerState, assets: &mut Br
         Some(Category::Presets) => Some(AssetKind::BrushPreset),
         _ => None,
     };
-    // With no single kind (All/Favorites/Recent/None), aggregate across kinds.
-    let tags = match kind {
-        Some(k) => assets.tags(k),
-        None => {
-            let mut all = Vec::new();
-            for k in AssetKind::ALL {
-                for t in assets.tags(k) {
-                    if !all.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
-                        all.push(t);
+    // Cached tag chips: recompute only when the catalog or the category
+    // changed (an idle frame reuses the cache — no `assets.tags` walk).
+    let key = TagsKey {
+        generation: assets.generation(),
+        category: state.category,
+    };
+    if state.tags_cache.as_ref().map(|(k, _)| k) != Some(&key) {
+        // With no single kind (All/Favorites/Recent/None), aggregate across kinds.
+        let tags = match kind {
+            Some(k) => assets.tags(k),
+            None => {
+                let mut all = Vec::new();
+                for k in AssetKind::ALL {
+                    for t in assets.tags(k) {
+                        if !all.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                            all.push(t);
+                        }
                     }
                 }
+                all.sort();
+                all
             }
-            all.sort();
-            all
-        }
-    };
+        };
+        state.tags_cache = Some((key, tags));
+    }
+    let tags = &state.tags_cache.as_ref().expect("set above").1;
     let mut new_tag: Option<Option<String>> = None;
     ui.horizontal_wrapped(|ui| {
         for tag in tags.iter().take(16) {
@@ -516,6 +584,11 @@ fn bundle_remove_row(
 }
 
 /// The tile grid; returns the double-clicked asset id.
+///
+/// Virtualized: the entries are cached (keyed on the filter + catalog
+/// generation), and only the rows in view are built each frame
+/// (`ScrollArea::show_rows`), so a big catalog does not build thousands of
+/// tiles — nor decode thousands of thumbnails — every frame.
 fn grid(
     ui: &mut egui::Ui,
     state: &mut AssetManagerState,
@@ -523,57 +596,86 @@ fn grid(
     active_engine_id: &str,
 ) -> Option<crita_assets::AssetId> {
     let cat = state.category.unwrap_or(Category::All);
-    let mut entries = assets.query(&state.filter(active_engine_id));
-    // Composite categories (Textures & Paper, Comic, Favorites, All) keep only
-    // assets their `accepts` rule admits.
-    entries.retain(|e| cat.accepts(e.kind, e.favorite));
+    // Cache the (filtered, category-accepted) entries.
+    let key = state.entries_key(assets.generation(), active_engine_id);
+    if state.entries_cache.as_ref().map(|(k, _)| k) != Some(&key) {
+        let mut entries = assets.query(&state.filter(active_engine_id));
+        entries.retain(|e| cat.accepts(e.kind, e.favorite));
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        state.entries_cache = Some((key, entries));
+    }
+    let entries = &state.entries_cache.as_ref().expect("set above").1;
     if entries.is_empty() {
         ui.label(t("No assets. Adjust filters or import a file."));
         return None;
     }
-    let side = (48.0 * state.zoom.max(0.5)) as u32;
+
+    let side = ((48.0 * state.zoom.max(0.5)) as u32).max(8);
+    // Cards-per-row from the available width, and the row height (the square
+    // thumbnail plus the caption/detail lines egui lays under it).
+    let avail = ui.available_width().max(side as f32);
+    let spacing = 8.0;
+    let per_row = (((avail + spacing) / (side as f32 + spacing)).floor() as usize).max(1);
+    let row_h = side as f32 + 44.0; // thumb + two text lines + padding
+    let rows = entries.len().div_ceil(per_row);
+
     let mut double_clicked = None;
-    ui.horizontal_wrapped(|ui| {
-        for entry in &entries {
-            let tex = cached_thumb(ui.ctx(), state, assets, &entry.id, side);
-            let selected = state.selected.as_ref() == Some(&entry.id);
-            let label = entry.name.clone();
-            let detail = match &entry.paintop_id {
-                Some(op) => format!(
-                    "{} · {} · {}",
-                    entry.kind.folder(),
-                    crita_assets::paintop_display_name(op),
-                    entry.origin.as_str()
-                ),
-                None => format!("{} · {}", entry.kind.folder(), entry.origin.as_str()),
-            };
-            let mut tile = Tile::new(label.clone())
-                .thumb(ThumbAspect::SQUARE, move |cx, rect| {
-                    if let Some(h) = &tex {
-                        cx.picture(
-                            h.id(),
-                            rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            0.0,
-                        );
+    let mut clicked: Option<crita_assets::AssetId> = None;
+    let entry_list = entries.clone();
+    egui::ScrollArea::vertical()
+        .id_salt("am_grid_rows")
+        .show_rows(ui, row_h, rows, |ui, row_range| {
+            for row in row_range {
+                ui.horizontal(|ui| {
+                    let start = row * per_row;
+                    let end = (start + per_row).min(entry_list.len());
+                    for entry in &entry_list[start..end] {
+                        let tex = cached_thumb(ui.ctx(), state, assets, &entry.id, side);
+                        let selected = state.selected.as_ref() == Some(&entry.id);
+                        let label = entry.name.clone();
+                        let detail = match &entry.paintop_id {
+                            Some(op) => format!(
+                                "{} · {} · {}",
+                                entry.kind.folder(),
+                                crita_assets::paintop_display_name(op),
+                                entry.origin.as_str()
+                            ),
+                            None => {
+                                format!("{} · {}", entry.kind.folder(), entry.origin.as_str())
+                            }
+                        };
+                        let mut tile = Tile::new(label.clone())
+                            .thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                                if let Some(h) = &tex {
+                                    cx.picture(
+                                        h.id(),
+                                        rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        0.0,
+                                    );
+                                }
+                            })
+                            .detail(detail);
+                        if selected {
+                            tile = tile.selected(true);
+                        }
+                        let out = tile.show(ui);
+                        if out.response.clicked() {
+                            clicked = Some(entry.id.clone());
+                        }
+                        if out.response.double_clicked() {
+                            double_clicked = Some(entry.id.clone());
+                        }
                     }
-                })
-                .detail(detail);
-            if selected {
-                tile = tile.selected(true);
+                });
             }
-            let out = tile.show(ui);
-            let clicked = out.response.clicked();
-            let dbl = out.response.double_clicked();
-            if clicked {
-                state.selected = Some(entry.id.clone());
-            }
-            if dbl {
-                state.selected = Some(entry.id.clone());
-                double_clicked = Some(entry.id.clone());
-            }
-        }
-    });
+        });
+    if let Some(id) = clicked {
+        state.selected = Some(id);
+    }
     // Enter applies the selected asset, but only when no text field (Search /
     // Add tag) is capturing the keyboard.
     if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -584,6 +686,7 @@ fn grid(
     double_clicked
 }
 
+/// The inspector for the selected asset (footer).
 /// The inspector for the selected asset (footer).
 fn inspector(
     ui: &mut egui::Ui,
@@ -736,7 +839,24 @@ fn apply_asset(
     }
 }
 
+/// Quantize a requested thumbnail side to a few buckets so dragging the zoom
+/// slider does not reload every file at every pixel size.
+fn quantize_side(side: u32) -> u32 {
+    match side {
+        0..=56 => 48,
+        57..=80 => 64,
+        81..=112 => 96,
+        _ => 128,
+    }
+}
+
 /// Cached (by egui texture) thumbnail for `id`.
+///
+/// `side` is quantized to a few buckets (48/64/96/128) so a zoom drag reuses
+/// textures instead of reloading every file. Decoding is *budgeted* per frame:
+/// at most `THUMB_BUDGET` new thumbnails load from disk in one frame; a pending
+/// item past the budget is skipped (a placeholder) and `request_repaint` asks
+/// for another frame so it appears shortly — never a hitch.
 fn cached_thumb(
     ctx: &egui::Context,
     state: &mut AssetManagerState,
@@ -744,11 +864,17 @@ fn cached_thumb(
     id: &crita_assets::AssetId,
     side: u32,
 ) -> Option<egui::TextureHandle> {
-    let side = side.max(8);
+    let side = quantize_side(side.max(8));
     let key = (id.clone(), side);
     if let Some(h) = state.thumbs.get(&key) {
         return Some(h.clone());
     }
+    // Budget: skip (and request a repaint) once this frame has loaded enough.
+    if state.thumb_budget == 0 {
+        ctx.request_repaint();
+        return None;
+    }
+    state.thumb_budget -= 1;
     let th = assets.thumbnail(id, side)?;
     let mut pixels = Vec::with_capacity(th.rgba.len() / 4);
     for p in th.rgba.as_chunks::<4>().0 {

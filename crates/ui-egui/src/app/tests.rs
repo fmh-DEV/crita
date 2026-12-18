@@ -774,6 +774,94 @@ mod tool_palette_tests {
 }
 
 #[cfg(test)]
+mod incremental_undo_tests {
+    use super::prelude::*;
+
+    fn make() -> CritaApp {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        CritaApp::with_decision(&cc, crate::window::decide())
+    }
+
+    fn paint_line(app: &mut CritaApp, ctx: &egui::Context) {
+        let h = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+        app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
+        }
+        app.end_stroke(ctx);
+    }
+
+    /// A finished stroke pushes a *tile* undo entry (not a full-buffer copy), and
+    /// undo restores exactly the pre-stroke pixels.
+    #[test]
+    fn a_stroke_pushes_a_tile_patch_and_undo_restores_it() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 18.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+
+        let pristine = app.canvas.data.clone();
+        let ctx = egui::Context::default();
+        paint_line(&mut app, &ctx);
+
+        // The canvas changed and the undo stack holds a tile patch (not Full).
+        assert_ne!(app.canvas.data, pristine, "o traço pintou");
+        assert_eq!(app.undo_stack.len(), 1, "um passo de undo por traço");
+        match &app.undo_stack[0] {
+            crate::app::state::UndoEntry::Tiles(patch) => {
+                assert!(patch.tile_count() >= 1, "tiles capturados");
+                // Only the touched tiles are backed up (a fraction of the doc).
+                let doc_tiles = app.canvas.width.div_ceil(128) * app.canvas.height.div_ceil(128);
+                assert!(
+                    patch.tile_count() < doc_tiles,
+                    "backup incremental (< documento inteiro)"
+                );
+            }
+            _ => panic!("esperava UndoEntry::Tiles, veio Full"),
+        }
+
+        // Undo restores the pristine canvas exactly.
+        app.dispatch(crate::app::commands::AppCommand::Undo);
+        assert_eq!(app.canvas.data, pristine, "undo restaura o original");
+        assert!(app.undo_stack.is_empty());
+        assert!(app.live_stroke.is_none(), "undo invalida o live stroke");
+    }
+
+    /// A stroke far from where the document was painted leaves untouched
+    /// regions byte-identical after undo (the tile patch does not touch them).
+    #[test]
+    fn undo_only_touches_the_stroke_tiles() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 12.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+
+        // Pre-fill a corner the stroke will never touch.
+        let (w, h) = (app.canvas.width, app.canvas.height);
+        app.canvas.set_pixel(w - 3, h - 3, Rgba::rgb(1.0, 0.0, 1.0));
+        let corner = app.canvas.get(w - 3, h - 3);
+        let pristine = app.canvas.data.clone();
+
+        let ctx = egui::Context::default();
+        paint_line(&mut app, &ctx);
+        app.dispatch(crate::app::commands::AppCommand::Undo);
+
+        assert_eq!(app.canvas.data, pristine, "undo restaura tudo");
+        assert_eq!(app.canvas.get(w - 3, h - 3), corner, "canto intacto");
+        let _ = (w, h);
+    }
+}
+
 mod craft_choice_tests {
     //! `tool_settings_panel` mirrors switched to `craft::ui::choice` (ADR-0018
     //! craft-first): the check boxes are craft components, so the harness

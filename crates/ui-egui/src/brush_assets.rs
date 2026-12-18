@@ -90,6 +90,10 @@ pub struct BrushAssets {
     /// Directories already registered as scan roots (internal + external).
     roots: Vec<ScanRoot>,
     internal_root: Option<PathBuf>,
+    /// Bumped on every catalog mutation (rescan/import/remove/favourite/tag/
+    /// mark-used/library toggle). The Asset Manager caches its tag list and
+    /// query results keyed on this, so an idle frame never re-queries.
+    generation: u64,
 }
 
 impl BrushAssets {
@@ -188,7 +192,19 @@ impl BrushAssets {
             data,
             roots: Vec::new(),
             internal_root: None,
+            generation: 0,
         }
+    }
+
+    /// The catalog mutation generation (see the field docs). Comparers key
+    /// their caches on this plus their own filter state.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Marks the catalog as mutated (bumps the generation).
+    fn bump(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Scans (or rescans) the user library into the catalog.
@@ -232,6 +248,7 @@ impl BrushAssets {
         if !self.roots.iter().any(|r| r.path == sr.path) {
             self.roots.push(sr);
         }
+        self.bump();
         report.added
     }
 
@@ -247,6 +264,7 @@ impl BrushAssets {
         // Re-apply the persisted user opinions so favourites/tags/enabled flags
         // survive a rescan (inserted assets otherwise start with defaults).
         self.catalog.apply_user_meta();
+        self.bump();
         self.catalog.len().saturating_sub(before)
     }
 
@@ -262,19 +280,28 @@ impl BrushAssets {
     /// Like [`Self::import_file`] but with an explicit kind (tip vs texture).
     pub fn import_file_as(&mut self, path: &Path, kind_hint: Option<AssetKind>) -> Option<AssetId> {
         let tag = vec!["imported".to_owned()];
-        self.catalog.index_single_file(path, kind_hint, &tag).ok()
+        let id = self.catalog.index_single_file(path, kind_hint, &tag).ok();
+        if id.is_some() {
+            self.bump();
+        }
+        id
     }
 
     /// Imports a `.bundle` into `<data>/packs/<slug>/` and indexes it. Returns
     /// the pack slug on success.
     pub fn import_bundle(&mut self, path: &Path) -> Result<String, BundleError> {
         let out = crita_assets::import_bundle(&self.data, &mut self.catalog, path)?;
+        self.bump();
         Ok(out.slug)
     }
 
     /// Removes an installed pack by slug (deletes `<data>/packs/<slug>/`).
     pub fn remove_bundle(&mut self, slug: &str) -> std::io::Result<()> {
-        crita_assets::remove_bundle(&self.data, &mut self.catalog, slug)
+        let out = crita_assets::remove_bundle(&self.data, &mut self.catalog, slug);
+        if out.is_ok() {
+            self.bump();
+        }
+        out
     }
 
     /// Persists the current user opinions to `user_meta.json`.
@@ -299,6 +326,7 @@ impl BrushAssets {
     pub fn set_library_enabled(&mut self, id: &LibraryId, on: bool) {
         self.catalog.set_library_enabled(id, on);
         self.save_user_meta();
+        self.bump();
     }
 
     // ---- querying ----------------------------------------------------------
@@ -389,16 +417,19 @@ impl BrushAssets {
     pub fn set_favorite(&mut self, id: &AssetId, on: bool) {
         self.catalog.set_favorite(id, on);
         self.save_user_meta();
+        self.bump();
     }
 
     pub fn add_user_tag(&mut self, id: &AssetId, tag: impl Into<String>) {
         self.catalog.add_user_tag(id, tag);
         self.save_user_meta();
+        self.bump();
     }
 
     pub fn remove_user_tag(&mut self, id: &AssetId, tag: &str) {
         self.catalog.remove_user_tag(id, tag);
         self.save_user_meta();
+        self.bump();
     }
 
     // ---- engine data -------------------------------------------------------
@@ -499,6 +530,7 @@ impl BrushAssets {
     pub fn mark_used(&mut self, id: &AssetId) {
         self.catalog.mark_used(id, now_unix());
         self.save_user_meta();
+        self.bump();
     }
 
     pub fn cached(&self) -> usize {

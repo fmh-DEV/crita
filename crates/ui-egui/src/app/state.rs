@@ -21,7 +21,7 @@ use crita_brush_engine::{
     registry, Image, PaintOp, PenSample, PixelBrushParams, Rgba, Stabilization, StrokeCommand,
     StrokeSample, StrokeSession, Surface, TipType,
 };
-use crita_engine::{Journal, LiveStroke, ToolState};
+use crita_engine::{Journal, LiveStroke, PaintRecorder, ToolState};
 use crita_input::TabletSample;
 use eframe::egui;
 
@@ -150,8 +150,14 @@ impl Tool {
     }
 }
 
-/// The last finished stroke kept editable on the canvas (live preview).
-///
+/// One undo step. `Tiles` is the normal, incremental case (only the touched
+/// 128-px tiles are backed up); `Full` is the fallback for `clear_canvas` and
+/// document reset, where the whole buffer must come back.
+pub(crate) enum UndoEntry {
+    Tiles(std::rc::Rc<crita_engine::UndoTilePatch>),
+    Full(std::rc::Rc<Vec<Rgba>>),
+}
+
 pub struct CritaApp {
     /// The live dock workspace; changes only through `panels::apply`.
     pub(crate) dock: Arc<Workspace<String>>,
@@ -206,9 +212,14 @@ pub struct CritaApp {
     /// Set by `AppCommand::SaveDiagnosticDump`; `App::ui` flushes it with the
     /// window screenshot the command cannot take without the egui context.
     pub(crate) pending_window_dump: bool,
-    /// Undo snapshots. Shared via `Rc` so the live-preview baseline (the same
-    /// pre-stroke buffer) is not duplicated in memory.
-    pub(crate) undo_stack: Vec<Rc<Vec<Rgba>>>,
+    /// Undo stack: incremental per-tile patches (128-px) — each entry backs up
+    /// only the tiles a stroke touched. Shared via `Rc` with the live stroke so
+    /// there is no full-buffer copy. A full snapshot (`None` patch) is only used
+    /// for `clear_canvas` / document reset (the `bool` marks a full-buffer undo).
+    pub(crate) undo_stack: Vec<UndoEntry>,
+    /// The active stroke's original-tile recorder (captures tiles *before* they
+    /// are painted). `None` when no stroke is in flight.
+    pub(crate) stroke_recorder: Option<PaintRecorder>,
     /// The last finished stroke, kept "live": editing a brush parameter
     /// re-renders it in place on the canvas (restore `baseline`, replay with the
     /// current brush). A new stroke freezes this one (it stays baked into the
@@ -219,6 +230,11 @@ pub struct CritaApp {
     /// detect a colour change (from the colour wheel) and re-render, since the
     /// colour is not part of `tools.brush`.
     pub(crate) live_render_for_color: Option<Srgba>,
+    /// Cached brush-editor preview params (the draft + paint colour) and the
+    /// colour they were built for, so the panel does not clone
+    /// `PixelBrushParams` every idle frame: it only rebuilds when the draft or
+    /// the colour actually changed.
+    preview_cache: Option<(PixelBrushParams, Srgba)>,
     /// Latest tablet feed sample (Some = pen in use, None = mouse). An `Arc` +
     /// `Mutex` because craft-tablet's X11 reader calls the sink from a
     /// background thread (the sink must be `Send + Sync`); reads take the lock
@@ -368,8 +384,10 @@ impl CritaApp {
             shot_done: false,
             pending_window_dump: false,
             undo_stack: Vec::new(),
+            stroke_recorder: None,
             live_stroke: None,
             live_render_for_color: None,
+            preview_cache: None,
             tablet,
             tablet_driver,
             brush_color: Srgba::rgb(0.078, 0.078, 0.102),
@@ -432,17 +450,29 @@ impl CritaApp {
     /// frame, with no one-frame stale (sharp) render.
     fn update_prefilter(&mut self, zoom: f64) {
         let p = zoom * f64::from(self.pixels_per_point.max(1.0));
+        // Quantize the desired window to powers of two (1,2,4,8,16). Small zoom
+        // steps then keep the same prefilter, so a full-document
+        // `box_blur_premultiplied` + `mark_all` no longer fires every tick.
         let desired = if p.is_finite() && p > 0.0 && p < 1.0 {
-            // One device pixel spans `1/p` physical px; average over that.
-            ((1.0 / p).round() as u32).clamp(2, 16)
+            let want = ((1.0 / p).round() as u32).clamp(1, 16);
+            want.next_power_of_two().min(16)
         } else {
             1
         };
-        if desired != self.prefilter {
-            self.prefilter = desired;
-            // The sampled pixels change: re-read the whole texture once.
-            self.canvas_damage.mark_all(self.physical_size());
+        // Hysteresis (~15 %): only switch a step when clearly past it, so
+        // zooming near a threshold does not flap between two levels.
+        if desired == self.prefilter {
+            return;
         }
+        let current = self.prefilter.max(1) as f32;
+        let ratio = desired as f32 / current;
+        let crossed = ratio >= 1.15 || ratio <= 1.0 / 1.15;
+        if !crossed && desired != 1 && self.prefilter != 1 {
+            return;
+        }
+        self.prefilter = desired;
+        // The sampled pixels change: re-read the whole texture once.
+        self.canvas_damage.mark_all(self.physical_size());
     }
 
     /// Padding for the dirty rectangle of a segment: the brush radius plus
@@ -585,8 +615,12 @@ impl CritaApp {
         };
     }
 
+    /// Pushes a **full-buffer** undo entry. Used only by `clear_canvas` and the
+    /// document reset, where the whole canvas must come back (a stroke uses the
+    /// incremental per-tile recorder instead).
     pub(crate) fn snapshot(&mut self) {
-        self.undo_stack.push(Rc::new(self.canvas.data.clone()));
+        self.undo_stack
+            .push(UndoEntry::Full(Rc::new(self.canvas.data.clone())));
         if self.undo_stack.len() > 8 {
             self.undo_stack.remove(0);
         }
@@ -793,14 +827,25 @@ impl CritaApp {
         // The preview strip is a logical-space thumbnail (1 px ≈ 1 point), so
         // it keeps the logical `brush_size`; the real canvas below paints in
         // physical pixels via `physical_brush_size`.
-        let mut preview = self.brush_editor.opts.clone();
-        preview.color = Rgba {
-            r: self.brush_color.r,
-            g: self.brush_color.g,
-            b: self.brush_color.b,
-            a: 1.0,
+        //
+        // Rebuild the recoloured preview params only when the draft or the paint
+        // colour changed (an idle frame reuses the cache, no clone).
+        let need = match &self.preview_cache {
+            Some((brush, color)) => *brush != self.brush_editor.opts || *color != self.brush_color,
+            None => true,
         };
-        self.brush_editor.show(ui, &preview);
+        if need {
+            let mut preview = self.brush_editor.opts.clone();
+            preview.color = Rgba {
+                r: self.brush_color.r,
+                g: self.brush_color.g,
+                b: self.brush_color.b,
+                a: 1.0,
+            };
+            self.preview_cache = Some((preview, self.brush_color));
+        }
+        let preview = &self.preview_cache.as_ref().expect("built above").0;
+        self.brush_editor.show(ui, preview);
     }
 
     /// The CSP-style Asset Manager panel: browse/filter libraries, apply tips /
@@ -1714,7 +1759,10 @@ impl CritaApp {
 
     pub(crate) fn begin_stroke(&mut self, pos: (f32, f32), time_s: f64) {
         self.sync_tools_color();
-        self.snapshot();
+        // Start the incremental undo recorder for this stroke (no full-buffer
+        // snapshot): the tiles this segment touches are backed up *before* they
+        // are painted, in the callbacks below.
+        self.stroke_recorder = Some(PaintRecorder::new());
         // A new stroke takes over the live-preview role. The previous live
         // stroke is already baked into the canvas (and into this snapshot), so
         // it is safe to drop its baseline now; `end_stroke` re-establishes the
@@ -1743,6 +1791,16 @@ impl CritaApp {
         let size = [self.canvas.width, self.canvas.height];
         let mut dirty: Option<DirtyRect> = None;
         let mut last = pos;
+        // Take the recorder out of `self` so the capture closure can borrow the
+        // canvas immutably while the session borrows it mutably (the recorder is
+        // independent memory): put it back after.
+        // Back up the tiles this segment can paint BEFORE the engine paints.
+        // The stabilization filter only emits points on the raw-input segment,
+        // so a radius-padded bbox around it is a safe superset.
+        if let Some(rec) = self.stroke_recorder.as_mut() {
+            let seg = DirtyRect::around(pos, pos, radius, size);
+            rec.capture(&self.canvas, dirty_to_rect(seg));
+        }
         session.point_with(&mut self.canvas, input, |p| {
             let rect = DirtyRect::around(last, p.pos, radius, size);
             dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
@@ -1778,6 +1836,12 @@ impl CritaApp {
         let size = [self.canvas.width, self.canvas.height];
         let last = self.last_pos.unwrap_or(pos);
         let mut dirty: Option<DirtyRect> = None;
+        // Back up the tiles the segment [last, pos] can paint BEFORE the engine
+        // paints (radius-padded bbox is a safe superset of the filtered points).
+        if let Some(rec) = self.stroke_recorder.as_mut() {
+            let seg = DirtyRect::around(last, pos, radius, size);
+            rec.capture(&self.canvas, dirty_to_rect(seg));
+        }
         let mut painted = last;
         let session = self.stroke.as_mut().expect("checked above");
         let t0 = Instant::now();
@@ -1804,8 +1868,14 @@ impl CritaApp {
         let radius = self.dirty_radius();
         let size = [self.canvas.width, self.canvas.height];
         let mut dirty: Option<DirtyRect> = None;
+        let last_pos = self.last_pos.unwrap_or((0.0, 0.0));
+        // Back up the tiles the finishing tail can paint BEFORE it paints.
+        if let Some(rec) = self.stroke_recorder.as_mut() {
+            let seg = DirtyRect::around(last_pos, last_pos, radius, size);
+            rec.capture(&self.canvas, dirty_to_rect(seg));
+        }
         if let Some(session) = self.stroke.as_mut() {
-            let mut painted = self.last_pos.unwrap_or((0.0, 0.0));
+            let mut painted = last_pos;
             session.finish_with(&mut self.canvas, |p| {
                 let rect = DirtyRect::around(painted, p.pos, radius, size);
                 dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
@@ -1817,14 +1887,6 @@ impl CritaApp {
         }
         if !self.stroke_points.is_empty() {
             let points = std::mem::take(&mut self.stroke_points);
-            // Baseline for live preview = the canvas BEFORE this stroke, which
-            // is exactly the snapshot `begin_stroke` just pushed (the last
-            // `undo_stack` entry). Share the same `Rc` — no extra buffer copy,
-            // and not vulnerable to the 8-entry undo trim.
-            let baseline = match self.undo_stack.last() {
-                Some(snap) => Rc::clone(snap),
-                None => Rc::new(self.canvas.data.clone()),
-            };
             let brush = self
                 .stroke_brush
                 .take()
@@ -1833,10 +1895,24 @@ impl CritaApp {
                 points: points.clone(),
                 brush,
             });
-            // This stroke is now the live/editable one (parameter edits
-            // re-render it in place); the previous live stroke is already baked
-            // into `baseline`, so dropping it is correct.
-            self.live_stroke = Some(LiveStroke { baseline, points });
+            // Close the recorder into an `Rc<UndoTilePatch>` shared by the undo
+            // stack AND the live stroke (one copy). The patch holds the tiles'
+            // pre-stroke originals, captured before painting.
+            let dirty_bounds = dirty.map(dirty_to_rect).unwrap_or_default();
+            let recorder = self.stroke_recorder.take();
+            match recorder.and_then(PaintRecorder::finish) {
+                Some(patch) => {
+                    self.undo_stack.push(UndoEntry::Tiles(Rc::clone(&patch)));
+                    while self.undo_stack.len() > 8 {
+                        self.undo_stack.remove(0);
+                    }
+                    self.live_stroke = Some(LiveStroke::new(patch, points, dirty_bounds));
+                }
+                None => {
+                    // Nothing was captured (e.g. a zero-area stroke): no undo.
+                    self.live_stroke = None;
+                }
+            }
             // Remember the colour this stroke was painted with, so a colour
             // change on the wheel is detected and re-renders it.
             self.live_render_for_color = Some(self.brush_color);
@@ -1846,6 +1922,7 @@ impl CritaApp {
             request_window_dump(ctx);
         }
         self.stroke = None;
+        self.stroke_recorder = None;
         self.last_pos = None;
         self.stroke_sample = None;
         self.last_input = None;
@@ -1859,12 +1936,20 @@ impl CritaApp {
     /// painted the stroke with the current parameters. No-op when idle/none.
     pub(crate) fn rerender_live_stroke(&mut self) {
         self.sync_tools_color();
-        let Some(live) = self.live_stroke.as_ref() else {
+        let brush = self.physical_brush_params();
+        let Some(live) = self.live_stroke.as_mut() else {
             return;
         };
-        let brush = self.physical_brush_params();
-        live.rerender(&mut self.canvas, brush);
-        self.canvas_damage.mark_all(self.physical_size());
+        // `rerender` restores only the stroke's original tiles, replays the
+        // points, and returns the union rect that changed — so we re-upload only
+        // that rect instead of the whole document.
+        let dirty = live.rerender(&mut self.canvas, brush);
+        if !dirty.is_empty() {
+            self.canvas_damage.mark(DirtyRect {
+                min: [dirty.min[0].max(0) as usize, dirty.min[1].max(0) as usize],
+                max: [dirty.max[0].max(0) as usize, dirty.max[1].max(0) as usize],
+            });
+        }
         // Remember the colour this render used so the wheel check is stable.
         self.live_render_for_color = Some(self.brush_color);
     }
@@ -1884,10 +1969,10 @@ impl CritaApp {
     /// time-based dabs (even with the pointer still) and returns the dirty
     /// bbox. The UI only re-uploads that rect — no painting logic here.
     pub(crate) fn airbrush_step(&mut self, ctx: &egui::Context) {
-        let Some(session) = self.stroke.as_mut() else {
+        if self.stroke.is_none() {
             self.airbrush_clock = None;
             return;
-        };
+        }
         // Fast path: only the Pixel engine has Airbrush, and only when the
         // brush captured for THIS stroke enabled it (editing mid-stroke must
         // not change the active op's behaviour).
@@ -1905,10 +1990,30 @@ impl CritaApp {
             None => 0.0,
         };
         self.airbrush_clock = Some(now);
+        // Capture the tiles the airbrush dabs can reach (around the last pointer
+        // position, within the brush radius) BEFORE the engine paints them, so
+        // undo/live-preview can restore them.
+        let radius = self.dirty_radius();
+        let size = [self.canvas.width, self.canvas.height];
+        if let (Some(rec), Some(last)) = (self.stroke_recorder.as_mut(), self.last_pos) {
+            let rect = DirtyRect::around(last, last, radius, size);
+            rec.capture(&self.canvas, dirty_to_rect(rect));
+        }
+        let Some(session) = self.stroke.as_mut() else {
+            return;
+        };
         if let Some((min, max)) = session.tick_airbrush(&mut self.canvas, dt) {
             self.canvas_damage.mark(DirtyRect { min, max });
         }
         // Keep animating while the stroke is alive (the pointer may be still).
         ctx.request_repaint();
     }
+}
+
+/// Converts the UI dirty rect (inclusive `min`/`max`) to the engine undo rect.
+fn dirty_to_rect(rect: DirtyRect) -> crita_engine::UndoRect {
+    crita_engine::UndoRect::new(
+        [rect.min[0] as i32, rect.min[1] as i32],
+        [rect.max[0] as i32, rect.max[1] as i32],
+    )
 }

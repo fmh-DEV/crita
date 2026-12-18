@@ -57,12 +57,27 @@ impl CritaApp {
     }
 
     fn undo(&mut self) {
-        if let Some(snap) = self.undo_stack.pop() {
-            self.canvas.data.clone_from(&snap);
-            // The live stroke's baseline may be the snapshot we just consumed
-            // or an older one; either way it is no longer valid.
-            self.live_stroke = None;
-            self.canvas_damage.mark_all(self.physical_size());
+        match self.undo_stack.pop() {
+            Some(super::state::UndoEntry::Tiles(patch)) => {
+                // Restore only the tiles this stroke backed up, and re-upload
+                // just the union of their rects (not the whole document).
+                patch.restore_into(&mut self.canvas);
+                let b = patch.bounds();
+                if !b.is_empty() {
+                    self.canvas_damage.mark(crate::canvas::DirtyRect {
+                        min: [b.min[0].max(0) as usize, b.min[1].max(0) as usize],
+                        max: [b.max[0].max(0) as usize, b.max[1].max(0) as usize],
+                    });
+                }
+                self.live_stroke = None;
+            }
+            Some(super::state::UndoEntry::Full(snap)) => {
+                // Full-buffer fallback (clear_canvas / document reset).
+                self.canvas.data.clone_from(&snap);
+                self.live_stroke = None;
+                self.canvas_damage.mark_all(self.physical_size());
+            }
+            None => {}
         }
     }
 

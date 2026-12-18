@@ -230,6 +230,9 @@ pub struct BrushEditor {
     texture_summary_tex: Option<(TextureSummaryKey, egui::TextureHandle)>,
     /// Active sub-tab of the Texture section (Krita: `Texture` | `Options`).
     texture_subtab: TextureSubtab,
+    /// Per-frame budget for loading gallery thumbnails from disk (the Predefined
+    /// grid), reset in `show`. Avoids decoding every tip at once.
+    pub(crate) gallery_budget: u32,
     /// Cached 48×48 gallery thumbnails for the Predefined tip grid, keyed by
     /// (id, side) so tiles do not reload from disk every frame.
     gallery_thumbs: std::collections::HashMap<(crita_assets::AssetId, u32), egui::TextureHandle>,
@@ -351,6 +354,7 @@ impl Default for BrushEditor {
             texture_name: String::new(),
             texture_summary_tex: None,
             texture_subtab: TextureSubtab::default(),
+            gallery_budget: 6,
             gallery_thumbs: std::collections::HashMap::new(),
         }
     }
@@ -379,6 +383,8 @@ pub(crate) const SENSORS: [(SensorId, &str); 16] = [
 
 impl BrushEditor {
     pub fn show(&mut self, ui: &mut egui::Ui, preview: &PixelBrushParams) {
+        // Reset the per-frame gallery thumbnail budget.
+        self.gallery_budget = 6;
         // Keep the Painting Mode lock in sync with the Masked Brush state.
         self.sync_painting_mode_lock();
         ui.add_space(4.0);
@@ -534,6 +540,13 @@ impl BrushEditor {
         if let Some(h) = self.gallery_thumbs.get(&key) {
             return Some(h.clone());
         }
+        // Budget: load at most a few new thumbnails per frame; a pending one is
+        // skipped (placeholder) and a repaint is requested so it appears soon.
+        if self.gallery_budget == 0 {
+            ctx.request_repaint();
+            return None;
+        }
+        self.gallery_budget -= 1;
         let th = self.assets.thumbnail(id, side)?;
         let mut pixels = Vec::with_capacity(th.rgba.len() / 4);
         for p in th.rgba.as_chunks::<4>().0 {

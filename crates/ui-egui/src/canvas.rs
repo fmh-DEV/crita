@@ -6,7 +6,7 @@
 use craft::behavior::PixelSize;
 use craft::ui::canvas::{PixelRect as CraftPixelRect, RasterSource};
 use craft::ui::primitives::Revision;
-use crita_brush_engine::{Image, Rgba, Surface};
+use crita_brush_engine::{Image, Rgba};
 use crita_render::{reduce_by_factor, PixelRect as RenderPixelRect};
 use eframe::egui;
 
@@ -144,6 +144,36 @@ impl<'a> CanvasSource<'a> {
             prefilter: prefilter.max(1),
         }
     }
+
+    /// Reads `region` 1:1 (no reduction/prefilter) directly into `out`, applying
+    /// `over_white` per pixel and copying row slices (no per-pixel `get`). Pixels
+    /// outside the document read as white paper (transparent over white).
+    fn read_direct(&self, region: RenderPixelRect, out: &mut egui::ColorImage) {
+        let (iw, ih) = (self.image.width as i32, self.image.height as i32);
+        let inside = region.intersect(RenderPixelRect::new(0, 0, iw, ih));
+        let (w, h) = (region.width() as usize, region.height() as usize);
+        let mut pixels = vec![egui::Color32::WHITE; w.max(1) * h.max(1)];
+        if !inside.is_empty() && iw > 0 && ih > 0 {
+            let (ox, oy) = (
+                (inside.x0 - region.x0) as usize,
+                (inside.y0 - region.y0) as usize,
+            );
+            let (cols, rows) = (inside.width() as usize, inside.height() as usize);
+            for row in 0..rows {
+                let sy = inside.y0 as usize + row;
+                let src_start = sy * self.image.width + inside.x0 as usize;
+                let dst_start = (oy + row) * w + ox;
+                // Copy the row slice and map to `over_white` in one pass.
+                for (i, px) in self.image.data[src_start..src_start + cols]
+                    .iter()
+                    .enumerate()
+                {
+                    pixels[dst_start + i] = over_white(*px);
+                }
+            }
+        }
+        *out = egui::ColorImage::new([w.max(1), h.max(1)], pixels);
+    }
 }
 
 impl RasterSource for CanvasSource<'_> {
@@ -163,6 +193,14 @@ impl RasterSource for CanvasSource<'_> {
     fn read(&self, region: CraftPixelRect, factor: u32, out: &mut egui::ColorImage) {
         // `region`/`factor` are in physical document pixels.
         let region = RenderPixelRect::new(region.x0, region.y0, region.x1, region.y1);
+        // Fast path: no prefilter and no reduction (100 % or zoomed in). Read the
+        // document region straight into the `ColorImage` with `over_white`,
+        // skipping the intermediate `Image` that `reduce_by_factor` would
+        // allocate (a full-size copy for nothing).
+        if self.prefilter <= 1 && factor <= 1 {
+            self.read_direct(region, out);
+            return;
+        }
         let reduced = if self.prefilter > 1 && factor <= 1 {
             prefilter_region(self.image, region, self.prefilter)
         } else {
@@ -204,18 +242,13 @@ fn prefilter_region(image: &Image, region: RenderPixelRect, window: u32) -> Imag
         return out;
     }
     let (pw, ph) = (padded.width() as usize, padded.height() as usize);
+    // Crop `padded` out of `image` with row-slice copies (no per-pixel get).
     let mut sub = Image::new(pw, ph, Rgba::TRANSPARENT);
     for y in 0..ph {
-        for x in 0..pw {
-            sub.set_pixel(
-                x,
-                y,
-                image.get(
-                    (padded.x0 + x as i32) as usize,
-                    (padded.y0 + y as i32) as usize,
-                ),
-            );
-        }
+        let sy = padded.y0 as usize + y;
+        let src_start = sy * iw as usize + padded.x0 as usize;
+        let dst_start = y * pw;
+        sub.data[dst_start..dst_start + pw].copy_from_slice(&image.data[src_start..src_start + pw]);
     }
     box_blur_premultiplied(&mut sub, window);
     // Crop `inside` back into the requested region (offset within `out`).
@@ -228,10 +261,11 @@ fn prefilter_region(image: &Image, region: RenderPixelRect, window: u32) -> Imag
         (inside.x0 - padded.x0) as usize,
         (inside.y0 - padded.y0) as usize,
     );
+    // Crop `inside` back into the requested region with row-slice copies.
     for y in 0..ih2 {
-        for x in 0..iw2 {
-            out.set_pixel(ox + x, oy + y, sub.get(sx + x, sy + y));
-        }
+        let src = (sy + y) * pw + sx;
+        let dst = (oy + y) * w.max(1) + ox;
+        out.data[dst..dst + iw2].copy_from_slice(&sub.data[src..src + iw2]);
     }
     out
 }
@@ -520,6 +554,7 @@ mod tests {
 mod detail_tests {
     use super::*;
     use craft::ui::canvas::{DetailPlan, PixelRect};
+    use crita_brush_engine::Surface;
     use eframe::egui::{pos2, Rect};
 
     fn gradient(w: usize, h: usize) -> Image {

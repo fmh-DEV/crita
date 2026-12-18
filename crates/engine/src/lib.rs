@@ -12,6 +12,8 @@
 
 mod live_stroke;
 pub use live_stroke::LiveStroke;
+mod tile_patch;
+pub use tile_patch::{PaintRecorder, Rect as UndoRect, UndoTilePatch, TILE as UNDO_TILE};
 
 use crita_brush_engine::{
     factory_for, MaskingBehavior, PaintOp, PaintingMode, PixelBrush, PixelBrushParams, Rgba,
@@ -446,18 +448,51 @@ mod flow_tests {
         assert_eq!(p3.color.a, 1.0);
     }
 
+    /// Captures a stroke's original tiles (as `end_stroke` does) by painting
+    /// the recorded path once into `canvas`, then returning the `LiveStroke`
+    /// over the captured originals. Returns the live stroke and the rendered
+    /// canvas.
+    fn stroke_into(
+        canvas: &mut crita_brush_engine::Image,
+        points: &[crita_brush_engine::StrokeSample],
+        params: crita_brush_engine::PixelBrushParams,
+    ) -> LiveStroke {
+        use crate::tile_patch::{PaintRecorder, Rect};
+        use crita_brush_engine::StrokeCommand;
+        // Capture the whole area the stroke can reach, before painting.
+        let reach = (params.size * 0.5 + 2.0).ceil() as i32;
+        let (mut minx, mut miny, mut maxx, mut maxy) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for s in points {
+            let (x, y) = (s.pen.pos.0, s.pen.pos.1);
+            minx = minx.min(x.floor() as i32);
+            miny = miny.min(y.floor() as i32);
+            maxx = maxx.max(x.ceil() as i32);
+            maxy = maxy.max(y.ceil() as i32);
+        }
+        let rect = Rect::new([minx - reach, miny - reach], [maxx + reach, maxy + reach]);
+        let mut rec = PaintRecorder::new();
+        rec.capture(canvas, rect);
+        StrokeCommand {
+            points: points.to_vec(),
+            brush: params.clone(),
+        }
+        .play_from_brush(canvas);
+        let patch = rec.finish().expect("stroke captured tiles");
+        let dirty = Rect::new([minx - reach, miny - reach], [maxx + reach, maxy + reach]);
+        LiveStroke::new(patch, points.to_vec(), dirty)
+    }
+
     #[test]
-    fn live_stroke_restores_baseline_and_rerenders_deterministically() {
+    fn live_stroke_restores_originals_and_rerenders_deterministically() {
         use crita_brush_engine::{Image, PenSample, Rgba, StrokeSample, Surface};
-        use std::rc::Rc;
         let mut canvas = Image::new(80, 40, Rgba::TRANSPARENT);
-        // baseline: a red filled canvas (the pre-stroke state).
+        // Pre-stroke state: a red filled canvas.
         for y in 0..40 {
             for x in 0..80 {
                 canvas.set_pixel(x, y, Rgba::rgb(0.9, 0.1, 0.1));
             }
         }
-        let baseline = Rc::new(canvas.data.clone());
+        let original = canvas.data.clone();
         let points: Vec<StrokeSample> = (0..=10)
             .map(|i| {
                 StrokeSample::new(
@@ -467,38 +502,79 @@ mod flow_tests {
                 )
             })
             .collect();
-        let live = LiveStroke::new(baseline.clone(), points.clone());
 
         let mut brush = ToolState::default();
         brush.brush.size = 12.0;
         brush.brush.stabilization = Stabilization::off();
         let params = brush.physical_brush_params(1.0);
 
-        // Render once.
-        live.rerender(&mut canvas, params.clone());
+        // Render the stroke once, capturing its original tiles.
+        let mut live = stroke_into(&mut canvas, &points, params.clone());
         let first = canvas.data.clone();
-        // Rendering again from the same baseline is deterministic (same pixels).
+        assert!(
+            canvas.data != original,
+            "o traço foi pintado sobre o canvas"
+        );
+
+        // A bigger brush: re-render restores originals then replays larger.
+        let mut bigger = params.clone();
+        bigger.size = 40.0;
+        live.rerender(&mut canvas, bigger.clone());
+        let big = canvas.data.clone();
+        assert!(big != first, "brush maior re-renderiza diferente");
+
+        // Back to the small brush: must match the first render exactly (extra
+        // tiles captured for the big pass are restored to their clean originals,
+        // then the small stroke is replayed).
         live.rerender(&mut canvas, params.clone());
         assert_eq!(
             canvas.data, first,
-            "replay determinístico a partir do baseline"
-        );
-        // The baseline was restored before replay: at least one pixel now differs
-        // from the raw baseline (the stroke painted over it).
-        assert!(
-            canvas.data != *baseline,
-            "o traço foi repintado sobre o baseline"
+            "voltar ao brush pequeno é idêntico ao 1º render"
         );
 
-        // A different brush (bigger) produces a different render.
-        let mut bigger = params.clone();
-        bigger.size = 40.0;
-        let mut canvas2 = Image::new(80, 40, Rgba::TRANSPARENT);
-        canvas2.data.clone_from_slice(&baseline);
-        live.rerender(&mut canvas2, bigger);
-        assert!(
-            canvas2.data != first,
-            "brush diferente re-renderiza diferente"
+        // Re-rendering again from the same originals is deterministic.
+        live.rerender(&mut canvas, params.clone());
+        assert_eq!(canvas.data, first, "replay determinístico");
+    }
+
+    #[test]
+    fn live_stroke_size_grow_then_shrink_leaves_no_smearing() {
+        // Paint a stroke, grow the brush (reaches new tiles), shrink back, and
+        // assert the shrunk result equals a fresh small render — no leftover ink
+        // from the big pass.
+        use crita_brush_engine::{Image, PenSample, Rgba, StrokeSample};
+        let mut canvas = Image::new(160, 80, Rgba::TRANSPARENT);
+        let points: Vec<StrokeSample> = (0..=8)
+            .map(|i| {
+                StrokeSample::new(
+                    PenSample::mouse(20.0 + i as f32 * 8.0, 40.0),
+                    0.0,
+                    i as f64 * 16.0,
+                )
+            })
+            .collect();
+        let mut brush = ToolState::default();
+        brush.brush.size = 10.0;
+        brush.brush.stabilization = Stabilization::off();
+        let small = brush.physical_brush_params(1.0);
+        let mut big = small.clone();
+        big.size = 48.0;
+
+        // Reference: fresh small render on a clean canvas.
+        let mut reference = Image::new(160, 80, Rgba::TRANSPARENT);
+        crita_brush_engine::StrokeCommand {
+            points: points.clone(),
+            brush: small.clone(),
+        }
+        .play_from_brush(&mut reference);
+
+        // Live: paint small (captures tiles), grow, shrink.
+        let mut live = stroke_into(&mut canvas, &points, small.clone());
+        live.rerender(&mut canvas, big);
+        live.rerender(&mut canvas, small);
+        assert_eq!(
+            canvas.data, reference.data,
+            "após crescer e encolher, igual a um render pequeno limpo (sem borrão)"
         );
     }
 }
