@@ -923,9 +923,17 @@ fn map_curve_option_params_into(
     let sensor_blob = param(&format!("{opt}Sensor"));
     let blob_sensors: Vec<(SensorId, Option<CubicCurve>, bool)> =
         sensor_blob.map(sensors_from_blob).unwrap_or_default();
-    let blob_has_valid = blob_sensors
+    // A real (non-identity) curve on an ACTIVE sensor is the one we promote as
+    // the common curve; only when no active sensor carries one do we fall back
+    // to an inactive sensor's curve (explained at the promotion site below).
+    let active_curve = blob_sensors
         .iter()
-        .any(|(_, c, _)| c.as_ref().is_some_and(|cv| !cv.is_identity()));
+        .find(|(_, c, active)| *active && c.as_ref().is_some_and(|cv| !cv.is_identity()));
+    let inactive_curve = blob_sensors
+        .iter()
+        .find(|(_, c, active)| !*active && c.as_ref().is_some_and(|cv| !cv.is_identity()));
+    let promoted_curve = active_curve.or(inactive_curve);
+    let blob_has_valid = promoted_curve.is_some();
 
     // ---- legacy `<Sensor><Opt>` prefix flags ------------------------------
     // `Pressure<Opt>` is NOT a sensor flag: in Krita 5 it is the option's
@@ -1025,14 +1033,13 @@ fn map_curve_option_params_into(
     // If no shared curve is set but the option shares one curve and a parsed
     // `…Sensor` carries a real `<curve>`, adopt it as the common curve so the
     // UI (`dynamics_tab`) and the engine (`sensors`) display/apply it.
+    // Prefer an ACTIVE sensor's curve; fall back to an inactive one only when
+    // NO active sensor has a non-identity curve.
     if common_curve.map(|c| c.trim().is_empty()).unwrap_or(true)
         && target.use_same_curve
         && blob_has_valid
     {
-        if let Some((_, Some(cv), _)) = blob_sensors
-            .iter()
-            .find(|(_, c, _)| c.as_ref().is_some_and(|cv| !cv.is_identity()))
-        {
+        if let Some((_, Some(cv), _)) = promoted_curve {
             target.common_curve = cv.clone();
             any = true;
         }
@@ -1152,11 +1159,24 @@ fn sensors_from_blob(blob: &str) -> Vec<(SensorId, Option<CubicCurve>, bool)> {
         };
         let id = &body[..endq];
         let consumed = &body[endq + 1..];
+        // Restrict the `<curve>` search to THIS `<params>` element: stop at the
+        // first `</params>`, self-closing `/>` or the next `<params`. Otherwise a
+        // sensor with no `<curve>` (e.g. `<params id="fuzzy"></params>`) would
+        // steal the curve of the following `<params>`.
+        let scope = {
+            let mut end = consumed.len();
+            for delim in ["</params>", "/>", "<params"] {
+                if let Some(p) = consumed.find(delim) {
+                    end = end.min(p);
+                }
+            }
+            &consumed[..end]
+        };
         if let Some(sid) = map_sensor_id(id) {
-            let curve = consumed
+            let curve = scope
                 .find("<curve>")
                 .and_then(|cs| {
-                    let after_c = &consumed[cs + 7..];
+                    let after_c = &scope[cs + 7..];
                     after_c.find("</curve>").map(|ce| after_c[..ce].trim())
                 })
                 .filter(|t| !t.is_empty())
@@ -2352,6 +2372,60 @@ mod tests {
         assert!(mb.opacity_option.is_checked);
         assert!(mb.opacity_option.use_curve);
         assert!(!rep.unsupported_fields.iter().any(|f| f == "MaskedBrush"));
+    }
+
+    #[test]
+    fn sensors_from_blob_textual_fallback_does_not_steal_next_curve() {
+        // Malformed XML (unclosed `<params` with an invalid attribute value) so
+        // the roxmltree pass fails and the textual fallback runs: the first
+        // sensor has NO curve and must not take the second sensor's curve.
+        let broken = r#"<params id="fuzzy"></params><params id="pressure" x=%><curve>0,0;0.1,1;1,1;</curve></params>"#;
+        let parsed = sensors_from_blob(broken);
+        assert_eq!(parsed.len(), 2, "dois sensores: {parsed:?}");
+        assert_eq!(parsed[0].0, SensorId::FuzzyPerDab);
+        assert!(
+            parsed[0].1.is_none(),
+            "fuzzy sem <curve> fica None: {:?}",
+            parsed[0].1
+        );
+        assert_eq!(parsed[1].0, SensorId::Pressure);
+        let curve = parsed[1].1.as_ref().expect("pressure tem a própria curva");
+        assert!(
+            (curve.value(0.1) - 1.0).abs() < 0.05,
+            "curva do pressure value(0.1)≈1 ({})",
+            curve.value(0.1)
+        );
+    }
+
+    #[test]
+    fn common_curve_promotion_prefers_active_sensor() {
+        // No `commonCurve`, UseSameCurve=true: the promoted curve must come from
+        // the ACTIVE sensor (fuzzy), not the inactive one (pressure, listed first).
+        let xml = r#"<Preset paintopid="paintbrush" name="C">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterSensor" type="string"><![CDATA[<!DOCTYPE params><params id="sensorslist">
+                <params id="pressure" is_active="false"><curve>0,1;1,0;</curve></params>
+                <params id="fuzzy" is_active="true"><curve>0,0;0.2,1;1,1;</curve></params>
+            </params>]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("C")).unwrap();
+        let sc = &p.masked_brush.scatter_option;
+        assert!(sc.use_same_curve);
+        // fuzzy curve: value(0.2) ≈ 1 and value(0.0) ≈ 0; the pressure curve
+        // value(0.0) would be 1 — so the two are distinguishable.
+        assert!(
+            (sc.common_curve.value(0.0) - 0.0).abs() < 0.05,
+            "curva promovida é a do sensor ativo (value(0)≈0, veio {})",
+            sc.common_curve.value(0.0)
+        );
+        assert!(
+            (sc.common_curve.value(0.2) - 1.0).abs() < 0.05,
+            "curva do fuzzy value(0.2)≈1 ({})",
+            sc.common_curve.value(0.2)
+        );
     }
 
     #[test]

@@ -184,7 +184,7 @@ pub(crate) fn rasterize_secondary_segment(
     if diameter <= 0.25 {
         return;
     }
-    let step = secondary_spacing(mb, params, diameter);
+    let (step_x, step_y) = secondary_spacing(mb, params, diameter);
     let target = sample.pos;
     let stamp = |x: f32, y: f32| {
         let s = PenSample {
@@ -297,7 +297,9 @@ pub(crate) fn rasterize_secondary_segment(
         // Reclaim the scratch buffer for the next secondary dab (zero alloc).
         state.mask_scratch = mask.into_data();
     };
-    state.state.line_to(step, target.0, target.1, stamp);
+    state
+        .state
+        .line_to_aniso(step_x, step_y, target.0, target.1, stamp);
 }
 
 /// Spikes used for the secondary dab grid / scatter diameter: only the
@@ -311,11 +313,14 @@ fn tip_spikes(mb: &MaskedBrush) -> u32 {
     }
 }
 
-/// Distance between secondary dabs (px). Mirrors `dynamics::effective_spacing_px`
-/// for the secondary tip: `auto_spacing` (Krita `calcAutoSpacing`) or
-/// `spacing · diameter`, with the `tip.ratio` shortening the short axis, in
-/// physical px via `params.device_scale`, floored at `0.5 · device_scale`.
-fn secondary_spacing(mb: &MaskedBrush, params: &PixelBrushParams, diameter: f32) -> f32 {
+/// Per-axis distance between secondary dabs (physical px). Mirrors
+/// `dynamics::effective_spacing_px` for the secondary tip: `auto_spacing`
+/// (Krita `calcAutoSpacing`) or `spacing · diameter`, with `tip.ratio`
+/// shortening the short axis, in physical px via `params.device_scale`, each
+/// axis floored at `0.5 · device_scale`. Returning `(step_x, step_y)` lets the
+/// anisotropic `line_to_aniso` keep the short axis tight (no seams on a
+/// low-ratio tip), like the primary brush.
+fn secondary_spacing(mb: &MaskedBrush, params: &PixelBrushParams, diameter: f32) -> (f32, f32) {
     let ds = params.device_scale.max(1.0);
     let width_doc = diameter / ds;
     let (wx_doc, wy_doc) = if tip_spikes(mb) > 2 {
@@ -332,7 +337,7 @@ fn secondary_spacing(mb: &MaskedBrush, params: &PixelBrushParams, diameter: f32)
         (wx_doc * mb.spacing, wy_doc * mb.spacing)
     };
     let min = 0.5 * ds;
-    (base_x * ds).max(min).max(base_y * ds).max(min)
+    ((base_x * ds).max(min), (base_y * ds).max(min))
 }
 
 fn scatter_secondary(
@@ -512,9 +517,8 @@ mod tests {
             device_scale: 1.0,
             ..Default::default()
         };
-        // The per-axis step uses the short axis too (ratio shortens it), so the
-        // scalar reduced step is max over the axes: 10 % of 40 px = 4 px square,
-        // 10 % of 40·0.5 = 2 px on a half-ratio tip.
+        // The step is anisotropic: 10 % of 40 px = 4 px on X; `tip.ratio`
+        // shortens the short (Y) axis, so ratio 0.5 → (4.0, 2.0).
         let manual = MaskedBrush {
             spacing: 0.1,
             tip: crate::mask::BrushTip {
@@ -524,7 +528,7 @@ mod tests {
             },
             ..MaskedBrush::default()
         };
-        assert!(approx(secondary_spacing(&manual, &params, 40.0), 4.0));
+        assert_eq!(secondary_spacing(&manual, &params, 40.0), (4.0, 4.0));
         let low_ratio = MaskedBrush {
             tip: crate::mask::BrushTip {
                 ratio: 0.5,
@@ -532,9 +536,9 @@ mod tests {
             },
             ..manual.clone()
         };
-        assert!(approx(secondary_spacing(&low_ratio, &params, 40.0), 4.0));
+        assert_eq!(secondary_spacing(&low_ratio, &params, 40.0), (4.0, 2.0));
 
-        // Auto spacing: coeff·(d<1 ? d : √d) = √40 ≈ 6.32.
+        // Auto spacing: coeff·(d<1 ? d : √d) = √40 ≈ 6.32 per axis (square here).
         let auto = MaskedBrush {
             tip: crate::mask::BrushTip {
                 auto_spacing: true,
@@ -545,10 +549,8 @@ mod tests {
             },
             ..MaskedBrush::default()
         };
-        assert!(approx(
-            secondary_spacing(&auto, &params, 40.0),
-            40.0f32.sqrt()
-        ));
+        let (ax, ay) = secondary_spacing(&auto, &params, 40.0);
+        assert!(approx(ax, 40.0f32.sqrt()) && approx(ay, 40.0f32.sqrt()));
 
         // A fractional spacing is device-scale independent in physical px
         // (physical diameter = doc·ds, step = frac·diameter).
@@ -556,14 +558,70 @@ mod tests {
             device_scale: 2.0,
             ..Default::default()
         };
-        assert!(approx(secondary_spacing(&manual, &params2, 40.0), 4.0));
+        assert_eq!(secondary_spacing(&manual, &params2, 40.0), (4.0, 4.0));
         // Auto spacing measures √(doc px) then scales back to physical, so
         // device_scale DOES matter: coeff·√(diameter/ds)·ds = coeff·√(diameter·ds).
         let expect_auto_ds2 = 40.0f32.sqrt() * 2.0f32.sqrt();
-        assert!(approx(
-            secondary_spacing(&auto, &params2, 40.0),
-            expect_auto_ds2
-        ));
+        let (bx, by) = secondary_spacing(&auto, &params2, 40.0);
+        assert!(approx(bx, expect_auto_ds2) && approx(by, expect_auto_ds2));
+    }
+
+    /// On a low-ratio tip, a vertical stroke must emit MORE secondary dabs than
+    /// a horizontal one of the same length (the short axis is stepped tighter).
+    #[test]
+    fn rasterize_secondary_anisotropic_vertical_uses_short_axis() {
+        let mut mb = MaskedBrush {
+            enabled: true,
+            size: 40.0,
+            spacing: 0.1,
+            tip: crate::mask::BrushTip {
+                ratio: 0.25,
+                auto_spacing: false,
+                spikes: 2,
+                ..crate::mask::BrushTip::default()
+            },
+            ..MaskedBrush::default()
+        };
+        mb.opacity_option.use_curve = false;
+        mb.flow_option.use_curve = false;
+        let params = PixelBrushParams {
+            size: 40.0,
+            ..Default::default()
+        };
+        // Draw a horizontal and a vertical segment of the same length in ONE
+        // call each and count the secondary dabs (`dab_count`).
+        let count = |dx: f32, dy: f32| -> u32 {
+            let mut st = MaskedStroke::default();
+            st.reset_with_seed(7);
+            // Prime `last` at the origin (the first dab is always stamped).
+            rasterize_secondary_segment(
+                &mb,
+                &params,
+                &mut MaskingBuffer::default(),
+                &mut st,
+                &PenSample::mouse(0.0, 0.0),
+                40.0,
+            );
+            let before = st.metrics.dab_count();
+            rasterize_secondary_segment(
+                &mb,
+                &params,
+                &mut MaskingBuffer::default(),
+                &mut st,
+                &PenSample::mouse(dx, dy),
+                40.0,
+            );
+            st.metrics.dab_count() - before
+        };
+        // 200 px long segments; labels are physical px.
+        let horizontal = count(200.0, 0.0);
+        let vertical = count(0.0, 200.0);
+        assert!(
+            vertical > horizontal,
+            "traço vertical em ratio 0.25 gera mais dabs que o horizontal ({vertical} vs {horizontal})"
+        );
+        // Sanity: both actually paint.
+        assert!(horizontal > 0 && vertical > 0);
     }
 
     /// Masked rotation driven by FuzzyPerDab varies from dab to dab, bounded by
