@@ -43,7 +43,7 @@ import json
 import os
 import time
 
-Krita = InfoObject = ManagedColor = QPointF = QColor = None
+Krita = InfoObject = ManagedColor = QPointF = QPoint = QColor = None
 try:
     from krita import Krita, InfoObject, ManagedColor  # noqa: F401
 
@@ -51,18 +51,70 @@ try:
     # the running Krita's Qt) and fall back to PyQt5. Importing the WRONG PyQt is
     # fatal in Krita (it raises on purpose), so we only keep the matching one.
     try:
-        from PyQt6.QtCore import QPointF  # noqa: F401
+        from PyQt6.QtCore import QPointF, QPoint  # noqa: F401
         from PyQt6.QtGui import QColor  # noqa: F401
     except Exception:
-        from PyQt5.QtCore import QPointF  # noqa: F401
+        from PyQt5.QtCore import QPointF, QPoint  # noqa: F401
         from PyQt5.QtGui import QColor  # noqa: F401
 except Exception:  # pragma: no cover - only importable inside Krita
-    Krita = InfoObject = ManagedColor = QPointF = QColor = None
+    Krita = InfoObject = ManagedColor = QPointF = QPoint = QColor = None
 
 
 def _load_manifest(base_dir):
     with open(os.path.join(base_dir, "manifest.json"), "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def _read_kpp_preset_name(path):
+    """Read the internal preset `name` from a .kpp (PNG `preset` text/zTXt/iTXt
+    chunk). Krita's `resources("preset")` are keyed by THIS name, not by the
+    file name, so matching must use it (e.g. 'c) SK2-02 2B Pencil TILT')."""
+    import struct
+    import zlib
+    import re
+
+    try:
+        data = open(path, "rb").read()
+    except Exception:
+        return None
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    xml = None
+    while pos + 8 <= len(data):
+        try:
+            ln = struct.unpack(">I", data[pos:pos + 4])[0]
+        except Exception:
+            break
+        typ = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + ln]
+        if typ == b"tEXt":
+            k, _, v = body.partition(b"\x00")
+            if k == b"preset":
+                xml = v.decode("latin1")
+        elif typ == b"zTXt":
+            k, _, r = body.partition(b"\x00")
+            if k == b"preset":
+                try:
+                    xml = zlib.decompress(r[1:]).decode("latin1")
+                except Exception:
+                    pass
+        elif typ == b"iTXt":
+            parts = body.split(b"\x00", 5)
+            if parts and parts[0] == b"preset" and len(parts) > 5:
+                comp = parts[1]
+                txt = parts[5]
+                try:
+                    xml = (zlib.decompress(txt) if comp == b"\x01" else txt).decode("utf-8")
+                except Exception:
+                    pass
+        pos += 12 + ln
+        if typ == b"IEND":
+            break
+    if not xml:
+        return None
+    m = re.search(r'<Preset[^>]*\bname="([^"]*)"', xml)
+    return m.group(1) if m else None
 
 
 def _norm(name):
@@ -155,18 +207,34 @@ def _paint_stroke(layer, stroke, version):
         )
     if not stroke:
         return
+    def line(x0, y0, x1, y1, p0, p1):
+        # Some builds expose paintLine(QPoint, QPoint, ...) (integer points),
+        # others paintLine(QPointF, QPointF, ...). Try the float overload first
+        # and fall back to the integer one on a SIP type error.
+        try:
+            layer.paintLine(QPointF(x0, y0), QPointF(x1, y1), p0, p1)
+        except TypeError:
+            layer.paintLine(
+                QPoint(int(round(x0)), int(round(y0))),
+                QPoint(int(round(x1)), int(round(y1))),
+                p0,
+                p1,
+            )
+
     if len(stroke) == 1:
         s = stroke[0]
         p = float(s.get("pressure", 1.0))
         # A single pressed point (airbrush hold). NOTE: paintLine is
         # synchronous, so no wall-clock ticks are produced; see module docstring.
-        layer.paintLine(QPointF(s["x"], s["y"]), QPointF(s["x"], s["y"]), p, p)
+        line(float(s["x"]), float(s["y"]), float(s["x"]), float(s["y"]), p, p)
         return
     for i in range(len(stroke) - 1):
         s0, s1 = stroke[i], stroke[i + 1]
-        layer.paintLine(
-            QPointF(float(s0["x"]), float(s0["y"])),
-            QPointF(float(s1["x"]), float(s1["y"])),
+        line(
+            float(s0["x"]),
+            float(s0["y"]),
+            float(s1["x"]),
+            float(s1["y"]),
             float(s0.get("pressure", 1.0)),
             float(s1.get("pressure", 1.0)),
         )
@@ -204,7 +272,13 @@ def run(base_dir):
     for case in manifest.get("cases", []):
         cid = case["id"]
         kpp = os.path.join(base_dir, case["kpp_path"])
-        preset_name = os.path.splitext(os.path.basename(kpp))[0]
+        # Krita lists presets by their INTERNAL name; read it from the .kpp so
+        # 'sk2_02_2b_pencil_tilt.kpp' matches 'c) SK2-02 2B Pencil TILT'.
+        preset_name = (
+            case.get("preset_name")
+            or _read_kpp_preset_name(kpp)
+            or os.path.splitext(os.path.basename(kpp))[0]
+        )
         print("\n== %s (%s)" % (cid, preset_name))
 
         instance.setBatchmode(True)
