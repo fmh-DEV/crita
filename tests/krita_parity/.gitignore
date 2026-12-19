@@ -1,3 +1,9 @@
+# Harness outputs (never commit captures/reports).
 out/
 ref/
 krita_meta.json
+
+# Real third-party presets are NOT vendored: copy your own .kpp files here
+# (see README). Only the synthetic smoke preset is tracked.
+presets/*
+!presets/synthetic_smoke.kpp

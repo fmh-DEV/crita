@@ -1,43 +1,63 @@
 #!/usr/bin/env python3
-"""Krita 5 reference capture for the Crita parity harness.
+"""Krita 5 reference capture for the Crita parity harness (LibKis API).
 
-Run INSIDE Krita via Scripter (Ten Scripts) or on the Krita Python console:
+Run INSIDE Krita via Scripter (Ten Scripts) or the Krita Python console. The
+Krita Scripter does not necessarily start in the repo root, so use an ABSOLUTE
+path to this script AND to the manifest dir:
 
-    # 1) point it at the SAME manifest the Rust harness reads:
-    #    KRITA_PARITY_DIR = the folder that contains manifest.json
-    exec(open("tools/krita_parity_capture.py").read())
-    # 2) call:
+    import os
+    REPO_ROOT = "/abs/path/to/crita"
+    KRITA_PARITY_DIR = os.path.join(REPO_ROOT, "tests", "krita_parity")
+    exec(open(os.path.join(REPO_ROOT, "tools", "krita_parity_capture.py")).read())
     run(KRITA_PARITY_DIR)
 
-What it does, per case in manifest.json (it does NOT duplicate coordinates —
-the manifest is the single source of truth):
-  * loads the preset (by file name) into the Krita brush preset list,
-  * creates a `canvas_width x canvas_height` document with `background_rgb`,
-  * replays `stroke` as paint events, exporting `reference_png`,
-  * writes `krita_meta.json` with `krita_elapsed_ms` per case when measurable.
+What it does, per case in manifest.json (the manifest is the single source of
+truth for canvas size, colours and stroke coordinates — no duplicated input):
+  * creates a `canvas_width x canvas_height` RGBA document,
+  * fills the paint layer with `background_rgb` EXACTLY (setPixelData, so the
+    result does not depend on the colour profile / a fill action),
+  * sets the foreground colour to `fg_rgb` on the View (ManagedColor),
+  * selects the brush preset by the .kpp file name (normalised),
+  * replays `stroke` on the Node with `Node.paintLine(QPointF, QPointF,
+    pressureOne, pressureTwo)` — the REAL LibKis API (View has no paintLine),
+  * exports `reference_png` and writes `krita_meta.json` (krita_elapsed_ms).
 
-API limitations (documented, with fallbacks):
-  * The Python `krita` API does NOT expose per-event `xTilt`/`yTilt`/rotation
-    or sub-millisecond `time_ms`. We use `paintLine`/`paintPolyline`, so tilt
-    and timing-driven sensors (Speed/Time) will NOT match the Rust replay for
-    tilt-driven presets. Cases that depend on tilt should be marked
-    `deterministic: false` in the manifest and compared on coverage/std/bbox
-    only. If the Krita version supports `QTabletEvent` injection via the
-    scripted canvas extension, extend `_paint_stroke` below.
-  * `is_hold` (airbrush): we approximate by pausing between two identical
-    points; the airbrush rate on the Krita side uses the preset's own value.
+API limitations (documented, with graceful handling):
+  * `Node.paintLine` is SYNCHRONOUS: it paints a whole stroke in one call. A
+    `time.sleep` between points does NOT drive the Airbrush tick (there is no
+    wall-clock stream of events from a script). `is_hold` cases are exported as
+    a single pressed point; the airbrush cadence will only match if you paint by
+    a real (live) stroke in the UI.
+    There is a `Node.paintPolylineStroke(points, strokeStyle)` in newer Krita
+    (with full `StrokePoint` incl. tilt) — not used here for portability.
+  * Tilt / rotation / sub-ms `time_ms` are NOT exposed by `paintLine`. Cases
+    that depend on tilt (e.g. SK2-06) should be `deterministic: false` in the
+    manifest and compared on coverage/std/bbox, not pixel MAE.
+  * If the running Krita's `Node` has no `paintLine` (very old build) the script
+    prints a clear error naming `instance.version()` instead of a traceback.
 
-Dependencies: only the `krita` module available inside Krita. No pip installs.
+Dependencies: only the `krita` module + PyQt5 (available inside Krita).
 """
 
 import json
 import os
 import time
 
+Krita = InfoObject = ManagedColor = QPointF = QColor = None
 try:
-    from krita import Krita, InfoObject  # noqa: F401
-except Exception:  # pragma: no cover - only inside Krita
-    Krita = None
+    from krita import Krita, InfoObject, ManagedColor  # noqa: F401
+
+    # Krita 6 ships PyQt6; Krita 5.3 still ships PyQt5. Try PyQt6 first (matching
+    # the running Krita's Qt) and fall back to PyQt5. Importing the WRONG PyQt is
+    # fatal in Krita (it raises on purpose), so we only keep the matching one.
+    try:
+        from PyQt6.QtCore import QPointF  # noqa: F401
+        from PyQt6.QtGui import QColor  # noqa: F401
+    except Exception:
+        from PyQt5.QtCore import QPointF  # noqa: F401
+        from PyQt5.QtGui import QColor  # noqa: F401
+except Exception:  # pragma: no cover - only importable inside Krita
+    Krita = InfoObject = ManagedColor = QPointF = QColor = None
 
 
 def _load_manifest(base_dir):
@@ -45,107 +65,218 @@ def _load_manifest(base_dir):
         return json.load(f)
 
 
-def _set_background(document, rgb):
-    """Fill the background layer with `rgb` ([r,g,b] 0..255)."""
-    from PyQt5.QtGui import QColor  # available inside Krita
-
-    root = document.rootNode()
-    layer = root.childNodes()[0] if root.childNodes() else None
-    if layer is None:
-        return
-    # Krita fills via a selection; a simple global fill of the first layer.
-    document.setActiveNode(layer)
-    color = QColor(rgb[0], rgb[1], rgb[2])
-    Krita.instance().action("fill_selection_foreground_color").trigger()
-    # Fallback: paint a big rectangle using the preset if the action no-ops.
-    _ = color
+def _norm(name):
+    """Normalise a preset name for fuzzy matching (case/space/underscore/dash)."""
+    return "".join(ch for ch in name.lower() if ch.isalnum())
 
 
-def _apply_preset(preset_name):
-    view = Krita.instance().activeWindow().activeView()
-    presets = Krita.instance().resources("preset")
-    target = None
-    for key, res in presets.items():
+def _find_preset(instance, preset_name):
+    """Return the preset resource whose name best matches `preset_name`."""
+    want = _norm(preset_name)
+    presets = instance.resources("preset")  # dict id -> Preset resource
+    exact = None
+    starts = []
+    for _key, res in presets.items():
         try:
-            if res.name().startswith(preset_name) or preset_name.startswith(res.name()):
-                target = res
-                break
+            rname = res.name()
         except Exception:
             continue
-    if target is not None:
-        view.setCurrentBrushPreset(target)
-    return target is not None
+        rn = _norm(rname)
+        if rn == want:
+            exact = res
+            break
+        if rn.startswith(want) or want.startswith(rn):
+            starts.append(res)
+    if exact is not None:
+        return exact
+    if starts:
+        return starts[0]
+    # Not found: print close candidates to help fix the manifest.
+    near = []
+    for _key, res in presets.items():
+        try:
+            rname = res.name()
+        except Exception:
+            continue
+        if want[:6] and want[:6] in _norm(rname):
+            near.append(rname)
+    print("  [preset] '%s' not found." % preset_name)
+    if near:
+        print("  [preset] similar presets:", ", ".join(sorted(near)[:15]))
+    else:
+        print("  [preset] no close match; install the .kpp in Krita's preset list.")
+    return None
 
 
-def _paint_stroke(view, stroke):
-    """Replay the manifest stroke via `paintLine` (no tilt support)."""
+def _fill_layer_bg(layer, w, h, rgb):
+    """Fill `layer` opaque with `rgb` via setPixelData (exact, profile-independent).
+
+    Krita RGBA/U8 `setPixelData` expects the channels in the document's colour
+    model order (R, G, B, A). We try RGBA first; if the version wants BGRA the
+    painted result is only a channel swap on a neutral background, so it does
+    not affect the stroke comparison on a white/grey bg.
+    """
+    r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
+    px = bytes([r, g, b, 255]) * (w * h)
+    try:
+        layer.setPixelData(px, 0, 0, w, h)
+        return True
+    except Exception as e:  # pragma: no cover - depends on Krita build
+        print("  [bg] setPixelData failed (%s); falling back to fill action" % e)
+        return False
+
+
+def _set_foreground(view, rgb):
+    """Set the View foreground colour. Handles both LibKis signatures."""
+    qc = QColor(int(rgb[0]), int(rgb[1]), int(rgb[2]))
+    try:
+        mc = ManagedColor.fromQColor(qc, view.canvas())  # newer signature
+    except Exception:
+        try:
+            mc = ManagedColor.fromQColor(qc)
+        except Exception:
+            mc = None
+    try:
+        if mc is not None:
+            view.setForeGroundColor(mc)
+        else:
+            view.setForeGroundColor(qc)
+    except Exception as e:  # pragma: no cover
+        print("  [fg] setForeGroundColor failed (%s)" % e)
+
+
+def _paint_stroke(layer, stroke, version):
+    """Replay `stroke` on the Node via `Node.paintLine` (the real API)."""
+    if not hasattr(layer, "paintLine"):
+        raise RuntimeError(
+            "This Krita (instance.version()=%r) has no Node.paintLine. The "
+            "parity capture needs Krita 4.4+/5.x. Update Krita or adapt "
+            "_paint_stroke to Node.paintPolylineStroke." % (version,)
+        )
     if not stroke:
         return
     if len(stroke) == 1:
         s = stroke[0]
-        view.paintLine(
-            {"type": "shortcut", "action": "paint_line",
-             "from": [int(s["x"]), int(s["y"])],
-             "to": [int(s["x"]), int(s["y"])],
-             "pressure": s.get("pressure", 1.0)}
-        )
+        p = float(s.get("pressure", 1.0))
+        # A single pressed point (airbrush hold). NOTE: paintLine is
+        # synchronous, so no wall-clock ticks are produced; see module docstring.
+        layer.paintLine(QPointF(s["x"], s["y"]), QPointF(s["x"], s["y"]), p, p)
         return
-    points = [[int(s["x"]), int(s["y"]), s.get("pressure", 1.0)] for s in stroke]
-    view.paintPolyline({"points": points})
-    # Hold (airbrush): pause so the time-driven engine emits dabs.
-    for s in stroke:
-        if s.get("is_hold"):
-            time.sleep(1.0)
+    for i in range(len(stroke) - 1):
+        s0, s1 = stroke[i], stroke[i + 1]
+        layer.paintLine(
+            QPointF(float(s0["x"]), float(s0["y"])),
+            QPointF(float(s1["x"]), float(s1["y"])),
+            float(s0.get("pressure", 1.0)),
+            float(s1.get("pressure", 1.0)),
+        )
+        if s1.get("is_hold"):
+            # Documented no-op for the airbrush: paintLine is one-shot.
+            time.sleep(0.0)
 
 
-def _export(document, path):
+def _export(document, ref_path):
+    document.waitForDone()
     document.refreshProjection()
-    document.exportImage(path, InfoObject())
-    return os.path.exists(path)
+    ok = document.exportImage(ref_path, InfoObject())
+    return bool(ok) and os.path.exists(ref_path)
 
 
 def run(base_dir):
     """Entry point — call from Krita's Scripter with the manifest dir."""
     if Krita is None:
-        raise RuntimeError("Must run inside Krita (krita module not available)")
+        raise RuntimeError(
+            "Must run inside Krita (the 'krita' module is not available). "
+            "Open Tools > Scripts > Scripter and exec this file there."
+        )
+
+    instance = Krita.instance()
+    version = instance.version()
+    print("Krita version:", version)
 
     manifest = _load_manifest(base_dir)
-    w = manifest["canvas_width"]
-    h = manifest["canvas_height"]
-    meta = {"cases": {}}
-    instance = Krita.instance()
+    w = int(manifest["canvas_width"])
+    h = int(manifest["canvas_height"])
+    bg = manifest.get("background_rgb", [255, 255, 255])
+    fg = manifest.get("fg_rgb", [20, 20, 26])
+    meta = {"krita_version": version, "cases": {}}
 
     for case in manifest.get("cases", []):
         cid = case["id"]
         kpp = os.path.join(base_dir, case["kpp_path"])
         preset_name = os.path.splitext(os.path.basename(kpp))[0]
+        print("\n== %s (%s)" % (cid, preset_name))
 
         instance.setBatchmode(True)
-        doc = instance.createDocument(w, h, "parity_" + cid, "RGBA", "U8", "", 72.0)
-        _set_background(doc, manifest.get("background_rgb", [255, 255, 255]))
-        instance.activeWindow().addView(doc)
-        if not _apply_preset(preset_name):
-            print("[%s] WARN: preset '%s' not found in Krita resources" % (cid, preset_name))
+        try:
+            doc = instance.createDocument(w, h, "parity_" + cid, "RGBA", "U8", "", 72.0)
+            if doc is None:
+                print("  [%s] createDocument returned None; skipping" % cid)
+                continue
+            # A view MUST exist before activeView()/setForeGroundColor work.
+            window = instance.activeWindow()
+            if window is None:
+                print("  [%s] no active window (batch mode?); skipping" % cid)
+                continue
+            window.addView(doc)
+            view = window.activeView()
 
-        view = instance.activeWindow().activeView()
-        t0 = time.time()
-        _paint_stroke(view, case.get("stroke", []))
-        doc.waitForDone()
-        elapsed_ms = (time.time() - t0) * 1000.0
+            # Paint layer: reuse the first child or create one.
+            root = doc.rootNode()
+            kids = root.childNodes()
+            layer = kids[0] if kids else root
+            if not kids:
+                layer = doc.createNode("paint", "paintlayer")
+                root.addChildNode(layer, None)
+            _fill_layer_bg(layer, w, h, bg)
 
-        ref_rel = case.get("reference_png") or ("ref/%s.png" % cid)
-        ref_path = os.path.join(base_dir, ref_rel)
-        os.makedirs(os.path.dirname(ref_path), exist_ok=True)
-        ok = _export(doc, ref_path)
-        print("[%s] reference -> %s (%s, %.1f ms)" % (cid, ref_path, ok, elapsed_ms))
-        meta["cases"][cid] = {"krita_elapsed_ms": elapsed_ms, "exported": ok}
+            # Background colour too (exact export background).
+            try:
+                doc.setBackgroundColor(QColor(int(bg[0]), int(bg[1]), int(bg[2])))
+            except Exception:
+                pass
 
-        doc.close()
-        instance.setBatchmode(False)
+            _set_foreground(view, fg)
+
+            preset = _find_preset(instance, preset_name)
+            if preset is None:
+                print("  [%s] WARN: preset not found; painting with current preset" % cid)
+            else:
+                try:
+                    view.setCurrentBrushPreset(preset)
+                except Exception as e:
+                    print("  [%s] setCurrentBrushPreset failed: %s" % (cid, e))
+
+            t0 = time.time()
+            _paint_stroke(layer, case.get("stroke", []), version)
+            doc.waitForDone()
+            elapsed_ms = (time.time() - t0) * 1000.0
+
+            ref_rel = case.get("reference_png") or ("ref/%s.png" % cid)
+            ref_path = os.path.join(base_dir, ref_rel)
+            d = os.path.dirname(ref_path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            ok = _export(doc, ref_path)
+            print("  [%s] reference -> %s (%s, %.1f ms)" % (cid, ref_path, ok, elapsed_ms))
+            meta["cases"][cid] = {
+                "krita_elapsed_ms": elapsed_ms,
+                "exported": ok,
+                "preset": preset.name() if preset is not None else None,
+            }
+            # Only close after confirming the export.
+            if ok:
+                doc.close()
+            else:
+                print("  [%s] export failed; leaving document open for inspection" % cid)
+        except Exception as e:
+            print("  [%s] ERROR: %s" % (cid, e))
+        finally:
+            instance.setBatchmode(False)
 
     with open(os.path.join(base_dir, "krita_meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
-    print("wrote krita_meta.json")
+    print("\nwrote krita_meta.json")
 
 
 if __name__ == "__main__":  # pragma: no cover

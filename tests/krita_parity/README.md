@@ -6,22 +6,64 @@ coordinates — the capture script reuses it, no duplicated coordinates).
 
 ## 1. Generate Krita references
 
-1. Copy the `.kpp` presets you want to test next to this folder (or edit
-   `kpp_path` in `manifest.json`).
-2. Open **Krita → Tools → Scripts → Scripter** (or the Python console) and run:
+1. Put the `.kpp` presets named in `manifest.json` in `presets/` (they are
+   git-ignored — real third-party presets are not vendored; only the synthetic
+   `presets/synthetic_smoke.kpp` ships). To extract the bundled SK2 set:
+   `unzip -j "/Applications/krita.app/Contents/../Sketch_V2_with_TILT.bundle"`
+   or `unzip ~/Library/Application\ Support/krita/Sketch_V2_with_TILT.bundle
+   "paintoppresets/*"`. Cursor/rename the files to match `kpp_path`.
+2. Open **Krita → Tools → Scripts → Scripter** (or the Python console). The
+   Scripter does not start in the repo root, so use ABSOLUTE paths for both the
+   script and the manifest dir:
 
    ```python
-   KRITA_PARITY_DIR = "/abs/path/to/tests/krita_parity"
-   exec(open("tools/krita_parity_capture.py").read())
+   import os
+   REPO_ROOT = "/abs/path/to/crita"          # <- your checkout
+   KRITA_PARITY_DIR = os.path.join(REPO_ROOT, "tests", "krita_parity")
+   exec(open(os.path.join(REPO_ROOT, "tools", "krita_parity_capture.py")).read())
    run(KRITA_PARITY_DIR)
    ```
 
    It writes `ref/<id>.png` per case (path from `reference_png`) and a
-   `krita_meta.json` with `krita_elapsed_ms`.
+   `krita_meta.json` with `krita_elapsed_ms` and the matched `preset` name.
 
-   > API caveat: the Krita Python API cannot inject per-event tilt / rotation
-   > or sub-ms `time_ms`. Tilt-driven presets (e.g. `SK2-06`) should be marked
+   The script uses the REAL LibKis API: `Node.paintLine(QPointF, QPointF,
+   pressureOne, pressureTwo)` on the paint layer — **not** `View.paintLine`
+   (which does not exist). The preset is matched by the `.kpp` file name
+   (case/space-insensitive); if it is missing the script prints similar preset
+   names to help you fix `kpp_path`.
+
+   > API caveats: `Node.paintLine` is synchronous (a whole stroke in one call),
+   > so `time.sleep` cannot drive the Airbrush tick — `is_hold` cases export a
+   > single pressed point. Per-event tilt / rotation / sub-ms `time_ms` are not
+   > injectable either. Tilt-driven presets (e.g. `SK2-06`) should be
    > `deterministic: false`; compare them on coverage/std/bbox, not pixel MAE.
+
+### macOS / Krita 6 — using Scripter (recommended)
+
+Krita 6 (PyQt6) and 5.3 (PyQt5) are both supported by the script (PyQt6 is tried
+first). On macOS the Scripter does not start in the repo root, so use absolute
+paths:
+
+```python
+import os
+REPO_ROOT = "/abs/path/to/crita"          # <- your checkout
+KRITA_PARITY_DIR = os.path.join(REPO_ROOT, "tests", "krita_parity")
+exec(open(os.path.join(REPO_ROOT, "tools", "krita_parity_capture.py")).read())
+run(KRITA_PARITY_DIR)
+```
+
+### macOS / Krita 6 — using `kritarunner` (headless)
+
+`kritarunner` exists at `/Applications/krita.app/Contents/MacOS/kritarunner`
+(Krita 6.0.x). Unfortunately this 6.0.x build **cannot import external scripts**:
+its `PyKrita::initialize()` replaces `sys.path` (asserts `!isPythonPathSet` when
+`PYTHONPATH` is set), the embedded `site-packages` is SIP-protected, and neither
+`cwd` nor `~/Library/Application Support/krita/pykrita` is on `sys.path`. So a
+`kritarunner -s <script>` call fails with `ModuleNotFoundError`. Use the Scripter
+above; `kritarunner` will work once the upstream path handling allows it (or a
+future Krita routes script-dir imports). Passing `PYTHONPATH` actively breaks
+it — do not set it for `kritarunner`.
 
 ## 2. Run the comparison
 
