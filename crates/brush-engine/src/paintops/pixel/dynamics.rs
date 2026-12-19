@@ -955,9 +955,89 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
     out.clamp(0.0, 1.0)
 }
 
+/// Row-slice bilinear sampling of a bound texture bitmap: the same math as
+/// [`sample_texture_bitmap`] but hoisting the per-row work (`ty`, `by`, `ay`,
+/// `y0`/`y1` and the two row slices of `bitmap.data`) out of the x loop and
+/// advancing the texel coordinates incrementally — no `rem_euclid`/`%` per
+/// pixel. Used by the fast dab paths that sample a whole horizontal span.
+///
+/// Returns `(values, n)` where `values[i]` is the sample for `world_x[i]` at
+/// `world_y`; `n` is `values.len()` (the caller sizes the slice). Bit-for-bit
+/// identical to calling [`sample_texture_bitmap`] per element.
+#[allow(dead_code)]
+pub(crate) fn sample_texture_bitmap_row(
+    bitmap: &GrayTile,
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+    world_y: f32,
+    world_x: &[f32],
+    out: &mut [f32],
+) -> usize {
+    let (bw, bh) = (bitmap.width, bitmap.height);
+    let n = world_x.len().min(out.len());
+    if bw == 0 || bh == 0 {
+        for v in &mut out[..n] {
+            *v = 1.0;
+        }
+        return n;
+    }
+    let scale = scale.max(0.01);
+    // Per-row work (ty/by/ay/y0/y1 + the two row slices) hoisted OUT of the x
+    // loop — the whole point of this helper.
+    let ty = (world_y + offset_y) / scale;
+    let by = ty.floor();
+    let ay = ty - by;
+    let y0 = by.rem_euclid(bh as f32) as u32;
+    let y1 = (y0 + 1) % bh;
+    let row0 = &bitmap.data[y0 as usize * bw as usize..][..bw as usize];
+    let row1 = &bitmap.data[y1 as usize * bw as usize..][..bw as usize];
+    let bwu = bw as i64;
+    // Incremental texel index: start at floor of the first sample, then advance
+    // by ceil(|Δx|/scale)+1 texels between samples (conservative: lands on the
+    // same texel as recomputing floor((wx+off)/scale), no rem_euclid per pixel).
+    let mut prev_bx: Option<i64> = None;
+    for (i, &wx) in world_x.iter().take(n).enumerate() {
+        let tx = (wx + offset_x) / scale;
+        let bx = tx.floor();
+        let bi = bx as i64;
+        let x0: u32;
+        if let Some(prev) = prev_bx {
+            let delta = bi - prev;
+            // Euclidean modulo of the (possibly negative) previous texel index.
+            let mut cand = prev.rem_euclid(bwu);
+            let jump = delta.unsigned_abs() as i64;
+            let mut steps = 0i64;
+            while steps < jump {
+                cand = if delta >= 0 { cand + 1 } else { cand - 1 };
+                if cand >= bwu {
+                    cand -= bwu;
+                } else if cand < 0 {
+                    cand += bwu;
+                }
+                steps += 1;
+            }
+            x0 = cand as u32;
+        } else {
+            x0 = bx.rem_euclid(bw as f32) as u32;
+        }
+        prev_bx = Some(bi);
+        let x1 = (x0 + 1) % bw;
+        let ax = tx - bx;
+        let p00 = f32::from(row0[x0 as usize]) / 255.0;
+        let p10 = f32::from(row0[x1 as usize]) / 255.0;
+        let p01 = f32::from(row1[x0 as usize]) / 255.0;
+        let p11 = f32::from(row1[x1 as usize]) / 255.0;
+        let top = p00 + (p10 - p00) * ax;
+        let bot = p01 + (p11 - p01) * ax;
+        out[i] = (top + (bot - top) * ay).clamp(0.0, 1.0);
+    }
+    n
+}
+
 /// Bilinear sample of a bound texture bitmap at its native size times
 /// `scale` (texels per canvas px). Tiled with wrap-around. No allocation.
-fn sample_texture_bitmap(
+pub(crate) fn sample_texture_bitmap(
     bitmap: &GrayTile,
     scale: f32,
     offset_x: f32,

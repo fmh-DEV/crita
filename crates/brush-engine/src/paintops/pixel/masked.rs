@@ -56,8 +56,10 @@ impl MaskingBuffer {
     }
 
     /// Raw accumulation (used by `CspPhotoshop`): `prev + dab_alpha * flow`,
-    /// clamped to 1.
+    /// clamped to 1. Kept as the per-pixel reference (row paths use
+    /// `accumulate_row`); exercised by the equivalence tests.
     #[inline]
+    #[allow(dead_code)]
     pub fn accumulate(&mut self, px: i32, py: i32, add: f32) {
         if add <= 0.0 {
             return;
@@ -76,7 +78,7 @@ impl MaskingBuffer {
     /// Krita `AlphaDarken` accumulation for one secondary texel (reuses
     /// `alpha_darken_alpha` — no duplicated math).
     #[inline]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn paint_alpha_darken(
         &mut self,
         px: i32,
@@ -112,7 +114,128 @@ impl MaskingBuffer {
         self.any = true;
     }
 
+    /// Reads `out[i]` for `px = x0 + i` at row `py` with ONE `tiles.get` per
+    /// 64-px tile crossed (instead of per pixel). `out` must have `len` slots.
+    /// Missing tiles fill 0. Negative `x0` is handled (tested by callers).
     #[inline]
+    #[allow(clippy::needless_range_loop)]
+    pub(crate) fn get_row(&self, x0: i32, py: i32, out: &mut [f32]) {
+        if !self.any {
+            out.fill(0.0);
+            return;
+        }
+        let ty = py.div_euclid(TILE as i32);
+        let ly = py.rem_euclid(TILE as i32) as usize;
+        let base = ly * TILE;
+        let mut i = 0;
+        let n = out.len();
+        while i < n {
+            let px = x0 + i as i32;
+            let tx = px.div_euclid(TILE as i32);
+            // Number of pixels until the tile ends (to `tx*TILE + TILE - 1`).
+            let tile_end = (tx + 1) * TILE as i32; // exclusive
+            let run = ((tile_end - px).max(0) as usize).min(n - i);
+            match self.tiles.get(&(tx, ty)) {
+                Some(t) => {
+                    let lx0 = px.rem_euclid(TILE as i32) as usize;
+                    for k in 0..run {
+                        out[i + k] = t[base + lx0 + k];
+                    }
+                }
+                None => out[i..i + run].fill(0.0),
+            }
+            i += run;
+        }
+    }
+
+    /// Row version of [`paint_alpha_darken`](Self::paint_alpha_darken): one
+    /// `tiles.entry` per 64-px tile crossed. `covs[i]` is the dab coverage for
+    /// `px = x0 + i` at row `py`; entries `<= 0` are skipped.
+    #[inline]
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+    pub fn paint_alpha_darken_row(
+        &mut self,
+        x0: i32,
+        py: i32,
+        covs: &[f32],
+        flow: f32,
+        opacity: f32,
+        average_opacity: f32,
+    ) {
+        let ty = py.div_euclid(TILE as i32);
+        let ly = py.rem_euclid(TILE as i32) as usize;
+        let base = ly * TILE;
+        let mut i = 0;
+        let n = covs.len();
+        while i < n {
+            let px = x0 + i as i32;
+            let tx = px.div_euclid(TILE as i32);
+            let tile_end = (tx + 1) * TILE as i32;
+            let run = ((tile_end - px).max(0) as usize).min(n - i);
+            let lx0 = px.rem_euclid(TILE as i32) as usize;
+            // Only materialize the tile if this run has any positive coverage.
+            if covs[i..i + run].iter().any(|&c| c > 0.0) {
+                let tile = self.tiles.entry((tx, ty)).or_insert_with(|| {
+                    self.free
+                        .pop()
+                        .unwrap_or_else(|| Box::new([0.0f32; TILE * TILE]))
+                });
+                for k in 0..run {
+                    let a = covs[i + k];
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let idx = base + lx0 + k;
+                    let prev = tile[idx];
+                    tile[idx] =
+                        alpha_darken_alpha(flow, opacity, average_opacity, a * opacity, prev, a)
+                            .clamp(0.0, 1.0);
+                }
+                self.any = true;
+            }
+            i += run;
+        }
+    }
+
+    /// Row version of [`accumulate`](Self::accumulate) (CSP/Photoshop): the
+    /// coverage is `covs[i] * flow` added to the previous value, one `entry`
+    /// per tile crossed, `<= 0` skipped.
+    #[inline]
+    #[allow(clippy::needless_range_loop)]
+    pub fn accumulate_row(&mut self, x0: i32, py: i32, covs: &[f32], flow: f32) {
+        let ty = py.div_euclid(TILE as i32);
+        let ly = py.rem_euclid(TILE as i32) as usize;
+        let base = ly * TILE;
+        let mut i = 0;
+        let n = covs.len();
+        while i < n {
+            let px = x0 + i as i32;
+            let tx = px.div_euclid(TILE as i32);
+            let tile_end = (tx + 1) * TILE as i32;
+            let run = ((tile_end - px).max(0) as usize).min(n - i);
+            let lx0 = px.rem_euclid(TILE as i32) as usize;
+            if covs[i..i + run].iter().any(|&c| c > 0.0) {
+                let tile = self.tiles.entry((tx, ty)).or_insert_with(|| {
+                    self.free
+                        .pop()
+                        .unwrap_or_else(|| Box::new([0.0f32; TILE * TILE]))
+                });
+                for k in 0..run {
+                    let a = covs[i + k];
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let idx = base + lx0 + k;
+                    tile[idx] = (tile[idx] + a * flow).min(1.0);
+                }
+                self.any = true;
+            }
+            i += run;
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
     fn slot(&self, px: i32, py: i32) -> usize {
         let lx = px.rem_euclid(TILE as i32) as usize;
         let ly = py.rem_euclid(TILE as i32) as usize;
@@ -140,6 +263,8 @@ pub(crate) struct MaskedStroke {
     pub last_eff_opacity: f32,
     /// Reusable mask scratch (zero heap alloc per secondary dab).
     pub mask_scratch: Vec<f32>,
+    /// Reusable per-row coverage span (zero heap alloc per secondary dab).
+    pub row_scratch: Vec<f32>,
 }
 
 impl Default for MaskedStroke {
@@ -150,6 +275,7 @@ impl Default for MaskedStroke {
             average_opacity: 0.0,
             last_eff_opacity: 1.0,
             mask_scratch: Vec::new(),
+            row_scratch: Vec::new(),
         }
     }
 }
@@ -276,24 +402,29 @@ pub(crate) fn rasterize_secondary_segment(
         let (hx, hy, _, _) = dab_grid_bounds(r, &geom, tip_spikes(mb));
         let left = (cx - hx).floor() as i32;
         let top = (cy - hy).floor() as i32;
+        // Row-sliced accumulation: per row, gather the positive coverage into a
+        // scratch span and hit the tile map once per 64-px tile instead of once
+        // per pixel (and skip the `a <= 0` transparent bbox corners).
+        let mut row_cov = state.row_scratch.split_off(0);
+        row_cov.clear();
         for my in 0..mask.height {
-            for mx in 0..mask.width {
-                let a = mask.at(mx, my);
-                if a <= 0.0 {
-                    continue;
+            let py = top + my as i32;
+            row_cov.clear();
+            row_cov.extend((0..mask.width).map(|mx| mask.at(mx, my)));
+            let any = row_cov.iter().any(|&a| a > 0.0);
+            if !any {
+                continue;
+            }
+            match mb.behavior {
+                MaskingBehavior::Krita => {
+                    buffer.paint_alpha_darken_row(left, py, &row_cov, eff_flow, eff_opacity, avg);
                 }
-                let px = left + mx as i32;
-                let py = top + my as i32;
-                match mb.behavior {
-                    MaskingBehavior::Krita => {
-                        buffer.paint_alpha_darken(px, py, a, eff_flow, eff_opacity, avg);
-                    }
-                    MaskingBehavior::CspPhotoshop => {
-                        buffer.accumulate(px, py, a * eff_flow);
-                    }
+                MaskingBehavior::CspPhotoshop => {
+                    buffer.accumulate_row(left, py, &row_cov, eff_flow);
                 }
             }
         }
+        state.row_scratch = row_cov;
         // Reclaim the scratch buffer for the next secondary dab (zero alloc).
         state.mask_scratch = mask.into_data();
     };
@@ -429,6 +560,72 @@ mod tests {
         o.use_curve = false;
         o.sensors.clear();
         o
+    }
+
+    /// The row accumulation (`paint_alpha_darken_row` / `accumulate_row`) and
+    /// `get_row` must equal the per-pixel `paint_alpha_darken` / `accumulate`
+    /// / `get` for the same inputs — including negative coordinates and spans
+    /// crossing a tile boundary (x = -1..65 crosses tiles -1 and 0).
+    #[test]
+    #[allow(clippy::needless_range_loop)]
+    fn masking_row_methods_match_per_pixel() {
+        // ---- paint_alpha_darken_row == paint_alpha_darken ----
+        let mut a = MaskingBuffer::default();
+        let mut b = MaskingBuffer::default();
+        let (x0, py) = (-1i32, 5i32);
+        let n = 67usize; // x0..x0+n = -1..66, crosses x=63/64 tile boundary
+        let covs: Vec<f32> = (0..n)
+            .map(|i| {
+                if i % 3 == 0 {
+                    0.0
+                } else {
+                    0.1 + (i as f32) * 0.01
+                }
+            })
+            .collect();
+        for i in 0..n {
+            let px = x0 + i as i32;
+            a.paint_alpha_darken(px, py, covs[i], 0.7, 0.8, 0.6);
+        }
+        b.paint_alpha_darken_row(x0, py, &covs, 0.7, 0.8, 0.6);
+        for i in 0..n {
+            let px = x0 + i as i32;
+            assert!(
+                (a.get(px, py) - b.get(px, py)).abs() < 1e-6,
+                "alpha_darken mismatch at {px}: {} vs {}",
+                a.get(px, py),
+                b.get(px, py)
+            );
+        }
+
+        // ---- accumulate_row == accumulate ----
+        let mut c = MaskingBuffer::default();
+        let mut d = MaskingBuffer::default();
+        for i in 0..n {
+            let px = x0 + i as i32;
+            c.accumulate(px, py, covs[i] * 0.5);
+        }
+        d.accumulate_row(x0, py, &covs, 0.5);
+        for i in 0..n {
+            let px = x0 + i as i32;
+            assert!(
+                (c.get(px, py) - d.get(px, py)).abs() < 1e-6,
+                "accumulate mismatch at {px}: {} vs {}",
+                c.get(px, py),
+                d.get(px, py)
+            );
+        }
+
+        // ---- get_row == get (per pixel) ----
+        let mut out = vec![0.0f32; n];
+        c.get_row(x0, py, &mut out);
+        for i in 0..n {
+            let px = x0 + i as i32;
+            assert!(
+                (out[i] - c.get(px, py)).abs() < 1e-6,
+                "get_row mismatch at {px}"
+            );
+        }
     }
 
     /// Scatter with Scatter x-only must displace the dab along the drawing

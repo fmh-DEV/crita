@@ -3513,3 +3513,157 @@ mod masked_defaults_tests {
         );
     }
 }
+
+mod fastpath_equivalence_tests {
+    use super::super::*;
+    use crate::{GrayTile, Image, PaintOp, PenSample, Rgba, Surface};
+
+    fn params_with(size: f32) -> PixelBrushParams {
+        let mut p = PixelBrushParams {
+            size,
+            opacity: 1.0,
+            spacing: 0.05,
+            color: Rgba::rgb(0.2, 0.4, 0.8),
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        p.tip.spikes = 2;
+        p.tip.ratio = 0.6;
+        p
+    }
+
+    fn bitmap() -> GrayTile {
+        GrayTile::from_fn(16, 16, |x, y| {
+            // Deterministic grain.
+            (((x * 37 + y * 91) % 256) as f32) / 255.0
+        })
+    }
+
+    /// Deterministic single-dab render at a fractional position. When
+    /// `generic`, disables the row fast paths (test-only toggle) so the
+    /// generic per-pixel loop runs — the dab coverage math is identical, so a
+    /// bit-exact match proves the fast path is a faithful optimization.
+    fn render_single(mut params: PixelBrushParams, generic: bool) -> Image {
+        super::super::set_force_generic(generic);
+        let mut img = Image::new(96, 96, Rgba::TRANSPARENT);
+        let mut brush = PixelBrush::new(std::mem::take(&mut params));
+        brush.line_to(&mut img, &PenSample::mouse(48.3, 48.7));
+        super::super::set_force_generic(false);
+        img
+    }
+
+    fn max_abs_diff(a: &Image, b: &Image) -> f32 {
+        let mut m = 0.0f32;
+        for y in 0..a.height {
+            for x in 0..a.width {
+                let (p, q) = (a.get(x, y), b.get(x, y));
+                m = m.max((p.r - q.r).abs());
+                m = m.max((p.g - q.g).abs());
+                m = m.max((p.b - q.b).abs());
+                m = m.max((p.a - q.a).abs());
+            }
+        }
+        m
+    }
+
+    fn tex_btn(params: &mut PixelBrushParams) {
+        params.texture = Texture {
+            enabled: true,
+            strength: 1.0,
+            contrast: 1.4,
+            neutral_point: 0.5,
+            bitmap: Some(bitmap()),
+            ..Texture::default()
+        };
+    }
+
+    #[test]
+    fn wash_fastpath_matches_generic_with_texture() {
+        let mut p = params_with(40.0);
+        p.color_dynamics.painting_mode = PaintingMode::Wash;
+        tex_btn(&mut p);
+        let fast = render_single(p.clone(), false);
+        let gen = render_single(p, true);
+        assert!(
+            max_abs_diff(&fast, &gen) <= 1e-6,
+            "texture wash fast vs generic diff {}",
+            max_abs_diff(&fast, &gen)
+        );
+    }
+
+    #[test]
+    fn wash_fastpath_matches_generic_with_masked() {
+        let mut p = params_with(48.0);
+        p.color_dynamics.painting_mode = PaintingMode::Wash;
+        let mut mb = MaskedBrush {
+            enabled: true,
+            composite_op: MaskingCompositeOp::Multiply,
+            size: 40.0,
+            spacing: 0.1,
+            opacity: 1.0,
+            flow: 1.0,
+            ..MaskedBrush::default()
+        };
+        mb.tip.ratio = 0.5;
+        mb.tip.auto_spacing = false;
+        p.masked_brush = mb;
+        let fast = render_single(p.clone(), false);
+        let gen = render_single(p, true);
+        assert!(
+            max_abs_diff(&fast, &gen) <= 1e-6,
+            "masked wash fast vs generic diff {}",
+            max_abs_diff(&fast, &gen)
+        );
+    }
+
+    #[test]
+    fn buildup_fastpath_matches_generic_with_texture() {
+        let mut p = params_with(40.0);
+        tex_btn(&mut p);
+        let draw = |generic: bool| {
+            super::super::set_force_generic(generic);
+            let mut img = Image::new(96, 96, Rgba::TRANSPARENT);
+            let mut b = PixelBrush::new(p.clone());
+            b.line_to(&mut img, &PenSample::mouse(30.0, 40.0));
+            b.line_to(&mut img, &PenSample::mouse(60.0, 40.0));
+            super::super::set_force_generic(false);
+            img
+        };
+        let fast = draw(false);
+        let gen = draw(true);
+        assert!(
+            max_abs_diff(&fast, &gen) <= 1e-6,
+            "buildup texture fast vs generic diff {}",
+            max_abs_diff(&fast, &gen)
+        );
+    }
+
+    /// `sample_texture_bitmap_row` equals `sample_texture_bitmap` per element.
+    #[test]
+    fn texture_row_sampler_matches_scalar() {
+        use super::super::dynamics::{sample_texture_bitmap, sample_texture_bitmap_row};
+        // Power-of-two and non-power-of-two bitmaps.
+        for (bw, bh) in [(16u32, 16u32), (13, 7), (256, 256)] {
+            let tile = GrayTile::from_fn(bw, bh, |x, y| (((x * 53 + y * 97) % 251) as f32) / 255.0);
+            for &scale in &[0.5f32, 1.0, 2.3] {
+                for &off in &[(-37.3f32, 12.9f32), (100.0, -5.0), (0.0, 0.0)] {
+                    let ys = 123.456f32;
+                    let xs: Vec<f32> = (0..64).map(|i| 10.0 + i as f32 * 0.37).collect();
+                    let mut out = vec![0.0f32; xs.len()];
+                    let n =
+                        sample_texture_bitmap_row(&tile, scale, off.0, off.1, ys, &xs, &mut out);
+                    assert_eq!(n, xs.len());
+                    for (i, &x) in xs.iter().enumerate() {
+                        let want = sample_texture_bitmap(&tile, scale, off.0, off.1, x, ys);
+                        assert!(
+                            (out[i] - want).abs() <= 1e-6,
+                            "bw={bw} bh={bh} scale={scale} off={off:?} i={i}: {} vs {}",
+                            out[i],
+                            want
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -67,4 +67,7 @@ mod test_prelude {
 pub(crate) use test_prelude::*;
 
 #[cfg(test)]
+pub(crate) use op::set_force_generic;
+
+#[cfg(test)]
 mod tests;

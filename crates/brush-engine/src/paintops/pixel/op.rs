@@ -12,6 +12,32 @@ use crate::surface::{Rgba, SampleMode, Surface};
 use super::dynamics::*;
 use super::params::*;
 
+// TEST-ONLY: when set, disables the row fast paths so the generic per-pixel
+// loop runs — lets tests prove fast path == generic loop bit-for-bit without
+// changing any pixel math (unlike toggling dither/source, which DO alter the
+// output). No effect in production builds.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FORCE_GENERIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_force_generic(v: bool) {
+    FORCE_GENERIC.with(|c| c.set(v));
+}
+
+#[inline]
+fn force_generic_loop() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_GENERIC.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Entrada desta engine no registry (ADR-0006).
 pub const FACTORY: PaintOpFactory = PaintOpFactory {
     id: "defaultbrush",
@@ -86,6 +112,84 @@ pub struct PixelBrush {
     /// fast path allocates nothing per dab.
     wash_covs: Vec<f32>,
     wash_out: Vec<(usize, usize, Rgba)>,
+}
+
+/// Per-pixel dab coverage AFTER the masked brush and the texture, exactly as
+/// the genperic per-pixel loop applies them: `apply_sharpness` →
+/// `compose_masked` → (`apply_texture` + `CutoffBrush` cut). Kept in ONE place
+/// so the row fast paths (wash_span / buildup_fast) and the generic loop are
+/// bit-for-bit identical. The texture is only sampled when `msk > 0` (the
+/// square bbox corners / outside the tip skip the sampling entirely — same
+/// result, fewer samples, since `apply_texture` returns 0 for `msk <= 0` and
+/// the `CutoffBrush` cut of 0 is 0).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn dab_coverage_at(
+    mask: &AutoBrushMask,
+    mx: i32,
+    my: i32,
+    px: i32,
+    py: i32,
+    sharpness: Option<f32>,
+    sharpness_softness: u8,
+    masked: &MaskedBrush,
+    mask_buffer: Option<&super::masked::MaskingBuffer>,
+    masked_active: bool,
+    mask_opacity: f32,
+    // Pre-fetched masked source value for this pixel (row fast paths fetch a
+    // whole row via `MaskingBuffer::get_row`); `None` = read from `mask_buffer`.
+    src_row: Option<f32>,
+    texture: &Texture,
+    tex_active: bool,
+    erasing: bool,
+    tex_strength: f32,
+    texture_offset: (f32, f32),
+) -> f32 {
+    let mut msk = apply_sharpness(
+        mask.at(mx as usize, my as usize),
+        sharpness,
+        sharpness_softness,
+    );
+    let _ = (px, py);
+    if masked_active {
+        msk = match src_row {
+            Some(sr) => masked_compose_value(masked, sr, msk, mask_opacity),
+            None => {
+                let buf = mask_buffer.unwrap();
+                super::masked::compose_masked(masked, buf, px, py, msk, mask_opacity)
+            }
+        };
+    }
+    if tex_active && msk > 0.0 {
+        // Krita: sample the texture at the canvas pixel, adjust it (invert/
+        // brightness/contrast/neutral/cutoff), then apply the texturing mode
+        // (and Soft texturing) to the dab coverage.
+        let t = texture_pattern_value_at(texture, px as f32 + 0.5, py as f32 + 0.5, texture_offset);
+        let t = texture.adjust(t, erasing);
+        msk = apply_texture(texture, msk, t, tex_strength);
+        // Cut Off Brush: the cut applies to the resulting mask.
+        if texture.cutoff_policy == CutoffPolicy::CutoffBrush {
+            msk = cut(msk, texture.cutoff_lo(), texture.cutoff_hi());
+        }
+    }
+    msk
+}
+
+/// Composes the primary coverage `dst` with a masked-brush source value `src`
+/// (already fetched) honoring the `MaskingBehavior`. Same math as
+/// `masked::compose_masked`, split out so the row fast paths can supply `src`
+/// from a whole-row `MaskingBuffer::get_row` (one tile lookup per 64 px).
+#[inline]
+fn masked_compose_value(mb: &MaskedBrush, src: f32, dst: f32, opacity: f32) -> f32 {
+    if !mb.enabled {
+        return dst;
+    }
+    match mb.behavior {
+        MaskingBehavior::Krita => mb.composite_op.blended(dst, src).clamp(0.0, 1.0),
+        MaskingBehavior::CspPhotoshop => {
+            MaskingCompositeOp::combine(mb.composite_op, dst, src, opacity)
+        }
+    }
 }
 
 impl PixelBrush {
@@ -430,6 +534,11 @@ impl PixelBrush {
         // primary must still be masked to 0).
         let masked_active = masked.is_active() && mask_buffer.is_some();
         let mask_opacity = mask_opacity_hint;
+        // Neither texture nor masked brush active → the coverage is just
+        // `apply_sharpness(mask)`, kept inline in the hot row loops (calling the
+        // 17-arg `dab_coverage_at` per pixel measurably regressed big plain
+        // dabs). Only the (rarer) textured/masked cases pay the helper call.
+        let plain_cov = !tex_active && !masked_active;
 
         // Clip the dab's mask bbox to the canvas ONCE, then iterate only the
         // visible sub-rectangle. Previously every pixel of the (unclipped) grid
@@ -455,13 +564,15 @@ impl PixelBrush {
         // and a wash buffer is bound, paint each visible row as ONE span — the
         // tile map is resolved once per 64-px tile instead of 3× per pixel.
         // Otherwise fall back to the general per-pixel loop below.
+        // The masked brush and texture are folded into the per-texel coverage
+        // via `dab_coverage_at`, so they no longer force the slow per-pixel
+        // loop when the dab colour is uniform.
         let wash_span = wash.is_some()
             && !erase
             && !dither
             && !per_pixel_source
             && !blend_colour
-            && !masked_active
-            && !tex_active;
+            && !force_generic_loop();
         if wash_span {
             let uniform = Rgba {
                 r: src.r,
@@ -481,16 +592,54 @@ impl PixelBrush {
             covs.clear();
             out.clear();
             let w = wash.as_deref_mut().unwrap();
+            let mut masked_row_local = Vec::new();
+            let span = (mx1 - mx0) as usize;
             for my in my0..my1 {
                 let py = top + my;
                 covs.clear();
                 let mut any = false;
+                // Fetch the whole masked-brush source row once (1 tile lookup
+                // per 64 px) instead of a HashMap `get` per pixel.
+                let masked_row: Option<&[f32]> = if masked_active {
+                    masked_row_local.clear();
+                    masked_row_local.resize(span, 0.0);
+                    mask_buffer
+                        .unwrap()
+                        .get_row(left + mx0, py, &mut masked_row_local);
+                    Some(&masked_row_local)
+                } else {
+                    None
+                };
                 for mx in mx0..mx1 {
-                    let msk = apply_sharpness(
-                        mask.at(mx as usize, my as usize),
-                        dyn_.sharpness,
-                        params.sharpness_softness,
-                    );
+                    let px = left + mx;
+                    let k = (mx - mx0) as usize;
+                    let msk = if plain_cov {
+                        apply_sharpness(
+                            mask.at(mx as usize, my as usize),
+                            dyn_.sharpness,
+                            params.sharpness_softness,
+                        )
+                    } else {
+                        dab_coverage_at(
+                            &mask,
+                            mx,
+                            my,
+                            px,
+                            py,
+                            dyn_.sharpness,
+                            params.sharpness_softness,
+                            masked,
+                            mask_buffer,
+                            masked_active,
+                            mask_opacity,
+                            masked_row.map(|r| r[k]),
+                            texture,
+                            tex_active,
+                            erase,
+                            tex_strength,
+                            texture_offset,
+                        )
+                    };
                     if msk > f32::EPSILON {
                         any = true;
                     }
@@ -539,30 +688,67 @@ impl PixelBrush {
         // the matching mask row slice, with no per-pixel `get`/`set_pixel`.
         // `Normal` stays bit-for-bit identical to the generic loop; non-Normal
         // uses the full `blend_pixel_with_op` (including `out.a`).
+        // Masked brush and texture are folded into the coverage (`dab_coverage_at`).
         let buildup_fast = wash.is_none()
             && !erase
             && !dither
             && !per_pixel_source
             && !blend_colour
-            && !masked_active
-            && !tex_active;
+            && !force_generic_loop();
         if buildup_fast && surface.row_mut(my0.max(0) as usize).is_some() {
             let is_normal = params.composite_op == crate::composite::BrushCompositeOp::Normal;
+            let span = (mx1 - mx0) as usize;
+            let mut masked_row_local = Vec::new();
             for my in my0..my1 {
                 let py = top + my;
                 let Some(dst_row) = surface.row_mut(py as usize) else {
                     continue;
+                };
+                let masked_row: Option<&[f32]> = if masked_active {
+                    masked_row_local.clear();
+                    masked_row_local.resize(span, 0.0);
+                    // Borrow ends before `dst_row` (already borrowed mutably
+                    // above); `mask_buffer` is a separate shared ref.
+                    mask_buffer
+                        .unwrap()
+                        .get_row(left + mx0, py, &mut masked_row_local);
+                    Some(&masked_row_local)
+                } else {
+                    None
                 };
                 for mx in mx0..mx1 {
                     let px = left + mx;
                     if px < 0 || (px as usize) >= dst_row.len() {
                         continue;
                     }
-                    let msk = apply_sharpness(
-                        mask.at(mx as usize, my as usize),
-                        dyn_.sharpness,
-                        params.sharpness_softness,
-                    );
+                    let k = (mx - mx0) as usize;
+                    let msk = if plain_cov {
+                        apply_sharpness(
+                            mask.at(mx as usize, my as usize),
+                            dyn_.sharpness,
+                            params.sharpness_softness,
+                        )
+                    } else {
+                        dab_coverage_at(
+                            &mask,
+                            mx,
+                            my,
+                            px,
+                            py,
+                            dyn_.sharpness,
+                            params.sharpness_softness,
+                            masked,
+                            mask_buffer,
+                            masked_active,
+                            mask_opacity,
+                            masked_row.map(|r| r[k]),
+                            texture,
+                            tex_active,
+                            erase,
+                            tex_strength,
+                            texture_offset,
+                        )
+                    };
                     let cov = msk * opacity * src.a;
                     if cov <= f32::EPSILON {
                         continue;
@@ -604,32 +790,25 @@ impl PixelBrush {
             let py = top + my;
             for mx in mx0..mx1 {
                 let px = left + mx;
-                let mut msk = apply_sharpness(
-                    mask.at(mx as usize, my as usize),
+                let msk = dab_coverage_at(
+                    &mask,
+                    mx,
+                    my,
+                    px,
+                    py,
                     dyn_.sharpness,
                     params.sharpness_softness,
+                    masked,
+                    mask_buffer,
+                    masked_active,
+                    mask_opacity,
+                    None,
+                    texture,
+                    tex_active,
+                    erase,
+                    tex_strength,
+                    texture_offset,
                 );
-                if masked_active {
-                    let buf = mask_buffer.unwrap();
-                    msk = super::masked::compose_masked(masked, buf, px, py, msk, mask_opacity);
-                }
-                if tex_active {
-                    // Krita: sample the texture at the canvas pixel, adjust it
-                    // (invert/brightness/contrast/neutral/cutoff), then apply the
-                    // texturing mode (and Soft texturing) to the dab coverage.
-                    let t = texture_pattern_value_at(
-                        texture,
-                        px as f32 + 0.5,
-                        py as f32 + 0.5,
-                        texture_offset,
-                    );
-                    let t = texture.adjust(t, erase);
-                    msk = apply_texture(texture, msk, t, tex_strength);
-                    // Cut Off Brush: the cut applies to the resulting mask.
-                    if texture.cutoff_policy == CutoffPolicy::CutoffBrush {
-                        msk = cut(msk, texture.cutoff_lo(), texture.cutoff_hi());
-                    }
-                }
                 // Modo por-pixel (Total/Pattern/Locked): cor varia por pixel.
                 // `pattern` usa coords de canvas; `locked`/`total` usam coords
                 // locais do dab (textura acompanha a ponta).
