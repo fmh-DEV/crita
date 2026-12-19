@@ -4,6 +4,41 @@ Automated comparison of Crita's `PixelBrush` against Krita 5, driven by a single
 `manifest.json` (the source of truth for canvas size, colours and stroke
 coordinates — the capture script reuses it, no duplicated coordinates).
 
+## 0. Preferred: local bridge plugin (Krita 6)
+
+The `crita_parity_bridge` plugin runs a tiny HTTP server inside Krita so the
+harness can render references without the Scripter. Three one-time steps:
+
+1. **Install** (creates symlinks into Krita's `pykrita/`):
+
+   ```bash
+   tools/krita_plugin/install_macos.sh
+   ```
+
+2. **Enable once** in Krita: `Settings ▸ Configure Krita ▸ Python Plugin
+   Manager ▸ Crita Parity Bridge` (tick it), then **restart Krita once**. The
+   bridge binds `127.0.0.1:8765` (set `CRITA_PARITY_PORT` to change) and starts
+   ON by default; toggle it via `Tools ▸ Scripts ▸ Crita Parity Bridge`.
+
+3. **Use it**:
+
+   ```bash
+   curl -s http://127.0.0.1:8765/health
+   curl -s "http://127.0.0.1:8765/presets?q=SK2"      # real preset names
+   curl -s -X POST http://127.0.0.1:8765/run_manifest \
+        -H 'Content-Type: application/json' \
+        -d '{"parity_dir":"'$PWD'/tests/krita_parity"}'
+   ```
+
+   `run_manifest` writes `ref/*.png` + `krita_meta.json`. There is **no
+   `exec`/`eval`** endpoint — only `/health`, `/presets`, `/render`,
+   `/run_manifest`, and `output_png` is validated to be a `.png` inside
+   `parity_dir`. Krita calls run on the Qt main thread (HTTP handlers enqueue
+   jobs via `QTimer`), so it is thread-safe.
+
+The Scripter route (`tools/krita_parity_capture.py`) still works as a fallback
+(section 1); both share the same code (`tools/krita_plugin/crita_parity_*.py`).
+
 ## 1. Generate Krita references
 
 1. Put the `.kpp` presets named in `manifest.json` in `presets/` (they are

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=crita_parity_bridge
+X-Python-2-Compatible=false
+Name=Crita Parity Bridge
+Name[pt]=Ponte de Paridade Crita
+Comment=Local HTTP bridge (127.0.0.1) to render Krita references for the Crita parity harness
+Comment[pt]=Ponte HTTP local (127.0.0.1) para renderizar referências do Krita no harness de paridade
