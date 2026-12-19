@@ -754,6 +754,27 @@ mod color_tests {
     }
 
     #[test]
+    fn airbrush_krita_1000ms_is_one_dab_per_second_not_a_burst() {
+        // Krita `…/rate = 1000` ms == 1 dab/s. The importer converts to 1.0 Hz.
+        // Simulate 1 s in 16 ms ticks: total dabs MUST be ~1, never a burst that
+        // hits AIRBRUSH_MAX_DABS_PER_EMIT every tick (the 9573034 regression).
+        let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+        let mut p = base();
+        p.airbrush = air(1.0); // 1000 ms -> 1 Hz
+        let mut brush = PixelBrush::new(p);
+        brush.line_to(&mut img, &PenSample::mouse(40.0, 40.0));
+        let mut total = 0u32;
+        for _ in 0..63 {
+            // 63 * 16 ms ≈ 1.008 s
+            total += brush.airbrush_tick(&mut img, 0.016).0;
+        }
+        assert!(
+            (1..=2).contains(&total),
+            "1 Hz por ~1s ≈ 1 dab (obtido {total})"
+        );
+    }
+
+    #[test]
     fn airbrush_rate_bounds_and_count() {
         // Rate mínimo (1.00): 1 dab por segundo.
         let mut img = Image::new(80, 80, Rgba::TRANSPARENT);

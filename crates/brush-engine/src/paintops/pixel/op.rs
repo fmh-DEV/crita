@@ -116,6 +116,12 @@ impl PixelBrush {
         }
     }
 
+    /// Total of dabs this brush has stamped since creation (`StrokeMetrics`
+    /// counter). Used by the headless benchmark to report `ms/100dabs`.
+    pub fn dab_count(&self) -> u32 {
+        self.metrics.dab_count()
+    }
+
     /// Mistura por dab com **estado de carga** persistente ("pincel sujo" /
     /// dulling, ADR-0005). Chamado uma vez por dab, ANTES de pintar:
     ///

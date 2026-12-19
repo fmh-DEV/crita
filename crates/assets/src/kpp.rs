@@ -921,35 +921,64 @@ pub fn map_preset_xml(
 
     // ---- airbrush --------------------------------------------------------
     // Real Krita 5 keys: `AirbrushOption/isAirbrushing` + `AirbrushOption/rate`
-    // (117 presets) and newer `PaintOpSettings/isAirbrushing` +
-    // `PaintOpSettings/rate` (205 presets); legacy `airbrushEnabled`/
-    // `airbrushRate` are the fallback. Read BOTH families even when the switch
-    // is OFF so a disabled airbrush still consumes its keys (no unmapped noise).
+    // and `PaintOpSettings/isAirbrushing` + `PaintOpSettings/rate` (the newer
+    // spelling), with legacy `airbrushEnabled`/`airbrushRate` as fallback.
+    //
+    // UNIT CONVERSION (critical): in Krita 5 the `.kpp` `…/rate` is the interval
+    // between dabs in MILLISECONDS (1000 = 1 dab/s = SLOW; 100 = 10 dab/s; the
+    // observed range is ~5..1000 ms). The Crita engine (`emit_airbrush`) treats
+    // `airbrush.rate` as FREQUENCY in Hz (`period = 1/rate`), so we MUST convert
+    // `ms -> Hz`: `rate_hz = 1000.0 / rate_ms`. Copying the ms value straight in
+    // turned a 1000 ms preset into 1000 dabs/s and exploded the hotpath.
+    //
+    // Both Krita families are read WITHOUT short-circuit so a preset carrying
+    // both consumes both (no `unmapped_keys` noise); legacy `airbrushRate`/`Rate`
+    // stay plain Hz for backward compatibility.
     {
-        let enabled = bool_param("AirbrushOption/isAirbrushing")
-            .or_else(|| bool_param("PaintOpSettings/isAirbrushing"))
-            .or_else(|| bool_param("airbrushEnabled"));
-        let rate = f32_param("AirbrushOption/rate")
-            .or_else(|| f32_param("PaintOpSettings/rate"))
-            .or_else(|| f32_param("airbrushRate"))
-            .or_else(|| f32_of("Rate"));
-        if enabled.is_some() || rate.is_some() {
+        let ab_enabled = bool_param("AirbrushOption/isAirbrushing");
+        let ps_enabled = bool_param("PaintOpSettings/isAirbrushing");
+        let legacy_enabled = bool_param("airbrushEnabled");
+        let ab_rate_ms = f32_param("AirbrushOption/rate");
+        let ps_rate_ms = f32_param("PaintOpSettings/rate");
+        let legacy_rate_hz = f32_param("airbrushRate").or_else(|| f32_of("Rate"));
+        let ps_ignore = bool_param("PaintOpSettings/ignoreSpacing");
+        let ab_ignore = bool_param("AirbrushOption/ignoreSpacing");
+
+        let enabled = ab_enabled.or(ps_enabled).or(legacy_enabled);
+        let krita_rate_ms = ab_rate_ms.or(ps_rate_ms);
+        let rate_hz = match krita_rate_ms {
+            // ms -> Hz; guard 0 / NaN / inf so we never divide into inf/NaN.
+            Some(ms) => {
+                if ms > 0.0 && ms.is_finite() {
+                    1000.0 / ms
+                } else {
+                    crita_brush_engine::AIRBRUSH_RATE_MIN
+                }
+            }
+            // Legacy already in Hz.
+            None => legacy_rate_hz.unwrap_or(p.airbrush.rate),
+        };
+        let ignore = ps_ignore.or(ab_ignore);
+
+        if enabled.is_some()
+            || krita_rate_ms.is_some()
+            || legacy_rate_hz.is_some()
+            || ignore.is_some()
+        {
             let mut airbrush = p.airbrush;
             if let Some(on) = enabled {
                 airbrush.enabled = on;
             }
-            if let Some(r) = rate {
-                airbrush.rate = r.clamp(
+            if krita_rate_ms.is_some() || legacy_rate_hz.is_some() {
+                airbrush.rate = rate_hz.clamp(
                     crita_brush_engine::AIRBRUSH_RATE_MIN,
                     crita_brush_engine::AIRBRUSH_RATE_MAX,
                 );
             }
             // Krita: `ignoreSpacing` ("Override spacing") — turn off the
             // distance spacing when the airbrush is on.
-            if let Some(ignore) = bool_param("PaintOpSettings/ignoreSpacing")
-                .or_else(|| bool_param("AirbrushOption/ignoreSpacing"))
-            {
-                airbrush.override_spacing = ignore;
+            if let Some(ig) = ignore {
+                airbrush.override_spacing = ig;
             }
             p.airbrush = airbrush;
             report.mapped_fields.push("airbrush".to_owned());
@@ -3766,9 +3795,10 @@ mod tests {
         let mut cat = Catalog::default();
         let (p, rep) = map_preset_xml(on, &mut cat, Some("AB")).unwrap();
         assert!(p.airbrush.enabled, "AirbrushOption on → enabled");
+        // 1000 ms == 1 dab/s (slow): converted ms -> Hz.
         assert!(
-            (p.airbrush.rate - 1000.0).abs() < 1e-3,
-            "rate {}",
+            (p.airbrush.rate - 1.0).abs() < 1e-4,
+            "rate 1000 ms → 1.0 Hz, veio {}",
             p.airbrush.rate
         );
         assert!(
@@ -3795,8 +3825,8 @@ mod tests {
         let (p2, rep2) = map_preset_xml(off, &mut cat, Some("AB")).unwrap();
         assert!(!p2.airbrush.enabled, "OFF → disabled");
         assert!(
-            (p2.airbrush.rate - 154.0).abs() < 1e-3,
-            "rate consumido quando OFF: {}",
+            (p2.airbrush.rate - 1000.0 / 154.0).abs() < 1e-3,
+            "rate 154 ms → ~6.49 Hz (mesmo OFF): {}",
             p2.airbrush.rate
         );
         assert!(rep2.unmapped_keys.is_empty(), "{:?}", rep2.unmapped_keys);
@@ -3813,8 +3843,8 @@ mod tests {
         let (p, rep) = map_preset_xml(xml, &mut cat, Some("PS")).unwrap();
         assert!(p.airbrush.enabled);
         assert!(
-            (p.airbrush.rate - 302.3).abs() < 1e-2,
-            "{}",
+            (p.airbrush.rate - 1000.0 / 302.3).abs() < 1e-2,
+            "rate 302.3 ms → ~3.31 Hz, veio {}",
             p.airbrush.rate
         );
         assert!(!p.airbrush.override_spacing);
@@ -3822,6 +3852,70 @@ mod tests {
             .unmapped_keys
             .iter()
             .any(|k| k.starts_with("PaintOpSettings/")));
+    }
+
+    #[test]
+    fn airbrush_rate_converts_ms_to_hz_and_guards_invalid() {
+        let one = |val: &str| {
+            let xml = format!(
+                r#"<Preset paintopid="paintbrush" name="R">
+                    <param type="internal" name="PaintOpSettings/isAirbrushing">true</param>
+                    <param type="internal" name="PaintOpSettings/rate">{val}</param>
+                </Preset>"#
+            );
+            let mut cat = Catalog::default();
+            let (p, _) = map_preset_xml(&xml, &mut cat, Some("R")).unwrap();
+            p.airbrush.rate
+        };
+        // 100 ms → 10 Hz.
+        assert!((one("100") - 10.0).abs() < 1e-4);
+        // 1000 ms → 1 Hz.
+        assert!((one("1000") - 1.0).abs() < 1e-4);
+        // 0 / negative / NaN → clamped at RATE_MIN (never inf/NaN).
+        for bad in ["0", "-5", "NaN", "inf"] {
+            let r = one(bad);
+            assert!(
+                r.is_finite() && (r - crita_brush_engine::AIRBRUSH_RATE_MIN).abs() < 1e-4,
+                "rate inválido {bad} → {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn airbrush_both_families_consumed_without_unmapped() {
+        let xml = r#"<Preset paintopid="paintbrush" name="Both">
+            <param type="internal" name="AirbrushOption/isAirbrushing">true</param>
+            <param type="internal" name="AirbrushOption/rate">100</param>
+            <param type="internal" name="PaintOpSettings/isAirbrushing">true</param>
+            <param type="internal" name="PaintOpSettings/rate">100</param>
+            <param type="internal" name="PaintOpSettings/ignoreSpacing">true</param>
+            <param type="internal" name="AirbrushOption/ignoreSpacing">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(xml, &mut cat, Some("Both")).unwrap();
+        assert!(p.airbrush.enabled);
+        assert!(
+            (p.airbrush.rate - 10.0).abs() < 1e-4,
+            "rate {}",
+            p.airbrush.rate
+        );
+        assert!(rep.unmapped_keys.is_empty(), "{:?}", rep.unmapped_keys);
+    }
+
+    #[test]
+    fn legacy_airbrush_rate_stays_hz() {
+        let xml = r#"<Preset paintopid="paintbrush" name="Leg">
+            <param name="airbrushEnabled" type="bool">true</param>
+            <param name="airbrushRate" type="float">15</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("Leg")).unwrap();
+        assert!(p.airbrush.enabled);
+        assert!(
+            (p.airbrush.rate - 15.0).abs() < 1e-4,
+            "legado em Hz: {}",
+            p.airbrush.rate
+        );
     }
 
     #[test]
