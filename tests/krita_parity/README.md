@@ -11,12 +11,13 @@ coordinates — the capture script reuses it, no duplicated coordinates).
    `presets/synthetic_smoke.kpp` ships). To extract the bundled SK2 set:
    `unzip -j "/Applications/krita.app/Contents/../Sketch_V2_with_TILT.bundle"`
    or `unzip ~/Library/Application\ Support/krita/Sketch_V2_with_TILT.bundle
-   "paintoppresets/*"`. Rename the files to match `kpp_path`. The script reads
-   each `.kpp`'s INTERNAL preset name (e.g. `c) SK2-02 2B Pencil TILT`) to find
-   it in Krita, so the file name need not match — but the preset must be
-   **installed in Krita** (already in `paintoppresets/`, or Settings ▸ Manage
-   Resources) for `instance.resources("preset")` to list it. Cases whose preset
-   is not installed paint with the current preset (a WARN is printed).
+   "paintoppresets/*"`. The preset is resolved by its REAL Krita name:
+   `krita_preset_name` in the manifest wins, else the .kpp `preset` chunk is read
+   with `QImage(path).text("preset")`, else the file name is used. The preset
+   must be **installed in Krita** (already in `paintoppresets/`, or Settings ▸
+   Manage Resources) for `instance.resources("preset")` to list it. A case whose
+   preset is not installed is **SKIPPED** (WARN, `exported: false`) — it is never
+   painted with whatever preset the UI happened to have selected.
 2. Open **Krita → Tools → Scripts → Scripter** (or the Python console). The
    Scripter does not start in the repo root, so use ABSOLUTE paths for both the
    script and the manifest dir:

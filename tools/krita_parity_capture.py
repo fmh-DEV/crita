@@ -17,9 +17,12 @@ truth for canvas size, colours and stroke coordinates — no duplicated input):
   * fills the paint layer with `background_rgb` EXACTLY (setPixelData, so the
     result does not depend on the colour profile / a fill action),
   * sets the foreground colour to `fg_rgb` on the View (ManagedColor),
-  * selects the brush preset by the .kpp file name (normalised),
-  * replays `stroke` on the Node with `Node.paintLine(QPointF, QPointF,
-    pressureOne, pressureTwo)` — the REAL LibKis API (View has no paintLine),
+  * resolves the brush preset by its REAL Krita name (`krita_preset_name` in the
+    manifest, else the .kpp `preset` chunk via `QImage(...).text("preset")`,
+    else the file name) — Krita keys `resources("preset")` by that name,
+  * replays `stroke` on the Node with `Node.paintLine(QPoint, QPoint,
+    pressureOne, pressureTwo)` — Krita 6.0.2.1 requires INTEGER `QPoint`s
+    (passing `QPointF` raises "argument 1 has unexpected type 'QPointF'"),
   * exports `reference_png` and writes `krita_meta.json` (krita_elapsed_ms).
 
 API limitations (documented, with graceful handling):
@@ -35,6 +38,9 @@ API limitations (documented, with graceful handling):
     manifest and compared on coverage/std/bbox, not pixel MAE.
   * If the running Krita's `Node` has no `paintLine` (very old build) the script
     prints a clear error naming `instance.version()` instead of a traceback.
+  * If a case's preset is NOT installed in Krita, the case is SKIPPED with a
+    WARN and `exported: false` (it does not paint with whatever preset the UI
+    happened to have selected — that would produce a bogus reference).
 
 Dependencies: only the `krita` module + PyQt5 (available inside Krita).
 """
@@ -43,7 +49,7 @@ import json
 import os
 import time
 
-Krita = InfoObject = ManagedColor = QPointF = QPoint = QColor = None
+Krita = InfoObject = ManagedColor = QPointF = QPoint = QColor = QImage = None
 try:
     from krita import Krita, InfoObject, ManagedColor  # noqa: F401
 
@@ -51,13 +57,13 @@ try:
     # the running Krita's Qt) and fall back to PyQt5. Importing the WRONG PyQt is
     # fatal in Krita (it raises on purpose), so we only keep the matching one.
     try:
-        from PyQt6.QtCore import QPointF, QPoint  # noqa: F401
-        from PyQt6.QtGui import QColor  # noqa: F401
+        from PyQt6.QtCore import QPoint, QPointF  # noqa: F401
+        from PyQt6.QtGui import QColor, QImage  # noqa: F401
     except Exception:
-        from PyQt5.QtCore import QPointF, QPoint  # noqa: F401
-        from PyQt5.QtGui import QColor  # noqa: F401
+        from PyQt5.QtCore import QPoint, QPointF  # noqa: F401
+        from PyQt5.QtGui import QColor, QImage  # noqa: F401
 except Exception:  # pragma: no cover - only importable inside Krita
-    Krita = InfoObject = ManagedColor = QPointF = QPoint = QColor = None
+    Krita = InfoObject = ManagedColor = QPointF = QPoint = QColor = QImage = None
 
 
 def _load_manifest(base_dir):
@@ -65,13 +71,40 @@ def _load_manifest(base_dir):
         return json.load(f)
 
 
+def _preset_name_from_xml(xml):
+    """Extract `<Preset ... name="...">` from the preset XML."""
+    import re
+
+    if not xml:
+        return None
+    m = re.search(r'<Preset[^>]*\bname="([^"]*)"', xml, re.S)
+    return m.group(1) if m else None
+
+
 def _read_kpp_preset_name(path):
-    """Read the internal preset `name` from a .kpp (PNG `preset` text/zTXt/iTXt
-    chunk). Krita's `resources("preset")` are keyed by THIS name, not by the
-    file name, so matching must use it (e.g. 'c) SK2-02 2B Pencil TILT')."""
+    """Read the internal preset `name` from a .kpp.
+
+    Krita's `resources("preset")` are keyed by THIS name, not by the file name,
+    so matching must use it (e.g. 'c) SK2-02 2B Pencil TILT'). Preferred path is
+    the Qt PNG text API (`QImage(path).text("preset")`) which handles tEXt/zTXt/
+    iTXt uniformly; a manual PNG-chunk reader is the fallback when Qt is not
+    available (e.g. plain `python3 -c` sanity checks).
+    """
+    if QImage is not None:
+        try:
+            name = _preset_name_from_xml(QImage(path).text("preset"))
+            if name:
+                return name
+        except Exception:
+            pass
+    xml = _read_kpp_preset_xml_raw(path)
+    return _preset_name_from_xml(xml)
+
+
+def _read_kpp_preset_xml_raw(path):
+    """Low-level PNG `preset` text/zTXt/iTXt chunk reader (no Qt needed)."""
     import struct
     import zlib
-    import re
 
     try:
         data = open(path, "rb").read()
@@ -111,10 +144,7 @@ def _read_kpp_preset_name(path):
         pos += 12 + ln
         if typ == b"IEND":
             break
-    if not xml:
-        return None
-    m = re.search(r'<Preset[^>]*\bname="([^"]*)"', xml)
-    return m.group(1) if m else None
+    return xml
 
 
 def _norm(name):
@@ -198,7 +228,7 @@ def _set_foreground(view, rgb):
 
 
 def _paint_stroke(layer, stroke, version):
-    """Replay `stroke` on the Node via `Node.paintLine` (the real API)."""
+    """Replay `stroke` on the Node via `Node.paintLine(QPoint, QPoint, p0, p1)`."""
     if not hasattr(layer, "paintLine"):
         raise RuntimeError(
             "This Krita (instance.version()=%r) has no Node.paintLine. The "
@@ -207,19 +237,16 @@ def _paint_stroke(layer, stroke, version):
         )
     if not stroke:
         return
+
     def line(x0, y0, x1, y1, p0, p1):
-        # Some builds expose paintLine(QPoint, QPoint, ...) (integer points),
-        # others paintLine(QPointF, QPointF, ...). Try the float overload first
-        # and fall back to the integer one on a SIP type error.
-        try:
-            layer.paintLine(QPointF(x0, y0), QPointF(x1, y1), p0, p1)
-        except TypeError:
-            layer.paintLine(
-                QPoint(int(round(x0)), int(round(y0))),
-                QPoint(int(round(x1)), int(round(y1))),
-                p0,
-                p1,
-            )
+        # Krita 6.0.2.1 `Node.paintLine` takes INTEGER `QPoint` (a QPointF raises
+        # "argument 1 has unexpected type 'QPointF'"). Round to the nearest px.
+        layer.paintLine(
+            QPoint(int(round(x0)), int(round(y0))),
+            QPoint(int(round(x1)), int(round(y1))),
+            p0,
+            p1,
+        )
 
     if len(stroke) == 1:
         s = stroke[0]
@@ -272,10 +299,12 @@ def run(base_dir):
     for case in manifest.get("cases", []):
         cid = case["id"]
         kpp = os.path.join(base_dir, case["kpp_path"])
-        # Krita lists presets by their INTERNAL name; read it from the .kpp so
-        # 'sk2_02_2b_pencil_tilt.kpp' matches 'c) SK2-02 2B Pencil TILT'.
+        # Krita lists presets by their INTERNAL name. Precedence:
+        #   1. `krita_preset_name` in the manifest (authoritative override),
+        #   2. the .kpp `preset` chunk (QImage(...).text("preset")),
+        #   3. the file name (last resort).
         preset_name = (
-            case.get("preset_name")
+            case.get("krita_preset_name")
             or _read_kpp_preset_name(kpp)
             or os.path.splitext(os.path.basename(kpp))[0]
         )
@@ -314,12 +343,23 @@ def run(base_dir):
 
             preset = _find_preset(instance, preset_name)
             if preset is None:
-                print("  [%s] WARN: preset not found; painting with current preset" % cid)
-            else:
-                try:
-                    view.setCurrentBrushPreset(preset)
-                except Exception as e:
-                    print("  [%s] setCurrentBrushPreset failed: %s" % (cid, e))
+                # Do NOT paint with the preset that happened to be active: that
+                # yields a bogus reference. Skip with a WARN + exported:false.
+                print(
+                    "  [%s] WARN: preset '%s' not installed in Krita; SKIPPING "
+                    "(no reference written)" % (cid, preset_name)
+                )
+                meta["cases"][cid] = {
+                    "exported": False,
+                    "preset": None,
+                    "reason": "preset not found: %s" % preset_name,
+                }
+                doc.close()
+                continue
+            try:
+                view.setCurrentBrushPreset(preset)
+            except Exception as e:
+                print("  [%s] setCurrentBrushPreset failed: %s" % (cid, e))
 
             t0 = time.time()
             _paint_stroke(layer, case.get("stroke", []), version)
@@ -354,4 +394,16 @@ def run(base_dir):
 
 
 if __name__ == "__main__":  # pragma: no cover
-    run(os.environ.get("KRITA_PARITY_DIR", "tests/krita_parity"))
+    # Guarded for Krita's Scripter: `exec()` runs this as "__main__", but the
+    # Scripter cwd is not the repo, so a relative default would explode with
+    # FileNotFoundError. Only auto-run when the env points at a real manifest;
+    # otherwise print how to call run() explicitly.
+    _parity_dir = os.environ.get("KRITA_PARITY_DIR", "tests/krita_parity")
+    if os.path.exists(os.path.join(_parity_dir, "manifest.json")):
+        run(_parity_dir)
+    else:
+        print(
+            "krita_parity_capture: no manifest.json in %r.\n"
+            "Call run() explicitly with an ABSOLUTE path, e.g.:\n"
+            '    run("/abs/path/to/crita/tests/krita_parity")' % (_parity_dir,)
+        )
