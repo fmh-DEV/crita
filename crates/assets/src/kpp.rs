@@ -18,9 +18,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use crita_brush_engine::{
-    Airbrush, BrushApplication, BrushTip, BrushType, ColorMixMode, CubicCurve, CurveMode,
-    CurveOption, CutoffPolicy, MaskType, MaskingCompositeOp, PaintingMode, PixelBrushParams,
-    SensorData, SensorId, Stabilization, TexturePattern, TexturingMode, TipShape,
+    BrushApplication, BrushTip, BrushType, ColorMixMode, CubicCurve, CurveMode, CurveOption,
+    CutoffPolicy, MaskType, MaskingCompositeOp, PaintingMode, PixelBrushParams, SensorData,
+    SensorId, Stabilization, TexturePattern, TexturingMode, TipShape,
 };
 
 use crate::{AssetId, Catalog};
@@ -788,15 +788,13 @@ pub fn map_preset_xml(
         // curve, useSameCurve, curveMode. The preset's `Texture/Strength/Value`
         // (above) is the base; the option's own `strength` stays 1.0.
         // The Texture Strength option's master switch in real Krita 5 presets is
-        // the oddly-spelled `PressureTexture/Strength/` (338/396 bundles). Read
-        // it here so a preset that disables/ enables the option is honoured.
-        if let Some(on) = bool_param("PressureTexture/Strength/") {
-            p.texture_option.is_checked = on;
-            report.mapped_fields.push(format!(
-                "texture strength switch {}",
-                if on { "on" } else { "off" }
-            ));
-        }
+        // the oddly-spelled `PressureTexture/Strength/` (338/396 bundles). Save
+        // it as the master
+        // switch and re-impose it AFTER `map_curve_option_params_into`, which
+        // sets `is_checked = true` whenever any sensor is present — so an OFF
+        // switch (with a residual sensor) must win (same pattern as OptSlot and
+        // the Masked Brush Flow).
+        let tex_strength_on = bool_param("PressureTexture/Strength/");
         if map_curve_option_params_into(&mut p.texture_option, &params, "Strength/", "Texture/") {
             p.texture_option.strength = 1.0;
             p.texture_option.strength_min = 0.0;
@@ -804,6 +802,16 @@ pub fn map_preset_xml(
             report
                 .mapped_fields
                 .push("texture strength dynamics".to_owned());
+        }
+        if let Some(on) = tex_strength_on {
+            p.texture_option.is_checked = on;
+            if !on {
+                p.texture_option.sensors.clear();
+            }
+            report.mapped_fields.push(format!(
+                "texture strength switch {}",
+                if on { "on" } else { "off" }
+            ));
         }
         // Scale is a multiplier of the texture's native size (1.00 = 1 texel per
         // canvas px). Krita 5 stores `Texture/Pattern/Scale`, the legacy tag
@@ -912,18 +920,40 @@ pub fn map_preset_xml(
     }
 
     // ---- airbrush --------------------------------------------------------
-    if bool_param("airbrushEnabled").unwrap_or(false) {
-        p.airbrush = Airbrush {
-            enabled: true,
-            rate: f32_param("airbrushRate")
-                .unwrap_or(f32_of("Rate").unwrap_or(p.airbrush.rate))
-                .clamp(
+    // Real Krita 5 keys: `AirbrushOption/isAirbrushing` + `AirbrushOption/rate`
+    // (117 presets) and newer `PaintOpSettings/isAirbrushing` +
+    // `PaintOpSettings/rate` (205 presets); legacy `airbrushEnabled`/
+    // `airbrushRate` are the fallback. Read BOTH families even when the switch
+    // is OFF so a disabled airbrush still consumes its keys (no unmapped noise).
+    {
+        let enabled = bool_param("AirbrushOption/isAirbrushing")
+            .or_else(|| bool_param("PaintOpSettings/isAirbrushing"))
+            .or_else(|| bool_param("airbrushEnabled"));
+        let rate = f32_param("AirbrushOption/rate")
+            .or_else(|| f32_param("PaintOpSettings/rate"))
+            .or_else(|| f32_param("airbrushRate"))
+            .or_else(|| f32_of("Rate"));
+        if enabled.is_some() || rate.is_some() {
+            let mut airbrush = p.airbrush;
+            if let Some(on) = enabled {
+                airbrush.enabled = on;
+            }
+            if let Some(r) = rate {
+                airbrush.rate = r.clamp(
                     crita_brush_engine::AIRBRUSH_RATE_MIN,
                     crita_brush_engine::AIRBRUSH_RATE_MAX,
-                ),
-            ..p.airbrush
-        };
-        report.mapped_fields.push("airbrush".to_owned());
+                );
+            }
+            // Krita: `ignoreSpacing` ("Override spacing") — turn off the
+            // distance spacing when the airbrush is on.
+            if let Some(ignore) = bool_param("PaintOpSettings/ignoreSpacing")
+                .or_else(|| bool_param("AirbrushOption/ignoreSpacing"))
+            {
+                airbrush.override_spacing = ignore;
+            }
+            p.airbrush = airbrush;
+            report.mapped_fields.push("airbrush".to_owned());
+        }
     }
 
     // ---- report unsupported (present but no pixel-engine equivalent) -----
@@ -1850,7 +1880,13 @@ fn report_unsupported(
             Some("Color dynamics: Lightness strength"),
         ),
         // ---- recognized / informational (silent) ----
-        ("PaintOpSettings/", None), // airbrush/spacing runtime knobs
+        ("PaintOpSettings/", None), // airbrush: also mapped in the airbrush block
+        ("AirbrushOption/", None),  // airbrush: mapped in the airbrush block
+        // `Scattering/Amount` is an internal Krita property (0.51/1/4.9): it is
+        // NOT the effective amount — `ScatterValue` (0..5) drives the engine and
+        // the two differ independently in real presets (e.g. ScatterValue=5 &
+        // Amount=1). Recognized so it is not flagged as unmapped.
+        ("Scattering/Amount", None),
         // Asset resolution keys (which brush tips/textures the preset needs);
         // the importer resolves by name from the catalog, not from these.
         ("requiredBrushFile", None),
@@ -3550,6 +3586,26 @@ mod tests {
             !p2.texture_option.is_checked,
             "switch OFF → texture option OFF"
         );
+
+        // OFF with a RESIDUAL active sensor: `map_curve_option_params_into`
+        // would set `is_checked = true` from the sensor, so the switch must be
+        // re-imposed after it (clearing the sensors too).
+        let off_sensor = r#"<Preset paintopid="paintbrush" name="T">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/PatternFileName" type="string">p.png</param>
+            <param name="PressureTexture/Strength/" type="bool">false</param>
+            <param name="Texture/Strength/Sensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"><curve>0,0;1,1;</curve></params>]]></param>
+        </Preset>"#;
+        let (p3, _) = map_preset_xml(off_sensor, &mut cat, Some("T")).unwrap();
+        assert!(
+            !p3.texture_option.is_checked,
+            "switch OFF vence o sensor residual"
+        );
+        assert!(
+            p3.texture_option.sensors.is_empty(),
+            "sensores limpos quando OFF: {:?}",
+            p3.texture_option.sensors
+        );
     }
 
     #[test]
@@ -3701,6 +3757,98 @@ mod tests {
     }
 
     #[test]
+    fn airbrush_option_on_and_off_are_mapped_and_consumed() {
+        let on = r#"<Preset paintopid="paintbrush" name="AB">
+            <param type="internal" name="AirbrushOption/isAirbrushing">true</param>
+            <param type="internal" name="AirbrushOption/rate">1000</param>
+            <param type="internal" name="PaintOpSettings/ignoreSpacing">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(on, &mut cat, Some("AB")).unwrap();
+        assert!(p.airbrush.enabled, "AirbrushOption on → enabled");
+        assert!(
+            (p.airbrush.rate - 1000.0).abs() < 1e-3,
+            "rate {}",
+            p.airbrush.rate
+        );
+        assert!(
+            p.airbrush.override_spacing,
+            "ignoreSpacing → override_spacing"
+        );
+        for k in [
+            "AirbrushOption/isAirbrushing",
+            "AirbrushOption/rate",
+            "PaintOpSettings/ignoreSpacing",
+        ] {
+            assert!(
+                !rep.unmapped_keys.iter().any(|u| u == k),
+                "{k} em unmapped: {:?}",
+                rep.unmapped_keys
+            );
+        }
+
+        // OFF: enabled false, but rate still consumed (no unmapped noise).
+        let off = r#"<Preset paintopid="paintbrush" name="AB">
+            <param type="internal" name="AirbrushOption/isAirbrushing">false</param>
+            <param type="internal" name="AirbrushOption/rate">154</param>
+        </Preset>"#;
+        let (p2, rep2) = map_preset_xml(off, &mut cat, Some("AB")).unwrap();
+        assert!(!p2.airbrush.enabled, "OFF → disabled");
+        assert!(
+            (p2.airbrush.rate - 154.0).abs() < 1e-3,
+            "rate consumido quando OFF: {}",
+            p2.airbrush.rate
+        );
+        assert!(rep2.unmapped_keys.is_empty(), "{:?}", rep2.unmapped_keys);
+    }
+
+    #[test]
+    fn paintopsettings_airbrush_family_is_mapped() {
+        let xml = r#"<Preset paintopid="paintbrush" name="PS">
+            <param type="internal" name="PaintOpSettings/isAirbrushing">true</param>
+            <param type="internal" name="PaintOpSettings/rate">302.3</param>
+            <param type="internal" name="PaintOpSettings/ignoreSpacing">false</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(xml, &mut cat, Some("PS")).unwrap();
+        assert!(p.airbrush.enabled);
+        assert!(
+            (p.airbrush.rate - 302.3).abs() < 1e-2,
+            "{}",
+            p.airbrush.rate
+        );
+        assert!(!p.airbrush.override_spacing);
+        assert!(!rep
+            .unmapped_keys
+            .iter()
+            .any(|k| k.starts_with("PaintOpSettings/")));
+    }
+
+    #[test]
+    fn scattering_amount_is_recognized_and_does_not_override_scatter_value() {
+        // `Scattering/Amount` is internal; `ScatterValue` drives the amount.
+        let xml = r#"<Preset paintopid="paintbrush" name="SA">
+            <param type="internal" name="ScatterValue">5</param>
+            <param type="string" name="Scattering/Amount"><![CDATA[1]]></param>
+            <param type="internal" name="Scattering/AxisX">true</param>
+            <param type="internal" name="Scattering/AxisY">true</param>
+            <param name="PressureScatter" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(xml, &mut cat, Some("SA")).unwrap();
+        assert!(
+            (p.scatter_option.strength - 5.0).abs() < 1e-6,
+            "ScatterValue=5 → strength 5"
+        );
+        assert_eq!(p.scatter_option.strength_max, 5.0, "ensure_scatter_range");
+        assert!(
+            !rep.unmapped_keys.iter().any(|k| k == "Scattering/Amount"),
+            "{:?}",
+            rep.unmapped_keys
+        );
+    }
+
+    #[test]
     fn unmapped_param_keys_are_reported() {
         // Any `<param>` key that is neither consumed nor recognized must appear
         // in `report.unmapped_keys` (so silently-ignored keys never hide).
@@ -3737,8 +3885,37 @@ mod tests {
         assert!(p.precision.auto);
         // BrushPrecision no longer reported unsupported (mapped).
         assert!(!rep.unsupported_fields.iter().any(|f| f == "BrushPrecision"));
-        // Both the correct and the typo'd precision keys are consumed.
-        assert!(!rep.unmapped_keys.iter().any(|k| k.contains("cisionOption")));
+        // BOTH the correct and the typo'd prefixes must be fully consumed. The
+        // old `contains("cisionOption")` check was WRONG: neither
+        // "KisPrecisionOption" nor "KisPresisionOption" contains "cisionOption"
+        // (they contain "cisionOption"/"sisionOption"), so it hid the bug.
+        assert!(
+            !rep.unmapped_keys
+                .iter()
+                .any(|k| k.starts_with("KisPrecisionOption") || k.starts_with("KisPresisionOption")),
+            "chaves de precisão não consumidas: {:?}",
+            rep.unmapped_keys
+        );
+    }
+
+    #[test]
+    fn only_typo_precision_keys_still_populate_precision() {
+        // A preset that carries ONLY the typo'd `KisPresisionOption/*` keys must
+        // still fill `p.precision` (guards against the copy-paste that read
+        // `KisPrecisionOption` for `level_typo`).
+        let xml = r#"<Preset paintopid="paintbrush" name="TP">
+            <param name="KisPresisionOption/precisionLevel" type="int">4</param>
+            <param name="KisPresisionOption/AutoPrecisionEnabled" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(xml, &mut cat, Some("TP")).unwrap();
+        assert_eq!(p.precision.level, 4, "level do key com typo");
+        assert!(p.precision.auto, "auto do key com typo");
+        assert!(
+            rep.unmapped_keys.is_empty(),
+            "typo keys consumidas: {:?}",
+            rep.unmapped_keys
+        );
     }
 
     #[test]
