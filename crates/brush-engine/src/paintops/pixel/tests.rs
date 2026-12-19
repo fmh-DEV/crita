@@ -3237,6 +3237,40 @@ mod masked_defaults_tests {
         assert_eq!(mb.flow_option.strength, 1.0);
     }
 
+    /// Krita's Masked Brush Scatter range is 0..5 (500 %): the default strength
+    /// must be the max (5.0) so the slider shows 500 % and `size_like_value`
+    /// does not truncate values above 100 %.
+    #[test]
+    fn masked_scatter_default_max_is_5_and_not_clamped_at_1() {
+        use crate::{PenSample, StrokeMetrics};
+        let mb = MaskedBrush::default();
+        assert_eq!(mb.scatter_option.strength, 5.0);
+        assert_eq!(mb.scatter_option.strength_max, 5.0);
+        assert!(!mb.scatter_option.is_checked);
+
+        // strength = 2.5 (250 %) is preserved, not clamped to 1.0.
+        let mut opt = mb.scatter_option.clone();
+        opt.is_checked = true;
+        opt.use_curve = false;
+        opt.strength = 2.5;
+        let mut metrics = StrokeMetrics::new(3);
+        let input = metrics.register_dab(&PenSample::mouse(0.0, 0.0));
+        let v = opt.size_like_value(&input, &metrics, true) as f32;
+        assert!(
+            (v - 2.5).abs() < 1e-4,
+            "2.5 não é cortado em 1.0 (veio {v})"
+        );
+    }
+
+    /// The scrub/axe slider must span 0..=500 % for a default masked brush
+    /// (matching `PixelBrushParams::default`), not 0..=100 %.
+    #[test]
+    fn masked_scatter_slider_range_is_0_to_500_percent() {
+        let mb = MaskedBrush::default();
+        let hi = (mb.scatter_option.strength_max * 100.0).round();
+        assert_eq!(hi, 500.0, "slider Máx = 500 %");
+    }
+
     #[test]
     fn pixel_params_texture_option_off_by_default() {
         assert!(

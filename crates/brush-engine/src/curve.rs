@@ -79,8 +79,15 @@ impl CubicCurve {
                 return None;
             }
             let mut points = Vec::new();
-            for entry in s.split(';').filter(|e| !e.is_empty()) {
-                let fields: Vec<&str> = entry.split(',').filter(|f| !f.is_empty()).collect();
+            // `.kpp` blobs (CDATA) commonly carry spaces/newlines around the
+            // entries and fields (" 0, 0; 0.1, 1; 1, 1; "); trimming keeps such a
+            // curve from silently falling back to the identity.
+            for entry in s.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+                let fields: Vec<&str> = entry
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                    .collect();
                 if fields.len() < 2 {
                     return None;
                 }
@@ -370,6 +377,22 @@ mod tests {
         let c = CubicCurve::from_string(s);
         let c2 = CubicCurve::from_string(&c.to_string());
         assert_eq!(c, c2);
+    }
+
+    #[test]
+    fn whitespace_in_entries_is_tolerated() {
+        // .kpp CDATA curves often carry spaces/newlines; they must parse, not
+        // silently collapse to the identity.
+        let spaced = CubicCurve::from_string(" 0, 0; 0.1, 1; 1, 1; ");
+        let tight = CubicCurve::from_string("0,0;0.1,1;1,1;");
+        assert_eq!(spaced, tight);
+        assert!(approx(spaced.value(0.1), 1.0));
+        assert!(approx(spaced.value(0.0), 0.0));
+        assert!(!spaced.is_identity(), "não pode cair na identidade");
+
+        // Corner flag with surrounding whitespace is still detected.
+        let corner = CubicCurve::from_string("0,1; 0.5, 0, is_corner ; 1,1;");
+        assert!(corner.points()[1].is_corner);
     }
 
     #[test]

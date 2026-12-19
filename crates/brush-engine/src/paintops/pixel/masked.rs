@@ -17,7 +17,9 @@ use crate::pen::PenSample;
 use crate::sensors::{SensorInput, StrokeMetrics};
 use crate::tip::BrushType;
 
-use super::dynamics::{alpha_darken_alpha, rotation_angle, update_average_opacity};
+use super::dynamics::{
+    alpha_darken_alpha, auto_spacing_coeff, rotation_angle, update_average_opacity,
+};
 use super::params::{MaskedBrush, MaskingBehavior, MaskingCompositeOp, PixelBrushParams};
 
 const TILE: usize = 64;
@@ -182,11 +184,7 @@ pub(crate) fn rasterize_secondary_segment(
     if diameter <= 0.25 {
         return;
     }
-    let step = {
-        let d = diameter.max(1.0);
-        let frac = mb.spacing;
-        (frac * d).max(0.5)
-    };
+    let step = secondary_spacing(mb, params, diameter);
     let target = sample.pos;
     let stamp = |x: f32, y: f32| {
         let s = PenSample {
@@ -213,7 +211,6 @@ pub(crate) fn rasterize_secondary_segment(
                 0.0
             };
         let (mh, mv) = mb.mirror_option.apply(&input, &state.metrics);
-        let (sx, sy) = scatter_secondary(mb, &input, &mut state.metrics, diameter * size * 0.5);
         let geom = DabGeometry {
             ratio: ratio.clamp(0.0, 1.0),
             rotation: rot,
@@ -222,6 +219,11 @@ pub(crate) fn rasterize_secondary_segment(
             mirror_v: mv,
             device_scale: params.device_scale.max(1.0),
         };
+        // Scatter uses the effective dab DIAMETER (spikes-aware `dab_grid_bounds`,
+        // like `dynamics::scatter_offset`) and projects along/perpendicular to
+        // the drawing angle when only one axis is enabled.
+        let (sx, sy) =
+            scatter_secondary(mb, &input, &mut state.metrics, diameter * size * 0.5, &geom);
         let r = (diameter * size * 0.5).max(0.25);
         // Deterministic tip seed from the secondary metrics (not 0).
         let tip_seed = (state.metrics.random_normalized() * u64::MAX as f64) as u64;
@@ -271,7 +273,7 @@ pub(crate) fn rasterize_secondary_segment(
         let avg = update_average_opacity(&mut state.average_opacity, eff_opacity);
         let cx = x + sx;
         let cy = y + sy;
-        let (hx, hy, _, _) = dab_grid_bounds(r, &geom, mb.tip.spikes);
+        let (hx, hy, _, _) = dab_grid_bounds(r, &geom, tip_spikes(mb));
         let left = (cx - hx).floor() as i32;
         let top = (cy - hy).floor() as i32;
         for my in 0..mask.height {
@@ -298,24 +300,79 @@ pub(crate) fn rasterize_secondary_segment(
     state.state.line_to(step, target.0, target.1, stamp);
 }
 
+/// Spikes used for the secondary dab grid / scatter diameter: only the
+/// procedural (`Auto`) tip has spikes; a sampled tip is a plain rectangle
+/// (same rule as `dynamics::dab_bbox`).
+fn tip_spikes(mb: &MaskedBrush) -> u32 {
+    if mb.brush_type == BrushType::Auto {
+        mb.tip.spikes
+    } else {
+        2
+    }
+}
+
+/// Distance between secondary dabs (px). Mirrors `dynamics::effective_spacing_px`
+/// for the secondary tip: `auto_spacing` (Krita `calcAutoSpacing`) or
+/// `spacing · diameter`, with the `tip.ratio` shortening the short axis, in
+/// physical px via `params.device_scale`, floored at `0.5 · device_scale`.
+fn secondary_spacing(mb: &MaskedBrush, params: &PixelBrushParams, diameter: f32) -> f32 {
+    let ds = params.device_scale.max(1.0);
+    let width_doc = diameter / ds;
+    let (wx_doc, wy_doc) = if tip_spikes(mb) > 2 {
+        (width_doc, width_doc)
+    } else {
+        (width_doc, width_doc * mb.tip.ratio.clamp(0.0, 1.0))
+    };
+    let (base_x, base_y) = if mb.tip.auto_spacing {
+        (
+            auto_spacing_coeff(wx_doc, mb.tip.auto_spacing_coeff),
+            auto_spacing_coeff(wy_doc, mb.tip.auto_spacing_coeff),
+        )
+    } else {
+        (wx_doc * mb.spacing, wy_doc * mb.spacing)
+    };
+    let min = 0.5 * ds;
+    (base_x * ds).max(min).max(base_y * ds).max(min)
+}
+
 fn scatter_secondary(
     mb: &MaskedBrush,
     input: &SensorInput,
     metrics: &mut StrokeMetrics,
     radius: f32,
+    geometry: &DabGeometry,
 ) -> (f32, f32) {
-    if !mb.scatter_option.is_checked || !(mb.scatter_x || mb.scatter_y) {
+    let option = &mb.scatter_option;
+    if !option.is_checked || !(mb.scatter_x || mb.scatter_y) {
         return (0.0, 0.0);
     }
-    let amt = mb.scatter_option.size_like_value(input, metrics, true) as f32;
-    if amt <= 0.0 {
-        return (0.0, 0.0);
+    // Krita: KisScatterOption::apply scales by the dab DIAMETER (the same
+    // `dab_grid_bounds` metric `dynamics::scatter_offset` uses), not the radius.
+    let (_, _, width, height) = dab_grid_bounds(radius, geometry, tip_spikes(mb));
+    let diameter = width.max(height) as f64;
+    let amount = option.size_like_value(input, metrics, true);
+    let jitter =
+        |metrics: &mut StrokeMetrics| (2.0 * metrics.random_normalized() - 1.0) * diameter * amount;
+    if mb.scatter_x && mb.scatter_y {
+        // Independent X/Y jitter.
+        let x = jitter(metrics);
+        let y = jitter(metrics);
+        (x as f32, y as f32)
+    } else if mb.scatter_x {
+        // Along the drawing angle.
+        let j = jitter(metrics);
+        (
+            (j * input.drawing_angle.cos()) as f32,
+            (j * input.drawing_angle.sin()) as f32,
+        )
+    } else {
+        // Perpendicular to the drawing angle.
+        let j = jitter(metrics);
+        (
+            (-j * input.drawing_angle.sin()) as f32,
+            (j * input.drawing_angle.cos()) as f32,
+        )
     }
-    let rx = 2.0 * metrics.random_normalized() as f32 - 1.0;
-    let ry = 2.0 * metrics.random_normalized() as f32 - 1.0;
-    let sx = if mb.scatter_x { amt * rx * radius } else { 0.0 };
-    let sy = if mb.scatter_y { amt * ry * radius } else { 0.0 };
-    (sx, sy)
 }
 
 /// Composes the primary dab coverage (`dst`) with the accumulated secondary
@@ -340,5 +397,253 @@ pub(crate) fn compose_masked(
         MaskingBehavior::CspPhotoshop => {
             MaskingCompositeOp::combine(mb.composite_op, dst, src, opacity)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curve::CubicCurve;
+    use crate::sensors::{CurveOption, SensorData, SensorId};
+    use crate::{PenSample, Rgba};
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    fn identity_scatter() -> CurveOption {
+        let mut o = CurveOption::new("maskscatter");
+        o.is_checked = true;
+        o.use_curve = false;
+        o.sensors.clear();
+        o
+    }
+
+    /// Scatter with Scatter x-only must displace the dab along the drawing
+    /// angle and use the dab DIAMETER (not the radius) as the scale.
+    #[test]
+    fn scatter_secondary_matches_diameter_and_axis_projection() {
+        let mut m = StrokeMetrics::new(9);
+        m.register_dab(&PenSample::mouse(0.0, 0.0));
+        // Horizontal stroke: drawing_angle = 0 (jitter projected on +X only).
+        let input = m.register_dab(&PenSample::mouse(40.0, 0.0));
+        assert!(approx(input.drawing_angle as f32, 0.0));
+
+        let geom = DabGeometry {
+            ratio: 1.0,
+            rotation: 0.0,
+            softness: 1.0,
+            mirror_h: false,
+            mirror_v: false,
+            device_scale: 1.0,
+        };
+        let radius = 10.0; // diameter 20
+        let mb = MaskedBrush {
+            scatter_option: identity_scatter(),
+            scatter_x: true,
+            scatter_y: false,
+            ..MaskedBrush::default()
+        };
+        let mut metrics = StrokeMetrics::new(123);
+        // Deterministic probe of what one jitter roll yields for this seed.
+        let mut probe = StrokeMetrics::new(123);
+        let r = 2.0 * probe.random_normalized() - 1.0;
+        let (sx, sy) = scatter_secondary(&mb, &input, &mut metrics, radius, &geom);
+        let (_, _, width, _) = dab_grid_bounds(radius, &geom, mb.tip.spikes);
+        let expect = (r * f64::from(width as u32)) as f32;
+        assert!(
+            approx(sx, expect),
+            "sx = jitter·diâmetro ({sx} vs {expect})"
+        );
+        assert!(approx(sy, 0.0), "eixo Y desligado → 0 ({sy})");
+        // Diameter (20) — not the radius (10) — is the bound of the offset.
+        assert!(
+            sx.abs() <= 20.0 + 1e-3,
+            "deslocamento usa o diâmetro ({sx})"
+        );
+
+        // Without axes, no offset and no RNG draw.
+        let mut metrics = StrokeMetrics::new(123);
+        let none = MaskedBrush {
+            scatter_option: identity_scatter(),
+            scatter_x: false,
+            scatter_y: false,
+            ..MaskedBrush::default()
+        };
+        assert_eq!(
+            scatter_secondary(&none, &input, &mut metrics, radius, &geom),
+            (0.0, 0.0)
+        );
+    }
+
+    /// Scatter with only Y enabled projects perpendicular to the drawing angle.
+    #[test]
+    fn scatter_secondary_y_only_is_perpendicular_to_the_stroke() {
+        let mut m = StrokeMetrics::new(5);
+        m.register_dab(&PenSample::mouse(0.0, 0.0));
+        // Vertical stroke → drawing_angle = π/2.
+        let input = m.register_dab(&PenSample::mouse(0.0, 40.0));
+        let geom = DabGeometry {
+            ratio: 1.0,
+            rotation: 0.0,
+            softness: 1.0,
+            mirror_h: false,
+            mirror_v: false,
+            device_scale: 1.0,
+        };
+        let mb = MaskedBrush {
+            scatter_option: identity_scatter(),
+            scatter_x: false,
+            scatter_y: true,
+            ..MaskedBrush::default()
+        };
+        let mut metrics = StrokeMetrics::new(77);
+        let (sx, sy) = scatter_secondary(&mb, &input, &mut metrics, 8.0, &geom);
+        // Perpendicular to π/2 is the -X axis: |sx| carries the jitter, sy ≈ 0.
+        assert!(approx(sy, 0.0), "perpendicular a π/2 → sy≈0 ({sy})");
+        assert!(sx.abs() > 1e-4, "jitter no eixo -X ({sx})");
+    }
+
+    /// The secondary spacing honours `auto_spacing` (Krita `calcAutoSpacing`),
+    /// `tip.ratio` and `device_scale`, like `dynamics::effective_spacing_px`.
+    #[test]
+    fn secondary_spacing_honours_auto_spacing_ratio_and_device_scale() {
+        let params = PixelBrushParams {
+            device_scale: 1.0,
+            ..Default::default()
+        };
+        // The per-axis step uses the short axis too (ratio shortens it), so the
+        // scalar reduced step is max over the axes: 10 % of 40 px = 4 px square,
+        // 10 % of 40·0.5 = 2 px on a half-ratio tip.
+        let manual = MaskedBrush {
+            spacing: 0.1,
+            tip: crate::mask::BrushTip {
+                ratio: 1.0,
+                auto_spacing: false,
+                ..crate::mask::BrushTip::default()
+            },
+            ..MaskedBrush::default()
+        };
+        assert!(approx(secondary_spacing(&manual, &params, 40.0), 4.0));
+        let low_ratio = MaskedBrush {
+            tip: crate::mask::BrushTip {
+                ratio: 0.5,
+                ..manual.tip.clone()
+            },
+            ..manual.clone()
+        };
+        assert!(approx(secondary_spacing(&low_ratio, &params, 40.0), 4.0));
+
+        // Auto spacing: coeff·(d<1 ? d : √d) = √40 ≈ 6.32.
+        let auto = MaskedBrush {
+            tip: crate::mask::BrushTip {
+                auto_spacing: true,
+                auto_spacing_coeff: 1.0,
+                ratio: 1.0,
+                spikes: 2,
+                ..crate::mask::BrushTip::default()
+            },
+            ..MaskedBrush::default()
+        };
+        assert!(approx(
+            secondary_spacing(&auto, &params, 40.0),
+            40.0f32.sqrt()
+        ));
+
+        // A fractional spacing is device-scale independent in physical px
+        // (physical diameter = doc·ds, step = frac·diameter).
+        let params2 = PixelBrushParams {
+            device_scale: 2.0,
+            ..Default::default()
+        };
+        assert!(approx(secondary_spacing(&manual, &params2, 40.0), 4.0));
+        // Auto spacing measures √(doc px) then scales back to physical, so
+        // device_scale DOES matter: coeff·√(diameter/ds)·ds = coeff·√(diameter·ds).
+        let expect_auto_ds2 = 40.0f32.sqrt() * 2.0f32.sqrt();
+        assert!(approx(
+            secondary_spacing(&auto, &params2, 40.0),
+            expect_auto_ds2
+        ));
+    }
+
+    /// Masked rotation driven by FuzzyPerDab varies from dab to dab, bounded by
+    /// the option's strength (`rotation_angle`).
+    #[test]
+    fn masked_rotation_with_fuzzy_dab_varies_across_dabs() {
+        let mut sensor = SensorData::new(SensorId::FuzzyPerDab);
+        sensor.is_active = true;
+        let curve = CubicCurve::from_string("0,0;1,1;");
+        let mut opt = CurveOption::new("maskrotation");
+        opt.is_checked = true;
+        opt.use_curve = true;
+        opt.use_same_curve = true;
+        opt.common_curve = curve;
+        opt.strength = 1.0;
+        opt.strength_max = 1.0;
+        opt.sensors = vec![sensor];
+
+        let mut metrics = StrokeMetrics::new(4242);
+        let mut angles = Vec::new();
+        for i in 0..24 {
+            let input = metrics.register_dab(&PenSample::mouse(i as f32 * 5.0, 0.0));
+            let a = rotation_angle(&opt, &input, &metrics);
+            assert!(
+                (0.0..std::f32::consts::TAU).contains(&a),
+                "ângulo em [0,2π): {a}"
+            );
+            angles.push(a);
+        }
+        let first = angles[0];
+        assert!(
+            angles.iter().any(|a| (a - first).abs() > 1e-3),
+            "FuzzyPerDab varia a rotação entre dabs: {angles:?}"
+        );
+    }
+
+    /// Scatter displaces but still paints the secondary tip (smoke check that
+    /// the new plumbing keeps stamping coverage).
+    #[test]
+    fn scatter_secondary_still_paints_coverage() {
+        let mut mb = MaskedBrush {
+            enabled: true,
+            size: 16.0,
+            spacing: 0.5,
+            scatter_option: {
+                let mut o = identity_scatter();
+                o.strength = 0.5;
+                o
+            },
+            scatter_x: true,
+            scatter_y: true,
+            ..MaskedBrush::default()
+        };
+        mb.opacity_option.use_curve = false;
+        mb.flow_option.use_curve = false;
+        let params = PixelBrushParams {
+            size: 30.0,
+            ..Default::default()
+        };
+        let mut buf = MaskingBuffer::default();
+        let mut st = MaskedStroke::default();
+        for i in 0..=10 {
+            let s = PenSample {
+                pos: (30.0 + i as f32 * 4.0, 30.0),
+                ..PenSample::mouse(0.0, 0.0)
+            };
+            rasterize_secondary_segment(&mb, &params, &mut buf, &mut st, &s, 30.0);
+        }
+        let mut any_painted = false;
+        for y in 20..44 {
+            for x in 20..80 {
+                if buf.get(x, y) > 0.0 {
+                    any_painted = true;
+                }
+            }
+        }
+        assert!(
+            any_painted,
+            "scatter não impede a ponta secundária de pintar"
+        );
+        let _ = Rgba::TRANSPARENT;
     }
 }

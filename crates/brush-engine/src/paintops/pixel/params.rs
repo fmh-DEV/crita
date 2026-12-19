@@ -820,6 +820,11 @@ impl Default for MaskedBrush {
             scatter_option: {
                 let mut o = CurveOption::new("maskscatter");
                 o.is_checked = false;
+                // Krita: KisScatterOptionData — range 0..5, strength default = max
+                // (the slider reads 0..=500 %, so 33 % sits near the left like
+                // Krita, and `size_like_value` must not clamp at 1.0).
+                o.strength = 5.0;
+                o.strength_max = 5.0;
                 o
             },
             scatter_x: false,

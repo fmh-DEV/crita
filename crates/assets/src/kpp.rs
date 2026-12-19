@@ -486,6 +486,16 @@ pub fn map_preset_xml(
             p.mirror_option.enable_vertical = v;
         }
     }
+    // Scatter axes of the primary brush (defaults are both ON; Krita writes
+    // `Scattering/AxisX` / `Scattering/AxisY` only when the preset changes them).
+    if let Some(v) = bool_param("Scattering/AxisX") {
+        p.scatter_x = v;
+        report.mapped_fields.push("scatter axis X".to_owned());
+    }
+    if let Some(v) = bool_param("Scattering/AxisY") {
+        p.scatter_y = v;
+        report.mapped_fields.push("scatter axis Y".to_owned());
+    }
 
     // ---- Masked Brush (secondary tip) ------------------------------------
     // Real Krita 5 keys live under `MaskingBrush/*` (`MaskingBrush/Enabled`,
@@ -561,8 +571,8 @@ pub fn map_preset_xml(
             ("Opacity", |mb| &mut mb.opacity_option),
         ];
         for (opt, get) in masked_opts {
-            // Opacity is "not checkable": always active. Size/Ratio/Rotation/
-            // Scatter only when the preset marks `Pressure<Opt>` on.
+            // Opacity/Flow are "not checkable": always active. Size/Ratio/
+            // Rotation/Scatter are gated by the preset's `Pressure<Opt>` flag.
             let is_not_checkable = opt == "Opacity" || opt == "Flow";
             let on = sub_on(opt);
             // base opacity slider first (avoids a borrow conflict with `target`).
@@ -571,7 +581,8 @@ pub fn map_preset_xml(
                     p.masked_brush.opacity = norm01(v);
                 }
             }
-            map_curve_option_params_into(get(&mut p.masked_brush), &params, opt, mbp);
+            let had_data =
+                map_curve_option_params_into(get(&mut p.masked_brush), &params, opt, mbp);
             let target = get(&mut p.masked_brush);
             if is_not_checkable {
                 target.is_checked = true;
@@ -579,13 +590,22 @@ pub fn map_preset_xml(
                 target.strength_min = 0.0;
                 target.strength_max = 1.0;
             } else if let Some(on) = on {
+                // `Pressure<Opt>` is the master switch.
                 target.is_checked = on;
                 if !on {
                     target.sensors.clear();
                 }
+            } else if had_data {
+                // No explicit `Pressure<Opt>` flag but the option carried a
+                // curve/sensor → leave the option ON (don't force it off).
             } else {
-                // Not marked in the preset → OFF (engine default is OFF now).
+                // No data for the option at all → OFF (engine default is OFF).
                 target.is_checked = false;
+            }
+            // Krita: the Scatter Strength range is 0..5 (500 %); the import must
+            // never collapse it back to 1.0.
+            if opt == "Scatter" {
+                target.strength_max = target.strength_max.max(5.0);
             }
         }
         // Flow (not checkable in the tree, always active) + its base slider.
@@ -597,9 +617,26 @@ pub fn map_preset_xml(
         if let Some(v) = mparam("FlowValue").and_then(|t| t.parse::<f32>().ok()) {
             p.masked_brush.flow = norm01(v);
         }
-        // Mirror is a MirrorOption (checkable), gated by `PressureMirror`.
+        // Mirror is a MirrorOption: same flow as the primary brush — map the
+        // curve/sensors first, THEN re-impose `PressureMirror` as the master
+        // switch (false clears the sensors), and read the axis flags.
+        map_curve_option_params_into(
+            &mut p.masked_brush.mirror_option.option,
+            &params,
+            "Mirror",
+            mbp,
+        );
         if let Some(on) = sub_on("Mirror") {
             p.masked_brush.mirror_option.option.is_checked = on;
+            if !on {
+                p.masked_brush.mirror_option.option.sensors.clear();
+            }
+        }
+        if let Some(v) = mparam("HorizontalMirrorEnabled").map(mas_bool) {
+            p.masked_brush.mirror_option.enable_horizontal = v;
+        }
+        if let Some(v) = mparam("VerticalMirrorEnabled").map(mas_bool) {
+            p.masked_brush.mirror_option.enable_vertical = v;
         }
         // Scatter axes.
         if let Some(v) = mparam("Scattering/AxisX").map(mas_bool) {
@@ -850,6 +887,21 @@ fn map_curve_option_params_into(
             .find(|(k, _)| *k == full)
             .map(|(_, v)| v.as_str())
     };
+    // Case-insensitive lookup for a key under the prefix, trying each candidate
+    // suffix in order (real Krita 5 spelling first, then legacy variants).
+    let lookup_ci = |suffixes: &[&str]| -> Option<&str> {
+        for suffix in suffixes {
+            let full = format!("{key_prefix}{suffix}");
+            if let Some((_, v)) = params
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&full))
+            {
+                return Some(v.as_str());
+            }
+        }
+        None
+    };
     let param = |key: &str| lookup(key);
     let as_bool = |t: &str| t == "1" || t.eq_ignore_ascii_case("true");
     let mut any = false;
@@ -863,31 +915,90 @@ fn map_curve_option_params_into(
         .or_else(|| param(&format!("{opt}Strength")))
         .and_then(|t| t.parse::<f64>().ok());
     // The shared curve is `commonCurve` (Krita 5) or `Curve<Opt>` (legacy).
-    let common_curve =
-        param(&format!("{opt}commonCurve")).or_else(|| param(&format!("Curve{opt}")));
+    // `<Opt>commonCurve` is accepted case-insensitively (`CommonCurve`).
+    let common_curve = lookup_ci(&[&format!("{opt}commonCurve"), &format!("{opt}CommonCurve")])
+        .or_else(|| param(&format!("Curve{opt}")));
+
+    // ---- sensors from the `<Opt>Sensor` blob (Krita 5, authoritative) ------
     let sensor_blob = param(&format!("{opt}Sensor"));
-    let mut sensors: Vec<SensorData> = Vec::new();
+    let blob_sensors: Vec<(SensorId, Option<CubicCurve>, bool)> =
+        sensor_blob.map(sensors_from_blob).unwrap_or_default();
+    let blob_has_valid = blob_sensors
+        .iter()
+        .any(|(_, c, _)| c.as_ref().is_some_and(|cv| !cv.is_identity()));
+
+    // ---- legacy `<Sensor><Opt>` prefix flags ------------------------------
+    // `Pressure<Opt>` is NOT a sensor flag: in Krita 5 it is the option's
+    // master switch (`isChecked`), already handled by the caller. Treat it as a
+    // legacy Pressure *fallback* only when no explicit sensor list exists.
+    let mut prefix_sensors: Vec<SensorData> = Vec::new();
+    let mut any_non_pressure_flag = false;
     for (prefix, sid) in SENSOR_PREFIXES {
+        if *sid == SensorId::Pressure {
+            continue;
+        }
         if let Some(v) = param(&format!("{prefix}{opt}")) {
             if as_bool(v) {
                 let mut sd = SensorData::new(*sid);
                 sd.is_active = true;
-                sensors.push(sd);
+                prefix_sensors.push(sd);
+                any_non_pressure_flag = true;
                 any = true;
             }
         }
     }
-    // A `…Sensor` blob (e.g. `Texture/Strength/Sensor` = `<params id="pressure">`)
-    // names the driving sensor when no explicit `<Pressure><Opt>` flag exists.
-    if sensors.is_empty() {
-        if let Some(blob) = sensor_blob {
-            if let Some(id) = sensor_id_from_blob(blob) {
-                let mut sd = SensorData::new(id);
-                sd.is_active = true;
-                sensors.push(sd);
-                any = true;
+    let has_explicit_list = !blob_sensors.is_empty() || any_non_pressure_flag;
+
+    // Build the final sensor list. When the preset names an explicit list, it
+    // REPLACES `target.sensors` (whose defaults, e.g. Size's seeded Pressure,
+    // would otherwise linger). Otherwise keep the existing defaults.
+    let mut replaced = false;
+    if !blob_sensors.is_empty() {
+        let mut list: Vec<SensorData> = Vec::new();
+        for (sid, curve, active) in &blob_sensors {
+            let mut sd = SensorData::new(*sid);
+            sd.is_active = *active;
+            if let Some(cv) = curve {
+                sd.curve = cv.clone();
+            }
+            list.push(sd);
+        }
+        target.sensors = list;
+        replaced = true;
+        any = true;
+    }
+    // Legacy fallback: `Pressure<Opt>=true` only when there is no explicit
+    // sensor list at all (no `<Opt>Sensor` blob, no `<Sensor><Opt>` flag).
+    if !has_explicit_list {
+        if let Some(true) = param(&format!("Pressure{opt}")).map(as_bool) {
+            let mut sd = SensorData::new(SensorId::Pressure);
+            sd.is_active = true;
+            if let Some(existing) = target
+                .sensors
+                .iter_mut()
+                .find(|e| e.id == SensorId::Pressure)
+            {
+                existing.is_active = true;
+            } else {
+                target.sensors.push(sd);
+            }
+            any = true;
+        }
+    }
+
+    if any_non_pressure_flag {
+        if !replaced {
+            target.sensors = prefix_sensors;
+        } else {
+            for sd in prefix_sensors {
+                if let Some(existing) = target.sensors.iter_mut().find(|e| e.id == sd.id) {
+                    existing.is_active = true;
+                } else {
+                    target.sensors.push(sd);
+                }
             }
         }
+        any = true;
     }
     if let Some(u) = use_curve {
         target.use_curve = u;
@@ -906,95 +1017,153 @@ fn map_curve_option_params_into(
         any = true;
     }
     if let Some(c) = common_curve {
-        if !c.is_empty() {
+        if !c.trim().is_empty() {
             target.common_curve = CubicCurve::from_string(c);
             any = true;
         }
     }
-    // Per-sensor curves when not sharing one curve.
-    if let Some(blob) = param(&format!("{opt}Sensor")) {
-        for (sd, curve) in sensor_curves_from_blob(blob) {
-            if let Some(existing) = sensors.iter_mut().find(|e| e.id == sd) {
-                existing.curve = curve;
-            } else {
-                let mut s = SensorData::new(sd);
-                s.is_active = true;
-                s.curve = curve;
-                sensors.push(s);
-            }
+    // If no shared curve is set but the option shares one curve and a parsed
+    // `…Sensor` carries a real `<curve>`, adopt it as the common curve so the
+    // UI (`dynamics_tab`) and the engine (`sensors`) display/apply it.
+    if common_curve.map(|c| c.trim().is_empty()).unwrap_or(true)
+        && target.use_same_curve
+        && blob_has_valid
+    {
+        if let Some((_, Some(cv), _)) = blob_sensors
+            .iter()
+            .find(|(_, c, _)| c.as_ref().is_some_and(|cv| !cv.is_identity()))
+        {
+            target.common_curve = cv.clone();
             any = true;
         }
     }
-    if !sensors.is_empty() {
-        // Dedupe by sensor id: `PixelBrushParams` defaults Size to a Pressure
-        // sensor, and the prefix loop would add a second one. Krita keeps one.
-        for sd in sensors {
-            if let Some(existing) = target.sensors.iter_mut().find(|e| e.id == sd.id) {
-                if !sd.curve.is_identity() {
-                    existing.curve = sd.curve;
-                }
-            } else {
-                target.sensors.push(sd);
-            }
-        }
+
+    // `use_same_curve = false` → each curve stays on its own `SensorData`
+    // (already set from the blob); nothing to collapse.
+    if !target.sensors.is_empty() {
         target.is_checked = true;
     }
     any
 }
 
-/// The primary `SensorId` named in a `<params id="pressure">…</params>` blob.
-fn sensor_id_from_blob(blob: &str) -> Option<SensorId> {
-    let lower = blob.to_ascii_lowercase();
-    // Krita ids: pressure, pressurein, tangentialpressure, drawingangle, xtilt,
-    // ytilt, tiltdirection, tiltelevation, rotation, fuzzy, speed, fade,
-    // distance, time, perspective.
-    let table = [
-        ("tangentialpressure", SensorId::TangentialPressure),
-        ("pressurein", SensorId::PressureIn),
-        ("drawingangle", SensorId::DrawingAngle),
-        ("tiltdirection", SensorId::TiltDirection),
-        ("tiltelevation", SensorId::TiltElevation),
-        ("xtilt", SensorId::XTilt),
-        ("ytilt", SensorId::YTilt),
-        ("pressure", SensorId::Pressure),
-        ("rotation", SensorId::Rotation),
-        ("distance", SensorId::Distance),
-        ("perspective", SensorId::Perspective),
-        ("speed", SensorId::Speed),
-        ("fade", SensorId::Fade),
-        ("time", SensorId::Time),
-    ];
-    if let Some(start) = lower.find("id=\"") {
-        let rest = &lower[start + 4..];
-        if let Some(end) = rest.find('"') {
-            let id = &rest[..end];
-            for (k, sid) in table {
-                if id == k {
-                    return Some(sid);
-                }
-            }
-        }
+/// Maps a Krita sensor blob string (an id) to a `SensorId`. Supports the real
+/// Krita ids plus legacy aliases and both double and single quotes.
+fn map_sensor_id(id: &str) -> Option<SensorId> {
+    let id = id
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
+    match id.as_str() {
+        // fuzzy lives in *two* sensors; `sensor_id_from_blob` intentionally
+        // resolves the plain "fuzzy" id to FuzzyPerDab (the per-dab random).
+        "fuzzy" | "fuzzyperdab" | "fuzzydab" => Some(SensorId::FuzzyPerDab),
+        "fuzzystroke" | "fuzzyperstroke" => Some(SensorId::FuzzyPerStroke),
+        "ascension" | "tiltdirection" => Some(SensorId::TiltDirection),
+        "declination" | "tiltelevation" => Some(SensorId::TiltElevation),
+        "tangentialpressure" => Some(SensorId::TangentialPressure),
+        "pressurein" => Some(SensorId::PressureIn),
+        "drawingangle" => Some(SensorId::DrawingAngle),
+        "xtilt" => Some(SensorId::XTilt),
+        "ytilt" => Some(SensorId::YTilt),
+        "pressure" => Some(SensorId::Pressure),
+        "rotation" => Some(SensorId::Rotation),
+        "distance" => Some(SensorId::Distance),
+        "perspective" => Some(SensorId::Perspective),
+        "speed" => Some(SensorId::Speed),
+        "fade" => Some(SensorId::Fade),
+        "time" => Some(SensorId::Time),
+        _ => None,
     }
-    None
 }
 
-/// Per-sensor curves from a `<params id="pressure"><curve>…</curve></params>`
-/// blob (returns the sensor + its parsed curve). A blob with a single `<curve>`
-/// pairs it with the blob's `id` sensor.
-fn sensor_curves_from_blob(blob: &str) -> Vec<(SensorId, CubicCurve)> {
-    let mut out = Vec::new();
-    let Some(id) = sensor_id_from_blob(blob) else {
-        return out;
-    };
-    // Extract the first <curve>…</curve> text.
-    if let Some(cstart) = blob.find("<curve>") {
-        let after = &blob[cstart + 7..];
-        if let Some(cend) = after.find("</curve>") {
-            let text = after[..cend].trim();
-            if !text.is_empty() {
-                out.push((id, CubicCurve::from_string(text)));
-            }
+/// The primary `SensorId` named in a `<params id="pressure">…</params>` blob.
+/// Kept as a small convenience wrapper over [`sensors_from_blob`] (only the
+/// tests use it; the importer calls `sensors_from_blob` directly).
+#[cfg(test)]
+fn sensor_id_from_blob(blob: &str) -> Option<SensorId> {
+    sensors_from_blob(blob)
+        .into_iter()
+        .next()
+        .map(|(id, _, _)| id)
+}
+
+/// Parses a Krita sensor blob into `(SensorId, curve?, is_active)` entries.
+///
+/// Handles:
+/// - `<params id="sensorslist">` with nested `<params id="…">` children (each
+///   may carry `is_active` and a `<curve>`);
+/// - a single `<params id="…">` with its `<curve>`;
+/// - single/double quotes and whitespace inside the curves.
+///
+/// A textual fallback (regex-free scan for `id="…"`) is used only when the XML
+/// fails to parse.
+fn sensors_from_blob(blob: &str) -> Vec<(SensorId, Option<CubicCurve>, bool)> {
+    let mut out: Vec<(SensorId, Option<CubicCurve>, bool)> = Vec::new();
+    let cleaned = strip_doctype(blob);
+    if let Ok(doc) = roxmltree::Document::parse(cleaned.trim()) {
+        let is_params = |n: &roxmltree::Node<'_, '_>| n.tag_name().name() == "params";
+        // A `<params>` whose id is a real sensor (or a nested child params).
+        let mut collect = |n: roxmltree::Node<'_, '_>| {
+            let Some(id_attr) = n.attribute("id") else {
+                return;
+            };
+            let Some(sid) = map_sensor_id(id_attr) else {
+                return;
+            };
+            let active = n
+                .attribute("is_active")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(true);
+            let curve = n
+                .children()
+                .find(|c| c.tag_name().name() == "curve")
+                .and_then(|c| c.text())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(CubicCurve::from_string);
+            out.push((sid, curve, active));
+        };
+        // Any `<params>` node carrying a sensor id (covers both the single-blob
+        // and the sensorslist-with-children shapes; the outer `sensorslist`
+        // itself does not map to an id, so it is skipped).
+        for n in doc.descendants().filter(is_params) {
+            collect(n);
         }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    // Textual fallback: scan every `id="…"` / `id='…'` and pair it with the
+    // nearest following `<curve>…</curve>`.
+    let mut rest = blob;
+    while let Some(pos) = rest.find("id=") {
+        let after = &rest[pos + 3..];
+        let after = after.trim_start();
+        let (quote, body) = if let Some(b) = after.strip_prefix('"') {
+            ('"', b)
+        } else if let Some(b) = after.strip_prefix('\'') {
+            ('\'', b)
+        } else {
+            rest = &after[after.len().min(1)..];
+            continue;
+        };
+        let Some(endq) = body.find(quote) else {
+            break;
+        };
+        let id = &body[..endq];
+        let consumed = &body[endq + 1..];
+        if let Some(sid) = map_sensor_id(id) {
+            let curve = consumed
+                .find("<curve>")
+                .and_then(|cs| {
+                    let after_c = &consumed[cs + 7..];
+                    after_c.find("</curve>").map(|ce| after_c[..ce].trim())
+                })
+                .filter(|t| !t.is_empty())
+                .map(CubicCurve::from_string);
+            out.push((sid, curve, true));
+        }
+        rest = consumed;
     }
     out
 }
@@ -2183,6 +2352,275 @@ mod tests {
         assert!(mb.opacity_option.is_checked);
         assert!(mb.opacity_option.use_curve);
         assert!(!rep.unsupported_fields.iter().any(|f| f == "MaskedBrush"));
+    }
+
+    #[test]
+    fn masked_rotation_fuzzy_only_does_not_activate_pressure() {
+        // SK2-03-like: Rotation on, driven by a `fuzzy` sensor blob. In Krita 5
+        // `PressureRotation` is the master switch (isChecked), NOT a Pressure
+        // sensor — only FuzzyPerDab must be active.
+        let xml = r#"<Preset paintopid="paintbrush" name="SK2-03">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureRotation" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationValue" type="float">1</param>
+            <param name="MaskingBrush/Preset/RotationUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("SK2-03")).unwrap();
+        let rot = &p.masked_brush.rotation_option;
+        assert!(rot.is_checked, "PressureRotation=true → Rotation ON");
+        assert!((rot.strength - 1.0).abs() < 1e-6, "strength = 1.0");
+        assert!(
+            rot.sensors
+                .iter()
+                .any(|s| s.id == SensorId::FuzzyPerDab && s.is_active),
+            "FuzzyPerDab ativo"
+        );
+        assert!(
+            !rot.sensors.iter().any(|s| s.id == SensorId::Pressure),
+            "PressureRotation NÃO vira sensor Pressure: {:?}",
+            rot.sensors.iter().map(|s| s.id).collect::<Vec<_>>()
+        );
+        assert_eq!(rot.sensors.len(), 1, "apenas um sensor: {:?}", rot.sensors);
+        assert!(rot.use_same_curve);
+        assert!(
+            (rot.common_curve.value(0.5) - 0.5).abs() < 0.05,
+            "curva comum importada (identidade vinda do blob)"
+        );
+    }
+
+    #[test]
+    fn masked_scatter_preserves_curve_and_500_percent_range() {
+        // Scatter 33 %, Strength range 0..500 %, curve with a steep start. Test
+        // both curve channels: `ScattercommonCurve` and a `ScatterSensor` blob.
+        let common_curve = r#"<Preset paintopid="paintbrush" name="S">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterValue" type="float">0.33</param>
+            <param name="MaskingBrush/Preset/ScatterUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScattercommonCurve" type="string"><![CDATA[0,0;0.1,1;1,1;]]></param>
+            <param name="MaskingBrush/Preset/Scattering/AxisX" type="bool">true</param>
+            <param name="MaskingBrush/Preset/Scattering/AxisY" type="bool">true</param>
+        </Preset>"#;
+        let sensor_curve = r#"<Preset paintopid="paintbrush" name="S">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterValue" type="float">0.33</param>
+            <param name="MaskingBrush/Preset/ScatterUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"><curve>0,0;0.1,1;1,1;</curve></params>]]></param>
+            <param name="MaskingBrush/Preset/Scattering/AxisX" type="bool">true</param>
+            <param name="MaskingBrush/Preset/Scattering/AxisY" type="bool">true</param>
+        </Preset>"#;
+        for xml in [common_curve, sensor_curve] {
+            let mut cat = Catalog::default();
+            let (p, _) = map_preset_xml(xml, &mut cat, Some("S")).unwrap();
+            let sc = &p.masked_brush.scatter_option;
+            assert!(sc.is_checked, "Scatter ON");
+            assert!(
+                (sc.strength - 0.33).abs() < 1e-6,
+                "strength 0.33 ({})",
+                sc.strength
+            );
+            assert_eq!(sc.strength_max, 5.0, "range 0..500 % preservado");
+            assert!(
+                p.masked_brush.scatter_x && p.masked_brush.scatter_y,
+                "eixos X/Y"
+            );
+            assert!(sc.use_same_curve);
+            assert!(
+                (sc.common_curve.value(0.1) - 1.0).abs() < 0.05,
+                "curva comum: value(0.1)≈1 ({})",
+                sc.common_curve.value(0.1)
+            );
+            assert!(
+                (sc.common_curve.value(0.0) - 0.0).abs() < 0.05,
+                "curva comum: value(0)≈0 ({})",
+                sc.common_curve.value(0.0)
+            );
+            assert_eq!(sc.sensors.len(), 1, "um sensor: {:?}", sc.sensors);
+            assert_eq!(sc.sensors[0].id, SensorId::Pressure);
+            assert!(sc.sensors[0].is_active);
+        }
+    }
+
+    #[test]
+    fn sensor_blob_parses_krita_ids_and_sensorslist() {
+        // A `sensorslist` blob with the real Krita ids, single quotes, per-sensor
+        // curves and whitespace inside the curves.
+        let blob = r#"<!DOCTYPE params><params id="sensorslist">
+            <params id="fuzzy"><curve> 0, 0; 0.5, 1; 1, 1; </curve></params>
+            <params id='fuzzystroke'><curve>0,0;1,1;</curve></params>
+            <params id="ascension"><curve>0,0;1,0.5;</curve></params>
+            <params id="declination"><curve>0,0;1,1;</curve></params>
+            <params id="pressure" is_active="false"><curve>0,1;1,0;</curve></params>
+        </params>"#;
+        let parsed = sensors_from_blob(blob);
+        let ids: Vec<SensorId> = parsed.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                SensorId::FuzzyPerDab,
+                SensorId::FuzzyPerStroke,
+                SensorId::TiltDirection,
+                SensorId::TiltElevation,
+                SensorId::Pressure,
+            ]
+        );
+        assert!((parsed[0].1.as_ref().unwrap().value(0.5) - 1.0).abs() < 0.05);
+        assert!(!parsed[4].2, "is_active=false respeitado");
+        assert!((parsed[4].1.as_ref().unwrap().value(0.0) - 1.0).abs() < 0.05);
+
+        // Single-sensor blob.
+        let one = sensors_from_blob(r#"<params id="fuzzy"><curve>0,0;1,1;</curve></params>"#);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].0, SensorId::FuzzyPerDab);
+        assert_eq!(
+            sensor_id_from_blob(r#"<params id='declination'/>"#),
+            Some(SensorId::TiltElevation),
+            "wrapper lê aspas simples"
+        );
+
+        // Legacy aliases.
+        assert_eq!(map_sensor_id("fuzzyperdab"), Some(SensorId::FuzzyPerDab));
+        assert_eq!(map_sensor_id("fuzzydab"), Some(SensorId::FuzzyPerDab));
+        assert_eq!(
+            map_sensor_id("fuzzyperstroke"),
+            Some(SensorId::FuzzyPerStroke)
+        );
+        assert_eq!(
+            map_sensor_id("tiltdirection"),
+            Some(SensorId::TiltDirection)
+        );
+        assert_eq!(
+            map_sensor_id("tiltelevation"),
+            Some(SensorId::TiltElevation)
+        );
+
+        // Textual fallback when the XML is malformed.
+        let broken = r#"<params id=fuzzy><curve>0,0;1,1;</curve>"#;
+        let fb = sensors_from_blob(broken);
+        assert!(fb.is_empty(), "id sem aspas não é lido: {fb:?}");
+    }
+
+    #[test]
+    fn masked_mirror_maps_curve_sensors_and_axes() {
+        let on = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureMirror" type="bool">true</param>
+            <param name="MaskingBrush/Preset/MirrorSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+            <param name="MaskingBrush/Preset/HorizontalMirrorEnabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/VerticalMirrorEnabled" type="bool">false</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(on, &mut cat, Some("M")).unwrap();
+        let mir = &p.masked_brush.mirror_option;
+        assert!(mir.option.is_checked, "PressureMirror=true");
+        assert!(mir
+            .option
+            .sensors
+            .iter()
+            .any(|s| s.id == SensorId::FuzzyPerDab));
+        assert!(!mir
+            .option
+            .sensors
+            .iter()
+            .any(|s| s.id == SensorId::Pressure));
+        assert!(mir.enable_horizontal);
+        assert!(!mir.enable_vertical);
+
+        // PressureMirror=false clears the sensors.
+        let off = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureMirror" type="bool">false</param>
+            <param name="MaskingBrush/Preset/MirrorSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+        </Preset>"#;
+        let (p2, _) = map_preset_xml(off, &mut cat, Some("M")).unwrap();
+        assert!(!p2.masked_brush.mirror_option.option.is_checked);
+        assert!(p2.masked_brush.mirror_option.option.sensors.is_empty());
+    }
+
+    #[test]
+    fn legacy_pressure_size_without_sensor_blob_still_works() {
+        // Old presets only carry `PressureSize=true` (no SizeSensor blob): the
+        // legacy fallback must still activate the Pressure sensor/curve.
+        let xml = r#"<Preset paintopid="paintbrush" name="Legacy">
+            <param name="PressureSize" type="bool">true</param>
+            <param name="SizeValue" type="float">1.0</param>
+            <param name="SizeUseCurve" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("Legacy")).unwrap();
+        assert!(p.size_option.is_checked, "Size ON");
+        assert!(
+            p.size_option
+                .sensors
+                .iter()
+                .any(|s| s.id == SensorId::Pressure && s.is_active),
+            "Pressure ativo via fallback legado (sem SizeSensor): {:?}",
+            p.size_option
+                .sensors
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(p.size_option.sensors.len(), 1);
+
+        // And with a SizeSensor blob, PressureSize must NOT add Pressure.
+        let modern = r#"<Preset paintopid="paintbrush" name="Modern">
+            <param name="PressureSize" type="bool">true</param>
+            <param name="SizeSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+        </Preset>"#;
+        let (p2, _) = map_preset_xml(modern, &mut cat, Some("Modern")).unwrap();
+        assert_eq!(p2.size_option.sensors.len(), 1);
+        assert_eq!(p2.size_option.sensors[0].id, SensorId::FuzzyPerDab);
+    }
+
+    #[test]
+    fn kpp_roundtrip_loads_masked_brush_from_png_chunk() {
+        // Full `.kpp` (PNG with the `preset` text chunk) → read_kpp_bytes →
+        // map_preset_xml: the Masked Brush fields must survive the load path.
+        let xml = r#"<Preset paintopid="paintbrush" name="SK2-03 Masked">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.03"><MaskGenerator type="circle" diameter="60" ratio="1" spikes="2" hfade="1" vfade="1" antialiasEdges="1"/></Brush>]]></param>
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/MaskingCompositeOp" type="string"><![CDATA[multiply]]></param>
+            <param name="MaskingBrush/Preset/PressureSize" type="bool">false</param>
+            <param name="MaskingBrush/Preset/PressureRotation" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationValue" type="float">1</param>
+            <param name="MaskingBrush/Preset/RotationUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterValue" type="float">0.33</param>
+            <param name="MaskingBrush/Preset/ScatterUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScattercommonCurve" type="string"><![CDATA[0,0;0.1,1;1,1;]]></param>
+            <param name="MaskingBrush/Preset/Scattering/AxisX" type="bool">true</param>
+            <param name="MaskingBrush/Preset/Scattering/AxisY" type="bool">false</param>
+        </Preset>"#;
+        let bytes = kpp_png(xml);
+        let KppPreset { xml: loaded, name } = read_kpp_bytes(&bytes).unwrap();
+        assert_eq!(name, "SK2-03 Masked");
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(&loaded, &mut cat, Some("SK2-03 Masked")).unwrap();
+        let mb = &p.masked_brush;
+        assert!(mb.enabled);
+        assert_eq!(
+            mb.composite_op,
+            crita_brush_engine::MaskingCompositeOp::Multiply
+        );
+        assert!(!mb.size_option.is_checked);
+        assert!(mb.rotation_option.is_checked);
+        assert_eq!(mb.rotation_option.sensors.len(), 1);
+        assert_eq!(mb.rotation_option.sensors[0].id, SensorId::FuzzyPerDab);
+        assert!(mb.scatter_option.is_checked);
+        assert!((mb.scatter_option.strength - 0.33).abs() < 1e-6);
+        assert_eq!(mb.scatter_option.strength_max, 5.0);
+        assert!(mb.scatter_option.use_same_curve, "UseSameCurve=true");
+        assert!(mb.scatter_x);
+        assert!(!mb.scatter_y);
     }
 
     #[test]
