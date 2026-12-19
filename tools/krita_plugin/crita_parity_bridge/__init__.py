@@ -5,94 +5,146 @@ Installed by `tools/krita_plugin/install_macos.sh` into
 `~/Library/Application Support/krita/pykrita/` and enabled once via
 Settings ▸ Configure Krita ▸ Python Plugin Manager.
 
-The extension adds Tools ▸ Scripts ▸ Crita Parity Bridge. The bridge starts ON
-by default (documented) so `curl http://127.0.0.1:8765/health` works right after
-Krita boots; toggle the menu entry to stop/start it.
+Lifecycle (see the PyKrita `krita.pyi` stubs): Krita constructs the `Extension`
+and calls `createActions(window)` once per window. The HTTP bridge is started
+lazily from `createActions` (on the Qt main thread) — starting it in
+`__init__` would run before Krita's app/window exist. The bridge binds
+127.0.0.1 and starts ON by default; toggle it in Tools ▸ Scripts ▸
+Crita Parity Bridge.
 """
 
 import os
 import sys
 
 # Make the shared modules importable when this package is symlinked into
-# Krita's pykrita dir. Two layouts are supported:
-#  * package at tools/krita_plugin/crita_parity_bridge/ (parent = .../tools)
-#    -> the shared modules are one level up in .../tools/krita_plugin/
-#  * package dir itself on sys.path as a flat module dir
+# Krita's pykrita dir. Candidates:
+#  * the package dir itself (flat module dir on sys.path),
+#  * its parent (= tools/), and parent/tools/krita_plugin (the shared modules).
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _log(msg):
+    """Best-effort log to a file (Krita's stdout is /dev/null on macOS Finder)."""
+    try:
+        path = os.path.join(
+            os.path.expanduser("~/Library/Application Support/krita"),
+            "crita_parity_bridge.log",
+        )
+        with open(path, "a", encoding="utf-8") as f:
+            import datetime
+
+            f.write("%s %s\n" % (datetime.datetime.now().isoformat(), msg))
+    except Exception:
+        pass
+
 for _p in (
-    os.path.dirname(os.path.abspath(__file__)),
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "krita_plugin"),
+    _HERE,
+    os.path.dirname(_HERE),
+    os.path.join(os.path.dirname(_HERE), "krita_plugin"),
 ):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 try:
     from krita import Extension, Krita
-except Exception:  # pragma: no cover - imported outside Krita for linting
+except Exception:  # pragma: no cover - allows py_compile / linting outside Krita
     Extension = object
     Krita = None
 
-try:
-    from .bridge import Bridge, make_menu_action
-except ImportError:  # pragma: no cover - flat layout (loaded as a module dir)
-    from bridge import Bridge, make_menu_action  # type: ignore
+def _import_bridge():
+    """Lazy import of the HTTP bridge (done in createActions so a PyQt/HTTP
+    import error is logged instead of killing the whole plugin module import)."""
+    try:
+        from .bridge import Bridge as _Bridge
+        return _Bridge
+    except ImportError:  # pragma: no cover - flat layout
+        from bridge import Bridge as _Bridge  # type: ignore
+        return _Bridge
 
-# Start enabled (documented in the parity README). Set to False to require a
-# manual toggle from Tools ▸ Scripts.
+# Start enabled (default). Krita calls createActions on the main thread once the
+# main window exists; that is where we bring the server up.
 AUTOSTART = True
+
+# Keep the instance alive for the process lifetime (Krita only keeps the
+# extension; we also hold the bridge so the socket survives GC).
+_extensions = []
 
 
 class CritaParityBridgeExtension(Extension):
     def __init__(self, parent):
         super().__init__(parent)
-        self.bridge = Bridge()
+        self.bridge = None
+        self._actions = []
         self._started = False
 
-    def start(self):
-        app = Krita.instance()
-        action = make_menu_action(self.bridge)
-        app.addExtension(name="crita_parity_bridge", action=action)
-        # The QTimer that drains jobs must live on the main thread; create it
-        # now (start() runs on the main thread) and start the HTTP server.
-        self.bridge.start_timer()
-        if AUTOSTART:
-            try:
+    def setup(self):
+        # Optional pre-window hook; nothing to do.
+        pass
+
+    def createActions(self, window):
+        # Runs on the Qt MAIN thread with a Window available.
+        try:
+            if self.bridge is None:
+                Bridge = _import_bridge()
+                self.bridge = Bridge()
+            self.bridge.start_timer()  # QTimer must live on the main thread
+            if AUTOSTART and not self._started:
                 self.bridge.start()
                 self._started = True
-                print("crita_parity_bridge listening on 127.0.0.1:%d" % self.bridge.port)
-            except Exception as e:
-                print("crita_parity_bridge failed to start:", e)
+                _log("bridge started on 127.0.0.1:%d" % self.bridge.port)
+        except Exception as e:  # pragma: no cover
+            import traceback
 
-    def stop(self):
+            _log("createActions FAILED: %r\n%s" % (e, traceback.format_exc()))
+
+        # Tools ▸ Scripts ▸ Crita Parity Bridge (toggle). `createAction` adds it
+        # to Krita's menus on this window (PyQt6/PyQt5 compatible).
         try:
-            self.bridge.stop()
-        except Exception:
-            pass
-        app = Krita.instance()
-        for action in app.actions().get("crita_parity_bridge", []):
-            try:
-                app.removeExtension("crita_parity_bridge")
-            except Exception:
-                pass
-            _ = action
+            action = window.createAction(
+                "crita_parity_bridge_toggle",
+                "Crita Parity Bridge (toggle)",
+                "tools/scripts",
+            )
+            if action is not None:
+                action.triggered.connect(self._toggle)
+                self._actions.append(action)
+        except Exception as e:  # pragma: no cover
+            print("crita_parity_bridge: could not create menu action:", e)
+
+    def _toggle(self, _checked=False):
+        try:
+            if self.bridge is None:
+                return
+            if self.bridge.running:
+                self.bridge.stop()
+                print("crita_parity_bridge stopped")
+            else:
+                self.bridge.start()
+                self._started = True
+                _log("bridge started on 127.0.0.1:%d" % self.bridge.port)
+        except Exception as e:  # pragma: no cover
+            print("crita_parity_bridge toggle failed:", e)
 
 
-def register(parent):
-    """Register the extension with Krita (called from Krita's PyKrita loader)."""
+def _register():
     if Krita is None:
         return None
-    ext = CritaParityBridgeExtension(parent)
+    ext = CritaParityBridgeExtension(Krita.instance())
+    _extensions.append(ext)
     Krita.instance().addExtension(ext)
     return ext
 
 
-# Krita's pykrita loader calls `Krita.instance().addExtension(...)` for plugins
-# that expose a module-level `register`; to be version-tolerant we also register
-# eagerly when a `krita` parent application is available.
+# Krita's pykrita loader imports this module and calls `Krita.instance().
+# addExtension(...)` for us only when the plugin exposes a `register`; to be
+# robust across Krita versions we register eagerly on import (the plugin is
+# only imported when enabled by the user, on the main thread).
+_log("module import (krita=%r)" % (Krita is not None,))
 if Krita is not None:  # pragma: no cover - runs inside Krita
     try:
-        if not globals().get("_CRITA_REGISTERED"):
-            register(Krita.instance())
-            _CRITA_REGISTERED = True
+        _register()
+        _log("extension registered")
     except Exception as e:  # pragma: no cover
-        print("crita_parity_bridge: auto-register failed:", e)
+        import traceback
+
+        _log("registration FAILED: %r\n%s" % (e, traceback.format_exc()))

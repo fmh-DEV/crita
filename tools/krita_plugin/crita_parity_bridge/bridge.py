@@ -41,11 +41,9 @@ import threading
 try:
     from PyQt6.QtCore import QTimer
     from PyQt6.QtGui import QImage
-    from PyQt6.QtWidgets import QAction
 except Exception:  # pragma: no cover - selected by the running Krita
     from PyQt5.QtCore import QTimer
     from PyQt5.QtGui import QImage
-    from PyQt5.QtWidgets import QAction
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -262,19 +260,3 @@ def _make_handler(bridge):
                 self._send(500, {"ok": False, "error": repr(e)})
 
     return Handler
-
-
-def make_menu_action(bridge):
-    """A QAction toggling the bridge from Tools ▸ Scripts."""
-    def toggle(_checked=False):
-        try:
-            if bridge.running:
-                bridge.stop()
-            else:
-                bridge.start()
-        except Exception as e:
-            print("crita_parity_bridge toggle failed:", e)
-
-    action = QAction("Crita Parity Bridge (toggle)")
-    action.triggered.connect(toggle)
-    return action
