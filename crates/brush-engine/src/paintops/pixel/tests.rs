@@ -125,6 +125,32 @@ mod core_tests {
         assert!((_sx - 20.0).abs() < 0.2, "step_x ~20 px ({_sx})");
     }
 
+    /// `Spacing/Isotropic = true` must give the SAME step on both axes (the
+    /// larger one) even with `ratio < 1.0`; `false` keeps the anisotropic pair.
+    #[test]
+    fn isotropic_spacing_uses_the_larger_axis_and_anisotropic_defaults_off() {
+        let mut p = PixelBrushParams {
+            size: 100.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        p.tip.spikes = 2;
+        // ratio 0.5 → anisotropic (10.0, 5.0).
+        let aniso = effective_spacing_px_ratio(&p, 1.0, 1.0, 0.5);
+        assert!((aniso.0 - 10.0).abs() < 1e-3, "sx {}", aniso.0);
+        assert!((aniso.1 - 5.0).abs() < 1e-3, "sy {}", aniso.1);
+        assert!(!p.isotropic_spacing, "default anisotropic");
+
+        p.isotropic_spacing = true;
+        let iso = effective_spacing_px_ratio(&p, 1.0, 1.0, 0.5);
+        assert!(
+            (iso.0 - 10.0).abs() < 1e-3 && (iso.1 - 10.0).abs() < 1e-3,
+            "iso {iso:?}"
+        );
+        assert_eq!(iso.0, iso.1, "eixos iguais quando isotrópico");
+    }
+
     /// The `.kpp` TexturingMode integer indices must match Krita 5's
     /// `KisTextureOptionData::TexturingMode` exactly.
     #[test]

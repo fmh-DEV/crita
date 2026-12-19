@@ -337,7 +337,14 @@ fn secondary_spacing(mb: &MaskedBrush, params: &PixelBrushParams, diameter: f32)
         (wx_doc * mb.spacing, wy_doc * mb.spacing)
     };
     let min = 0.5 * ds;
-    ((base_x * ds).max(min), (base_y * ds).max(min))
+    let (sx, sy) = ((base_x * ds).max(min), (base_y * ds).max(min));
+    // Mirror `Spacing/Isotropic` on the secondary tip too.
+    if mb.isotropic_spacing {
+        let m = sx.max(sy);
+        (m, m)
+    } else {
+        (sx, sy)
+    }
 }
 
 fn scatter_secondary(
@@ -564,6 +571,30 @@ mod tests {
         let expect_auto_ds2 = 40.0f32.sqrt() * 2.0f32.sqrt();
         let (bx, by) = secondary_spacing(&auto, &params2, 40.0);
         assert!(approx(bx, expect_auto_ds2) && approx(by, expect_auto_ds2));
+    }
+
+    /// The secondary spacing respects `MaskedBrush::isotropic_spacing`.
+    #[test]
+    fn secondary_spacing_isotropic_matches_the_larger_axis() {
+        let params = PixelBrushParams {
+            device_scale: 1.0,
+            ..Default::default()
+        };
+        let aniso = MaskedBrush {
+            spacing: 0.1,
+            tip: crate::mask::BrushTip {
+                ratio: 0.5,
+                auto_spacing: false,
+                ..crate::mask::BrushTip::default()
+            },
+            ..MaskedBrush::default()
+        };
+        assert_eq!(secondary_spacing(&aniso, &params, 40.0), (4.0, 2.0));
+        let iso = MaskedBrush {
+            isotropic_spacing: true,
+            ..aniso.clone()
+        };
+        assert_eq!(secondary_spacing(&iso, &params, 40.0), (4.0, 4.0));
     }
 
     /// On a low-ratio tip, a vertical stroke must emit MORE secondary dabs than

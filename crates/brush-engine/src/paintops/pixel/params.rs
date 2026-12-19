@@ -843,6 +843,10 @@ pub struct MaskedBrush {
     pub scatter_option: CurveOption,
     pub scatter_x: bool,
     pub scatter_y: bool,
+    /// Krita: `MaskingBrush/Preset/Spacing/Isotropic` — same step on both axes
+    /// (based on the larger) instead of the anisotropic ellipse. Default `false`
+    /// (Krita's default is anisotropic), matching current behavior.
+    pub isotropic_spacing: bool,
 }
 
 impl Default for MaskedBrush {
@@ -899,6 +903,7 @@ impl Default for MaskedBrush {
             },
             scatter_x: false,
             scatter_y: false,
+            isotropic_spacing: false,
         }
     }
 }
@@ -976,6 +981,10 @@ pub struct PixelBrushParams {
     pub scatter_option: CurveOption,
     pub scatter_x: bool,
     pub scatter_y: bool,
+    /// Krita: `Spacing/Isotropic` — when true the spacing step is the same on
+    /// both axes (based on the larger axis) instead of an anisotropic ellipse.
+    /// Default `false` (Krita's default is anisotropic).
+    pub isotropic_spacing: bool,
     /// Sharpness (Krita: KisSharpnessOption::applyThreshold): fora da faixa
     /// suave, o alfa da máscara vira 0/1. Desmarcada → máscara intacta.
     pub sharpness_option: CurveOption,
@@ -1109,6 +1118,7 @@ impl Default for PixelBrushParams {
             scatter_option,
             scatter_x: true,
             scatter_y: true,
+            isotropic_spacing: false,
             sharpness_option,
             sharpness_softness: 0,
             tip: BrushTip::default(),

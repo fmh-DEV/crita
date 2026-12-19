@@ -107,7 +107,15 @@ pub(crate) fn effective_spacing_px_ratio(
         )
     };
     let min = 0.5 * ds;
-    ((base_x * ds).max(min), (base_y * ds).max(min))
+    let (sx, sy) = ((base_x * ds).max(min), (base_y * ds).max(min));
+    // Krita: `Spacing/Isotropic` — the same step on both axes (based on the
+    // larger one) instead of the anisotropic ellipse.
+    if params.isotropic_spacing {
+        let m = sx.max(sy);
+        (m, m)
+    } else {
+        (sx, sy)
+    }
 }
 
 /// Spacing efetivo `(step_x, step_y)` para um dab com a dinâmica corrente.

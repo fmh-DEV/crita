@@ -838,13 +838,21 @@ fn apply_asset(
                     applied.unsupported_fields.clone(),
                     entry.name.clone(),
                 ));
+                // Keys the importer neither consumed nor recognized (typos / new
+                // Krita keys) are shown so real presets surface them in the app.
+                let unmapped_suffix = if applied.unmapped_keys.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [unmapped: {}]", applied.unmapped_keys.join(", "))
+                };
                 if !applied.unsupported_fields.is_empty() {
                     state.set_status(format!(
-                        "Preset applied; not yet supported in the pixel engine: {}",
-                        applied.unsupported_fields.join(", ")
+                        "Preset applied; not yet supported in the pixel engine: {}{}",
+                        applied.unsupported_fields.join(", "),
+                        unmapped_suffix
                     ));
                 } else {
-                    state.set_status("Preset applied".to_owned());
+                    state.set_status(format!("Preset applied{unmapped_suffix}"));
                 }
             } else {
                 state.set_status("Could not read the preset (.kpp)".to_owned());

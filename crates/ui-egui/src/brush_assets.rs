@@ -73,6 +73,10 @@ pub struct AppliedPreset {
     pub params: PixelBrushParams,
     pub unsupported_fields: Vec<String>,
     pub warnings: Vec<String>,
+    /// `<param>` keys present in the `.kpp` that were neither consumed nor
+    /// intentionally recognized (typos / new Krita keys). Surfaced in the UI so
+    /// silently-ignored keys are visible when loading real presets.
+    pub unmapped_keys: Vec<String>,
     /// The preset's Krita `paintopid` (empty when the header did not carry one).
     pub paintop_id: String,
     /// Whether the preset's engine matches the active engine (ADR-0002). `false`
@@ -586,6 +590,7 @@ impl BrushAssets {
                     params,
                     unsupported_fields: report.unsupported_fields,
                     warnings: report.warnings,
+                    unmapped_keys: report.unmapped_keys,
                     paintop_id: meta
                         .paintop_id
                         .clone()

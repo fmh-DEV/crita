@@ -578,6 +578,12 @@ pub fn map_preset_xml(
         p.scatter_y = v;
         report.mapped_fields.push("scatter axis Y".to_owned());
     }
+    // Spacing anisotropy (Krita `Spacing/Isotropic`): false = anisotropic
+    // ellipse (default), true = same step on both axes.
+    if let Some(v) = bool_param("Spacing/Isotropic") {
+        p.isotropic_spacing = v;
+        report.mapped_fields.push(format!("isotropic spacing {v}"));
+    }
 
     // ---- Masked Brush (secondary tip) ------------------------------------
     // Real Krita 5 keys live under `MaskingBrush/*` (`MaskingBrush/Enabled`,
@@ -623,6 +629,9 @@ pub fn map_preset_xml(
     }
     if let Some(v) = f32_param("MaskingBrush/Preset/Spacing") {
         p.masked_brush.spacing = v.clamp(0.01, 5.0);
+    }
+    if let Some(v) = bool_param("MaskingBrush/Preset/Spacing/Isotropic") {
+        p.masked_brush.isotropic_spacing = v;
     }
     // The secondary tip's dynamic options (Size/Ratio/Rotation/Mirror/Scatter
     // and the always-on Opacity/Flow). Keys are under `MaskingBrush/Preset/`;
@@ -694,8 +703,19 @@ pub fn map_preset_xml(
                 ensure_scatter_range(target);
             }
         }
+        // Masked Flow master switch (Krita writes `MaskingBrush/Preset/PressureFlow`).
+        // Flow is "not checkable" in the tree, but the switch still gates the
+        // curve modulation in real presets; honour it.
+        let masked_flow_on = sub_on("Flow");
         // Flow (not checkable in the tree, always active) + its base slider.
         map_curve_option_params_into(&mut p.masked_brush.flow_option, &params, "Flow", mbp);
+        if let Some(on) = masked_flow_on {
+            p.masked_brush.flow_option.use_curve = on;
+            report.mapped_fields.push(format!(
+                "masked flow dynamics {}",
+                if on { "on" } else { "off" }
+            ));
+        }
         p.masked_brush.flow_option.is_checked = true;
         p.masked_brush.flow_option.strength = 1.0;
         p.masked_brush.flow_option.strength_min = 0.0;
@@ -767,6 +787,16 @@ pub fn map_preset_xml(
         // Texture Strength curve option (Krita 5 `Texture/Strength/*`): sensors,
         // curve, useSameCurve, curveMode. The preset's `Texture/Strength/Value`
         // (above) is the base; the option's own `strength` stays 1.0.
+        // The Texture Strength option's master switch in real Krita 5 presets is
+        // the oddly-spelled `PressureTexture/Strength/` (338/396 bundles). Read
+        // it here so a preset that disables/ enables the option is honoured.
+        if let Some(on) = bool_param("PressureTexture/Strength/") {
+            p.texture_option.is_checked = on;
+            report.mapped_fields.push(format!(
+                "texture strength switch {}",
+                if on { "on" } else { "off" }
+            ));
+        }
         if map_curve_option_params_into(&mut p.texture_option, &params, "Strength/", "Texture/") {
             p.texture_option.strength = 1.0;
             p.texture_option.strength_min = 0.0;
@@ -789,11 +819,18 @@ pub fn map_preset_xml(
         if let Some(v) = param("Texture/Pattern/TexturingMode") {
             let mode = TexturingMode::from_str_or_index(v);
             p.texture.mode = mode;
-            match mode {
-                TexturingMode::Lightness | TexturingMode::Gradient => report
+            // Report EVERY mode the engine does not model faithfully (not just
+            // Lightness/Gradient). `is_supported()` is the single source of
+            // truth shared with the engine, so the blend-library modes
+            // (ColorDodge/Burn, LinearDodge/Burn), the Photoshop hard mixes and
+            // LinearHeightPhotoshop are reported too instead of being silently
+            // treated as "mapped".
+            if mode.is_supported() {
+                report.mapped_fields.push("texture mode".to_owned());
+            } else {
+                report
                     .unsupported_fields
-                    .push(format!("Texture/Pattern/TexturingMode ({})", mode.label())),
-                _ => report.mapped_fields.push("texture mode".to_owned()),
+                    .push(format!("Texture/Pattern/TexturingMode ({})", mode.label()));
             }
         }
         if let Some(v) = bool_param("Texture/Pattern/SoftTexturing") {
@@ -896,12 +933,20 @@ pub fn map_preset_xml(
     // `KisPrecisionOption/AutoPrecisionEnabled`.
     {
         let mut precision = p.precision;
-        if let Some(level) =
-            f32_param("KisPrecisionOption/precisionLevel").or_else(|| f32_param("BrushPrecision"))
+        // Real Krita presets write BOTH the correct and the typo'd
+        // `KisPresisionOption` key; read both so neither is left unconsumed.
+        let level_correct = f32_param("KisPrecisionOption/precisionLevel");
+        let level_typo = f32_param("KisPresisionOption/precisionLevel");
+        if let Some(level) = level_correct
+            .or(level_typo)
+            .or_else(|| f32_param("BrushPrecision"))
         {
             precision.level = (level.round() as i64).clamp(1, 5) as u8;
         }
-        if let Some(auto) = bool_param("KisPrecisionOption/AutoPrecisionEnabled")
+        let auto_correct = bool_param("KisPrecisionOption/AutoPrecisionEnabled");
+        let auto_typo = bool_param("KisPresisionOption/AutoPrecisionEnabled");
+        if let Some(auto) = auto_correct
+            .or(auto_typo)
             .or_else(|| bool_param("useAutoPrecision"))
             .or_else(|| bool_param("KisPrecisionOption/useAutoPrecision"))
         {
@@ -917,10 +962,10 @@ pub fn map_preset_xml(
     }
 
     // ---- unmapped-key audit + unsupported -------------------------------
-    report_unsupported(&params, &doc, &mut report);
     let consumed = CONSUMED_KEYS
         .with(|c| c.borrow_mut().take())
         .unwrap_or_default();
+    report_unsupported(&params, &doc, &mut report, &consumed);
     finish_key_audit(&params, &mut report, consumed);
     if !is_pixel {
         report
@@ -1252,6 +1297,40 @@ fn sensor_id_from_blob(blob: &str) -> Option<SensorId> {
 
 /// Parses a Krita sensor blob into `(SensorId, curve?, is_active)` entries.
 ///
+/// Reads an XML attribute value (`name="…"` or `name='…'`) from a raw element
+/// slice. Used by the textual fallback to recover `is_active` without a parser.
+fn find_attr_value<'a>(slice: &'a str, name: &str) -> Option<&'a str> {
+    let mut idx = 0;
+    while let Some(pos) = slice[idx..].find(name) {
+        let abs = idx + pos;
+        idx = abs + name.len();
+        // Must be preceded by whitespace/`<` and followed by optional spaces + `=`
+        // so `is_active` does not match e.g. `not_is_active`.
+        let before_ok = abs == 0
+            || slice[..abs]
+                .chars()
+                .last()
+                .map(|c| c.is_whitespace() || c == '<')
+                .unwrap_or(true);
+        let after = slice[idx..].trim_start();
+        if before_ok {
+            if let Some(rest) = after.strip_prefix('=') {
+                let rest = rest.trim_start();
+                if let Some(b) = rest.strip_prefix('"') {
+                    if let Some(end) = b.find('"') {
+                        return Some(&b[..end]);
+                    }
+                } else if let Some(b) = rest.strip_prefix('\'') {
+                    if let Some(end) = b.find('\'') {
+                        return Some(&b[..end]);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Handles:
 /// - `<params id="sensorslist">` with nested `<params id="…">` children (each
 ///   may carry `is_active` and a `<curve>`);
@@ -1264,8 +1343,13 @@ fn sensors_from_blob(blob: &str) -> Vec<(SensorId, Option<CubicCurve>, bool)> {
     let mut out: Vec<(SensorId, Option<CubicCurve>, bool)> = Vec::new();
     let cleaned = strip_doctype(blob);
     if let Ok(doc) = roxmltree::Document::parse(cleaned.trim()) {
-        let is_params = |n: &roxmltree::Node<'_, '_>| n.tag_name().name() == "params";
-        // A `<params>` whose id is a real sensor (or a nested child params).
+        // Real Krita 5 `sensorslist` blobs use `<ChildSensor id="…">` children;
+        // single-sensor blobs use `<params id="…">`. Accept both tag names so
+        // the tree path handles `SK2-06`-style presets (instead of always
+        // falling into the textual fallback).
+        let is_params =
+            |n: &roxmltree::Node<'_, '_>| matches!(n.tag_name().name(), "params" | "ChildSensor");
+        // A `<params>`/`<ChildSensor>` whose id is a real sensor.
         let mut collect = |n: roxmltree::Node<'_, '_>| {
             let Some(id_attr) = n.attribute("id") else {
                 return;
@@ -1315,13 +1399,20 @@ fn sensors_from_blob(blob: &str) -> Vec<(SensorId, Option<CubicCurve>, bool)> {
         };
         let id = &body[..endq];
         let consumed = &body[endq + 1..];
-        // Restrict the `<curve>` search to THIS `<params>` element: stop at the
-        // first `</params>`, self-closing `/>` or the next `<params`. Otherwise a
-        // sensor with no `<curve>` (e.g. `<params id="fuzzy"></params>`) would
-        // steal the curve of the following `<params>`.
+        // Restrict the `<curve>`/`is_active` search to THIS element: stop at the
+        // first closing tag / self-closing `/>` / the next opening tag of either
+        // shape (`<params>` or `<ChildSensor>`). Otherwise a sensor with no
+        // `<curve>` (e.g. `<ChildSensor id="fuzzy"></ChildSensor>`) would steal
+        // the curve of the following sibling.
         let scope = {
             let mut end = consumed.len();
-            for delim in ["</params>", "/>", "<params"] {
+            for delim in [
+                "</params>",
+                "</ChildSensor>",
+                "/>",
+                "<params",
+                "<ChildSensor",
+            ] {
                 if let Some(p) = consumed.find(delim) {
                     end = end.min(p);
                 }
@@ -1337,7 +1428,13 @@ fn sensors_from_blob(blob: &str) -> Vec<(SensorId, Option<CubicCurve>, bool)> {
                 })
                 .filter(|t| !t.is_empty())
                 .map(CubicCurve::from_string);
-            out.push((sid, curve, true));
+            // Preserve `is_active` (the textual fallback used to always say
+            // `true`, losing an inactive sibling's flag).
+            let active = match find_attr_value(scope, "is_active") {
+                Some(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
+                None => true,
+            };
+            out.push((sid, curve, active));
         }
         rest = consumed;
     }
@@ -1712,12 +1809,18 @@ fn report_unsupported(
     params: &[(String, String)],
     doc: &roxmltree::Document<'_>,
     report: &mut KppImportReport,
+    consumed: &HashSet<String>,
 ) {
-    // Groups that exist in a real `.kpp` but are intentionally NOT mapped here
-    // (owned by another paint op, unported, or purely informational). Each group
-    // is (prefix, optional user-facing report label). A `None` label = recognized
-    // and silent; a `Some` label = reported in `unsupported_fields`. Keys that
-    // match NONE of these AND are not consumed end up in `unmapped_keys`.
+    // Prefix groups: real `.kpp` families that are intentionally NOT mapped here
+    // (owned by another paint op, unported, or purely informational). A `None`
+    // label = recognized and silent; `Some` = reported in `unsupported_fields`.
+    // Keys that match NONE of these AND were not consumed end up in
+    // `unmapped_keys`.
+    //
+    // NOTE: no single-letter prefixes here — `starts_with("h")` would swallow
+    // any key/typo beginning with `h` (`version`/`scatter`/`hardness` typos must
+    // still surface). The abbreviated fade flags (`h`/`s`/`v`) are matched
+    // EXACTLY below instead.
     const KNOWN_GROUPS: &[(&str, Option<&str>)] = &[
         // ---- unported features (reported) ----
         ("ColorSource", Some("ColorSource")),
@@ -1747,27 +1850,92 @@ fn report_unsupported(
             Some("Color dynamics: Lightness strength"),
         ),
         // ---- recognized / informational (silent) ----
-        ("ColorSource/Type", None),
         ("PaintOpSettings/", None), // airbrush/spacing runtime knobs
-        ("PressureTexture/Strength/", None), // odd Krita key order, mapped via curve opts
-        ("Pressureh", None),        // internal horizontal-fade flag
-        ("Pressures", None),        // internal
-        ("Pressurev", None),        // internal vertical-fade flag
-        ("h", None),                // horizontal fade option (curve opts)
-        ("s", None),                // internal
-        ("v", None),                // vertical fade option (curve opts)
+        // Asset resolution keys (which brush tips/textures the preset needs);
+        // the importer resolves by name from the catalog, not from these.
+        ("requiredBrushFile", None),
+        ("requiredBrushFilesList", None),
+        ("MaskingBrush/Preset/requiredBrushFile", None),
+        ("MaskingBrush/Preset/requiredBrushFilesList", None),
+        ("Texture/Strength/StrengthVersion", None),
+        // Precision option sub-keys not used by the engine's placement model.
+        ("KisPrecisionOption/DeltaValue", None),
+        ("KisPrecisionOption/SizeToStartFrom", None),
+        ("KisPresisionOption/DeltaValue", None),
+        ("KisPresisionOption/SizeToStartFrom", None),
+        // Runtime-only / informational state written by Krita.
+        ("runtimeCanvasRotation", None),
+        ("runtimeCanvasMirroredX", None),
+        ("runtimeCanvasMirroredY", None),
+        ("lodSizeThreshold", None),
+        ("OpacityVersion", None),
+        ("Krita/", None), // Krita/compositeop|erase|mirror*|opacity — runtime dupes
+        // Sharpness sub-keys beyond the modeled threshold/softness.
+        ("Sharpness/threshold", None),
+        ("Sharpness/factor", None),
+        ("Sharpness/alignoutline", None),
         ("Texture/Pattern/Name", None), // display name (PatternFileName used)
+        ("Texture/Pattern/Pattern", None),
+        ("Texture/Pattern/AutoInvertOnErase", None),
+        ("Texture/Pattern/UseSoftTexturing", None),
         ("Texture/Pattern/PatternMD5", None),
         ("Texture/Pattern/PatternMD5Sum", None),
-        ("paintop", None),
-        ("lodUserAllowed", None),
-        ("Sharpness/alignoutline", None), // UI-only sharpness toggle
-        ("Spacing/Isotropic", None),      // engine default is anisotropic already
+    ];
+    // Exact-key recognized keys (safe: no prefix swallowing). In Krita 5 the
+    // `h`/`s`/`v` families are the **Hue/Saturation/Value** dynamics of
+    // `KisHSVOption` (NOT the horizontal/vertical fade — those come from the
+    // `<MaskGenerator hfade/vfade>`). Their `Pressureh`/`Pressures`/`Pressurev`
+    // master switches stay silent when `false` (so presets like SK2-06 that
+    // merely disable them are not polluted); when any is `true` the importer
+    // reports "Color dynamics: Hue/Saturation/Value" below. NOT matched by a
+    // 1-letter prefix, so a `hardness_typo`/`scatter_typo`/`version_typo` still
+    // surfaces. `PressureTexture/Strength/` is the Texture Strength master
+    // switch, mapped in the texture block.
+    const EXACT_RECOGNIZED: &[&str] = &[
+        "ColorSource/Type",
+        "paintop",
+        "lodUserAllowed",
+        "PressureTexture/Strength/",
+        // H family
+        "hSensor",
+        "hUseCurve",
+        "hUseSameCurve",
+        "hValue",
+        "hcommonCurve",
+        "hcurveMode",
+        "Pressureh",
+        // S family
+        "sSensor",
+        "sUseCurve",
+        "sUseSameCurve",
+        "sValue",
+        "scommonCurve",
+        "scurveMode",
+        "Pressures",
+        // V family
+        "vSensor",
+        "vUseCurve",
+        "vUseSameCurve",
+        "vValue",
+        "vcommonCurve",
+        "vcurveMode",
+        "Pressurev",
     ];
 
-    // Classify every present key: the most specific (longest) matching prefix
-    // wins, so `LightnessStrength` and `Value`-like overlaps resolve correctly.
+    // Classify every present key. Already-consumed keys are ALWAYS recognized
+    // (skip from unsupported), so a mapped key that shares a prefix with a
+    // KNOWN_GROUP (e.g. `ColorSource/Type` vs `ColorSource`) never becomes a
+    // false positive.
     for (k, _) in params {
+        if consumed.contains(k) {
+            continue;
+        }
+        if EXACT_RECOGNIZED.contains(&k.as_str()) {
+            if !report.recognized_keys.iter().any(|r| r == k) {
+                report.recognized_keys.push(k.clone());
+            }
+            continue;
+        }
         let mut best: Option<(usize, Option<&'static str>)> = None;
         for (prefix, label) in KNOWN_GROUPS {
             if k.starts_with(prefix) {
@@ -1786,6 +1954,21 @@ fn report_unsupported(
             }
         }
     }
+    // Hue/Saturation/Value dynamics (Krita `KisHSVOption`): the h/s/v keys are
+    // recognized silently, but if any of their master switches is ON the preset
+    // actually drives HSV per-dab — not modeled here, so report it once.
+    let hsv_on = ["Pressureh", "Pressures", "Pressurev"].iter().any(|k| {
+        params
+            .iter()
+            .any(|(kk, v)| kk == k && (v == "1" || v.eq_ignore_ascii_case("true")))
+    });
+    if hsv_on {
+        push_unique(
+            &mut report.unsupported_fields,
+            "Color dynamics: Hue/Saturation/Value",
+        );
+    }
+
     // Legacy element tags. `MaskedBrush` is mapped now (`MaskingBrush/*`), so a
     // bare legacy `<MaskedBrush/>` stub with no data under `MaskingBrush/` is
     // the only case worth flagging.
@@ -2614,6 +2797,45 @@ mod tests {
     }
 
     #[test]
+    fn sensors_from_blob_parses_childsensor_is_active() {
+        // real Krita 5 `sensorslist` shape uses `<ChildSensor>` (SK2-06). The
+        // XML path must accept it AND preserve `is_active="false"` (which the
+        // textual fallback used to force to `true`).
+        let blob = r#"<!DOCTYPE params><params id="sensorslist">
+            <ChildSensor id="pressure" is_active="false"><curve>0,0;1,1;</curve></ChildSensor>
+            <ChildSensor id="declination" is_active="true"><curve>0,1;1,0;</curve></ChildSensor>
+        </params>"#;
+        let parsed = sensors_from_blob(blob);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!(parsed[0].0, SensorId::Pressure);
+        assert!(!parsed[0].2, "pressure is_active=false preservado");
+        assert_eq!(parsed[1].0, SensorId::TiltElevation);
+        assert!(parsed[1].2, "declination is_active=true");
+    }
+
+    #[test]
+    fn sensors_from_blob_childsensor_textual_fallback_scopes_curves() {
+        // Broken XML → textual fallback with `<ChildSensor>` siblings: the first
+        // (fuzzy) has no curve and must not steal pressure's curve; is_active
+        // flags are also preserved in the fallback.
+        let broken = r#"<ChildSensor id="fuzzy"></ChildSensor><ChildSensor id="pressure" x=%><curve>0,0;0.1,1;1,1;</curve></ChildSensor>"#;
+        let parsed = sensors_from_blob(broken);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!(parsed[0].0, SensorId::FuzzyPerDab);
+        assert!(parsed[0].1.is_none(), "fuzzy sem curva: {:?}", parsed[0].1);
+        assert_eq!(parsed[1].0, SensorId::Pressure);
+        let c = parsed[1].1.as_ref().expect("pressure tem curva");
+        assert!((c.value(0.1) - 1.0).abs() < 0.05);
+
+        // is_active=false in the textual fallback.
+        let broken2 =
+            r#"<ChildSensor id='pressure' is_active='0' x=%><curve>0,0;1,1;</curve></ChildSensor>"#;
+        let p2 = sensors_from_blob(broken2);
+        assert_eq!(p2.len(), 1);
+        assert!(!p2[0].2, "is_active=0 no fallback textual");
+    }
+
+    #[test]
     fn common_curve_promotion_prefers_active_sensor() {
         // No `commonCurve`, UseSameCurve=true: the promoted curve must come from
         // the ACTIVE sensor (fuzzy), not the inactive one (pressure, listed first).
@@ -3254,6 +3476,231 @@ mod tests {
     }
 
     #[test]
+    fn single_letter_typos_are_not_swallowed_by_known_groups() {
+        // Keys starting with lowercase h/s/v were silently absorbed by the old
+        // 1-letter KNOWN_GROUPS prefixes; they must now surface as unmapped.
+        let xml = r#"<Preset paintopid="paintbrush" name="Typos">
+            <param name="hardness_typo" type="float">1</param>
+            <param name="scatter_typo" type="float">1</param>
+            <param name="version_typo" type="int">1</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (_, rep) = map_preset_xml(xml, &mut cat, Some("Typos")).unwrap();
+        for k in ["hardness_typo", "scatter_typo", "version_typo"] {
+            assert!(
+                rep.unmapped_keys.iter().any(|u| u == k),
+                "{k} deveria estar em unmapped_keys: {:?}",
+                rep.unmapped_keys
+            );
+        }
+        // The legitimate HSV color-dynamics family keys are recognized (exact,
+        // not via a 1-letter prefix), and a bare `h`/`s`/`v` typo is gone from
+        // recognition (so it would surface too).
+        let ok = r#"<Preset paintopid="paintbrush" name="Ok">
+            <param name="hValue" type="float">1</param>
+            <param name="vSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+            <param name="Pressureh" type="bool">false</param>
+            <param name="paintop" type="string"><![CDATA[paintbrush]]></param>
+        </Preset>"#;
+        let (_, rep2) = map_preset_xml(ok, &mut cat, Some("Ok")).unwrap();
+        assert!(rep2.unmapped_keys.is_empty(), "{:?}", rep2.unmapped_keys);
+    }
+
+    #[test]
+    fn consumed_key_sharing_a_known_prefix_is_not_unsupported() {
+        // `ColorSource/Type` is consumed (mapped) while `ColorSource` itself is
+        // an unported feature group. The consumed key must not turn into an
+        // unsupported/ unmapped entry.
+        let xml = r#"<Preset paintopid="paintbrush" name="C">
+            <param name="ColorSource/Type" type="string"><![CDATA[plain]]></param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (_, rep) = map_preset_xml(xml, &mut cat, Some("C")).unwrap();
+        assert!(
+            !rep.unmapped_keys.iter().any(|k| k == "ColorSource/Type"),
+            "chave consumida em unmapped: {:?}",
+            rep.unmapped_keys
+        );
+    }
+
+    #[test]
+    fn pressure_texture_strength_switch_is_mapped() {
+        // `PressureTexture/Strength/` is the Texture Strength master switch in
+        // real presets; it must be honoured and recognized (not unmapped).
+        let on = r#"<Preset paintopid="paintbrush" name="T">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/PatternFileName" type="string">p.png</param>
+            <param name="PressureTexture/Strength/" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(on, &mut cat, Some("T")).unwrap();
+        assert!(p.texture_option.is_checked, "switch ON → texture option ON");
+        assert!(!rep
+            .unmapped_keys
+            .iter()
+            .any(|k| k.starts_with("PressureTexture")));
+
+        let off = r#"<Preset paintopid="paintbrush" name="T">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/PatternFileName" type="string">p.png</param>
+            <param name="PressureTexture/Strength/" type="bool">false</param>
+        </Preset>"#;
+        let (p2, _) = map_preset_xml(off, &mut cat, Some("T")).unwrap();
+        assert!(
+            !p2.texture_option.is_checked,
+            "switch OFF → texture option OFF"
+        );
+    }
+
+    #[test]
+    fn texturing_mode_unsupported_modes_are_reported() {
+        let one = |idx: i32| {
+            let xml = format!(
+                r#"<Preset paintopid="paintbrush" name="M">
+                    <param name="Texture/Pattern/Enabled" type="bool">true</param>
+                    <param name="Texture/Pattern/PatternFileName" type="string">p.png</param>
+                    <param name="Texture/Pattern/TexturingMode" type="int">{idx}</param>
+                </Preset>"#
+            );
+            let mut cat = Catalog::default();
+            let (p, rep) = map_preset_xml(&xml, &mut cat, Some("M")).unwrap();
+            (p.texture.mode, rep)
+        };
+        // Unmodeled modes are reported (ColorDodge=6, Lightness=2).
+        for (idx, label) in [(6, "Color Dodge"), (2, "Lightness Map")] {
+            let (mode, rep) = one(idx);
+            assert!(!mode.is_supported(), "idx {idx} deve ser não suportado");
+            assert!(
+                rep.unsupported_fields
+                    .iter()
+                    .any(|f| f.contains("TexturingMode") && f.contains(label)),
+                "idx {idx} ({label}) não reportado: {:?}",
+                rep.unsupported_fields
+            );
+        }
+        // Modeled modes are NOT reported (Subtract=1, Multiply=0).
+        for idx in [1, 0] {
+            let (mode, rep) = one(idx);
+            assert!(mode.is_supported(), "idx {idx} deve ser suportado");
+            assert!(
+                !rep.unsupported_fields
+                    .iter()
+                    .any(|f| f.contains("TexturingMode")),
+                "idx {idx} não deveria ser reportado: {:?}",
+                rep.unsupported_fields
+            );
+        }
+    }
+
+    #[test]
+    fn spacing_isotropic_is_imported_and_consumed() {
+        let iso = r#"<Preset paintopid="paintbrush" name="I">
+            <param name="SpacingValue" type="float">1</param>
+            <param name="Spacing/Isotropic" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(iso, &mut cat, Some("I")).unwrap();
+        assert!(p.isotropic_spacing, "Spacing/Isotropic=true importado");
+        assert!(
+            !rep.unmapped_keys.iter().any(|k| k == "Spacing/Isotropic"),
+            "chave consumida: {:?}",
+            rep.unmapped_keys
+        );
+
+        let aniso = r#"<Preset paintopid="paintbrush" name="A">
+            <param name="Spacing/Isotropic" type="bool">false</param>
+        </Preset>"#;
+        let (p2, _) = map_preset_xml(aniso, &mut cat, Some("A")).unwrap();
+        assert!(!p2.isotropic_spacing, "Isotropic=false → anisotrópico");
+        assert!(
+            !PixelBrushParams::default().isotropic_spacing,
+            "default off"
+        );
+
+        // Masked brush spacing isotropy.
+        let m = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/Spacing/Isotropic" type="bool">true</param>
+        </Preset>"#;
+        let (pm, _) = map_preset_xml(m, &mut cat, Some("M")).unwrap();
+        assert!(pm.masked_brush.isotropic_spacing);
+    }
+
+    #[test]
+    fn masked_flow_master_switch_is_consumed() {
+        // `MaskingBrush/Preset/PressureFlow` gates the masked Flow curve option;
+        // it must be consumed (not left unmapped) and honoured.
+        let xml = r#"<Preset paintopid="paintbrush" name="MF">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureFlow" type="bool">false</param>
+            <param name="MaskingBrush/Preset/FlowValue" type="float">0.5</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(xml, &mut cat, Some("MF")).unwrap();
+        assert!(
+            !p.masked_brush.flow_option.use_curve,
+            "switch off → no curve"
+        );
+        assert!(
+            !rep.unmapped_keys.iter().any(|k| k.contains("PressureFlow")),
+            "{:?}",
+            rep.unmapped_keys
+        );
+    }
+
+    #[test]
+    fn hsv_dynamics_silent_when_off_reported_when_on() {
+        // Krita `KisHSVOption`: h/s/v + Pressureh/Pressures/Pressurev. When all
+        // switches are false the keys stay silent (e.g. SK2-06); when any is true
+        // the unported Hue/Saturation/Value dynamics is reported once.
+        let off = r#"<Preset paintopid="paintbrush" name="Off">
+            <param name="Pressureh" type="bool">false</param>
+            <param name="Pressures" type="bool">false</param>
+            <param name="Pressurev" type="bool">false</param>
+            <param name="hValue" type="float">1</param>
+            <param name="sSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+            <param name="vUseCurve" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (_, rep) = map_preset_xml(off, &mut cat, Some("Off")).unwrap();
+        assert!(
+            rep.unmapped_keys.is_empty(),
+            "chaves h/s/v reconhecidas e silenciosas: {:?}",
+            rep.unmapped_keys
+        );
+        assert!(
+            !rep.unsupported_fields
+                .iter()
+                .any(|f| f.contains("Hue/Saturation/Value")),
+            "sem switch ligado não reporta: {:?}",
+            rep.unsupported_fields
+        );
+
+        let on = r#"<Preset paintopid="paintbrush" name="On">
+            <param name="Pressureh" type="bool">false</param>
+            <param name="Pressures" type="bool">true</param>
+            <param name="Pressurev" type="bool">false</param>
+            <param name="sValue" type="float">1</param>
+        </Preset>"#;
+        let (_, rep2) = map_preset_xml(on, &mut cat, Some("On")).unwrap();
+        assert!(
+            rep2.unsupported_fields
+                .iter()
+                .any(|f| f == "Color dynamics: Hue/Saturation/Value"),
+            "switch ON reporta HSV: {:?}",
+            rep2.unsupported_fields
+        );
+        assert!(
+            !rep2
+                .unmapped_keys
+                .iter()
+                .any(|k| k == "Pressures" || k == "sValue"),
+            "{:?}",
+            rep2.unmapped_keys
+        );
+    }
+
+    #[test]
     fn unmapped_param_keys_are_reported() {
         // Any `<param>` key that is neither consumed nor recognized must appear
         // in `report.unmapped_keys` (so silently-ignored keys never hide).
@@ -3279,7 +3726,9 @@ mod tests {
         let xml = r#"<Preset paintopid="paintbrush" name="SP">
             <param name="Sharpness/softness" type="int">88</param>
             <param name="KisPrecisionOption/precisionLevel" type="int">3</param>
+            <param name="KisPresisionOption/precisionLevel" type="int">3</param>
             <param name="KisPrecisionOption/AutoPrecisionEnabled" type="bool">true</param>
+            <param name="KisPresisionOption/AutoPrecisionEnabled" type="bool">true</param>
         </Preset>"#;
         let mut cat = Catalog::default();
         let (p, rep) = map_preset_xml(xml, &mut cat, Some("SP")).unwrap();
@@ -3288,10 +3737,8 @@ mod tests {
         assert!(p.precision.auto);
         // BrushPrecision no longer reported unsupported (mapped).
         assert!(!rep.unsupported_fields.iter().any(|f| f == "BrushPrecision"));
-        assert!(!rep
-            .unmapped_keys
-            .iter()
-            .any(|k| k.contains("KisPrecisionOption")));
+        // Both the correct and the typo'd precision keys are consumed.
+        assert!(!rep.unmapped_keys.iter().any(|k| k.contains("cisionOption")));
     }
 
     #[test]
