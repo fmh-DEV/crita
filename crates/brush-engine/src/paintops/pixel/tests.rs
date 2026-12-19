@@ -3121,6 +3121,103 @@ mod composite_op_tests {
 }
 
 #[cfg(test)]
+mod wash_accumulation_tests {
+    use crate::composite::BrushCompositeOp;
+    use crate::paintops::pixel::wash::WashBuffer;
+    use crate::Rgba;
+
+    // Transparent base so the composed `out.a` equals the stroke coverage.
+    const BASE: Rgba = Rgba::TRANSPARENT;
+
+    /// Repaint the same texel N times through the indirect Wash buffer and
+    /// return the final visible alpha (composed over an opaque black base).
+    fn accumulate(
+        n: usize,
+        msk: f32,
+        opacity: f32,
+        flow: f32,
+        avg: f32,
+        op: BrushCompositeOp,
+    ) -> f32 {
+        let mut w = WashBuffer::default();
+        let orig = |_x: i32, _y: i32| BASE;
+        let color = Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let mut last = BASE;
+        for _ in 0..n {
+            if let Some(out) =
+                w.paint_texel_with_op(10, 10, orig, color, msk, opacity, flow, avg, op)
+            {
+                last = out;
+            }
+        }
+        last.a
+    }
+
+    #[test]
+    fn wash_accumulates_toward_opacity_within_one_stroke() {
+        // msk=0.4, opacity=flow=1.0: repeated dabs keep raising alpha toward 1
+        // (not stalled at 0.4 by a plain max). Also holds with texture Subtract.
+        for op in [BrushCompositeOp::Normal, BrushCompositeOp::Subtract] {
+            let a1 = accumulate(1, 0.4, 1.0, 1.0, 1.0, op);
+            let a4 = accumulate(4, 0.4, 1.0, 1.0, 1.0, op);
+            let a16 = accumulate(16, 0.4, 1.0, 1.0, 1.0, op);
+            assert!((a1 - 0.4).abs() < 0.05, "{op:?}: 1 dab ≈ 0.4 (veio {a1})");
+            assert!(a4 > a1 + 0.05, "{op:?}: 4 dabs acumulam ({a1}→{a4})");
+            assert!(
+                a16 > a4,
+                "{op:?}: 16 dabs continuam acumulando ({a4}→{a16})"
+            );
+            assert!(a16 < 1.0 + 1e-3);
+        }
+    }
+
+    #[test]
+    fn wash_never_exceeds_opacity() {
+        // opacity=0.5: accumulates between dabs but caps at 0.5.
+        let a1 = accumulate(1, 0.4, 0.5, 1.0, 0.5, BrushCompositeOp::Normal);
+        let a16 = accumulate(16, 0.4, 0.5, 1.0, 0.5, BrushCompositeOp::Normal);
+        assert!(a16 > a1, "acumula entre dabs ({a1}→{a16})");
+        assert!(a16 <= 0.5 + 1e-3, "nunca passa de opacity 0.5 (veio {a16})");
+    }
+
+    #[test]
+    fn wash_flow_scales_accumulation_rate() {
+        let slow = accumulate(4, 0.4, 1.0, 0.2, 1.0, BrushCompositeOp::Normal);
+        let fast = accumulate(4, 0.4, 1.0, 1.0, 1.0, BrushCompositeOp::Normal);
+        assert!(
+            slow < fast,
+            "flow 0.2 acumula mais devagar ({slow} < {fast})"
+        );
+        // flow 0 → no change to the canvas at all.
+        let mut w = WashBuffer::default();
+        let orig = |_x: i32, _y: i32| BASE;
+        let color = Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let out = w.paint_texel_with_op(
+            10,
+            10,
+            orig,
+            color,
+            0.4,
+            1.0,
+            0.0,
+            1.0,
+            BrushCompositeOp::Normal,
+        );
+        assert!(out.is_none(), "flow 0 = noop (None)");
+    }
+}
+
+#[cfg(test)]
 mod masked_defaults_tests {
     use super::super::*;
 

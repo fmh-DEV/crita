@@ -463,6 +463,9 @@ impl PixelBrush {
                 b: src.b,
                 a: 1.0,
             };
+            let eff_opacity = (opacity * src.a).clamp(0.0, 1.0);
+            let flow_c = flow.clamp(0.0, 1.0);
+            let avg_op = average_opacity;
             // Reusable scratch (no per-dab allocation): taken out of `self` at
             // the call sites, cleared here.
             let mut covs_local = Vec::new();
@@ -482,15 +485,15 @@ impl PixelBrush {
                         dyn_.sharpness,
                         params.sharpness_softness,
                     );
-                    let cov = (msk * opacity * src.a).clamp(0.0, 1.0);
-                    if cov > f32::EPSILON {
+                    if msk > f32::EPSILON {
                         any = true;
                     }
-                    covs.push(cov);
+                    // Store the raw mask; `compose_texel` applies opacity/flow.
+                    covs.push(msk);
                 }
-                // Skip fully-transparent rows (dab caps/tips) — no baseline tile
-                // allocated, no compose, no write.
-                if !any {
+                // Skip fully-transparent rows (dab caps/tips) and no-op opacity/
+                // flow — no baseline tile allocated, no compose, no write.
+                if !any || eff_opacity <= f32::EPSILON || flow_c <= f32::EPSILON {
                     continue;
                 }
                 w.paint_span_uniform_with_op(
@@ -500,6 +503,9 @@ impl PixelBrush {
                     py,
                     covs,
                     uniform,
+                    eff_opacity,
+                    flow_c,
+                    avg_op,
                     params.composite_op,
                     out,
                 );
@@ -715,6 +721,7 @@ impl PixelBrush {
                         (src.r, src.g, src.b)
                     };
                     let (iw, ih) = (surface.width(), surface.height());
+                    let eff_opacity = (opacity * src.a).clamp(0.0, 1.0);
                     let out = w.paint_texel_with_op(
                         px,
                         py,
@@ -724,7 +731,10 @@ impl PixelBrush {
                             surface.get(x, y)
                         },
                         Rgba { r, g, b, a: 1.0 },
-                        src_alpha,
+                        msk,
+                        eff_opacity,
+                        flow,
+                        average_opacity,
                         params.composite_op,
                     );
                     // `None` = the composed pixel is byte-identical to what is

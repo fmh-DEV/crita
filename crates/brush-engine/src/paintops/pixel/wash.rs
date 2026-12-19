@@ -126,6 +126,9 @@ impl WashBuffer {
             orig_at,
             color,
             cov,
+            1.0,
+            1.0,
+            1.0,
             crate::composite::BrushCompositeOp::Normal,
         )
     }
@@ -136,6 +139,7 @@ impl WashBuffer {
     /// blend source, so `Multiply`/`Overlay` in `Wash` never multiply the stroke
     /// into itself at overlapping dabs of the same stroke; the canvas is the
     /// blend base exactly once.
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn paint_texel_with_op(
         &mut self,
@@ -143,10 +147,13 @@ impl WashBuffer {
         py: i32,
         mut orig_at: impl FnMut(i32, i32) -> Rgba,
         color: Rgba,
-        cov: f32,
+        msk: f32,
+        opacity: f32,
+        flow: f32,
+        average_opacity: f32,
         op: crate::composite::BrushCompositeOp,
     ) -> Option<Rgba> {
-        if cov <= 0.0 {
+        if msk <= f32::EPSILON || opacity <= f32::EPSILON || flow <= f32::EPSILON {
             return None;
         }
         let (tx, ty) = tile_coord(px, py);
@@ -154,7 +161,16 @@ impl WashBuffer {
         self.ensure_tiles(tx, ty, &mut orig_at);
         let base = self.baseline[&(tx, ty)][idx];
         let stroke = self.stroke.get_mut(&(tx, ty)).expect("ensured");
-        let out = compose_texel(base, &mut stroke[idx], color, cov, op);
+        let out = compose_texel(
+            base,
+            &mut stroke[idx],
+            color,
+            msk,
+            opacity,
+            flow,
+            average_opacity,
+            op,
+        );
         if out.is_some() {
             self.touched = true;
         }
@@ -177,6 +193,9 @@ impl WashBuffer {
         mut orig_at: impl FnMut(i32, i32) -> Rgba,
         covs: &[f32],
         cols: &[Rgba],
+        opacity: f32,
+        flow: f32,
+        average_opacity: f32,
         op: crate::composite::BrushCompositeOp,
         out: &mut Vec<(usize, usize, Rgba)>,
     ) {
@@ -197,8 +216,16 @@ impl WashBuffer {
                 let idx = local_slot(x, py);
                 let k = (x - px0) as usize;
                 let base = base_tile[idx];
-                if let Some(res) = compose_texel(base, &mut stroke_tile[idx], cols[k], covs[k], op)
-                {
+                if let Some(res) = compose_texel(
+                    base,
+                    &mut stroke_tile[idx],
+                    cols[k],
+                    covs[k],
+                    opacity,
+                    flow,
+                    average_opacity,
+                    op,
+                ) {
                     self.touched = true;
                     out.push((x as usize, py as usize, res));
                 }
@@ -223,6 +250,9 @@ impl WashBuffer {
         py: i32,
         covs: &[f32],
         color: Rgba,
+        opacity: f32,
+        flow: f32,
+        average_opacity: f32,
         op: crate::composite::BrushCompositeOp,
         out: &mut Vec<(usize, usize, Rgba)>,
     ) {
@@ -242,7 +272,16 @@ impl WashBuffer {
                 let idx = local_slot(x, py);
                 let k = (x - px0) as usize;
                 let base = base_tile[idx];
-                if let Some(res) = compose_texel(base, &mut stroke_tile[idx], color, covs[k], op) {
+                if let Some(res) = compose_texel(
+                    base,
+                    &mut stroke_tile[idx],
+                    color,
+                    covs[k],
+                    opacity,
+                    flow,
+                    average_opacity,
+                    op,
+                ) {
                     self.touched = true;
                     out.push((x as usize, py as usize, res));
                 }
@@ -341,59 +380,84 @@ impl WashBuffer {
     }
 }
 
-/// The per-texel core shared by [`WashBuffer::paint_texel_with_op`] and
-/// [`WashBuffer::paint_span_with_op`]: accumulate the stroke coverage/colour
-/// into `st` and, if the visible pixel actually changes, return the recomposed
-/// straight-alpha result (else `None` — the caller skips the store).
+/// The per-texel core shared by [`WashBuffer::paint_texel_with_op`],
+/// [`WashBuffer::paint_span_with_op`] and
+/// [`WashBuffer::paint_span_uniform_with_op`]: accumulate the dab into the
+/// stroke's indirect buffer and, if the visible pixel actually changes, return
+/// the recomposed straight-alpha result (else `None` — the caller skips the
+/// store).
+///
+/// The stroke alpha accumulates per Krita's `alpha_darken_alpha` (Creamy union
+/// towards `opacity`, `flow` as the approach rate) — NOT a plain `max` — so
+/// repainting the same pixel within one stroke keeps building coverage toward
+/// `opacity` instead of stalling at the first dab's coverage.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn compose_texel(
     base: Rgba,
     st: &mut WashTexel,
     color: Rgba,
-    cov: f32,
+    msk: f32,
+    opacity: f32,
+    flow: f32,
+    average_opacity: f32,
     op: crate::composite::BrushCompositeOp,
 ) -> Option<Rgba> {
-    if cov <= 0.0 {
+    let msk = msk.clamp(0.0, 1.0);
+    let opacity = opacity.clamp(0.0, 1.0);
+    let flow = flow.clamp(0.0, 1.0);
+    if msk <= f32::EPSILON || opacity <= f32::EPSILON || flow <= f32::EPSILON {
         return None;
     }
-    let mut changed = false;
-    if cov >= st.alpha {
-        if cov > st.alpha + 1e-6
-            || color.r != st.color.r
-            || color.g != st.color.g
-            || color.b != st.color.b
-        {
-            changed = true;
-        }
-        st.color = color;
-        st.alpha = cov;
-    } else {
-        let wgt = cov / st.alpha.max(1e-6);
-        let newr = st.color.r + (color.r - st.color.r) * wgt;
-        let newg = st.color.g + (color.g - st.color.g) * wgt;
-        let newb = st.color.b + (color.b - st.color.b) * wgt;
-        if (newr - st.color.r).abs() > 1e-6
-            || (newg - st.color.g).abs() > 1e-6
-            || (newb - st.color.b).abs() > 1e-6
-        {
-            changed = true;
-        }
+    let src_alpha = (msk * opacity).clamp(0.0, 1.0);
+    let prev_alpha = st.alpha;
+    let prev_color = st.color;
+    let new_alpha = crate::paintops::pixel::dynamics::alpha_darken_alpha(
+        flow,
+        opacity,
+        average_opacity,
+        src_alpha,
+        st.alpha,
+        msk,
+    )
+    .clamp(0.0, 1.0);
+    // Colour mix in the indirect buffer.
+    if prev_alpha <= 1e-6 {
+        // First contribution: the stroke colour IS this dab's colour.
         st.color = Rgba {
-            r: newr,
-            g: newg,
-            b: newb,
+            r: color.r,
+            g: color.g,
+            b: color.b,
+            a: 1.0,
+        };
+    } else if color.r != st.color.r || color.g != st.color.g || color.b != st.color.b {
+        // Differing colour: mix toward the new colour by the incremental weight.
+        let wgt = if new_alpha > prev_alpha {
+            ((new_alpha - prev_alpha) / new_alpha.max(1e-6)).clamp(0.0, 1.0)
+        } else {
+            (src_alpha / prev_alpha.max(1e-6)).clamp(0.0, 1.0)
+        };
+        st.color = Rgba {
+            r: st.color.r + (color.r - st.color.r) * wgt,
+            g: st.color.g + (color.g - st.color.g) * wgt,
+            b: st.color.b + (color.b - st.color.b) * wgt,
             a: 1.0,
         };
     }
-    if !changed {
+    st.alpha = new_alpha;
+    // No visible change (alpha and colour both unchanged) → skip the store.
+    if (new_alpha - prev_alpha).abs() <= 1e-6
+        && (st.color.r - prev_color.r).abs() <= 1e-6
+        && (st.color.g - prev_color.g).abs() <= 1e-6
+        && (st.color.b - prev_color.b).abs() <= 1e-6
+    {
         return None;
     }
-    let a = st.alpha.clamp(0.0, 1.0);
-    let stc = st.color;
+    let a = new_alpha;
     let stroke = Rgba {
-        r: stc.r,
-        g: stc.g,
-        b: stc.b,
+        r: st.color.r,
+        g: st.color.g,
+        b: st.color.b,
         a,
     };
     Some(if op == crate::composite::BrushCompositeOp::Normal {
@@ -440,9 +504,17 @@ mod span_tests {
         let mut a = WashBuffer::default();
         let mut want: std::collections::BTreeMap<(i32, i32), Rgba> = Default::default();
         for x in px0..=px1 {
-            if let Some(out) =
-                a.paint_texel_with_op(x, py, orig, col, cover(x), BrushCompositeOp::Normal)
-            {
+            if let Some(out) = a.paint_texel_with_op(
+                x,
+                py,
+                orig,
+                col,
+                cover(x),
+                1.0,
+                1.0,
+                1.0,
+                BrushCompositeOp::Normal,
+            ) {
                 want.insert((x, py), out);
             }
         }
@@ -459,6 +531,9 @@ mod span_tests {
             orig,
             &covs,
             &cols,
+            1.0,
+            1.0,
+            1.0,
             BrushCompositeOp::Normal,
             &mut got,
         );
@@ -518,9 +593,17 @@ mod uniform_span_tests {
         let mut a = WashBuffer::default();
         let mut want: std::collections::BTreeMap<(i32, i32), Rgba> = Default::default();
         for x in px0..=px1 {
-            if let Some(out) =
-                a.paint_texel_with_op(x, py, orig, col, cover(x), BrushCompositeOp::Normal)
-            {
+            if let Some(out) = a.paint_texel_with_op(
+                x,
+                py,
+                orig,
+                col,
+                cover(x),
+                1.0,
+                1.0,
+                1.0,
+                BrushCompositeOp::Normal,
+            ) {
                 want.insert((x, py), out);
             }
         }
@@ -546,6 +629,9 @@ mod uniform_span_tests {
             py,
             &covs,
             col,
+            1.0,
+            1.0,
+            1.0,
             BrushCompositeOp::Normal,
             &mut got,
         );

@@ -468,6 +468,11 @@ pub fn map_preset_xml(
                 .map(|(_, v)| v.as_str())
         };
         let as_bool = |t: &str| t == "1" || t.eq_ignore_ascii_case("true");
+        // Map the Mirror curve/sensors first (a preset with a Mirror curve but no
+        // explicit `PressureMirror` must import its dynamics), THEN re-impose
+        // `PressureMirror` as the master switch (same rule as the OptSlot loop:
+        // `false` clears sensors and keeps `is_checked=false`).
+        map_curve_option_params_into(&mut p.mirror_option.option, &params, "Mirror", "");
         if let Some(on) = param("PressureMirror").map(as_bool) {
             p.mirror_option.option.is_checked = on;
             if !on {
@@ -479,9 +484,6 @@ pub fn map_preset_xml(
         }
         if let Some(v) = param("VerticalMirrorEnabled").map(as_bool) {
             p.mirror_option.enable_vertical = v;
-        }
-        if p.mirror_option.option.is_checked {
-            map_curve_option_params_into(&mut p.mirror_option.option, &params, "Mirror", "");
         }
     }
 
@@ -1389,7 +1391,9 @@ fn report_unsupported(
     {
         push("MaskedBrush");
     }
-    for name in ["ColorSource", "Smudge", "Mirror", "Sharpness"] {
+    // `Mirror` and `Sharpness` are mapped now (curve-option loop + the Mirror
+    // block), so only genuinely-unsupported legacy tags are flagged.
+    for name in ["ColorSource", "Smudge"] {
         if doc.descendants().any(|n| n.tag_name().name() == name) {
             push(name);
         }
@@ -1823,6 +1827,48 @@ mod tests {
         assert_eq!(p.texture.max_offset, (256.0, 256.0));
         assert!(p.texture.random_offset_x && p.texture.random_offset_y);
         assert!(!rep.unsupported_fields.iter().any(|f| f == "Texture offset"));
+    }
+
+    #[test]
+    fn legacy_mirror_sharpness_tags_are_not_reported_unsupported() {
+        // `Mirror`/`Sharpness` are mapped now; a legacy `<Mirror/>`/`<Sharpness/>`
+        // tag must not produce a false positive.
+        let xml = r#"<Preset paintopid="paintbrush" name="X">
+            <param name="SharpnessValue" type="float">0.5</param>
+            <param name="SharpnessUseCurve" type="bool">true</param>
+            <Mirror/>
+            <Sharpness/>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (_, rep) = map_preset_xml(xml, &mut cat, Some("X")).unwrap();
+        assert!(!rep.unsupported_fields.iter().any(|f| f == "Mirror"));
+        assert!(!rep.unsupported_fields.iter().any(|f| f == "Sharpness"));
+    }
+
+    #[test]
+    fn mirror_curve_without_pressure_mirror_is_imported() {
+        // A Mirror curve/sensor but NO explicit `PressureMirror`: import the
+        // dynamics (sensor active).
+        let xml = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="MirrorUseCurve" type="bool">true</param>
+            <param name="DrawingAngleMirror" type="bool">true</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("M")).unwrap();
+        assert!(
+            !p.mirror_option.option.sensors.is_empty(),
+            "sensor importado"
+        );
+
+        // `PressureMirror=false` stays off and clears sensors.
+        let xml2 = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="MirrorUseCurve" type="bool">true</param>
+            <param name="DrawingAngleMirror" type="bool">true</param>
+            <param name="PressureMirror" type="bool">false</param>
+        </Preset>"#;
+        let (p2, _) = map_preset_xml(xml2, &mut cat, Some("M")).unwrap();
+        assert!(!p2.mirror_option.option.is_checked);
+        assert!(p2.mirror_option.option.sensors.is_empty());
     }
 
     #[test]
