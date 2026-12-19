@@ -206,8 +206,12 @@ impl TextureScaleMult {
 }
 
 /// Como a amostra da textura modifica a cobertura do dab (Krita:
-/// `TexturingMode`, `KisTextureOption::TexturingMode`). The integer indices
-/// match the `.kpp` `Texture/Pattern/TexturingMode` value.
+/// `KisTextureOptionData::TexturingMode`). The integer indices match the `.kpp`
+/// `Texture/Pattern/TexturingMode` value EXACTLY as Krita 5 numbers them (see
+/// `KisTextureOptionData.h`): MULTIPLY=0, SUBTRACT=1, LIGHTNESS=2, GRADIENT=3,
+/// DARKEN=4, OVERLAY=5, COLOR_DODGE=6, COLOR_BURN=7, LINEAR_DODGE=8,
+/// LINEAR_BURN=9, HARD_MIX_PHOTOSHOP=10, HARD_MIX_SOFTER_PHOTOSHOP=11, HEIGHT=12,
+/// LINEAR_HEIGHT=13, HEIGHT_PHOTOSHOP=14, LINEAR_HEIGHT_PHOTOSHOP=15.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum TexturingMode {
@@ -216,20 +220,35 @@ pub enum TexturingMode {
     Multiply = 0,
     /// `SUBTRACT` (1): `msk = (msk - strength·(1 - t)).max(0)`.
     Subtract = 1,
-    /// `DARKEN` / Darker Color (2): tonal minimum, `msk = min(msk, 1 - strength·(1 - t))`.
-    Darken = 2,
-    /// `LIGHTEN` (3): `msk = max(msk, t)` (lightens the mask, keeps coverage).
-    Lighten = 3,
-    /// `HARD_MIX` (4): hard mix around the neutral point (`1` if `t >= n`, else darken).
-    HardMix = 4,
+    /// `LIGHTNESS` / Lightness Map (2): Krita applies *lightness only* (no
+    /// alpha change). Not modeled yet — the importer reports it.
+    Lightness = 2,
+    /// `GRADIENT` / Gradient Map (3): recolours, no alpha change. Not modeled.
+    Gradient = 3,
+    /// `DARKEN` (4): tonal minimum, `msk = min(msk, 1 - strength·(1 - t))`.
+    Darken = 4,
     /// `OVERLAY` (5): overlay blend of the sample over the mask.
     Overlay = 5,
-    /// `HEIGHT` (6): the sample drives height; use the darker of mask and sample.
-    Height = 6,
-    /// `LINEAR_HEIGHT` (7): linear height (`msk - (1 - t)`).
-    LinearHeight = 7,
-    /// `HEIGHT_PHOTOSHOP` (8): as HeightPhotoshop (darker with antialiasing).
-    HeightPhotoshop = 8,
+    /// `COLOR_DODGE` (6).
+    ColorDodge = 6,
+    /// `COLOR_BURN` (7).
+    ColorBurn = 7,
+    /// `LINEAR_DODGE` (8).
+    LinearDodge = 8,
+    /// `LINEAR_BURN` (9).
+    LinearBurn = 9,
+    /// `HARD_MIX_PHOTOSHOP` (10): binary around the neutral point.
+    HardMixPhotoshop = 10,
+    /// `HARD_MIX_SOFTER_PHOTOSHOP` (11): softer hard mix (reported, not modeled).
+    HardMixSofterPhotoshop = 11,
+    /// `HEIGHT` (12): the sample caps the mask.
+    Height = 12,
+    /// `LINEAR_HEIGHT` (13): linear height (`msk - (1 - t)`).
+    LinearHeight = 13,
+    /// `HEIGHT_PHOTOSHOP` (14): height with AA-friendly combination.
+    HeightPhotoshop = 14,
+    /// `LINEAR_HEIGHT_PHOTOSHOP` (15): reported, not modeled.
+    LinearHeightPhotoshop = 15,
 }
 
 impl TexturingMode {
@@ -237,40 +256,78 @@ impl TexturingMode {
         match self {
             TexturingMode::Multiply => "Multiply",
             TexturingMode::Subtract => "Subtract",
+            TexturingMode::Lightness => "Lightness Map",
+            TexturingMode::Gradient => "Gradient Map",
             TexturingMode::Darken => "Darker Color",
-            TexturingMode::Lighten => "Lighten",
-            TexturingMode::HardMix => "Hard Mix",
             TexturingMode::Overlay => "Overlay",
+            TexturingMode::ColorDodge => "Color Dodge",
+            TexturingMode::ColorBurn => "Color Burn",
+            TexturingMode::LinearDodge => "Linear Dodge",
+            TexturingMode::LinearBurn => "Linear Burn",
+            TexturingMode::HardMixPhotoshop => "Hard Mix (Photoshop)",
+            TexturingMode::HardMixSofterPhotoshop => "Hard Mix Softer (Photoshop)",
             TexturingMode::Height => "Height",
             TexturingMode::LinearHeight => "Linear Height",
             TexturingMode::HeightPhotoshop => "Height (Photoshop)",
+            TexturingMode::LinearHeightPhotoshop => "Linear Height (Photoshop)",
         }
     }
 
     /// Krita's dropdown order (indices == `.kpp` values).
-    pub const ALL: [TexturingMode; 9] = [
+    pub const ALL: [TexturingMode; 16] = [
         TexturingMode::Multiply,
         TexturingMode::Subtract,
+        TexturingMode::Lightness,
+        TexturingMode::Gradient,
         TexturingMode::Darken,
-        TexturingMode::Lighten,
-        TexturingMode::HardMix,
         TexturingMode::Overlay,
+        TexturingMode::ColorDodge,
+        TexturingMode::ColorBurn,
+        TexturingMode::LinearDodge,
+        TexturingMode::LinearBurn,
+        TexturingMode::HardMixPhotoshop,
+        TexturingMode::HardMixSofterPhotoshop,
         TexturingMode::Height,
         TexturingMode::LinearHeight,
         TexturingMode::HeightPhotoshop,
+        TexturingMode::LinearHeightPhotoshop,
     ];
 
-    /// From the Krita `.kpp` integer (unknown values fall back to Multiply).
+    /// Whether the engine models this mode's alpha effect. `LIGHTNESS`,
+    /// `GRADIENT` (colour only), the blend-library modes and the unported
+    /// photoshop heights are not modeled; the importer reports them instead of
+    /// silently mapping them to a wrong mode.
+    pub fn is_supported(self) -> bool {
+        matches!(
+            self,
+            TexturingMode::Multiply
+                | TexturingMode::Subtract
+                | TexturingMode::Darken
+                | TexturingMode::Overlay
+                | TexturingMode::Height
+                | TexturingMode::LinearHeight
+                | TexturingMode::HeightPhotoshop
+        )
+    }
+
+    /// From the Krita `.kpp` integer (unknown values fall back to MULTIPLY).
     pub fn from_index(v: i64) -> TexturingMode {
         match v {
             1 => TexturingMode::Subtract,
-            2 => TexturingMode::Darken,
-            3 => TexturingMode::Lighten,
-            4 => TexturingMode::HardMix,
+            2 => TexturingMode::Lightness,
+            3 => TexturingMode::Gradient,
+            4 => TexturingMode::Darken,
             5 => TexturingMode::Overlay,
-            6 => TexturingMode::Height,
-            7 => TexturingMode::LinearHeight,
-            8 => TexturingMode::HeightPhotoshop,
+            6 => TexturingMode::ColorDodge,
+            7 => TexturingMode::ColorBurn,
+            8 => TexturingMode::LinearDodge,
+            9 => TexturingMode::LinearBurn,
+            10 => TexturingMode::HardMixPhotoshop,
+            11 => TexturingMode::HardMixSofterPhotoshop,
+            12 => TexturingMode::Height,
+            13 => TexturingMode::LinearHeight,
+            14 => TexturingMode::HeightPhotoshop,
+            15 => TexturingMode::LinearHeightPhotoshop,
             _ => TexturingMode::Multiply,
         }
     }
@@ -281,15 +338,28 @@ impl TexturingMode {
         if let Ok(v) = t.parse::<i64>() {
             return TexturingMode::from_index(v);
         }
-        match t.to_ascii_uppercase().as_str() {
+        match t.to_ascii_uppercase().replace(' ', "_").as_str() {
             "SUBTRACT" => TexturingMode::Subtract,
-            "DARKEN" | "DARKERCOLOR" => TexturingMode::Darken,
-            "LIGHTEN" => TexturingMode::Lighten,
-            "HARD_MIX" | "HARDMIX" => TexturingMode::HardMix,
+            "LIGHTNESS" | "LIGHTNESS_MAP" | "LIGHTNESSMAP" => TexturingMode::Lightness,
+            "GRADIENT" | "GRADIENT_MAP" | "GRADIENTMAP" => TexturingMode::Gradient,
+            "DARKEN" | "DARKERCOLOR" | "DARKER_COLOR" => TexturingMode::Darken,
             "OVERLAY" => TexturingMode::Overlay,
+            "COLOR_DODGE" | "COLORDODGE" | "DODGE" => TexturingMode::ColorDodge,
+            "COLOR_BURN" | "COLORBURN" | "BURN" => TexturingMode::ColorBurn,
+            "LINEAR_DODGE" | "LINEARDODGE" => TexturingMode::LinearDodge,
+            "LINEAR_BURN" | "LINEARBURN" => TexturingMode::LinearBurn,
+            "HARD_MIX_PHOTOSHOP" | "HARDMIXPHOTOSHOP" | "HARD_MIX" | "HARDMIX" => {
+                TexturingMode::HardMixPhotoshop
+            }
+            "HARD_MIX_SOFTER_PHOTOSHOP" | "HARDMIXSOFTERPHOTOSHOP" => {
+                TexturingMode::HardMixSofterPhotoshop
+            }
             "HEIGHT" => TexturingMode::Height,
             "LINEAR_HEIGHT" | "LINEARHEIGHT" => TexturingMode::LinearHeight,
             "HEIGHT_PHOTOSHOP" | "HEIGHTPHOTOSHOP" => TexturingMode::HeightPhotoshop,
+            "LINEAR_HEIGHT_PHOTOSHOP" | "LINEARHEIGHTPHOTOSHOP" => {
+                TexturingMode::LinearHeightPhotoshop
+            }
             _ => TexturingMode::Multiply,
         }
     }

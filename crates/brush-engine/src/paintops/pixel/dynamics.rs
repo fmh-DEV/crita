@@ -63,17 +63,35 @@ pub(crate) fn distance_spacing_enabled(air: &Airbrush) -> bool {
 ///
 /// A anisotropia é o que corrige as frestas de um pincel `ratio` baixo: num
 /// traço vertical o passo é `√(height)`, não `√(width)`.
+/// Static-tip convenience: uses `params.tip.ratio` (tests / callers without a
+/// per-dab `dyn_`). The engine path is [`spacing_for`] → the dynamic ratio.
+#[cfg(test)]
 pub(crate) fn effective_spacing_px(
     params: &PixelBrushParams,
     scale: f32,
     spacing_val: f32,
+) -> (f32, f32) {
+    effective_spacing_px_ratio(params, scale, spacing_val, params.tip.ratio)
+}
+
+/// Like [`effective_spacing_px`] but with an explicit per-dab `ratio` (the
+/// dynamic `dyn_.geometry.ratio`, which already folds in `params.tip.ratio`).
+/// A dynamic Ratio option that thins the dab must also tighten the spacing on
+/// the short axis, otherwise a 200 px circle's spacing is used for a thin
+/// ellipse and the stroke gets dotted/seamed (e.g. `SK2-06`, whose tip ratio is
+/// 1.0 with the thinning done entirely by a tilt-driven `Ratio` curve).
+pub(crate) fn effective_spacing_px_ratio(
+    params: &PixelBrushParams,
+    scale: f32,
+    spacing_val: f32,
+    ratio: f32,
 ) -> (f32, f32) {
     let ds = params.device_scale.max(1.0);
     let width_doc = (params.size * scale) / ds;
     let (wx_doc, wy_doc) = if params.tip.spikes > 2 {
         (width_doc, width_doc)
     } else {
-        (width_doc, width_doc * params.tip.ratio.clamp(0.0, 1.0))
+        (width_doc, width_doc * ratio.clamp(0.0, 1.0))
     };
     let (base_x, base_y) = if params.tip.auto_spacing {
         // Krita: em auto spacing o valor da opção Spacing não se aplica
@@ -103,7 +121,8 @@ pub(crate) fn spacing_for(
     metrics: &StrokeMetrics,
 ) -> (f32, f32) {
     let spacing_val = option_scale(&params.spacing_option, input, metrics);
-    effective_spacing_px(params, dyn_.size, spacing_val)
+    // Use the per-dab (dynamic) ratio, not just the tip's static ratio.
+    effective_spacing_px_ratio(params, dyn_.size, spacing_val, dyn_.geometry.ratio)
 }
 
 /// Marca (inclusive, px do documento) tocada por um dab na posição `pos`
@@ -864,17 +883,9 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
         }
         // The rest interpolate the mask toward a mode-specific target by `eff`,
         // so `strength == 0` is identity and `strength == 1` is the full mix.
-        TexturingMode::Lighten => {
-            let target = msk.max(t);
-            msk + (target - msk) * eff
-        }
-        TexturingMode::HardMix => {
-            // Binary around the neutral point: near-white samples keep the mask,
-            // dark samples open it fully.
-            let n = texture.neutral_point.clamp(0.0, 1.0);
-            let target = if t >= n { 1.0 } else { 0.0 };
-            msk + (target - msk) * eff
-        }
+        // `LIGHTNESS` / `GRADIENT` only recolour the dab (no alpha change), so
+        // they are identity on coverage here.
+        TexturingMode::Lightness | TexturingMode::Gradient => msk,
         TexturingMode::Overlay => {
             let blended = if msk < 0.5 {
                 2.0 * msk * t
@@ -882,6 +893,37 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
                 1.0 - 2.0 * (1.0 - msk) * (1.0 - t)
             };
             msk + (blended - msk) * eff
+        }
+        // Blend-library modes (Krita composites the pattern over the mask). Not
+        // modeled by the importer (reported), but kept total and finite here.
+        TexturingMode::ColorDodge => {
+            let target = (msk / (1.0 - t).max(1e-3)).min(1.0);
+            msk + (target - msk) * eff
+        }
+        TexturingMode::ColorBurn => {
+            let target = (1.0 - (1.0 - msk) / t.max(1e-3)).max(0.0);
+            msk + (target - msk) * eff
+        }
+        TexturingMode::LinearDodge => {
+            let target = (msk + t).min(1.0);
+            msk + (target - msk) * eff
+        }
+        TexturingMode::LinearBurn => {
+            let target = (msk + t - 1.0).max(0.0);
+            msk + (target - msk) * eff
+        }
+        TexturingMode::HardMixPhotoshop => {
+            // Binary around the neutral point: near-white samples keep the mask,
+            // dark samples open it fully.
+            let n = texture.neutral_point.clamp(0.0, 1.0);
+            let target = if t >= n { 1.0 } else { 0.0 };
+            msk + (target - msk) * eff
+        }
+        TexturingMode::HardMixSofterPhotoshop => {
+            // Softer hard mix: the same binary target mixed at half weight.
+            let n = texture.neutral_point.clamp(0.0, 1.0);
+            let target = if t >= n { 1.0 } else { 0.0 };
+            msk + (target - msk) * eff * 0.5
         }
         // Height: the sample caps the mask (a raised ridge keeps coverage only
         // where the texture is high enough).
@@ -897,7 +939,7 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
             msk + (target - msk) * eff
         }
         // Linear height: the deficit `1 - t` is subtracted linearly.
-        TexturingMode::LinearHeight => {
+        TexturingMode::LinearHeight | TexturingMode::LinearHeightPhotoshop => {
             let target = (msk - (1.0 - t)).max(0.0);
             msk + (target - msk) * eff
         }

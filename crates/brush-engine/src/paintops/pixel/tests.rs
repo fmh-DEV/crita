@@ -61,6 +61,116 @@ mod core_tests {
         assert!((sy - 2.5).abs() < 1e-4, "sy={sy}");
     }
 
+    /// The per-dab (dynamic) Ratio must drive the spacing: a `tip.ratio` of 1.0
+    /// with a Ratio option that thins `dyn_.geometry.ratio` to 0.2 must shrink
+    /// the short-axis step to ~0.2 of the full-circle step (not stay at the tip
+    /// value). This is the `SK2-06` bug (tip ratio 1.0, thinning via a tilt
+    /// Ratio curve → thin strokes were dotted/spaced for a 200 px circle).
+    #[test]
+    fn spacing_for_uses_dynamic_ratio() {
+        use crate::curve::{CubicCurve, CurvePoint};
+        use crate::sensors::{CurveOption, SensorData, SensorId, SensorInput, StrokeMetrics};
+        // A curve that maps every input to 0.2 (flat) → dynamic ratio 0.2.
+        let flat_low = CubicCurve::from_points(&[
+            CurvePoint {
+                x: 0.0,
+                y: 0.2,
+                is_corner: false,
+            },
+            CurvePoint {
+                x: 1.0,
+                y: 0.2,
+                is_corner: false,
+            },
+        ]);
+        let mut pressure = SensorData::new(SensorId::Pressure);
+        pressure.is_active = true;
+
+        let mut p = PixelBrushParams {
+            size: 200.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        p.tip.ratio = 1.0; // full circle on the tip itself
+        p.tip.spikes = 2;
+        let mut ratio_option = CurveOption::new("Ratio");
+        ratio_option.is_checked = true;
+        ratio_option.use_curve = true;
+        ratio_option.use_same_curve = true;
+        ratio_option.common_curve = flat_low;
+        ratio_option.strength = 1.0;
+        ratio_option.strength_max = 1.0;
+        ratio_option.sensors = vec![pressure];
+        p.ratio_option = ratio_option;
+
+        let mut metrics = StrokeMetrics::new(1);
+        let input: SensorInput = metrics.register_dab(&crate::PenSample::mouse(0.0, 0.0));
+        let dyn_ = dynamics(&p, &input, &mut metrics);
+        // Sanity: the dynamic ratio actually collapsed to 0.2.
+        assert!(
+            (dyn_.geometry.ratio - 0.2).abs() < 1e-4,
+            "dynamic ratio 0.2 (veio {})",
+            dyn_.geometry.ratio
+        );
+
+        let (_sx, sy) = spacing_for(&p, &dyn_, &input, &metrics);
+        // Full-circle step on the short axis: size 200 · 0.1 = 20 px. With the
+        // dynamic ratio 0.2 it must be ~4 px, NOT 20 px (tip.ratio == 1.0).
+        assert!(
+            (sy - 4.0).abs() < 0.2,
+            "step_y usa o ratio dinâmico (~4 px), não o do tip (20 px): {sy}"
+        );
+        // The long axis is unaffected by ratio: 200 · 0.1 = 20 px.
+        assert!((_sx - 20.0).abs() < 0.2, "step_x ~20 px ({_sx})");
+    }
+
+    /// The `.kpp` TexturingMode integer indices must match Krita 5's
+    /// `KisTextureOptionData::TexturingMode` exactly.
+    #[test]
+    fn texturing_mode_indices_match_krita_5() {
+        use crate::paintops::pixel::params::TexturingMode;
+        let expect = [
+            (0, TexturingMode::Multiply),
+            (1, TexturingMode::Subtract),
+            (2, TexturingMode::Lightness),
+            (3, TexturingMode::Gradient),
+            (4, TexturingMode::Darken),
+            (5, TexturingMode::Overlay),
+            (6, TexturingMode::ColorDodge),
+            (7, TexturingMode::ColorBurn),
+            (8, TexturingMode::LinearDodge),
+            (9, TexturingMode::LinearBurn),
+            (10, TexturingMode::HardMixPhotoshop),
+            (11, TexturingMode::HardMixSofterPhotoshop),
+            (12, TexturingMode::Height),
+            (13, TexturingMode::LinearHeight),
+            (14, TexturingMode::HeightPhotoshop),
+            (15, TexturingMode::LinearHeightPhotoshop),
+        ];
+        for (idx, mode) in expect {
+            assert_eq!(TexturingMode::from_index(idx), mode, "índice {idx}");
+            assert_eq!(
+                TexturingMode::from_str_or_index(&idx.to_string()),
+                mode,
+                "from_str_or_index {idx}"
+            );
+        }
+        // ALL is in the same order.
+        assert_eq!(TexturingMode::ALL.len(), 16);
+        for (idx, mode) in expect {
+            assert_eq!(TexturingMode::ALL[idx as usize], mode);
+        }
+        // Unknown falls back to Multiply.
+        assert_eq!(TexturingMode::from_index(999), TexturingMode::Multiply);
+        // Lightness/Gradient (colour-only) and the unported heights are reported
+        // as unsupported (not modeled), while SUBTRACT (SK2-06's mode) is.
+        assert!(!TexturingMode::Lightness.is_supported());
+        assert!(!TexturingMode::Gradient.is_supported());
+        assert!(TexturingMode::Subtract.is_supported());
+        assert!(TexturingMode::Height.is_supported());
+    }
+
     #[test]
     fn auto_spacing_ignores_the_spacing_option_value() {
         // Krita: com autoSpacingActive o valor da opção Spacing não multiplica.
@@ -2733,7 +2843,7 @@ mod texture_mode_tests {
     #[test]
     fn hard_mix_is_binary_at_full_strength() {
         let t = Texture {
-            mode: TexturingMode::HardMix,
+            mode: TexturingMode::HardMixPhotoshop,
             neutral_point: 0.5,
             ..Texture::default()
         };
@@ -2779,10 +2889,10 @@ mod texture_mode_tests {
     }
 
     #[test]
-    fn lighten_and_hardmix_never_paint_outside_the_tip() {
+    fn hardmix_and_dodge_never_paint_outside_the_tip() {
         // msk == 0 (a transparent bbox corner) must stay 0 no matter how bright
         // the sample is — otherwise the square dab bbox corners get painted.
-        for mode in [TexturingMode::HardMix, TexturingMode::Lighten] {
+        for mode in [TexturingMode::HardMixPhotoshop, TexturingMode::ColorDodge] {
             let t = Texture {
                 mode,
                 neutral_point: 0.5,
@@ -2799,12 +2909,17 @@ mod texture_mode_tests {
             TexturingMode::Multiply,
             TexturingMode::Subtract,
             TexturingMode::Darken,
-            TexturingMode::Lighten,
-            TexturingMode::HardMix,
             TexturingMode::Overlay,
+            TexturingMode::ColorDodge,
+            TexturingMode::ColorBurn,
+            TexturingMode::LinearDodge,
+            TexturingMode::LinearBurn,
+            TexturingMode::HardMixPhotoshop,
+            TexturingMode::HardMixSofterPhotoshop,
             TexturingMode::Height,
             TexturingMode::LinearHeight,
             TexturingMode::HeightPhotoshop,
+            TexturingMode::LinearHeightPhotoshop,
         ];
         let msk = 0.6;
         let sample = 0.4;
