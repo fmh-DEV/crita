@@ -7,6 +7,7 @@ mod diagnostics;
 mod dock;
 pub(crate) mod file_import;
 mod state;
+mod stroke;
 #[cfg(test)]
 mod tests;
 mod tool;
