@@ -14,8 +14,10 @@
 //! Everything here is pure CPU + parsing (no GUI), so it is headless-testable.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use crita_brush_engine::{
     BrushApplication, BrushTip, BrushType, ColorMixMode, CubicCurve, CurveMode, CurveOption,
@@ -1736,6 +1738,40 @@ fn resolve_tip_with_app(
 /// `PatternMD5`, base64) or `md5_hex` (Krita `PatternMD5Sum`, hex). Computes
 /// each candidate pattern's MD5 lazily on first miss. Returns the tile and a
 /// short label (the matched asset name) for reporting.
+/// Process-wide cache: `(path, len, mtime)` → md5 hex, so we do NOT rehash
+/// every candidate .png/.pat on each preset apply (was O(all textures) per
+/// import). mtime+len key invalidates when a file changes on disk.
+type Md5Cache = Mutex<HashMap<(PathBuf, u64, u64), String>>;
+
+fn md5_cache() -> &'static Md5Cache {
+    static CACHE: OnceLock<Md5Cache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Hex MD5 of `path`, cached by `(path, len, mtime_secs)`.
+fn cached_file_md5(path: &Path) -> Option<String> {
+    let md = std::fs::metadata(path).ok()?;
+    let len = md.len();
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t: SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = (path.to_path_buf(), len, mtime);
+    if let Ok(cache) = md5_cache().lock() {
+        if let Some(hit) = cache.get(&key) {
+            return Some(hit.clone());
+        }
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let hex = crate::md5::md5_hex(&bytes);
+    if let Ok(mut cache) = md5_cache().lock() {
+        cache.insert(key, hex.clone());
+    }
+    Some(hex)
+}
+
 fn resolve_texture_by_md5(
     catalog: &mut Catalog,
     md5_b64: Option<&str>,
@@ -1745,12 +1781,11 @@ fn resolve_texture_by_md5(
         .map(|h| h.trim().to_ascii_lowercase())
         .filter(|h| h.len() == 32 && h.chars().all(|c| c.is_ascii_hexdigit()))
         .or_else(|| md5_b64.and_then(base64_to_hex))?;
-    // Collect texture candidates (clone metadata to release the borrow before
-    // decoding, which needs `&mut catalog` indirectly).
+    // `resolve_texture` only accepts `is_texture()`, so only consider textures.
     let candidates: Vec<(String, std::path::PathBuf)> = catalog
         .assets()
         .iter()
-        .filter(|m| m.kind.is_texture() || m.kind.is_tip())
+        .filter(|m| m.kind.is_texture())
         .filter(|m| {
             m.source
                 .extension()
@@ -1761,10 +1796,8 @@ fn resolve_texture_by_md5(
         .map(|m| (m.name.clone(), m.source.clone()))
         .collect();
     for (name, path) in candidates {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        if crate::md5::md5_hex(&bytes) == target {
+        // Cached hash keyed by (path,len,mtime) — no rehash on every apply.
+        if cached_file_md5(&path).as_deref() == Some(target.as_str()) {
             if let Some(bitmap) = resolve_texture(catalog, &name) {
                 return Some((bitmap, name));
             }
