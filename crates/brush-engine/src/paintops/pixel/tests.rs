@@ -3712,3 +3712,44 @@ mod fastpath_equivalence_tests {
         }
     }
 }
+
+mod predefined_spacing_tests {
+    use super::super::*;
+
+    #[test]
+    fn predefined_nonsquare_spacing_uses_bitmap_aspect() {
+        use crate::tip::{GrayTile, SampledTip};
+        // 117x512 tip at size 240 (max dimension), manual spacing 0.83 (auto off).
+        // Krita characteristicSize: 54.9 x 240.4 → step_x = 54.9*0.83 ≈ 45.6,
+        // step_y = 240.4*0.83 ≈ 199.5. Crita must match, NOT (199.5, 199.5).
+        let mut p = PixelBrushParams {
+            size: 240.0,
+            spacing: 0.83,
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        p.brush_type = crate::tip::BrushType::Predefined;
+        p.sampled = SampledTip {
+            bitmap: GrayTile::from_fn(117, 512, |_, _| 1.0),
+            ..SampledTip::default()
+        };
+        let (sx, sy) = effective_spacing_px_ratio(&p, 1.0, 1.0, 1.0);
+        let width_doc = 240.0f32;
+        let short = 117.0f32 / 512.0;
+        let want_x = width_doc * short * 0.83;
+        let want_y = width_doc * 0.83;
+        assert!((sx - want_x).abs() < 0.5, "step_x ~{want_x} (got {sx})");
+        assert!((sy - want_y).abs() < 0.5, "step_y ~{want_y} (got {sy})");
+        assert!(
+            sx < sy * 0.5,
+            "narrow axis steps much tighter ({sx} vs {sy})"
+        );
+
+        // Auto tip is unchanged (square diameter).
+        let mut a = p.clone();
+        a.brush_type = crate::tip::BrushType::Auto;
+        a.sampled = SampledTip::default();
+        let (ax, ay) = effective_spacing_px_ratio(&a, 1.0, 1.0, 1.0);
+        assert!((ax - 240.0 * 0.83).abs() < 0.5 && (ay - 240.0 * 0.83).abs() < 0.5);
+    }
+}

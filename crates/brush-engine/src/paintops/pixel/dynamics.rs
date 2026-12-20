@@ -88,7 +88,38 @@ pub(crate) fn effective_spacing_px_ratio(
 ) -> (f32, f32) {
     let ds = params.device_scale.max(1.0);
     let width_doc = (params.size * scale) / ds;
-    let (wx_doc, wy_doc) = if params.tip.spikes > 2 {
+    // Predefined/Text bitmap tips: Krita (`KisBrushBasedPaintOp::effectiveSpacing`
+    // via `characteristicSize`) uses the tip's NATIVE aspect ratio — the long
+    // bitmap axis spans the full diameter, the short axis is scaled by
+    // `min/max` (e.g. a 117x512 tip at size 240 => 54.9 x 240.4, NOT 240 x 240;
+    // `size` = max(w,h) from the importer, see `predefined_size_is_scale_*`).
+    // Auto tips keep the plain ratio behaviour.
+    let bitmap_aspect: Option<f32> = if matches!(
+        params.brush_type,
+        crate::tip::BrushType::Predefined | crate::tip::BrushType::Text
+    ) && params.sampled.bitmap.is_valid()
+    {
+        let bw = params.sampled.bitmap.width;
+        let bh = params.sampled.bitmap.height;
+        if bw == 0 || bh == 0 {
+            None
+        } else if bw >= bh {
+            Some(bh as f32 / bw as f32)
+        } else {
+            Some(bw as f32 / bh as f32)
+        }
+    } else {
+        None
+    };
+    let (wx_doc, wy_doc) = if let Some(short_frac) = bitmap_aspect {
+        // Long axis = full diameter; short axis = diameter * (short/long), then
+        // the dynamic Ratio still squeezes the vertical axis on top.
+        if params.sampled.bitmap.width >= params.sampled.bitmap.height {
+            (width_doc, width_doc * short_frac * ratio.clamp(0.0, 1.0))
+        } else {
+            (width_doc * short_frac, width_doc * ratio.clamp(0.0, 1.0))
+        }
+    } else if params.tip.spikes > 2 {
         (width_doc, width_doc)
     } else {
         (width_doc, width_doc * ratio.clamp(0.0, 1.0))
