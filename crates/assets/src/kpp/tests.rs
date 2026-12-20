@@ -2296,3 +2296,55 @@ fn brush_application_camelcase_and_enum_indices() {
     assert_eq!(p.sampled.application, BrushApplication::LightnessMap);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn predefined_tip_reads_use_auto_spacing_and_coeff() {
+    // A predefined (.gbr) tip carries useAutoSpacing/autoSpacingCoeff on <Brush>
+    // (e.g. cd_hsv_impressionism: useAutoSpacing=1 coeff=0.11). Previously the
+    // predefined branch ignored them, leaving coeff at the default.
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("crita_kpp_autosp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tips = dir.join("tips");
+    std::fs::create_dir_all(&tips).unwrap();
+    std::fs::write(
+        tips.join("t.gbr"),
+        crate::format::tests::gbr_bytes(8, 8, 1, 10, &[128u8; 64]),
+    )
+    .unwrap();
+    let (mut cat, _) = Catalog::scan(&dir);
+
+    // ON: coeff 0.11 read; auto_spacing true.
+    let xml = r#"<Preset name="P" paintopid="paintbrush">
+        <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="t.gbr" spacing="0.1" useAutoSpacing="1" autoSpacingCoeff="0.11"/>]]></param>
+    </Preset>"#;
+    let (p, _) = map_preset_xml(xml, &mut cat, None).unwrap();
+    assert_eq!(p.brush_type, BrushType::Predefined);
+    assert!(p.tip.auto_spacing, "useAutoSpacing=1 → auto_spacing true");
+    assert!(
+        (p.tip.auto_spacing_coeff - 0.11).abs() < 1e-6,
+        "coeff=0.11 (got {})",
+        p.tip.auto_spacing_coeff
+    );
+
+    // OFF: auto_spacing false, spacing 0.83 honoured, coeff back to default 1.0.
+    let xml2 = r#"<Preset name="P" paintopid="paintbrush">
+        <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="t.gbr" spacing="0.83" useAutoSpacing="0"/>]]></param>
+    </Preset>"#;
+    let (p2, _) = map_preset_xml(xml2, &mut cat, None).unwrap();
+    assert!(
+        !p2.tip.auto_spacing,
+        "useAutoSpacing=0 → auto_spacing false (não herda o default true)"
+    );
+    assert!(
+        (p2.spacing - 0.83).abs() < 1e-6,
+        "spacing 0.83 (got {})",
+        p2.spacing
+    );
+    assert!(
+        (p2.tip.auto_spacing_coeff - 1.0).abs() < 1e-6,
+        "coeff default 1.0"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -23,9 +23,6 @@ pub(super) fn map_brush_definition(
     };
     let btype = brush.attribute("type").unwrap_or("");
     let filename = brush.attribute("filename").unwrap_or("");
-    let spacing = brush
-        .attribute("spacing")
-        .and_then(|s| s.parse::<f32>().ok());
     // Krita stores `<Brush angle>` in RADIANS (e.g. 0.174533 = 10°, 1.5708 = 90°),
     // not degrees — so it is assigned to `tip.angle` (already radians) as-is.
     let angle_rad = brush.attribute("angle").and_then(|s| s.parse::<f32>().ok());
@@ -73,10 +70,11 @@ pub(super) fn map_brush_definition(
                 .warnings
                 .push(format!("tip '{filename}' not found in catalog")),
         }
-        if let Some(sp) = spacing {
-            // Krita spacing on <Brush> is a fraction already.
-            p.spacing = sp.clamp(0.01, 5.0);
-        }
+        // Predefined tips ALSO carry `useAutoSpacing`/`autoSpacingCoeff` on the
+        // <Brush> (e.g. cd_hsv_impressionism: useAutoSpacing=1 coeff=0.11).
+        // Without this the coefficient stayed at the BrushTip default and the
+        // stroke fired far too few dabs. Same helper as the auto branch.
+        apply_brush_spacing(&brush, p);
         if let Some(sc) = scale {
             if sc > 0.0 {
                 let base = if resolved {
@@ -138,24 +136,7 @@ pub(super) fn map_brush_definition(
             p.tip.randomness = v.clamp(0.0, 1.0);
         }
     }
-    if let Some(sp) = spacing {
-        // Krita: `useAutoSpacing` is a SEPARATE boolean (default 0), not
-        // "spacing != 0". The auto-spacing coefficient is `autoSpacingCoeff`
-        // (default 1), not the spacing. Reading spacing as auto_spacing made
-        // every preset auto-space with a tiny coefficient and fire thousands of
-        // dabs per stroke (the freeze). Map both faithfully.
-        let use_auto = brush
-            .attribute("useAutoSpacing")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let coeff = brush
-            .attribute("autoSpacingCoeff")
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(1.0)
-            .clamp(0.01, 10.0);
-        p.tip.auto_spacing = use_auto;
-        p.tip.auto_spacing_coeff = coeff;
-        p.spacing = sp.clamp(0.01, 5.0);
-    }
+    apply_brush_spacing(&brush, p);
     if let Some(a) = angle_rad {
         p.tip.angle = a;
     }
@@ -197,6 +178,35 @@ pub(super) fn map_brush_application(brush: &roxmltree::Node<'_, '_>) -> BrushApp
 }
 
 /// Removes a leading `<!DOCTYPE …>` prolog (roxmltree rejects DTDs).
+/// Applies Krita's spacing/auto-spacing attributes from `<Brush>` onto `p`.
+///
+/// Krita stores `useAutoSpacing` (a SEPARATE boolean, default 0 — NOT
+/// "spacing != 0") and `autoSpacingCoeff` (default 1.0). Both live on `<Brush>`
+/// for BOTH auto and predefined (`gbr/gih/png`) tips, so this is shared by both
+/// branches. `spacing` (a fraction, e.g. 0.83) is applied when present.
+///
+/// `::default().auto_spacing` is TRUE (a sensible app default for a NEW brush),
+/// so we must explicitly set it from the preset (default false) to avoid
+/// inheriting it.
+pub(super) fn apply_brush_spacing(brush: &roxmltree::Node<'_, '_>, p: &mut PixelBrushParams) {
+    let use_auto = brush
+        .attribute("useAutoSpacing")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let coeff = brush
+        .attribute("autoSpacingCoeff")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1.0)
+        .clamp(0.01, 10.0);
+    p.tip.auto_spacing = use_auto;
+    p.tip.auto_spacing_coeff = coeff;
+    if let Some(sp) = brush
+        .attribute("spacing")
+        .and_then(|s| s.parse::<f32>().ok())
+    {
+        p.spacing = sp.clamp(0.01, 5.0);
+    }
+}
+
 pub(super) fn strip_doctype(s: &str) -> String {
     // Remove a leading BOM, then walk past any leading `<?xml …?>` prolog and
     // whitespace before a `<!DOCTYPE …>` directive. Only the DOCTYPE is dropped;
