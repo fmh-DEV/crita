@@ -405,6 +405,22 @@ fn krita_parity() {
         };
 
         let mut img = Image::new(w, h, Rgba::TRANSPARENT);
+        // Apply the manifest colours so HSV/ColorDynamics presets start from the
+        // same foreground (and background for gradient modes) as the Krita
+        // capture — otherwise the stroke colour diverges even with identical math.
+        let fg = manifest.fg_rgb;
+        let bg = manifest.background_rgb;
+        let mut params = params;
+        params.color = Rgba::rgb(
+            f32::from(fg[0]) / 255.0,
+            f32::from(fg[1]) / 255.0,
+            f32::from(fg[2]) / 255.0,
+        );
+        params.background = Rgba::rgb(
+            f32::from(bg[0]) / 255.0,
+            f32::from(bg[1]) / 255.0,
+            f32::from(bg[2]) / 255.0,
+        );
         let mut brush = PixelBrush::new(params);
         let t0 = Instant::now();
         for s in &case.stroke {
