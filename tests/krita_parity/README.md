@@ -106,6 +106,27 @@ above; `kritarunner` will work once the upstream path handling allows it (or a
 future Krita routes script-dir imports). Passing `PYTHONPATH` actively breaks
 it — do not set it for `kritarunner`.
 
+## Tilt-driven presets (SK2-02/03/06) — manual capture required
+
+This Krita build (6.0.2.1) does **not** expose `StrokePoint` /
+`paintPolylineStroke` (verified against the PyKrita binary + stubs), and
+`Node.paintLine` carries no tilt/rotation/time. So a SCRIPTED replay cannot
+reproduce tilt-driven presets — their automated `ref/*.png` are degenerate
+(tilt zero) and are compared only on coverage/std/bbox (`deterministic:false`).
+
+For a real tilt reference, trace the stroke by hand with the actual brush, then
+export the active document:
+
+```python
+import os
+REPO_ROOT = "/Volumes/PortableSSD/Dev/Crita/code/crita"
+exec(open(os.path.join(REPO_ROOT, "tools/krita_plugin/krita_manual_capture.py")).read())
+save_current_as(REPO_ROOT + "/tests/krita_parity", "sk2_06_tilt_ramp")
+```
+
+The bridge also reports which stroke APIs exist:
+`curl -s http://127.0.0.1:8765/capabilities`.
+
 ## 2. Run the comparison
 
 ```bash

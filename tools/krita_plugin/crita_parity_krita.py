@@ -102,10 +102,48 @@ def _set_foreground(view, rgb):
         pass
 
 
+def _stroke_point_class():
+    """Return the LibKis `StrokePoint` class if this Krita exposes it, else None.
+
+    Krita 6.0.2.1's PyKrita stubs do NOT ship StrokePoint/paintPolylineStroke;
+    newer builds do. Capability-detected instead of assuming.
+    """
+    try:
+        import krita as _k
+
+        return getattr(_k, "StrokePoint", None)
+    except Exception:
+        return None
+
+
 def _paint_stroke(layer, stroke):
-    """Replay on the Node: `paintLine(QPoint, QPoint, p0, p1)` — Krita 6.0.2.1
-    requires INTEGER QPoint (QPointF raises a SIP TypeError)."""
-    if not hasattr(layer, "paintLine"):
+    """Replay on the Node. Prefers tilt-capable `paintPolylineStroke` when the
+    build exposes `StrokePoint` AND the stroke carries tilt; otherwise falls
+    back to `paintLine(QPoint, QPoint, p0, p1)` (which ignores tilt/rotation).
+
+    Returns a string describing the path used: "polyline_stroke" or "paint_line".
+    """
+    has_line = hasattr(layer, "paintLine")
+    sp_cls = _stroke_point_class()
+    has_poly = hasattr(layer, "paintPolylineStroke")
+
+    if sp_cls is not None and has_poly and core.stroke_has_tilt(stroke):
+        pts = []
+        for s in stroke:
+            sp = sp_cls()
+            sp.setX(float(s["x"]))
+            sp.setY(float(s["y"]))
+            sp.setPressure(float(s.get("pressure", 1.0)))
+            sp.setXTilt(float(s.get("xtilt", 0.0)))
+            sp.setYTilt(float(s.get("ytilt", 0.0)))
+            sp.setRotation(float(s.get("rotation", 0.0)))
+            if hasattr(sp, "setTime"):
+                sp.setTime(float(s.get("time_ms", 0.0)))
+            pts.append(sp)
+        layer.paintPolylineStroke(pts)
+        return "polyline_stroke"
+
+    if not has_line:
         raise RuntimeError("this Krita's Node has no paintLine (needs 4.4+)")
 
     def line(x0, y0, x1, y1, p0, p1):
@@ -120,13 +158,14 @@ def _paint_stroke(layer, stroke):
         s = stroke[0]
         p = float(s.get("pressure", 1.0))
         line(s["x"], s["y"], s["x"], s["y"], p, p)
-        return
+        return "paint_line"
     for i in range(len(stroke) - 1):
         s0, s1 = stroke[i], stroke[i + 1]
         line(
             s0["x"], s0["y"], s1["x"], s1["y"],
             s0.get("pressure", 1.0), s1.get("pressure", 1.0),
         )
+    return "paint_line"
 
 
 def render(payload, allowed_roots=None):
@@ -180,7 +219,7 @@ def render(payload, allowed_roots=None):
         view.setCurrentBrushPreset(res)
 
         t0 = time.time()
-        _paint_stroke(layer, payload["stroke"])
+        stroke_path = _paint_stroke(layer, payload["stroke"])
         doc.waitForDone()
         elapsed_ms = (time.time() - t0) * 1000.0
         doc.refreshProjection()
@@ -195,6 +234,7 @@ def render(payload, allowed_roots=None):
         return {
             "ok": True,
             "preset_resolved": resolved_name,
+            "stroke_path": stroke_path,
             "elapsed_ms": elapsed_ms,
             "output_png": out_path,
         }

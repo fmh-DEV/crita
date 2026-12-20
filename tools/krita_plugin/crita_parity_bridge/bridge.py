@@ -170,6 +170,33 @@ class Bridge:
             "port": self.port,
         }
 
+    def _capabilities(self):
+        """Report which stroke APIs this Krita's LibKis exposes (tilt support)."""
+        import krita as _k
+
+        module_attrs = [a for a in dir(_k) if "Stroke" in a or "stroke" in a]
+        node_methods = []
+        try:
+            doc = Krita.instance().createDocument(8, 8, "probe", "RGBA", "U8", "", 72.0)
+            if doc is not None:
+                root = doc.rootNode()
+                kids = root.childNodes()
+                layer = kids[0] if kids else root
+                node_methods = [m for m in dir(layer) if m.startswith("paint")]
+                doc.close()
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "krita_version": Krita.instance().version(),
+            "qt_binding": k.qt_binding(),
+            "has_paint_line": "paintLine" in node_methods,
+            "has_paint_polyline_stroke": "paintPolylineStroke" in node_methods,
+            "has_stroke_point": any("StrokePoint" in a for a in module_attrs),
+            "krita_module_stroke_attrs": module_attrs,
+            "node_paint_methods": node_methods,
+        }
+
     def _presets(self, q=""):
         inst = Krita.instance()
         names = []
@@ -241,6 +268,8 @@ def _make_handler(bridge):
                     self._send(200, bridge.call_on_main(bridge._health, timeout=20))
                 elif p == "/presets":
                     self._send(200, bridge.call_on_main(bridge._presets, (self._query(),), timeout=20))
+                elif p == "/capabilities":
+                    self._send(200, bridge.call_on_main(bridge._capabilities, timeout=20))
                 else:
                     self._send(404, {"ok": False, "error": "unknown route %r" % p})
             except Exception as e:

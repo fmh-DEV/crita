@@ -225,17 +225,39 @@ def validate_render_payload(payload):
             y = float(s["y"])
         except Exception:
             return None, "stroke[%d] needs numeric x,y" % i
+        # Preserve tilt/rotation/time so a tilt-capable Krita build can replay
+        # them via paintPolylineStroke/StrokePoint (paintLine ignores them).
+        def _f(key, default):
+            try:
+                return float(s.get(key, default))
+            except Exception:
+                return default
+
         norm_stroke.append(
             {
                 "x": x,
                 "y": y,
                 "pressure": _clamp01(s.get("pressure", 1.0), 1.0),
+                "xtilt": _f("xtilt", 0.0),
+                "ytilt": _f("ytilt", 0.0),
+                "rotation": _f("rotation", 0.0),
+                "time_ms": _f("time_ms", 0.0),
                 "is_hold": bool(s.get("is_hold", False)),
             }
         )
     out["stroke"] = norm_stroke
     out["output_png"] = payload.get("output_png")
     return out, None
+
+
+def stroke_has_tilt(stroke):
+    """True if any sample carries non-zero tilt/rotation (worth a tilt path)."""
+    for s in stroke or []:
+        if abs(s.get("xtilt", 0.0)) > 1e-6 or abs(s.get("ytilt", 0.0)) > 1e-6:
+            return True
+        if abs(s.get("rotation", 0.0)) > 1e-6:
+            return True
+    return False
 
 
 def load_manifest(parity_dir):
