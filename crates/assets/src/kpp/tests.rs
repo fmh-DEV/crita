@@ -1,0 +1,2169 @@
+use super::*;
+
+/// Builds a `.kpp`: a grayscale PNG with a `tEXt` chunk keyword "preset".
+fn kpp_png(xml: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 8, 8);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.add_text_chunk("preset".to_string(), xml.to_string())
+            .unwrap();
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[128u8; 64]).unwrap();
+    }
+    out
+}
+
+const PRESET: &str = r#"<Preset name="Ink Brush" paintopid="paintbrush">
+        <Opacity>0.8</Opacity>
+        <Flow>0.6</Flow>
+        <Spacing>10</Spacing>
+        <PaintingMode>Wash</PaintingMode>
+        <Eraser>false</Eraser>
+        <ColorMixMode>spectral</ColorMixMode>
+        <Size isChecked="true" useCurve="true" curveMode="0" strength="1.0" curve="0,0;1,1">
+            <Pressure isActive="true" curve="0,0;1,1"/>
+        </Size>
+        <Texture isEnabled="true" textureName="paper.pat">
+            <strength>0.4</strength>
+            <scale>0.5</scale>
+        </Texture>
+        <MaskedBrush/>
+        <ColorSource>2</ColorSource>
+    </Preset>"#;
+
+#[test]
+fn header_extracts_paintop_id() {
+    let h = read_kpp_header(Path::new("x.kpp"), &kpp_png(PRESET)).unwrap();
+    assert_eq!(h.paintop_id.as_deref(), Some("paintbrush"));
+    // A preset without paintopid yields None (no panic).
+    let h2 = read_kpp_header(Path::new("x.kpp"), &kpp_png("<Preset name=\"N\"></Preset>")).unwrap();
+    assert_eq!(h2.paintop_id, None);
+}
+
+#[test]
+fn missing_antialias_edges_defaults_off() {
+    // Krita writes `antialiasEdges` only when ON; a MaskGenerator without it
+    // (e.g. the Opaque Brush) must yield `antialias = false`, NOT inherit
+    // `BrushTip::default()`'s true.
+    let no_aa = r#"<Preset paintopid="paintbrush" name="Opaque">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.03" angle="0.174533"><MaskGenerator type="rect" ratio="0.5" diameter="50" spikes="2" hfade="0.89" vfade="0.89"/></Brush>]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(no_aa, &mut cat, Some("Opaque")).unwrap();
+    assert!(!p.tip.antialias, "ausência de antialiasEdges = OFF");
+
+    let aa = r#"<Preset paintopid="paintbrush" name="Eraser">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator type="circle" diameter="50" ratio="1" spikes="2" hfade="1" vfade="1" antialiasEdges="1"/></Brush>]]></param>
+        </Preset>"#;
+    let (p2, _) = map_preset_xml(aa, &mut cat, Some("Eraser")).unwrap();
+    assert!(p2.tip.antialias, "antialiasEdges=1 = ON");
+}
+
+#[test]
+fn brush_angle_is_read_as_radians_not_degrees() {
+    // Krita's `<Brush angle>` is in RADIANS: 0.174533 rad = 10°, 1.5708 = 90°.
+    // The parser must store it as-is (previously it did `.to_radians()`, a
+    // second conversion that collapsed 10° to ~0.18° — the Opaque Brush bug).
+    let xml = r#"<Preset paintopid="paintbrush" name="Opaque">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.03" angle="0.174533"><MaskGenerator type="rect" ratio="0.5" diameter="50" spikes="2" hfade="0.89" vfade="0.89"/></Brush>]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("Opaque")).unwrap();
+    assert!(
+        (p.tip.angle.to_degrees() - 10.0).abs() < 0.05,
+        "angle = 10°, veio {:.2}°",
+        p.tip.angle.to_degrees()
+    );
+}
+
+#[test]
+fn pressure_size_false_turns_size_dynamics_off() {
+    // Krita's `PressureSize` is the on/off flag. The default params enable
+    // Size dynamics, so a preset with `PressureSize=false` (like the Opaque
+    // Brush) must end with Size OFF and no sensors — matching Krita.
+    let xml = r#"<Preset paintopid="paintbrush" name="Opaque">
+            <param name="PressureSize" type="string"><![CDATA[false]]></param>
+            <param name="SizeUseCurve" type="string"><![CDATA[true]]></param>
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.03"><MaskGenerator type="rect" ratio="0.5" diameter="50" spikes="2" hfade="0.89" vfade="0.89"/></Brush>]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("Opaque")).unwrap();
+    assert!(!p.size_option.is_checked, "PressureSize=false desliga Size");
+    assert!(
+        p.size_option.sensors.is_empty(),
+        "sem sensoriamento de pressão"
+    );
+
+    // `PressureSize=true` keeps it on, with a single (deduped) Pressure sensor.
+    let xml2 = r#"<Preset paintopid="paintbrush" name="Pencil">
+            <param name="PressureSize" type="string"><![CDATA[true]]></param>
+        </Preset>"#;
+    let (p2, _) = map_preset_xml(xml2, &mut cat, Some("Pencil")).unwrap();
+    assert!(p2.size_option.is_checked);
+    assert_eq!(
+        p2.size_option
+            .sensors
+            .iter()
+            .filter(|s| s.id == crita_brush_engine::SensorId::Pressure)
+            .count(),
+        1,
+        "um único sensor de pressão (deduplicado)"
+    );
+}
+
+#[test]
+fn pressure_size_false_survives_residual_sensor_flags() {
+    // A residual `<Sensor>` flag (e.g. `DrawingAngleSize="1"`) must NOT
+    // re-enable Size when `PressureSize="false"`: Krita's `PressureSize`
+    // is the master switch. Regression for the re-assert-OFF ordering.
+    let xml = r#"<Preset paintopid="paintbrush" name="Opaque">
+            <param name="PressureSize" type="string"><![CDATA[false]]></param>
+            <param name="DrawingAngleSize" type="string"><![CDATA[true]]></param>
+            <param name="SizeUseCurve" type="string"><![CDATA[true]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("Opaque")).unwrap();
+    assert!(
+        !p.size_option.is_checked,
+        "PressureSize=false vence o sensor residual DrawingAngleSize=1"
+    );
+    assert!(
+        p.size_option.sensors.is_empty(),
+        "sem sensores quando PressureSize=false"
+    );
+}
+
+#[test]
+fn softrect_and_gaussrect_derive_shape_and_mask_type() {
+    // `type="softrect"` sem `maskType` → Rectangle + Soft.
+    let soft = r#"<Preset paintopid="paintbrush" name="S"><param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator type="softrect" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param></Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(soft, &mut cat, Some("S")).unwrap();
+    assert_eq!(p.tip.shape, TipShape::Rectangle);
+    assert_eq!(p.tip.mask_type, MaskType::Soft);
+
+    // `type="gaussrect"` sem `maskType` → Rectangle + Gaussian.
+    let gauss = r#"<Preset paintopid="paintbrush" name="G"><param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator type="gaussrect" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param></Preset>"#;
+    let (g, _) = map_preset_xml(gauss, &mut cat, Some("G")).unwrap();
+    assert_eq!(g.tip.shape, TipShape::Rectangle);
+    assert_eq!(g.tip.mask_type, MaskType::Gaussian);
+
+    // `id="gaussrect"` (sem type/shape/maskType) → Rectangle + Gaussian.
+    let by_id = r#"<Preset paintopid="paintbrush" name="I"><param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator id="gaussrect" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param></Preset>"#;
+    let (i, _) = map_preset_xml(by_id, &mut cat, Some("I")).unwrap();
+    assert_eq!(i.tip.shape, TipShape::Rectangle);
+    assert_eq!(i.tip.mask_type, MaskType::Gaussian);
+
+    // `type="rect"` com `maskType="gaussian"` → o explicito vence.
+    let explicit = r#"<Preset paintopid="paintbrush" name="E"><param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator type="rect" maskType="gaussian" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param></Preset>"#;
+    let (e, _) = map_preset_xml(explicit, &mut cat, Some("E")).unwrap();
+    assert_eq!(e.tip.shape, TipShape::Rectangle);
+    assert_eq!(e.tip.mask_type, MaskType::Gaussian);
+}
+
+#[test]
+fn auto_brush_imports_density_and_randomness() {
+    // SK2-03-like: `density="0.7"` on the `<Brush>` (not the MaskGenerator),
+    // `randomness="0"`.
+    let xml = r#"<Preset paintopid="paintbrush" name="SK2-03">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush BrushVersion="2" type="auto_brush" useAutoSpacing="1" autoSpacingCoeff="0.63" angle="1.5708" randomness="0.3" spacing="0.1" density="0.7"><MaskGenerator vfade="0.5" type="circle" ratio="0.32" antialiasEdges="1" spikes="2" id="default" hfade="0.5" diameter="100"/></Brush>]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("SK2-03")).unwrap();
+    assert!((p.tip.density - 0.7).abs() < 1e-6, "density 0.7");
+    assert!((p.tip.randomness - 0.3).abs() < 1e-6, "randomness 0.3");
+    assert!((p.size - 100.0).abs() < 1e-6, "diameter 100");
+}
+
+#[test]
+fn pressure_spacing_toggles_spacing_option() {
+    // `PressureSpacing=true` enables spacing_option; `=false` keeps it off
+    // even with a residual sensor flag.
+    let on = r#"<Preset paintopid="paintbrush" name="S">
+            <param name="PressureSpacing" type="bool">true</param>
+            <param name="SpacingUseCurve" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(on, &mut cat, Some("S")).unwrap();
+    assert!(p.spacing_option.is_checked, "PressureSpacing=true liga");
+
+    let off = r#"<Preset paintopid="paintbrush" name="S">
+            <param name="PressureSpacing" type="bool">false</param>
+            <param name="DrawingAngleSpacing" type="bool">true</param>
+        </Preset>"#;
+    let (p2, _) = map_preset_xml(off, &mut cat, Some("S")).unwrap();
+    assert!(!p2.spacing_option.is_checked, "PressureSpacing=false vence");
+    assert!(p2.spacing_option.sensors.is_empty());
+}
+
+#[test]
+fn texture_offset_and_max_offset_are_distinct() {
+    // SK2-03: OffsetX/Y are the slider values; MaximumOffsetX/Y the spread.
+    let xml = r#"<Preset paintopid="paintbrush" name="SK2-03">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/OffsetX" type="float">35</param>
+            <param name="Texture/Pattern/OffsetY" type="float">121</param>
+            <param name="Texture/Pattern/MaximumOffsetX" type="float">256</param>
+            <param name="Texture/Pattern/MaximumOffsetY" type="float">256</param>
+            <param name="Texture/Pattern/isRandomOffsetX" type="bool">true</param>
+            <param name="Texture/Pattern/isRandomOffsetY" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("SK2-03")).unwrap();
+    assert_eq!(p.texture.offset, (35.0, 121.0));
+    assert_eq!(p.texture.max_offset, (256.0, 256.0));
+    assert!(p.texture.random_offset_x && p.texture.random_offset_y);
+    assert!(!rep.unsupported_fields.iter().any(|f| f == "Texture offset"));
+}
+
+#[test]
+fn legacy_mirror_sharpness_tags_are_not_reported_unsupported() {
+    // `Mirror`/`Sharpness` are mapped now; a legacy `<Mirror/>`/`<Sharpness/>`
+    // tag must not produce a false positive.
+    let xml = r#"<Preset paintopid="paintbrush" name="X">
+            <param name="SharpnessValue" type="float">0.5</param>
+            <param name="SharpnessUseCurve" type="bool">true</param>
+            <Mirror/>
+            <Sharpness/>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (_, rep) = map_preset_xml(xml, &mut cat, Some("X")).unwrap();
+    assert!(!rep.unsupported_fields.iter().any(|f| f == "Mirror"));
+    assert!(!rep.unsupported_fields.iter().any(|f| f == "Sharpness"));
+}
+
+#[test]
+fn mirror_curve_without_pressure_mirror_is_imported() {
+    // A Mirror curve/sensor but NO explicit `PressureMirror`: import the
+    // dynamics (sensor active).
+    let xml = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="MirrorUseCurve" type="bool">true</param>
+            <param name="DrawingAngleMirror" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("M")).unwrap();
+    assert!(
+        !p.mirror_option.option.sensors.is_empty(),
+        "sensor importado"
+    );
+
+    // `PressureMirror=false` stays off and clears sensors.
+    let xml2 = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="MirrorUseCurve" type="bool">true</param>
+            <param name="DrawingAngleMirror" type="bool">true</param>
+            <param name="PressureMirror" type="bool">false</param>
+        </Preset>"#;
+    let (p2, _) = map_preset_xml(xml2, &mut cat, Some("M")).unwrap();
+    assert!(!p2.mirror_option.option.is_checked);
+    assert!(p2.mirror_option.option.sensors.is_empty());
+}
+
+#[test]
+fn use_auto_spacing_is_read_from_its_own_attribute() {
+    // `useAutoSpacing="0"` must NOT enable auto spacing (the old bug read
+    // `spacing != 0`), and the coefficient comes from `autoSpacingCoeff`.
+    let xml = r#"<Preset paintopid="paintbrush" name="Basic">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1" useAutoSpacing="0" autoSpacingCoeff="1"><MaskGenerator type="circle" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("Basic")).unwrap();
+    assert!(
+        !p.tip.auto_spacing,
+        "useAutoSpacing=0 não liga auto spacing"
+    );
+    assert!((p.spacing - 0.1).abs() < 1e-6);
+    assert!((p.tip.auto_spacing_coeff - 1.0).abs() < 1e-6);
+
+    // `useAutoSpacing="1"` enables it, with the real coefficient (0.8 here,
+    // NOT the spacing 0.1 — the old bug put spacing in the coeff).
+    let xml2 = r#"<Preset paintopid="paintbrush" name="Auto">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1" useAutoSpacing="1" autoSpacingCoeff="0.8"><MaskGenerator type="circle" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param>
+        </Preset>"#;
+    let (p2, _) = map_preset_xml(xml2, &mut cat, Some("Auto")).unwrap();
+    assert!(p2.tip.auto_spacing, "useAutoSpacing=1 liga auto spacing");
+    assert!(
+        (p2.tip.auto_spacing_coeff - 0.8).abs() < 1e-6,
+        "coeff = autoSpacingCoeff"
+    );
+}
+
+#[test]
+fn rect_mask_generator_is_a_rectangle() {
+    // Real Krita `.kpp` use `type="rect"` (not "rectangle"), and the
+    // soft/gauss rect variants too — all must map to a Rectangle tip.
+    for ty in ["rect", "rectangle", "softrect", "gaussrect"] {
+        let xml = format!(
+            r#"<Preset paintopid="paintbrush" name="R"><param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.1"><MaskGenerator type="{ty}" diameter="40" ratio="1" spikes="2" hfade="1" vfade="1"/></Brush>]]></param></Preset>"#
+        );
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(&xml, &mut cat, Some("R")).unwrap();
+        assert_eq!(
+            p.tip.shape,
+            TipShape::Rectangle,
+            "type=\"{ty}\" -> Rectangle"
+        );
+    }
+}
+
+#[test]
+fn composite_op_param_maps_to_brush_mode() {
+    let xml = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="CompositeOp" type="string">multiply</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (params, report) = map_preset_xml(xml, &mut cat, Some("M")).unwrap();
+    assert_eq!(
+        params.composite_op,
+        crita_brush_engine::BrushCompositeOp::Multiply
+    );
+    assert!(
+        !report
+            .unsupported_fields
+            .iter()
+            .any(|f| f.contains("CompositeOp")),
+        "CompositeOp não pode ir para unsupported: {:?}",
+        report.unsupported_fields
+    );
+    assert!(report
+        .mapped_fields
+        .iter()
+        .any(|f| f.starts_with("composite_op")));
+    // An unknown id reports unsupported instead.
+    let xml2 = r#"<Preset paintopid="paintbrush" name="U">
+            <param name="CompositeOp" type="string">not_a_mode</param>
+        </Preset>"#;
+    let (_, rep2) = map_preset_xml(xml2, &mut cat, Some("U")).unwrap();
+    assert!(rep2
+        .unsupported_fields
+        .iter()
+        .any(|f| f.contains("CompositeOp (not_a_mode)")));
+}
+
+#[test]
+fn paintop_helpers_display_and_engine_match() {
+    assert!(is_pixel_paintop("defaultbrush"));
+    assert!(is_pixel_paintop("KisBrushOp"));
+    assert!(!is_pixel_paintop("colorsmudge"));
+    assert_eq!(paintop_display_name("defaultbrush"), "Pixel Engine");
+    assert_eq!(paintop_display_name("deformbrush"), "Deform");
+    assert_eq!(paintop_display_name("colorsmudge"), "Color Smudge");
+    assert_eq!(paintop_display_name("unknownx"), "unknownx");
+    // Pixel engine accepts None + pixel ids, rejects other engines.
+    assert!(paintop_matches_engine(None, "defaultbrush"));
+    assert!(paintop_matches_engine(Some("paintbrush"), "defaultbrush"));
+    assert!(!paintop_matches_engine(Some("deformbrush"), "defaultbrush"));
+    assert!(!paintop_matches_engine(Some("filter"), "defaultbrush"));
+    assert!(!paintop_matches_engine(Some("colorsmudge"), "defaultbrush"));
+    // A non-pixel engine accepts only its own id.
+    assert!(paintop_matches_engine(Some("colorsmudge"), "colorsmudge"));
+    assert!(!paintop_matches_engine(Some("paintbrush"), "colorsmudge"));
+}
+
+#[test]
+fn header_reads_dims_and_preset_chunk_presence() {
+    let png = kpp_png(PRESET);
+    let h = read_kpp_header(Path::new("x.kpp"), &png).unwrap();
+    assert_eq!((h.width, h.height), (8, 8));
+    assert!(h.has_preset_chunk);
+}
+
+#[test]
+fn reads_preset_xml_and_name() {
+    let png = kpp_png(PRESET);
+    let p = read_kpp_bytes(&png).unwrap();
+    assert_eq!(p.name, "Ink Brush");
+    assert!(p.xml.contains("paintbrush"));
+}
+
+#[test]
+fn maps_pixel_fields_and_reports_unsupported() {
+    let png = kpp_png(PRESET);
+    let preset = read_kpp_bytes(&png).unwrap();
+    let mut cat = Catalog::default();
+    let (params, report) = map_preset_xml(&preset.xml, &mut cat, Some("Ink Brush")).unwrap();
+    assert_eq!(report.preset_name, "Ink Brush");
+    assert_eq!(report.paintop_id, "paintbrush");
+    assert!((params.opacity - 0.8).abs() < 1e-6);
+    assert!((params.flow_option.strength - 0.6).abs() < 1e-6);
+    assert!((params.spacing - 0.10).abs() < 1e-6);
+    assert_eq!(params.color_dynamics.painting_mode, PaintingMode::Wash);
+    assert_eq!(params.color_mix_mode, ColorMixMode::Spectral);
+    assert!(params.size_option.is_checked);
+    assert!(!params.size_option.sensors.is_empty());
+    assert!(params.texture.enabled);
+    assert!((params.texture.strength - 0.4).abs() < 1e-6);
+    assert!((params.texture.scale - 0.5).abs() < 1e-6);
+    // No paper.pat in the (empty) catalog → a warning, texture not resolved.
+    assert!(report.warnings.iter().any(|w| w.contains("paper.pat")));
+    // Unsupported dynamics are reported.
+    assert!(report.unsupported_fields.iter().any(|f| f == "MaskedBrush"));
+    assert!(report.unsupported_fields.iter().any(|f| f == "ColorSource"));
+    assert!(report
+        .mapped_fields
+        .iter()
+        .any(|f| f.starts_with("opacity")));
+}
+
+#[test]
+fn malformed_or_missing_preset_is_error() {
+    // A PNG without a preset chunk.
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 4, 4);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[0u8; 16]).unwrap();
+    }
+    assert!(matches!(read_kpp_bytes(&out), Err(KppError::NoPreset(_))));
+
+    // Bad XML in the preset chunk.
+    let png = kpp_png("<Preset><unclosed>");
+    let p = read_kpp_bytes(&png).unwrap();
+    let mut cat = Catalog::default();
+    assert!(matches!(
+        map_preset_xml(&p.xml, &mut cat, None),
+        Err(KppError::BadXml(_))
+    ));
+}
+
+#[test]
+fn auto_tip_maps_inline_attributes() {
+    let xml = r#"<Preset name="A" paintopid="paintbrush">
+            <brush_definition ratio="0.5" angle="0.785398" spikes="6" hfade="0.8" vfade="0.7" antialias="true" shape="rectangle"/>
+            <Opacity>1.0</Opacity>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _r) = map_preset_xml(xml, &mut cat, None).unwrap();
+    assert_eq!(p.brush_type, BrushType::Auto);
+    assert!((p.tip.ratio - 0.5).abs() < 1e-6);
+    // Krita angle is radians (0.785398 rad = 45°); stored as-is.
+    assert!((p.tip.angle - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
+    assert_eq!(p.tip.spikes, 6);
+    assert_eq!(p.tip.shape, TipShape::Rectangle);
+    assert!(p.tip.antialias);
+}
+
+#[test]
+fn predefined_tip_resolves_from_catalog_by_name() {
+    // Catalog a tip named "ink" from a temp dir, then reference it.
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("crita_kpp_tip_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tips = dir.join("tips");
+    std::fs::create_dir_all(&tips).unwrap();
+    let gbr = crate::format::tests::gbr_bytes(4, 4, 1, 25, &[80u8; 16]);
+    std::fs::write(tips.join("ink.gbr"), gbr).unwrap();
+    let (mut cat, _) = Catalog::scan(&dir);
+
+    let xml = r#"<Preset name="P" paintopid="paintbrush">
+            <brush_definition type="gbr" filename="ink.gbr"/>
+        </Preset>"#;
+    let (p, report) = map_preset_xml(xml, &mut cat, None).unwrap();
+    assert_eq!(p.brush_type, BrushType::Predefined);
+    assert_eq!(p.sampled.bitmap.width, 4);
+    assert!(report.warnings.is_empty(), "resolveu o tip: {report:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A real Krita 5.x `.kpp` XML: `<param name=…>` shape with an escaped
+/// inner `brush_definition` XML carrying a `<MaskGenerator>`.
+const REAL_PRESET: &str = r#"<Preset paintopid="paintbrush" name="Wet Ink">
+        <param name="OpacityValue" type="float">204</param>
+        <param name="FlowValue" type="float">0.75</param>
+        <param name="PaintOpAction" type="int">2</param>
+        <param name="PressureSize" type="bool">true</param>
+        <param name="CurveSize" type="string">0,0;1,1</param>
+        <param name="SizeUseCurve" type="bool">true</param>
+        <param name="SizeCurveMode" type="int">0</param>
+        <param name="SizeStrength" type="float">1.0</param>
+        <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.15" angle="0.523599"><MaskGenerator type="circle" diameter="40" ratio="0.5" spikes="4" hfade="0.9" vfade="0.8" antialiasEdges="1"/></Brush>]]></param>
+        <param name="Texture/Pattern/Enabled" type="bool">true</param>
+        <param name="Texture/Pattern/PatternFileName" type="string">paper.pat</param>
+        <param name="Texture/Pattern/Strength" type="float">0.4</param>
+        <param name="Texture/Pattern/Scale" type="float">0.98</param>
+        <param name="Texture/Pattern/TexturingMode" type="int">12</param>
+        <param name="Texture/Pattern/SoftTexturing" type="bool">true</param>
+        <param name="Texture/Pattern/Brightness" type="float">-0.25</param>
+        <param name="Texture/Pattern/Contrast" type="float">1.03</param>
+        <param name="Texture/Pattern/NeutralPoint" type="float">0.4</param>
+        <param name="Texture/Pattern/CutoffPolicy" type="int">2</param>
+        <param name="Texture/Pattern/CutoffLeft" type="int">91</param>
+        <param name="Texture/Pattern/CutoffRight" type="int">255</param>
+        <param name="Texture/Pattern/OffsetX" type="float">3</param>
+        <param name="Texture/Pattern/OffsetY" type="float">4</param>
+        <param name="Texture/Pattern/MaximumOffsetX" type="float">256</param>
+        <param name="Texture/Pattern/MaximumOffsetY" type="float">128</param>
+        <param name="Texture/Pattern/isRandomOffsetX" type="bool">true</param>
+        <param name="Texture/Pattern/isRandomOffsetY" type="bool">false</param>
+        <param name="Texture/Pattern/Invert" type="bool">true</param>
+        <param name="Texture/Pattern/AutoInvertForEraser" type="bool">true</param>
+        <param name="smoothingType" type="int">3</param>
+        <param name="smoothnessDistanceMax" type="float">80</param>
+        <param name="tailAggressiveness" type="float">0.3</param>
+        <param name="airbrushEnabled" type="bool">true</param>
+        <param name="airbrushRate" type="float">15</param>
+        <param name="MaskedBrush" type="string">x</param>
+    </Preset>"#;
+
+#[test]
+fn texture_strength_option_maps_without_double_multiply() {
+    // Krita 5 `Texture/Strength/*`: base slider = `Texture/Strength/Value`;
+    // the curve option carries sensors/curve/useSameCurve/curveMode with its
+    // OWN strength pinned to 1.0 (so `texture.strength * dynamic` does not
+    // multiply 0.92 by itself).
+    let xml = r#"<Preset paintopid="paintbrush" name="T">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Strength/Value" type="float">0.92</param>
+            <param name="Texture/Strength/UseCurve" type="bool">true</param>
+            <param name="Texture/Strength/UseSameCurve" type="bool">false</param>
+            <param name="Texture/Strength/curveMode" type="int">2</param>
+            <param name="Texture/Strength/Sensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"> <curve>0,0.5;1,0.5;</curve> </params> ]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("T")).unwrap();
+    assert!((p.texture.strength - 0.92).abs() < 1e-6, "base slider 0.92");
+    assert!(p.texture_option.is_checked, "Strength curva presente");
+    assert_eq!(p.texture_option.strength, 1.0, "sem dupla multiplicação");
+    assert_eq!(p.texture_option.strength_min, 0.0);
+    assert_eq!(p.texture_option.strength_max, 1.0);
+    assert!(!p.texture_option.use_same_curve, "UseSameCurve=false");
+    assert_eq!(p.texture_option.sensors.len(), 1, "um sensor (pressure)");
+    assert!((p.texture_option.common_curve.value(0.5) - 0.5).abs() < 0.1);
+}
+
+#[test]
+fn masked_brush_maps_real_krita_keys() {
+    // Real Krita 5 Masked Brush (SK2-02-like): Brush Tip off, Rotation +
+    // Scatter on, Size/Ratio/Mirror off; Size follows the master; dodge.
+    let xml = r#"<Preset paintopid="paintbrush" name="SK2">
+            <param name="MaskingBrush/Enabled" type="bool">false</param>
+            <param name="MaskingBrush/MaskingCompositeOp" type="string"><![CDATA[dodge]]></param>
+            <param name="MaskingBrush/UseMasterSize" type="bool">true</param>
+            <param name="MaskingBrush/MasterSizeCoeff" type="float">0.306</param>
+            <param name="MaskingBrush/Preset/PressureSize" type="bool">false</param>
+            <param name="MaskingBrush/Preset/PressureRatio" type="bool">false</param>
+            <param name="MaskingBrush/Preset/PressureRotation" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureMirror" type="bool">false</param>
+            <param name="MaskingBrush/Preset/RotationUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/OpacityUseCurve" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("SK2")).unwrap();
+    let mb = &p.masked_brush;
+    assert!(!mb.enabled, "Brush Tip OFF");
+    assert_eq!(
+        mb.composite_op,
+        crita_brush_engine::MaskingCompositeOp::ColorDodge
+    );
+    assert!(mb.use_master_size);
+    assert!((mb.master_size_ratio - 0.306).abs() < 1e-6);
+    // Only Rotation + Scatter checked; Size/Ratio/Mirror OFF.
+    assert!(!mb.size_option.is_checked, "Size OFF");
+    assert!(!mb.ratio_option.is_checked, "Ratio OFF");
+    assert!(mb.rotation_option.is_checked, "Rotation ON");
+    assert!(mb.scatter_option.is_checked, "Scatter ON");
+    assert!(!mb.mirror_option.option.is_checked, "Mirror OFF");
+    // Opacity "not checkable": always active, use_curve honored.
+    assert!(mb.opacity_option.is_checked);
+    assert!(mb.opacity_option.use_curve);
+    assert!(!rep.unsupported_fields.iter().any(|f| f == "MaskedBrush"));
+}
+
+#[test]
+fn sensors_from_blob_textual_fallback_does_not_steal_next_curve() {
+    // Malformed XML (unclosed `<params` with an invalid attribute value) so
+    // the roxmltree pass fails and the textual fallback runs: the first
+    // sensor has NO curve and must not take the second sensor's curve.
+    let broken = r#"<params id="fuzzy"></params><params id="pressure" x=%><curve>0,0;0.1,1;1,1;</curve></params>"#;
+    let parsed = sensors_from_blob(broken);
+    assert_eq!(parsed.len(), 2, "dois sensores: {parsed:?}");
+    assert_eq!(parsed[0].0, SensorId::FuzzyPerDab);
+    assert!(
+        parsed[0].1.is_none(),
+        "fuzzy sem <curve> fica None: {:?}",
+        parsed[0].1
+    );
+    assert_eq!(parsed[1].0, SensorId::Pressure);
+    let curve = parsed[1].1.as_ref().expect("pressure tem a própria curva");
+    assert!(
+        (curve.value(0.1) - 1.0).abs() < 0.05,
+        "curva do pressure value(0.1)≈1 ({})",
+        curve.value(0.1)
+    );
+}
+
+#[test]
+fn sensors_from_blob_parses_childsensor_is_active() {
+    // real Krita 5 `sensorslist` shape uses `<ChildSensor>` (SK2-06). The
+    // XML path must accept it AND preserve `is_active="false"` (which the
+    // textual fallback used to force to `true`).
+    let blob = r#"<!DOCTYPE params><params id="sensorslist">
+            <ChildSensor id="pressure" is_active="false"><curve>0,0;1,1;</curve></ChildSensor>
+            <ChildSensor id="declination" is_active="true"><curve>0,1;1,0;</curve></ChildSensor>
+        </params>"#;
+    let parsed = sensors_from_blob(blob);
+    assert_eq!(parsed.len(), 2, "{parsed:?}");
+    assert_eq!(parsed[0].0, SensorId::Pressure);
+    assert!(!parsed[0].2, "pressure is_active=false preservado");
+    assert_eq!(parsed[1].0, SensorId::TiltElevation);
+    assert!(parsed[1].2, "declination is_active=true");
+}
+
+#[test]
+fn sensors_from_blob_childsensor_textual_fallback_scopes_curves() {
+    // Broken XML → textual fallback with `<ChildSensor>` siblings: the first
+    // (fuzzy) has no curve and must not steal pressure's curve; is_active
+    // flags are also preserved in the fallback.
+    let broken = r#"<ChildSensor id="fuzzy"></ChildSensor><ChildSensor id="pressure" x=%><curve>0,0;0.1,1;1,1;</curve></ChildSensor>"#;
+    let parsed = sensors_from_blob(broken);
+    assert_eq!(parsed.len(), 2, "{parsed:?}");
+    assert_eq!(parsed[0].0, SensorId::FuzzyPerDab);
+    assert!(parsed[0].1.is_none(), "fuzzy sem curva: {:?}", parsed[0].1);
+    assert_eq!(parsed[1].0, SensorId::Pressure);
+    let c = parsed[1].1.as_ref().expect("pressure tem curva");
+    assert!((c.value(0.1) - 1.0).abs() < 0.05);
+
+    // is_active=false in the textual fallback.
+    let broken2 =
+        r#"<ChildSensor id='pressure' is_active='0' x=%><curve>0,0;1,1;</curve></ChildSensor>"#;
+    let p2 = sensors_from_blob(broken2);
+    assert_eq!(p2.len(), 1);
+    assert!(!p2[0].2, "is_active=0 no fallback textual");
+}
+
+#[test]
+fn common_curve_promotion_prefers_active_sensor() {
+    // No `commonCurve`, UseSameCurve=true: the promoted curve must come from
+    // the ACTIVE sensor (fuzzy), not the inactive one (pressure, listed first).
+    let xml = r#"<Preset paintopid="paintbrush" name="C">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterSensor" type="string"><![CDATA[<!DOCTYPE params><params id="sensorslist">
+                <params id="pressure" is_active="false"><curve>0,1;1,0;</curve></params>
+                <params id="fuzzy" is_active="true"><curve>0,0;0.2,1;1,1;</curve></params>
+            </params>]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("C")).unwrap();
+    let sc = &p.masked_brush.scatter_option;
+    assert!(sc.use_same_curve);
+    // fuzzy curve: value(0.2) ≈ 1 and value(0.0) ≈ 0; the pressure curve
+    // value(0.0) would be 1 — so the two are distinguishable.
+    assert!(
+        (sc.common_curve.value(0.0) - 0.0).abs() < 0.05,
+        "curva promovida é a do sensor ativo (value(0)≈0, veio {})",
+        sc.common_curve.value(0.0)
+    );
+    assert!(
+        (sc.common_curve.value(0.2) - 1.0).abs() < 0.05,
+        "curva do fuzzy value(0.2)≈1 ({})",
+        sc.common_curve.value(0.2)
+    );
+}
+
+#[test]
+fn masked_rotation_fuzzy_only_does_not_activate_pressure() {
+    // SK2-03-like: Rotation on, driven by a `fuzzy` sensor blob. In Krita 5
+    // `PressureRotation` is the master switch (isChecked), NOT a Pressure
+    // sensor — only FuzzyPerDab must be active.
+    let xml = r#"<Preset paintopid="paintbrush" name="SK2-03">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureRotation" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationValue" type="float">1</param>
+            <param name="MaskingBrush/Preset/RotationUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("SK2-03")).unwrap();
+    let rot = &p.masked_brush.rotation_option;
+    assert!(rot.is_checked, "PressureRotation=true → Rotation ON");
+    assert!((rot.strength - 1.0).abs() < 1e-6, "strength = 1.0");
+    assert!(
+        rot.sensors
+            .iter()
+            .any(|s| s.id == SensorId::FuzzyPerDab && s.is_active),
+        "FuzzyPerDab ativo"
+    );
+    assert!(
+        !rot.sensors.iter().any(|s| s.id == SensorId::Pressure),
+        "PressureRotation NÃO vira sensor Pressure: {:?}",
+        rot.sensors.iter().map(|s| s.id).collect::<Vec<_>>()
+    );
+    assert_eq!(rot.sensors.len(), 1, "apenas um sensor: {:?}", rot.sensors);
+    assert!(rot.use_same_curve);
+    assert!(
+        (rot.common_curve.value(0.5) - 0.5).abs() < 0.05,
+        "curva comum importada (identidade vinda do blob)"
+    );
+}
+
+#[test]
+fn masked_scatter_preserves_curve_and_500_percent_range() {
+    // Scatter 33 %, Strength range 0..500 %, curve with a steep start. Test
+    // both curve channels: `ScattercommonCurve` and a `ScatterSensor` blob.
+    let common_curve = r#"<Preset paintopid="paintbrush" name="S">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterValue" type="float">0.33</param>
+            <param name="MaskingBrush/Preset/ScatterUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScattercommonCurve" type="string"><![CDATA[0,0;0.1,1;1,1;]]></param>
+            <param name="MaskingBrush/Preset/Scattering/AxisX" type="bool">true</param>
+            <param name="MaskingBrush/Preset/Scattering/AxisY" type="bool">true</param>
+        </Preset>"#;
+    let sensor_curve = r#"<Preset paintopid="paintbrush" name="S">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterValue" type="float">0.33</param>
+            <param name="MaskingBrush/Preset/ScatterUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"><curve>0,0;0.1,1;1,1;</curve></params>]]></param>
+            <param name="MaskingBrush/Preset/Scattering/AxisX" type="bool">true</param>
+            <param name="MaskingBrush/Preset/Scattering/AxisY" type="bool">true</param>
+        </Preset>"#;
+    for xml in [common_curve, sensor_curve] {
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("S")).unwrap();
+        let sc = &p.masked_brush.scatter_option;
+        assert!(sc.is_checked, "Scatter ON");
+        assert!(
+            (sc.strength - 0.33).abs() < 1e-6,
+            "strength 0.33 ({})",
+            sc.strength
+        );
+        assert_eq!(sc.strength_max, 5.0, "range 0..500 % preservado");
+        assert!(
+            p.masked_brush.scatter_x && p.masked_brush.scatter_y,
+            "eixos X/Y"
+        );
+        assert!(sc.use_same_curve);
+        assert!(
+            (sc.common_curve.value(0.1) - 1.0).abs() < 0.05,
+            "curva comum: value(0.1)≈1 ({})",
+            sc.common_curve.value(0.1)
+        );
+        assert!(
+            (sc.common_curve.value(0.0) - 0.0).abs() < 0.05,
+            "curva comum: value(0)≈0 ({})",
+            sc.common_curve.value(0.0)
+        );
+        assert_eq!(sc.sensors.len(), 1, "um sensor: {:?}", sc.sensors);
+        assert_eq!(sc.sensors[0].id, SensorId::Pressure);
+        assert!(sc.sensors[0].is_active);
+    }
+}
+
+#[test]
+fn sensor_blob_parses_krita_ids_and_sensorslist() {
+    // A `sensorslist` blob with the real Krita ids, single quotes, per-sensor
+    // curves and whitespace inside the curves.
+    let blob = r#"<!DOCTYPE params><params id="sensorslist">
+            <params id="fuzzy"><curve> 0, 0; 0.5, 1; 1, 1; </curve></params>
+            <params id='fuzzystroke'><curve>0,0;1,1;</curve></params>
+            <params id="ascension"><curve>0,0;1,0.5;</curve></params>
+            <params id="declination"><curve>0,0;1,1;</curve></params>
+            <params id="pressure" is_active="false"><curve>0,1;1,0;</curve></params>
+        </params>"#;
+    let parsed = sensors_from_blob(blob);
+    let ids: Vec<SensorId> = parsed.iter().map(|(id, _, _)| *id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            SensorId::FuzzyPerDab,
+            SensorId::FuzzyPerStroke,
+            SensorId::TiltDirection,
+            SensorId::TiltElevation,
+            SensorId::Pressure,
+        ]
+    );
+    assert!((parsed[0].1.as_ref().unwrap().value(0.5) - 1.0).abs() < 0.05);
+    assert!(!parsed[4].2, "is_active=false respeitado");
+    assert!((parsed[4].1.as_ref().unwrap().value(0.0) - 1.0).abs() < 0.05);
+
+    // Single-sensor blob.
+    let one = sensors_from_blob(r#"<params id="fuzzy"><curve>0,0;1,1;</curve></params>"#);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].0, SensorId::FuzzyPerDab);
+    assert_eq!(
+        sensor_id_from_blob(r#"<params id='declination'/>"#),
+        Some(SensorId::TiltElevation),
+        "wrapper lê aspas simples"
+    );
+
+    // Legacy aliases.
+    assert_eq!(map_sensor_id("fuzzyperdab"), Some(SensorId::FuzzyPerDab));
+    assert_eq!(map_sensor_id("fuzzydab"), Some(SensorId::FuzzyPerDab));
+    assert_eq!(
+        map_sensor_id("fuzzyperstroke"),
+        Some(SensorId::FuzzyPerStroke)
+    );
+    assert_eq!(
+        map_sensor_id("tiltdirection"),
+        Some(SensorId::TiltDirection)
+    );
+    assert_eq!(
+        map_sensor_id("tiltelevation"),
+        Some(SensorId::TiltElevation)
+    );
+
+    // Textual fallback when the XML is malformed.
+    let broken = r#"<params id=fuzzy><curve>0,0;1,1;</curve>"#;
+    let fb = sensors_from_blob(broken);
+    assert!(fb.is_empty(), "id sem aspas não é lido: {fb:?}");
+}
+
+#[test]
+fn masked_mirror_maps_curve_sensors_and_axes() {
+    let on = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureMirror" type="bool">true</param>
+            <param name="MaskingBrush/Preset/MirrorSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+            <param name="MaskingBrush/Preset/HorizontalMirrorEnabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/VerticalMirrorEnabled" type="bool">false</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(on, &mut cat, Some("M")).unwrap();
+    let mir = &p.masked_brush.mirror_option;
+    assert!(mir.option.is_checked, "PressureMirror=true");
+    assert!(mir
+        .option
+        .sensors
+        .iter()
+        .any(|s| s.id == SensorId::FuzzyPerDab));
+    assert!(!mir
+        .option
+        .sensors
+        .iter()
+        .any(|s| s.id == SensorId::Pressure));
+    assert!(mir.enable_horizontal);
+    assert!(!mir.enable_vertical);
+
+    // PressureMirror=false clears the sensors.
+    let off = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureMirror" type="bool">false</param>
+            <param name="MaskingBrush/Preset/MirrorSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+        </Preset>"#;
+    let (p2, _) = map_preset_xml(off, &mut cat, Some("M")).unwrap();
+    assert!(!p2.masked_brush.mirror_option.option.is_checked);
+    assert!(p2.masked_brush.mirror_option.option.sensors.is_empty());
+}
+
+#[test]
+fn legacy_pressure_size_without_sensor_blob_still_works() {
+    // Old presets only carry `PressureSize=true` (no SizeSensor blob): the
+    // legacy fallback must still activate the Pressure sensor/curve.
+    let xml = r#"<Preset paintopid="paintbrush" name="Legacy">
+            <param name="PressureSize" type="bool">true</param>
+            <param name="SizeValue" type="float">1.0</param>
+            <param name="SizeUseCurve" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("Legacy")).unwrap();
+    assert!(p.size_option.is_checked, "Size ON");
+    assert!(
+        p.size_option
+            .sensors
+            .iter()
+            .any(|s| s.id == SensorId::Pressure && s.is_active),
+        "Pressure ativo via fallback legado (sem SizeSensor): {:?}",
+        p.size_option
+            .sensors
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(p.size_option.sensors.len(), 1);
+
+    // And with a SizeSensor blob, PressureSize must NOT add Pressure.
+    let modern = r#"<Preset paintopid="paintbrush" name="Modern">
+            <param name="PressureSize" type="bool">true</param>
+            <param name="SizeSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+        </Preset>"#;
+    let (p2, _) = map_preset_xml(modern, &mut cat, Some("Modern")).unwrap();
+    assert_eq!(p2.size_option.sensors.len(), 1);
+    assert_eq!(p2.size_option.sensors[0].id, SensorId::FuzzyPerDab);
+}
+
+#[test]
+fn kpp_roundtrip_loads_masked_brush_from_png_chunk() {
+    // Full `.kpp` (PNG with the `preset` text chunk) → read_kpp_bytes →
+    // map_preset_xml: the Masked Brush fields must survive the load path.
+    let xml = r#"<Preset paintopid="paintbrush" name="SK2-03 Masked">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="auto_brush" spacing="0.03"><MaskGenerator type="circle" diameter="60" ratio="1" spikes="2" hfade="1" vfade="1" antialiasEdges="1"/></Brush>]]></param>
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/MaskingCompositeOp" type="string"><![CDATA[multiply]]></param>
+            <param name="MaskingBrush/Preset/PressureSize" type="bool">false</param>
+            <param name="MaskingBrush/Preset/PressureRotation" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationValue" type="float">1</param>
+            <param name="MaskingBrush/Preset/RotationUseCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterValue" type="float">0.33</param>
+            <param name="MaskingBrush/Preset/ScatterUseSameCurve" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScattercommonCurve" type="string"><![CDATA[0,0;0.1,1;1,1;]]></param>
+            <param name="MaskingBrush/Preset/Scattering/AxisX" type="bool">true</param>
+            <param name="MaskingBrush/Preset/Scattering/AxisY" type="bool">false</param>
+        </Preset>"#;
+    let bytes = kpp_png(xml);
+    let KppPreset { xml: loaded, name } = read_kpp_bytes(&bytes).unwrap();
+    assert_eq!(name, "SK2-03 Masked");
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(&loaded, &mut cat, Some("SK2-03 Masked")).unwrap();
+    let mb = &p.masked_brush;
+    assert!(mb.enabled);
+    assert_eq!(
+        mb.composite_op,
+        crita_brush_engine::MaskingCompositeOp::Multiply
+    );
+    assert!(!mb.size_option.is_checked);
+    assert!(mb.rotation_option.is_checked);
+    assert_eq!(mb.rotation_option.sensors.len(), 1);
+    assert_eq!(mb.rotation_option.sensors[0].id, SensorId::FuzzyPerDab);
+    assert!(mb.scatter_option.is_checked);
+    assert!((mb.scatter_option.strength - 0.33).abs() < 1e-6);
+    assert_eq!(mb.scatter_option.strength_max, 5.0);
+    assert!(mb.scatter_option.use_same_curve, "UseSameCurve=true");
+    assert!(mb.scatter_x);
+    assert!(!mb.scatter_y);
+}
+
+#[test]
+fn sk2_06_imports_ratio_sensors_texture_and_masked_brush() {
+    // Verbatim-reduced "c) SK2-06 Sketch Grainy Shader TILT": the visible
+    // params of the real .kpp (brush_definition diameter 200, ratio 1,
+    // spikes 2, angle 4.71239; tilt/thinning driven by Ratio sensors;
+    // TexturingMode=1 == SUBTRACT). Imports must match field-for-field.
+    let xml = r#"<Preset name="c) SK2-06 Sketch Grainy Shader TILT " paintopid="paintbrush">
+            <param name="brush_definition" type="string"><![CDATA[<Brush spacing="0.1" autoSpacingCoeff="0.39" BrushVersion="2" useAutoSpacing="1" density="1" type="auto_brush" randomness="0" angle="4.71239"> <MaskGenerator antialiasEdges="1" vfade="0.5" diameter="200" spikes="2" ratio="1" type="circle" hfade="0.5" id="default"/> </Brush>]]></param>
+            <param name="OpacityValue" type="float">1</param>
+            <param name="FlowValue" type="float">1</param>
+            <param name="PaintOpAction" type="int">2</param>
+            <param name="PressureSize" type="bool">true</param>
+            <param name="SizeSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="sensorslist"> <ChildSensor id="pressure"> <curve>0,0;0.236181,0.251256;0.351759,0.58794;0.939698,0.98995;0.959799,0.944724;1,0.221106;</curve> </ChildSensor> <ChildSensor id="declination"> <curve>0,1;0.261307,0.879397;0.427136,0.356784;0.698492,0.145728;</curve> </ChildSensor> </params>]]></param>
+            <param name="SizeUseCurve" type="bool">true</param>
+            <param name="SizeUseSameCurve" type="bool">false</param>
+            <param name="PressureRatio" type="bool">true</param>
+            <param name="RatioSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+            <param name="RatiocommonCurve" type="string"><![CDATA[0,1;0.231156,0.889448;0.457287,0.452261;1,0.236181;]]></param>
+            <param name="RatioUseCurve" type="bool">true</param>
+            <param name="RatioUseSameCurve" type="bool">true</param>
+            <param name="PressureRotation" type="bool">true</param>
+            <param name="RotationSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="sensorslist"> <ChildSensor id="fuzzystroke"> <curve>0,0.462312;1,0.532663;</curve> </ChildSensor> <ChildSensor id="ascension"/> </params>]]></param>
+            <param name="RotationUseCurve" type="bool">true</param>
+            <param name="RotationUseSameCurve" type="bool">false</param>
+            <param name="SpacingValue" type="float">1</param>
+            <param name="Spacing/Isotropic" type="bool">false</param>
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/PatternFileName" type="string"><![CDATA[Graphite_RealGrain_01.png]]></param>
+            <param name="Texture/Pattern/TexturingMode" type="int">1</param>
+            <param name="Texture/Pattern/Scale" type="float">1</param>
+            <param name="Texture/Pattern/Brightness" type="float">0</param>
+            <param name="Texture/Pattern/Contrast" type="float">1.53</param>
+            <param name="Texture/Pattern/NeutralPoint" type="float">0.41</param>
+            <param name="Texture/Pattern/CutoffPolicy" type="int">0</param>
+            <param name="Texture/Pattern/CutoffLeft" type="int">0</param>
+            <param name="Texture/Pattern/CutoffRight" type="int">254</param>
+            <param name="Texture/Pattern/SoftTexturing" type="bool">false</param>
+            <param name="Texture/Pattern/Invert" type="bool">false</param>
+            <param name="Texture/Strength/Value" type="float">1</param>
+            <param name="Texture/Strength/UseCurve" type="bool">true</param>
+            <param name="Texture/Strength/UseSameCurve" type="bool">false</param>
+            <param name="Texture/Strength/curveMode" type="int">1</param>
+            <param name="Texture/Strength/Sensor" type="string"><![CDATA[<!DOCTYPE params> <params id="sensorslist"> <ChildSensor id="pressure"> <curve>0,0;0.306533,0.20603;0.834171,0.814071;1,1;</curve> </ChildSensor> <ChildSensor id="declination"> <curve>0,0;0.437186,0.115578;1,0.502513;</curve> </ChildSensor> </params>]]></param>
+            <param name="MaskingBrush/Enabled" type="bool">false</param>
+            <param name="MaskingBrush/MaskingCompositeOp" type="string"><![CDATA[dodge]]></param>
+            <param name="MaskingBrush/UseMasterSize" type="bool">true</param>
+            <param name="MaskingBrush/MasterSizeCoeff" type="float">0.15881492</param>
+            <param name="MaskingBrush/Preset/PressureRotation" type="bool">true</param>
+            <param name="MaskingBrush/Preset/RotationSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="fuzzy"/> ]]></param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterValue" type="float">0.33</param>
+            <param name="MaskingBrush/Preset/Scattering/AxisX" type="bool">true</param>
+            <param name="MaskingBrush/Preset/Scattering/AxisY" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("SK2-06")).unwrap();
+
+    // Tip: 200 px circle, ratio 1.0, spikes 2, angle 270° (4.71239 rad),
+    // anisotropic spacing (Spacing/Isotropic=false).
+    assert!((p.size - 200.0).abs() < 1e-3, "size {}", p.size);
+    assert!(
+        (p.tip.ratio - 1.0).abs() < 1e-6,
+        "tip.ratio {}",
+        p.tip.ratio
+    );
+    assert_eq!(p.tip.spikes, 2);
+    assert!(
+        (p.tip.angle - 4.71239).abs() < 1e-4,
+        "angle {}",
+        p.tip.angle
+    );
+    assert!(p.tip.auto_spacing, "useAutoSpacing=1");
+    assert!((p.tip.auto_spacing_coeff - 0.39).abs() < 1e-6);
+
+    // Size dynamics: pressure + declination (tilt), UseSameCurve=false so
+    // each sensor keeps its own curve.
+    assert!(p.size_option.is_checked, "Size ON");
+    assert!(!p.size_option.use_same_curve);
+    let size_ids: Vec<_> = p.size_option.sensors.iter().map(|s| s.id).collect();
+    assert!(
+        size_ids.contains(&SensorId::Pressure),
+        "Size pressure: {size_ids:?}"
+    );
+    assert!(
+        size_ids.contains(&SensorId::TiltElevation),
+        "Size declination: {size_ids:?}"
+    );
+
+    // Ratio: pressure sensor + its own common curve (the tilt-driven thinning).
+    assert!(p.ratio_option.is_checked, "Ratio ON");
+    assert!(p.ratio_option.use_same_curve);
+    assert_eq!(p.ratio_option.sensors.len(), 1);
+    assert_eq!(p.ratio_option.sensors[0].id, SensorId::Pressure);
+    assert!(
+        (p.ratio_option.common_curve.value(0.0) - 1.0).abs() < 0.02,
+        "Ratio curve(0)≈1 ({})",
+        p.ratio_option.common_curve.value(0.0)
+    );
+    assert!(
+        (p.ratio_option.common_curve.value(1.0) - 0.236181).abs() < 0.05,
+        "Ratio curve(1)≈0.236 ({})",
+        p.ratio_option.common_curve.value(1.0)
+    );
+
+    // Rotation: fuzzystroke + ascension (tilt direction).
+    assert!(p.rotation_option.is_checked, "Rotation ON");
+    let rot_ids: Vec<_> = p.rotation_option.sensors.iter().map(|s| s.id).collect();
+    assert!(
+        rot_ids.contains(&SensorId::FuzzyPerStroke),
+        "Rotation fuzzystroke: {rot_ids:?}"
+    );
+    assert!(
+        rot_ids.contains(&SensorId::TiltDirection),
+        "Rotation ascension: {rot_ids:?}"
+    );
+
+    // Texture: SUBTRACT (index 1), scale 1, contrast 1.53, neutral 0.41,
+    // cutoff right 254, disabled cutoff, pattern name kept.
+    assert!(p.texture.enabled);
+    assert_eq!(
+        p.texture.mode,
+        crita_brush_engine::TexturingMode::Subtract,
+        "TexturingMode=1 == SUBTRACT"
+    );
+    assert!((p.texture.scale - 1.0).abs() < 1e-6);
+    assert!((p.texture.contrast - 1.53).abs() < 1e-6);
+    assert!((p.texture.neutral_point - 0.41).abs() < 1e-6);
+    assert_eq!(
+        p.texture.cutoff_policy,
+        crita_brush_engine::CutoffPolicy::Disabled
+    );
+    assert_eq!(p.texture.cutoff_left, 0);
+    assert_eq!(p.texture.cutoff_right, 254);
+    assert!(!p.texture.invert);
+    // The pattern name is reported (not silently dropped): with an empty
+    // catalog the texture cannot resolve, so it warns about the file.
+    assert!(
+        rep.warnings
+            .iter()
+            .any(|w| w.contains("Graphite_RealGrain_01.png")),
+        "texture pattern name reported: {:?}",
+        rep.warnings
+    );
+    // Texture Strength dynamics: pressure + declination, own curves.
+    assert!(p.texture_option.is_checked, "Texture Strength ON");
+    let tex_ids: Vec<_> = p.texture_option.sensors.iter().map(|s| s.id).collect();
+    assert!(
+        tex_ids.contains(&SensorId::Pressure),
+        "tex strength pressure: {tex_ids:?}"
+    );
+    assert!(
+        tex_ids.contains(&SensorId::TiltElevation),
+        "tex strength declination: {tex_ids:?}"
+    );
+    // SUBTRACT is modeled, so it is NOT reported unsupported.
+    assert!(
+        !rep.unsupported_fields
+            .iter()
+            .any(|f| f.contains("TexturingMode")),
+        "SUBTRACT suportado: {:?}",
+        rep.unsupported_fields
+    );
+
+    // Masked Brush: disabled, dodge, rotation(fuzzy) + scatter 0.33, both axes.
+    let mb = &p.masked_brush;
+    assert!(!mb.enabled, "Masked Brush OFF");
+    assert_eq!(
+        mb.composite_op,
+        crita_brush_engine::MaskingCompositeOp::ColorDodge
+    );
+    assert!(mb.use_master_size);
+    assert!(
+        (mb.master_size_ratio - 0.158_814_92).abs() < 1e-5,
+        "master coeff {}",
+        mb.master_size_ratio
+    );
+    assert!(mb.rotation_option.is_checked);
+    assert!(mb
+        .rotation_option
+        .sensors
+        .iter()
+        .any(|s| s.id == SensorId::FuzzyPerDab));
+    assert!(mb.scatter_option.is_checked);
+    assert!((mb.scatter_option.strength - 0.33).abs() < 1e-6);
+    assert!(mb.scatter_x && mb.scatter_y);
+
+    // Contract: this reduced-SK2-06 fixture has NO key left silently
+    // unmapped. (The full preset's only unmapped-adjacent keys are the
+    // unported color dynamics, which are explicitly reported instead.)
+    assert!(
+        rep.unmapped_keys.is_empty(),
+        "chaves silenciosamente ignoradas: {:?}",
+        rep.unmapped_keys
+    );
+}
+
+#[test]
+fn texture_subtract_mode_carves_grain_into_the_dab() {
+    // SK2-06 uses TexturingMode=1 (SUBTRACT) with a high-contrast grain map:
+    // the dark texels carve coverage out of the dab (reducing the average
+    // coverage of the footprint), while the light texels leave it intact.
+    // A neutral texture (strength 0) must leave the dab untouched. This
+    // proves the importer+motor route the real SUBTRACT mode into the dab
+    // (the old index mapping misread 1 as SUBTRACT already, but 2/3 were
+    // wrongly Darken/Lighten; here we pin the actual coverage effect).
+    use crita_brush_engine::{
+        Image, PixelBrush, PixelBrushParams, Rgba, Texture, TexturePattern, TexturingMode,
+    };
+
+    // Mean alpha over the dab footprint (pixels the PLAIN dab covers).
+    let mean_footprint = |strength: f32, footprint: &[(usize, usize)]| -> f32 {
+        let tex = Texture {
+            enabled: true,
+            mode: TexturingMode::Subtract,
+            strength,
+            scale: 1.0,
+            contrast: 1.53,
+            neutral_point: 0.5,
+            pattern: TexturePattern::Checker,
+            ..Texture::default()
+        };
+        let mut p = PixelBrushParams {
+            size: 24.0,
+            opacity: 1.0,
+            color: Rgba::BLACK,
+            texture: tex,
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+        let brush = PixelBrush::new(p);
+        brush.dab(&mut img, 40.0, 40.0, 1.0);
+        let mut sum = 0.0;
+        for &(x, y) in footprint {
+            sum += img.data[y * img.width + x].a;
+        }
+        sum / footprint.len() as f32
+    };
+
+    // Footprint = pixels the plain (strength 0) dab actually covers.
+    let tex0 = Texture {
+        enabled: true,
+        mode: TexturingMode::Subtract,
+        strength: 0.0,
+        ..Texture::default()
+    };
+    let mut p0 = PixelBrushParams {
+        size: 24.0,
+        opacity: 1.0,
+        color: Rgba::BLACK,
+        texture: tex0,
+        ..Default::default()
+    };
+    p0.tip.auto_spacing = false;
+    let mut plain = Image::new(80, 80, Rgba::TRANSPARENT);
+    let b0 = PixelBrush::new(p0);
+    b0.dab(&mut plain, 40.0, 40.0, 1.0);
+    let mut footprint = Vec::new();
+    for y in 0..80 {
+        for x in 0..80 {
+            // Solid interior only (excludes the AA edge).
+            if plain.data[y * 80 + x].a > 0.98 {
+                footprint.push((x, y));
+            }
+        }
+    }
+    assert!(
+        footprint.len() > 150,
+        "footprint cobriu o dab: {}",
+        footprint.len()
+    );
+
+    let carved = mean_footprint(1.0, &footprint);
+    let neutral = mean_footprint(0.0, &footprint);
+    assert!(
+        carved < neutral - 0.15,
+        "SUBTRACT + alto contraste cava o grão (média caiu: {carved} vs {neutral})"
+    );
+    assert!(
+        (neutral - 1.0).abs() < 1e-3,
+        "strength 0 mantém o dab intacto (média ~1: {neutral})"
+    );
+}
+
+#[test]
+fn opacity_option_strength_stays_one_with_pressure_opacity() {
+    // OpacityValue=0.5 + PressureOpacity=true: the base lives in `p.opacity`
+    // only; the curve option stays a pure 0..1 multiplier (strength 1.0), so
+    // the base is never applied twice.
+    let xml = r#"<Preset paintopid="paintbrush" name="O">
+            <param name="OpacityValue" type="float">0.5</param>
+            <param name="PressureOpacity" type="bool">true</param>
+            <param name="OpacityUseCurve" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("O")).unwrap();
+    assert!((p.opacity - 0.5).abs() < 1e-6, "opacity {}", p.opacity);
+    assert_eq!(p.opacity_option.strength, 1.0, "strength pinned to 1.0");
+    assert_eq!(p.opacity_option.strength_min, 0.0);
+    assert_eq!(p.opacity_option.strength_max, 1.0);
+}
+
+#[test]
+fn flow_value_0_255_stays_normalized() {
+    // FlowValue=128 (0..255) must normalize to ~128/255, never overwrite
+    // `flow_option.strength` with a value > 1.0.
+    let xml = r#"<Preset paintopid="paintbrush" name="F">
+            <param name="FlowValue" type="float">128</param>
+            <param name="PressureFlow" type="bool">true</param>
+            <param name="FlowUseCurve" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("F")).unwrap();
+    assert!(
+        (p.flow_option.strength - 128.0 / 255.0).abs() < 1e-6,
+        "flow strength {} (esperado {})",
+        p.flow_option.strength,
+        128.0 / 255.0
+    );
+    assert!(p.flow_option.strength <= 1.0);
+}
+
+#[test]
+fn scatter_strength_max_stays_5_on_primary_and_masked() {
+    // Even with a low ScatterValue the range must stay 0..500 % on both the
+    // primary and the masked brush.
+    let xml = r#"<Preset paintopid="paintbrush" name="S">
+            <param name="PressureScatter" type="bool">true</param>
+            <param name="ScatterValue" type="float">0.33</param>
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureScatter" type="bool">true</param>
+            <param name="MaskingBrush/Preset/ScatterValue" type="float">0.33</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("S")).unwrap();
+    assert_eq!(p.scatter_option.strength_max, 5.0);
+    assert_eq!(p.masked_brush.scatter_option.strength_max, 5.0);
+    assert!((p.scatter_option.strength - 0.33).abs() < 1e-6);
+}
+
+#[test]
+fn single_letter_typos_are_not_swallowed_by_known_groups() {
+    // Keys starting with lowercase h/s/v were silently absorbed by the old
+    // 1-letter KNOWN_GROUPS prefixes; they must now surface as unmapped.
+    let xml = r#"<Preset paintopid="paintbrush" name="Typos">
+            <param name="hardness_typo" type="float">1</param>
+            <param name="scatter_typo" type="float">1</param>
+            <param name="version_typo" type="int">1</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (_, rep) = map_preset_xml(xml, &mut cat, Some("Typos")).unwrap();
+    for k in ["hardness_typo", "scatter_typo", "version_typo"] {
+        assert!(
+            rep.unmapped_keys.iter().any(|u| u == k),
+            "{k} deveria estar em unmapped_keys: {:?}",
+            rep.unmapped_keys
+        );
+    }
+    // The legitimate HSV color-dynamics family keys are recognized (exact,
+    // not via a 1-letter prefix), and a bare `h`/`s`/`v` typo is gone from
+    // recognition (so it would surface too).
+    let ok = r#"<Preset paintopid="paintbrush" name="Ok">
+            <param name="hValue" type="float">1</param>
+            <param name="vSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+            <param name="Pressureh" type="bool">false</param>
+            <param name="paintop" type="string"><![CDATA[paintbrush]]></param>
+        </Preset>"#;
+    let (_, rep2) = map_preset_xml(ok, &mut cat, Some("Ok")).unwrap();
+    assert!(rep2.unmapped_keys.is_empty(), "{:?}", rep2.unmapped_keys);
+}
+
+#[test]
+fn consumed_key_sharing_a_known_prefix_is_not_unsupported() {
+    // `ColorSource/Type` is consumed (mapped) while `ColorSource` itself is
+    // an unported feature group. The consumed key must not turn into an
+    // unsupported/ unmapped entry.
+    let xml = r#"<Preset paintopid="paintbrush" name="C">
+            <param name="ColorSource/Type" type="string"><![CDATA[plain]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (_, rep) = map_preset_xml(xml, &mut cat, Some("C")).unwrap();
+    assert!(
+        !rep.unmapped_keys.iter().any(|k| k == "ColorSource/Type"),
+        "chave consumida em unmapped: {:?}",
+        rep.unmapped_keys
+    );
+}
+
+#[test]
+fn predefined_size_is_scale_times_natural_tip_diameter() {
+    // Real-world bug: a predefined `.gbr` brush imported at ~9 px because the
+    // size used the DEFAULT 24 instead of the tip's natural width × scale.
+    // Create a 40x20 grayscale `.gbr`, index it, and import a preset that
+    // references it with scale=0.5 → size must be 40*0.5 = 20 (width), not
+    // 24*0.5 = 12.
+    let dir = std::env::temp_dir().join("crita_scale_predef_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tip_path = dir.join("chisel.gbr");
+    let px: Vec<u8> = (0..(40 * 20)).map(|i| (i % 256) as u8).collect();
+    let gbr = crate::format::tests::gbr_bytes(40, 20, 1, 10, &px);
+    std::fs::write(&tip_path, &gbr).unwrap();
+
+    let mut cat = Catalog::default();
+    cat.index_single_file(&tip_path, Some(crate::AssetKind::BrushTip), &[])
+        .unwrap();
+
+    let xml = r#"<Preset paintopid="paintbrush" name="Predef">
+            <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="chisel.gbr" scale="0.5" spacing="0.1"/>]]></param>
+        </Preset>"#;
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("Predef")).unwrap();
+    assert!(
+        rep.warnings.is_empty(),
+        "tip should resolve: {:?}",
+        rep.warnings
+    );
+    assert_eq!(p.brush_type, BrushType::Predefined);
+    assert_eq!(
+        (p.sampled.bitmap.width, p.sampled.bitmap.height),
+        (40, 20),
+        "tip decoded at natural size"
+    );
+    assert!(
+        (p.size - 20.0).abs() < 0.01,
+        "size = width × scale = 20, got {}",
+        p.size
+    );
+
+    // Missing tip: warning emitted and size falls back (no panic, no 1x1
+    // natural scale producing 0).
+    let miss = r#"<Preset paintopid="paintbrush" name="Miss">
+            <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="nope.gbr" scale="0.5"/>]]></param>
+        </Preset>"#;
+    let (pm, rm) = map_preset_xml(miss, &mut cat, Some("Miss")).unwrap();
+    assert!(rm.warnings.iter().any(|w| w.contains("not found")));
+    assert!(pm.size >= 1.0, "fallback size sane: {}", pm.size);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pressure_texture_strength_switch_is_mapped() {
+    // `PressureTexture/Strength/` is the Texture Strength master switch in
+    // real presets; it must be honoured and recognized (not unmapped).
+    let on = r#"<Preset paintopid="paintbrush" name="T">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/PatternFileName" type="string">p.png</param>
+            <param name="PressureTexture/Strength/" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(on, &mut cat, Some("T")).unwrap();
+    assert!(p.texture_option.is_checked, "switch ON → texture option ON");
+    assert!(!rep
+        .unmapped_keys
+        .iter()
+        .any(|k| k.starts_with("PressureTexture")));
+
+    let off = r#"<Preset paintopid="paintbrush" name="T">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/PatternFileName" type="string">p.png</param>
+            <param name="PressureTexture/Strength/" type="bool">false</param>
+        </Preset>"#;
+    let (p2, _) = map_preset_xml(off, &mut cat, Some("T")).unwrap();
+    assert!(
+        !p2.texture_option.is_checked,
+        "switch OFF → texture option OFF"
+    );
+
+    // OFF with a RESIDUAL active sensor: `map_curve_option_params_into`
+    // would set `is_checked = true` from the sensor, so the switch must be
+    // re-imposed after it (clearing the sensors too).
+    let off_sensor = r#"<Preset paintopid="paintbrush" name="T">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/PatternFileName" type="string">p.png</param>
+            <param name="PressureTexture/Strength/" type="bool">false</param>
+            <param name="Texture/Strength/Sensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"><curve>0,0;1,1;</curve></params>]]></param>
+        </Preset>"#;
+    let (p3, _) = map_preset_xml(off_sensor, &mut cat, Some("T")).unwrap();
+    assert!(
+        !p3.texture_option.is_checked,
+        "switch OFF vence o sensor residual"
+    );
+    assert!(
+        p3.texture_option.sensors.is_empty(),
+        "sensores limpos quando OFF: {:?}",
+        p3.texture_option.sensors
+    );
+}
+
+#[test]
+fn texturing_mode_unsupported_modes_are_reported() {
+    let one = |idx: i32| {
+        let xml = format!(
+            r#"<Preset paintopid="paintbrush" name="M">
+                    <param name="Texture/Pattern/Enabled" type="bool">true</param>
+                    <param name="Texture/Pattern/PatternFileName" type="string">p.png</param>
+                    <param name="Texture/Pattern/TexturingMode" type="int">{idx}</param>
+                </Preset>"#
+        );
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(&xml, &mut cat, Some("M")).unwrap();
+        (p.texture.mode, rep)
+    };
+    // Unmodeled modes are reported (ColorDodge=6, Lightness=2).
+    for (idx, label) in [(6, "Color Dodge"), (2, "Lightness Map")] {
+        let (mode, rep) = one(idx);
+        assert!(!mode.is_supported(), "idx {idx} deve ser não suportado");
+        assert!(
+            rep.unsupported_fields
+                .iter()
+                .any(|f| f.contains("TexturingMode") && f.contains(label)),
+            "idx {idx} ({label}) não reportado: {:?}",
+            rep.unsupported_fields
+        );
+    }
+    // Modeled modes are NOT reported (Subtract=1, Multiply=0).
+    for idx in [1, 0] {
+        let (mode, rep) = one(idx);
+        assert!(mode.is_supported(), "idx {idx} deve ser suportado");
+        assert!(
+            !rep.unsupported_fields
+                .iter()
+                .any(|f| f.contains("TexturingMode")),
+            "idx {idx} não deveria ser reportado: {:?}",
+            rep.unsupported_fields
+        );
+    }
+}
+
+#[test]
+fn spacing_isotropic_is_imported_and_consumed() {
+    let iso = r#"<Preset paintopid="paintbrush" name="I">
+            <param name="SpacingValue" type="float">1</param>
+            <param name="Spacing/Isotropic" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(iso, &mut cat, Some("I")).unwrap();
+    assert!(p.isotropic_spacing, "Spacing/Isotropic=true importado");
+    assert!(
+        !rep.unmapped_keys.iter().any(|k| k == "Spacing/Isotropic"),
+        "chave consumida: {:?}",
+        rep.unmapped_keys
+    );
+
+    let aniso = r#"<Preset paintopid="paintbrush" name="A">
+            <param name="Spacing/Isotropic" type="bool">false</param>
+        </Preset>"#;
+    let (p2, _) = map_preset_xml(aniso, &mut cat, Some("A")).unwrap();
+    assert!(!p2.isotropic_spacing, "Isotropic=false → anisotrópico");
+    assert!(
+        !PixelBrushParams::default().isotropic_spacing,
+        "default off"
+    );
+
+    // Masked brush spacing isotropy.
+    let m = r#"<Preset paintopid="paintbrush" name="M">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/Spacing/Isotropic" type="bool">true</param>
+        </Preset>"#;
+    let (pm, _) = map_preset_xml(m, &mut cat, Some("M")).unwrap();
+    assert!(pm.masked_brush.isotropic_spacing);
+}
+
+#[test]
+fn masked_flow_master_switch_is_consumed() {
+    // `MaskingBrush/Preset/PressureFlow` gates the masked Flow curve option;
+    // it must be consumed (not left unmapped) and honoured.
+    let xml = r#"<Preset paintopid="paintbrush" name="MF">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/Preset/PressureFlow" type="bool">false</param>
+            <param name="MaskingBrush/Preset/FlowValue" type="float">0.5</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("MF")).unwrap();
+    assert!(
+        !p.masked_brush.flow_option.use_curve,
+        "switch off → no curve"
+    );
+    assert!(
+        !rep.unmapped_keys.iter().any(|k| k.contains("PressureFlow")),
+        "{:?}",
+        rep.unmapped_keys
+    );
+}
+
+#[test]
+fn hsv_dynamics_off_and_on_are_mapped_not_reported() {
+    // Krita `KisHSVOption`: h/s/v + Pressureh/Pressures/Pressurev, mapped
+    // into color_dynamics.hsv/sat/val. OFF => options disabled, no HSV
+    // unsupported entry, no unmapped keys.
+    let off = r#"<Preset paintopid="paintbrush" name="Off">
+            <param name="Pressureh" type="bool">false</param>
+            <param name="Pressures" type="bool">false</param>
+            <param name="Pressurev" type="bool">false</param>
+            <param name="hValue" type="float">1</param>
+            <param name="sSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+            <param name="vUseCurve" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(off, &mut cat, Some("Off")).unwrap();
+    assert!(
+        rep.unmapped_keys.is_empty(),
+        "off unmapped: {:?}",
+        rep.unmapped_keys
+    );
+    assert!(
+        !rep.unsupported_fields
+            .iter()
+            .any(|f| f.contains("Hue/Saturation/Value")),
+        "off não reporta HSV: {:?}",
+        rep.unsupported_fields
+    );
+    assert!(!p.color_dynamics.hsv.is_checked, "hsv OFF");
+    assert!(
+        !p.color_dynamics.sat.is_checked,
+        "sat OFF (residual sSensor ignorado)"
+    );
+    assert!(!p.color_dynamics.val.is_checked, "val OFF");
+    assert!(p.color_dynamics.hsv.sensors.is_empty());
+
+    // ON with an hSensor blob => hsv checked + sensor loaded, NOT reported.
+    let on = r#"<Preset paintopid="paintbrush" name="On">
+            <param name="Pressureh" type="bool">true</param>
+            <param name="hSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"><curve>0,0;1,1;</curve></params>]]></param>
+        </Preset>"#;
+    let (p2, rep2) = map_preset_xml(on, &mut cat, Some("On")).unwrap();
+    assert!(p2.color_dynamics.hsv.is_checked, "hsv ON");
+    assert_eq!(p2.color_dynamics.hsv.sensors.len(), 1, "hSensor carregado");
+    assert_eq!(p2.color_dynamics.hsv.sensors[0].id, SensorId::Pressure);
+    assert!(
+        !rep2
+            .unsupported_fields
+            .iter()
+            .any(|f| f.contains("Hue/Saturation/Value")),
+        "ON não reporta HSV (mapeado): {:?}",
+        rep2.unsupported_fields
+    );
+    assert!(!rep2
+        .unmapped_keys
+        .iter()
+        .any(|k| k == "Pressureh" || k == "hSensor"));
+}
+
+#[test]
+fn darken_and_mix_are_mapped_with_master_switch() {
+    // ON: Darken/Mix checked + sensors loaded; not reported.
+    let on = r#"<Preset paintopid="paintbrush" name="DM">
+            <param name="PressureDarken" type="bool">true</param>
+            <param name="DarkenSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+            <param name="PressureMix" type="bool">true</param>
+            <param name="MixValue" type="float">0.5</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(on, &mut cat, Some("DM")).unwrap();
+    assert!(p.color_dynamics.darken.is_checked);
+    assert!(p.color_dynamics.mix.is_checked);
+    assert!(!p.color_dynamics.darken.sensors.is_empty());
+    assert!(
+        !rep.unsupported_fields
+            .iter()
+            .any(|f| f.contains("Darken") || f.contains("Mix")),
+        "mapeados não reportados: {:?}",
+        rep.unsupported_fields
+    );
+    assert!(rep.unmapped_keys.is_empty(), "{:?}", rep.unmapped_keys);
+
+    // OFF with a residual sensor: master switch re-imposes OFF (clears).
+    let off = r#"<Preset paintopid="paintbrush" name="DM">
+            <param name="PressureDarken" type="bool">false</param>
+            <param name="DarkenSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+            <param name="PressureMix" type="bool">false</param>
+        </Preset>"#;
+    let (p2, _) = map_preset_xml(off, &mut cat, Some("DM")).unwrap();
+    assert!(
+        !p2.color_dynamics.darken.is_checked,
+        "Darken OFF vence sensor"
+    );
+    assert!(
+        p2.color_dynamics.darken.sensors.is_empty(),
+        "sensores limpos"
+    );
+    assert!(!p2.color_dynamics.mix.is_checked, "Mix OFF");
+}
+
+#[test]
+fn color_dynamics_value_range_is_0_1() {
+    // Krita 5 writes Darken/Mix/h/s/v `Value` in 0..1 (real-preset scan:
+    // Darken/Mix = 1.0; h/s/v within 0.18..1.0). Lock that these import
+    // verbatim (no unexpected normalization) so a future 0..255 regression
+    // would surface here.
+    let xml = r#"<Preset paintopid="paintbrush" name="CD">
+            <param name="PressureDarken" type="bool">true</param>
+            <param name="DarkenValue" type="float">1</param>
+            <param name="PressureMix" type="bool">true</param>
+            <param name="MixValue" type="float">1</param>
+            <param name="Pressureh" type="bool">true</param>
+            <param name="hValue" type="float">0.18</param>
+            <param name="Pressures" type="bool">true</param>
+            <param name="sValue" type="float">0.53</param>
+            <param name="Pressurev" type="bool">true</param>
+            <param name="vValue" type="float">0.48</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("CD")).unwrap();
+    let cd = &p.color_dynamics;
+    assert!((cd.darken.strength - 1.0).abs() < 1e-6);
+    assert!((cd.mix.strength - 1.0).abs() < 1e-6);
+    assert!(
+        (cd.hsv.strength - 0.18).abs() < 1e-6,
+        "hValue {}",
+        cd.hsv.strength
+    );
+    assert!(
+        (cd.sat.strength - 0.53).abs() < 1e-6,
+        "sValue {}",
+        cd.sat.strength
+    );
+    assert!(
+        (cd.val.strength - 0.48).abs() < 1e-6,
+        "vValue {}",
+        cd.val.strength
+    );
+    // All within 0..1 (no 0..100 / 0..255 leak).
+    for (name, o) in [
+        ("darken", &cd.darken),
+        ("mix", &cd.mix),
+        ("hsv", &cd.hsv),
+        ("sat", &cd.sat),
+        ("val", &cd.val),
+    ] {
+        assert!(
+            (0.0..=1.0).contains(&o.strength),
+            "{name} strength {} fora de 0..1",
+            o.strength
+        );
+    }
+}
+
+#[test]
+fn rate_and_lightness_strength_stay_reported() {
+    // Not ported: Rate + LightnessStrength remain explicitly reported.
+    let xml = r#"<Preset paintopid="paintbrush" name="RL">
+            <param name="PressureRate" type="bool">true</param>
+            <param name="RateValue" type="float">1</param>
+            <param name="LightnessStrengthValue" type="float">1</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (_, rep) = map_preset_xml(xml, &mut cat, Some("RL")).unwrap();
+    assert!(rep
+        .unsupported_fields
+        .iter()
+        .any(|f| f == "Color dynamics: Rate"));
+    assert!(rep
+        .unsupported_fields
+        .iter()
+        .any(|f| f == "Color dynamics: Lightness strength"));
+}
+
+#[test]
+fn airbrush_option_on_and_off_are_mapped_and_consumed() {
+    let on = r#"<Preset paintopid="paintbrush" name="AB">
+            <param type="internal" name="AirbrushOption/isAirbrushing">true</param>
+            <param type="internal" name="AirbrushOption/rate">1000</param>
+            <param type="internal" name="PaintOpSettings/ignoreSpacing">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(on, &mut cat, Some("AB")).unwrap();
+    assert!(p.airbrush.enabled, "AirbrushOption on → enabled");
+    // 1000 ms == 1 dab/s (slow): converted ms -> Hz.
+    assert!(
+        (p.airbrush.rate - 1.0).abs() < 1e-4,
+        "rate 1000 ms → 1.0 Hz, veio {}",
+        p.airbrush.rate
+    );
+    assert!(
+        p.airbrush.override_spacing,
+        "ignoreSpacing → override_spacing"
+    );
+    for k in [
+        "AirbrushOption/isAirbrushing",
+        "AirbrushOption/rate",
+        "PaintOpSettings/ignoreSpacing",
+    ] {
+        assert!(
+            !rep.unmapped_keys.iter().any(|u| u == k),
+            "{k} em unmapped: {:?}",
+            rep.unmapped_keys
+        );
+    }
+
+    // OFF: enabled false, but rate still consumed (no unmapped noise).
+    let off = r#"<Preset paintopid="paintbrush" name="AB">
+            <param type="internal" name="AirbrushOption/isAirbrushing">false</param>
+            <param type="internal" name="AirbrushOption/rate">154</param>
+        </Preset>"#;
+    let (p2, rep2) = map_preset_xml(off, &mut cat, Some("AB")).unwrap();
+    assert!(!p2.airbrush.enabled, "OFF → disabled");
+    assert!(
+        (p2.airbrush.rate - 1000.0 / 154.0).abs() < 1e-3,
+        "rate 154 ms → ~6.49 Hz (mesmo OFF): {}",
+        p2.airbrush.rate
+    );
+    assert!(rep2.unmapped_keys.is_empty(), "{:?}", rep2.unmapped_keys);
+}
+
+#[test]
+fn paintopsettings_airbrush_family_is_mapped() {
+    let xml = r#"<Preset paintopid="paintbrush" name="PS">
+            <param type="internal" name="PaintOpSettings/isAirbrushing">true</param>
+            <param type="internal" name="PaintOpSettings/rate">302.3</param>
+            <param type="internal" name="PaintOpSettings/ignoreSpacing">false</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("PS")).unwrap();
+    assert!(p.airbrush.enabled);
+    assert!(
+        (p.airbrush.rate - 1000.0 / 302.3).abs() < 1e-2,
+        "rate 302.3 ms → ~3.31 Hz, veio {}",
+        p.airbrush.rate
+    );
+    assert!(!p.airbrush.override_spacing);
+    assert!(!rep
+        .unmapped_keys
+        .iter()
+        .any(|k| k.starts_with("PaintOpSettings/")));
+}
+
+#[test]
+fn airbrush_rate_converts_ms_to_hz_and_guards_invalid() {
+    let one = |val: &str| {
+        let xml = format!(
+            r#"<Preset paintopid="paintbrush" name="R">
+                    <param type="internal" name="PaintOpSettings/isAirbrushing">true</param>
+                    <param type="internal" name="PaintOpSettings/rate">{val}</param>
+                </Preset>"#
+        );
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(&xml, &mut cat, Some("R")).unwrap();
+        p.airbrush.rate
+    };
+    // 100 ms → 10 Hz.
+    assert!((one("100") - 10.0).abs() < 1e-4);
+    // 1000 ms → 1 Hz.
+    assert!((one("1000") - 1.0).abs() < 1e-4);
+    // 0 / negative / NaN → clamped at RATE_MIN (never inf/NaN).
+    for bad in ["0", "-5", "NaN", "inf"] {
+        let r = one(bad);
+        assert!(
+            r.is_finite() && (r - crita_brush_engine::AIRBRUSH_RATE_MIN).abs() < 1e-4,
+            "rate inválido {bad} → {r}"
+        );
+    }
+}
+
+#[test]
+fn airbrush_both_families_consumed_without_unmapped() {
+    let xml = r#"<Preset paintopid="paintbrush" name="Both">
+            <param type="internal" name="AirbrushOption/isAirbrushing">true</param>
+            <param type="internal" name="AirbrushOption/rate">100</param>
+            <param type="internal" name="PaintOpSettings/isAirbrushing">true</param>
+            <param type="internal" name="PaintOpSettings/rate">100</param>
+            <param type="internal" name="PaintOpSettings/ignoreSpacing">true</param>
+            <param type="internal" name="AirbrushOption/ignoreSpacing">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("Both")).unwrap();
+    assert!(p.airbrush.enabled);
+    assert!(
+        (p.airbrush.rate - 10.0).abs() < 1e-4,
+        "rate {}",
+        p.airbrush.rate
+    );
+    assert!(rep.unmapped_keys.is_empty(), "{:?}", rep.unmapped_keys);
+}
+
+#[test]
+fn legacy_airbrush_rate_stays_hz() {
+    let xml = r#"<Preset paintopid="paintbrush" name="Leg">
+            <param name="airbrushEnabled" type="bool">true</param>
+            <param name="airbrushRate" type="float">15</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("Leg")).unwrap();
+    assert!(p.airbrush.enabled);
+    assert!(
+        (p.airbrush.rate - 15.0).abs() < 1e-4,
+        "legado em Hz: {}",
+        p.airbrush.rate
+    );
+}
+
+#[test]
+fn scattering_amount_is_recognized_and_does_not_override_scatter_value() {
+    // `Scattering/Amount` is internal; `ScatterValue` drives the amount.
+    let xml = r#"<Preset paintopid="paintbrush" name="SA">
+            <param type="internal" name="ScatterValue">5</param>
+            <param type="string" name="Scattering/Amount"><![CDATA[1]]></param>
+            <param type="internal" name="Scattering/AxisX">true</param>
+            <param type="internal" name="Scattering/AxisY">true</param>
+            <param name="PressureScatter" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("SA")).unwrap();
+    assert!(
+        (p.scatter_option.strength - 5.0).abs() < 1e-6,
+        "ScatterValue=5 → strength 5"
+    );
+    assert_eq!(p.scatter_option.strength_max, 5.0, "ensure_scatter_range");
+    assert!(
+        !rep.unmapped_keys.iter().any(|k| k == "Scattering/Amount"),
+        "{:?}",
+        rep.unmapped_keys
+    );
+}
+
+#[test]
+fn unmapped_param_keys_are_reported() {
+    // Any `<param>` key that is neither consumed nor recognized must appear
+    // in `report.unmapped_keys` (so silently-ignored keys never hide).
+    let xml = r#"<Preset paintopid="paintbrush" name="U">
+            <param name="OpacityValue" type="float">0.8</param>
+            <param name="UnknownKritaKey" type="int">1</param>
+            <param name="AnotherTypoKey" type="string">x</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (_, rep) = map_preset_xml(xml, &mut cat, Some("U")).unwrap();
+    assert!(
+        rep.unmapped_keys.iter().any(|k| k == "UnknownKritaKey"),
+        "UnknownKritaKey não reportada: {:?}",
+        rep.unmapped_keys
+    );
+    assert!(rep.unmapped_keys.iter().any(|k| k == "AnotherTypoKey"));
+    // A consumed key must NOT be listed.
+    assert!(!rep.unmapped_keys.iter().any(|k| k == "OpacityValue"));
+}
+
+#[test]
+fn sharpness_softness_and_precision_are_mapped() {
+    let xml = r#"<Preset paintopid="paintbrush" name="SP">
+            <param name="Sharpness/softness" type="int">88</param>
+            <param name="KisPrecisionOption/precisionLevel" type="int">3</param>
+            <param name="KisPresisionOption/precisionLevel" type="int">3</param>
+            <param name="KisPrecisionOption/AutoPrecisionEnabled" type="bool">true</param>
+            <param name="KisPresisionOption/AutoPrecisionEnabled" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("SP")).unwrap();
+    assert_eq!(p.sharpness_softness, 88);
+    assert_eq!(p.precision.level, 3);
+    assert!(p.precision.auto);
+    // BrushPrecision no longer reported unsupported (mapped).
+    assert!(!rep.unsupported_fields.iter().any(|f| f == "BrushPrecision"));
+    // BOTH the correct and the typo'd prefixes must be fully consumed. The
+    // old `contains("cisionOption")` check was WRONG: neither
+    // "KisPrecisionOption" nor "KisPresisionOption" contains "cisionOption"
+    // (they contain "cisionOption"/"sisionOption"), so it hid the bug.
+    assert!(
+        !rep.unmapped_keys
+            .iter()
+            .any(|k| k.starts_with("KisPrecisionOption") || k.starts_with("KisPresisionOption")),
+        "chaves de precisão não consumidas: {:?}",
+        rep.unmapped_keys
+    );
+}
+
+#[test]
+fn only_typo_precision_keys_still_populate_precision() {
+    // A preset that carries ONLY the typo'd `KisPresisionOption/*` keys must
+    // still fill `p.precision` (guards against the copy-paste that read
+    // `KisPrecisionOption` for `level_typo`).
+    let xml = r#"<Preset paintopid="paintbrush" name="TP">
+            <param name="KisPresisionOption/precisionLevel" type="int">4</param>
+            <param name="KisPresisionOption/AutoPrecisionEnabled" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("TP")).unwrap();
+    assert_eq!(p.precision.level, 4, "level do key com typo");
+    assert!(p.precision.auto, "auto do key com typo");
+    assert!(
+        rep.unmapped_keys.is_empty(),
+        "typo keys consumidas: {:?}",
+        rep.unmapped_keys
+    );
+}
+
+#[test]
+fn masked_unknown_composite_is_reported() {
+    let xml = r#"<Preset paintopid="paintbrush" name="X">
+            <param name="MaskingBrush/Enabled" type="bool">true</param>
+            <param name="MaskingBrush/MaskingCompositeOp" type="string"><![CDATA[bogus_mode]]></param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (_, rep) = map_preset_xml(xml, &mut cat, Some("X")).unwrap();
+    assert!(rep
+        .unsupported_fields
+        .iter()
+        .any(|f| f.contains("MaskingCompositeOp (bogus_mode)")));
+}
+
+#[test]
+fn real_krita_param_xml_maps_core_fields() {
+    let mut cat = Catalog::default();
+    let (p, report) = map_preset_xml(REAL_PRESET, &mut cat, Some("Wet Ink")).unwrap();
+    assert_eq!(report.preset_name, "Wet Ink");
+    assert_eq!(report.paintop_id, "paintbrush");
+    // OpacityValue 204 (0..255) → 0.8.
+    assert!((p.opacity - 0.8).abs() < 1e-3, "opacity {}", p.opacity);
+    assert!((p.flow_option.strength - 0.75).abs() < 1e-6);
+    assert_eq!(p.color_dynamics.painting_mode, PaintingMode::Wash);
+    // brush_definition → Auto tip (MaskGenerator).
+    assert_eq!(p.brush_type, BrushType::Auto);
+    assert!((p.size - 40.0).abs() < 1e-3, "diameter→size: {}", p.size);
+    assert!((p.tip.ratio - 0.5).abs() < 1e-6);
+    assert_eq!(p.tip.spikes, 4);
+    assert!(p.tip.antialias, "antialiasEdges=1");
+    assert!(
+        (p.tip.angle - std::f32::consts::FRAC_PI_6).abs() < 1e-5,
+        "angle em radianos (π/6=30°)"
+    );
+    // Size dynamics from prefix params.
+    assert!(p.size_option.use_curve);
+    assert!(!p.size_option.sensors.is_empty(), "PressureSize sensor");
+    // Texture params (no paper.pat in empty catalog → warning).
+    assert!(p.texture.enabled);
+    assert!((p.texture.strength - 0.4).abs() < 1e-6);
+    assert!((p.texture.scale - 0.98).abs() < 1e-6);
+    // All Texture/Pattern/* options map faithfully. Index 12 == HEIGHT in
+    // Krita 5's `KisTextureOptionData::TexturingMode` (6 is COLOR_DODGE).
+    assert_eq!(p.texture.mode, crita_brush_engine::TexturingMode::Height);
+    assert!(p.texture.soft_texturing);
+    assert!((p.texture.brightness - -0.25).abs() < 1e-6);
+    assert!((p.texture.contrast - 1.03).abs() < 1e-6);
+    assert!((p.texture.neutral_point - 0.4).abs() < 1e-6);
+    assert_eq!(
+        p.texture.cutoff_policy,
+        crita_brush_engine::CutoffPolicy::CutoffPattern
+    );
+    assert_eq!(p.texture.cutoff_left, 91);
+    assert_eq!(p.texture.cutoff_right, 255);
+    // `offset` keeps the slider values (OffsetX=3, OffsetY=4); the random
+    // spread is `max_offset` (MaximumOffsetX=256, MaximumOffsetY=128).
+    assert!((p.texture.offset.0 - 3.0).abs() < 1e-6);
+    assert!((p.texture.offset.1 - 4.0).abs() < 1e-6);
+    assert!((p.texture.max_offset.0 - 256.0).abs() < 1e-6);
+    assert!((p.texture.max_offset.1 - 128.0).abs() < 1e-6);
+    assert!(p.texture.random_offset_x);
+    assert!(!p.texture.random_offset_y);
+    assert!(p.texture.invert);
+    assert!(p.texture.auto_invert_for_eraser);
+    assert!(report.warnings.iter().any(|w| w.contains("paper.pat")));
+    // Stabilization + airbrush.
+    assert_eq!(
+        p.stabilization.mode,
+        crita_brush_engine::StabilizationMode::Stabilizer
+    );
+    assert!((p.stabilization.smoothness_distance_max - 80.0).abs() < 1e-6);
+    assert!(p.airbrush.enabled);
+    // `MaskedBrush` is no longer a blanket-unsupported field (Masked Brush is
+    // mapped from the real `MaskingBrush/*` keys); the fixture's bogus
+    // `name="MaskedBrush"` param carries no data and is correctly not
+    // reported. Genuinely unsupported fields are still surfaced.
+    assert!(!report.unsupported_fields.iter().any(|f| f == "MaskedBrush"));
+    // `OffsetX/Y` is mapped now (into `texture.offset`), not unsupported.
+    assert!(!report
+        .unsupported_fields
+        .iter()
+        .any(|f| f == "Texture offset"));
+    assert!((p.texture.offset.0 - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn real_krita_gbr_brush_definition_resolves_tip() {
+    // Catalog a `.gbr` tip named "ink" then reference it via brush_definition.
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("crita_kpp_gbr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tips = dir.join("tips");
+    std::fs::create_dir_all(&tips).unwrap();
+    std::fs::write(
+        tips.join("ink.gbr"),
+        crate::format::tests::gbr_bytes(4, 4, 1, 25, &[80u8; 16]),
+    )
+    .unwrap();
+    let (mut cat, _) = Catalog::scan(&dir);
+
+    let xml = r#"<Preset paintopid="paintbrush" name="Gbr">
+            <param name="brush_definition" type="string"><![CDATA[<!DOCTYPE Brush><Brush type="gbr_brush" filename="ink.gbr" spacing="0.2" angle="0.174533" BrushApplication="1"/>]]></param>
+            <param name="OpacityValue" type="float">1.0</param>
+        </Preset>"#;
+    let (p, report) = map_preset_xml(xml, &mut cat, None).unwrap();
+    assert_eq!(p.brush_type, BrushType::Predefined);
+    assert_eq!(p.sampled.bitmap.width, 4);
+    // A grayscale (.gbr) tip is a MASK tip, so even though the preset asked
+    // for LightnessMap, the engine coerces it to AlphaMask (its only app).
+    assert_eq!(p.sampled.kind, crita_brush_engine::TipKind::Mask);
+    assert_eq!(p.sampled.application, BrushApplication::AlphaMask);
+    assert!((p.spacing - 0.2).abs() < 1e-6);
+    assert!(report.warnings.is_empty(), "{report:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn real_krita_pressure_opacity_and_eraser() {
+    let xml = r#"<Preset paintopid="paintbrush" name="E">
+            <param name="PressureOpacity" type="bool">true</param>
+            <param name="CurveOpacity" type="string">0,0;1,1</param>
+            <param name="OpacityStrength" type="float">1.0</param>
+            <param name="EraserMode" type="bool">true</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _r) = map_preset_xml(xml, &mut cat, None).unwrap();
+    assert!(p.opacity_option.use_curve || !p.opacity_option.sensors.is_empty());
+    assert_eq!(p.color_dynamics.painting_mode, PaintingMode::Erase);
+}
+
+#[test]
+fn thumbnail_from_kpp_keeps_colour() {
+    // A colour PNG (RGB) carrying a preset chunk → colour thumbnail.
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 4, 4);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.add_text_chunk(
+            "preset".to_string(),
+            "<Preset paintopid=\"paintbrush\" name=\"C\"/>".to_string(),
+        )
+        .unwrap();
+        let mut w = enc.write_header().unwrap();
+        // Solid red 4×4.
+        let mut px = Vec::new();
+        for _ in 0..16 {
+            px.extend_from_slice(&[220, 10, 10]);
+        }
+        w.write_image_data(&px).unwrap();
+    }
+    let t = thumbnail_from_kpp_bytes(&out, 8).expect("thumb");
+    assert_eq!(t.side, 8);
+    // Somewhere in the square the pixel is red (R high, G/B low).
+    let mut red_seen = false;
+    for p in t.rgba.as_chunks::<4>().0 {
+        if p[3] > 0 && p[0] > 150 && p[1] < 60 && p[2] < 60 {
+            red_seen = true;
+            break;
+        }
+    }
+    assert!(red_seen, "a miniatura preserva a cor do .kpp");
+}
+
+#[test]
+fn external_doctype_and_xml_prolog_are_handled() {
+    // Real Krita exports open the chunk with <!DOCTYPE Preset> (sometimes
+    // preceded by an XML declaration).
+    let with_doctype = r#"<!DOCTYPE Preset>
+<Preset paintopid="paintbrush" name="Doc">
+    <param name="OpacityValue" type="float">0.5</param>
+</Preset>"#;
+    let with_prolog = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE Preset>\n<Preset paintopid=\"paintbrush\" name=\"Pro\">\n  <param name=\"OpacityValue\" type=\"float\">0.25</param>\n</Preset>";
+
+    // read_kpp_bytes fills the name.
+    let png = kpp_png(with_doctype);
+    let p = read_kpp_bytes(&png).unwrap();
+    assert_eq!(p.name, "Doc");
+    let png2 = kpp_png(with_prolog);
+    let p2 = read_kpp_bytes(&png2).unwrap();
+    assert_eq!(p2.name, "Pro");
+
+    // map_preset_xml succeeds for both.
+    let mut cat = Catalog::default();
+    let (params, _r) = map_preset_xml(with_doctype, &mut cat, None).unwrap();
+    assert!((params.opacity - 0.5).abs() < 1e-6);
+    let (params2, _r) = map_preset_xml(with_prolog, &mut cat, None).unwrap();
+    assert!((params2.opacity - 0.25).abs() < 1e-6);
+}
+
+#[test]
+fn thumbnail_supports_indexed_and_16bit_png() {
+    // Indexed (palette) PNG: a 4×4 red palette entry.
+    let mut indexed = Vec::new();
+    {
+        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut indexed), 4, 4);
+        enc.set_color(png::ColorType::Indexed);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_palette(vec![220, 10, 10]); // one palette colour (RGB)
+        enc.add_text_chunk(
+            "preset".to_string(),
+            "<Preset paintopid=\"paintbrush\" name=\"I\"/>".to_string(),
+        )
+        .unwrap();
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[0u8; 16]).unwrap();
+    }
+    let t = thumbnail_from_kpp_bytes(&indexed, 8).expect("indexed thumb");
+    assert!(
+        t.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 0 && p[0] > 150),
+        "indexed → cor preservada"
+    );
+
+    // 16-bit RGB PNG: solid green.
+    let mut deep = Vec::new();
+    {
+        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut deep), 4, 4);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Sixteen);
+        enc.add_text_chunk(
+            "preset".to_string(),
+            "<Preset paintopid=\"paintbrush\" name=\"D\"/>".to_string(),
+        )
+        .unwrap();
+        let mut w = enc.write_header().unwrap();
+        let mut px = Vec::new();
+        for _ in 0..16 {
+            // Green pixel at 16-bit (big-endian samples).
+            px.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00]);
+        }
+        w.write_image_data(&px).unwrap();
+    }
+    let t = thumbnail_from_kpp_bytes(&deep, 8).expect("16-bit thumb");
+    assert!(
+        t.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 0 && p[1] > 150 && p[0] < 60),
+        "16-bit → verde preservado"
+    );
+}
