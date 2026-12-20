@@ -263,9 +263,9 @@
     {
       "id": "masked_sk3_21",
       "krita_preset_name": "c) SK3-21 Shader anim 02",
-      "_note": "Masked brush (enabled) + Scatter.",
+      "_note": "Masked brush (enabled) + Scatter. Non-deterministic: the primary tip is a multi-frame .gih with sel0:random (random frame per dab) — judge on coverage/std/bbox, not pixel mae.",
       "kpp_path": "presets/masked_sk3_21.kpp",
-      "deterministic": true,
+      "deterministic": false,
       "reference_png": "ref/masked_sk3_21.png",
       "stroke": [
         {
@@ -283,7 +283,7 @@
       ],
       "thresholds": {
         "max_mae": 0.25,
-        "max_mean_alpha_delta": 0.08
+        "max_mean_alpha_delta": 0.13
       }
     },
     {

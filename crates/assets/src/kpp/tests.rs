@@ -2348,3 +2348,31 @@ fn predefined_tip_reads_use_auto_spacing_and_coeff() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn masked_tip_rct_maps_to_rectangle_and_size_copied() {
+    // Real Krita 5/6 writes the rectangle generator as `type="rct"` (NOT "rect").
+    // A masked 2nd tip with type="rct" must become a Rectangle (not a soft
+    // circle), and its own diameter/spacing must be kept from the brush_definition.
+    let xml = r#"<Preset name="M" paintopid="paintbrush">
+        <param name="brush_definition" type="string"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator type="circle" diameter="200" ratio="1" spikes="2"/></Brush>]]></param>
+        <param name="MaskingBrush/Enabled" type="bool">true</param>
+        <param name="MaskingBrush/UseMasterSize" type="bool">false</param>
+        <param name="MaskingBrush/Preset/brush_definition" type="string"><![CDATA[<Brush type="auto_brush" spacing="0.1" useAutoSpacing="0"><MaskGenerator type="rct" diameter="110.02" ratio="0.42" spikes="2" hfade="0.81" vfade="0.59"/></Brush>]]></param>
+    </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("M")).unwrap();
+    let m = &p.masked_brush;
+    assert_eq!(
+        m.tip.shape,
+        crita_brush_engine::TipShape::Rectangle,
+        "type=\"rct\" → Rectangle"
+    );
+    assert!((m.tip.ratio - 0.42).abs() < 1e-6, "ratio 0.42");
+    assert!(
+        (m.size - 110.02).abs() < 0.5,
+        "2nd tip size from brush_definition={}",
+        m.size
+    );
+    assert!((m.spacing - 0.1).abs() < 1e-6);
+}

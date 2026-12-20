@@ -678,6 +678,12 @@ pub fn map_preset_xml(
         p.masked_brush.brush_type = scratch.brush_type;
         p.masked_brush.tip = scratch.tip;
         p.masked_brush.sampled = scratch.sampled;
+        // The 2nd tip also carries its own diameter/spacing. Keep them so a
+        // preset that does NOT set `MaskingBrush/Preset/Size` still uses the tip's
+        // real size (when `use_master_size` is off), instead of the 24 default.
+        // `MaskingBrush/Preset/Size`/`Spacing` below still override when present.
+        p.masked_brush.size = scratch.size.max(0.5);
+        p.masked_brush.spacing = scratch.spacing.clamp(0.01, 5.0);
         report.mapped_fields.push("masked brush tip".to_owned());
     }
     if let Some(v) = f32_param("MaskingBrush/Preset/Size") {

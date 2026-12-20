@@ -294,10 +294,12 @@ pub(super) fn map_auto_tip(mg: roxmltree::Node<'_, '_>, tip: &mut BrushTip) {
         .or_else(|| a("id"))
         .map(|s| s.to_ascii_lowercase());
     if let Some(s) = &kind {
-        // circle, rect/rectangle, softrect, gaussrect. Any non-circle rect
-        // variant is a Rectangle footprint (soft/gauss are rectangles,
-        // distinguished by the falloff below).
-        if s.contains("rect") {
+        // Krita generator ids: `circle`, `rct` (rectangle — note the Krita
+        // shorthand is `rct`, NOT `rect`), `softrect`, `gaussrect`. Any non-circle
+        // rect variant is a Rectangle footprint (soft/gauss distinguished by the
+        // falloff below). `rct` must map to Rectangle or a 2nd masked tip with
+        // `type="rct"` silently becomes a soft CIRCLE.
+        if s.contains("rect") || s == "rct" {
             tip.shape = TipShape::Rectangle;
         } else if s.contains("circle") {
             tip.shape = TipShape::Circle;
