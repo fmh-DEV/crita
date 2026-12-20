@@ -68,7 +68,10 @@ mod thumbnail;
 mod user_meta;
 
 pub use bundle::index_installed_bundle;
-pub use bundle::{import_bundle, import_bundle_bytes, remove_bundle, BundleError, BundleImport};
+pub use bundle::{
+    bundle_fingerprint, import_bundle, import_bundle_bytes, import_bundles_cached, remove_bundle,
+    BundleError, BundleImport,
+};
 pub use cache::TipCache;
 pub use catalog::{AssetFilter, Catalog, ScanReport, ScanRoot};
 pub use format::{AssetFormat, DecodedImage, FormatError};

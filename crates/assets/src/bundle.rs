@@ -203,6 +203,97 @@ pub fn index_installed_bundle(catalog: &mut Catalog, dir: &Path) -> Option<Libra
     Some(lib)
 }
 
+/// The `(len, mtime_secs)` fingerprint of a file, used to detect a replaced
+/// bundle at the same path. `None` when the file can't be stat'd.
+pub fn bundle_fingerprint(path: &Path) -> Option<(u64, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((md.len(), mtime))
+}
+
+/// Imports `bundles` into `data/packs/` **once**, using a stamp file
+/// (`<data>/bundle_stamp_path`) of `path|len|mtime_secs` lines so that an
+/// unchanged bundle is skipped (idempotent across launches), a bundle replaced
+/// at the same path (new len/mtime) is re-imported, and a legacy bare-`path`
+/// stamp line is treated as already imported.
+/// This is the SINGLE bundle-import/caching path, shared by `BrushAssets`'
+/// Krita-profile bootstrap and `Catalog::scan`'s root scan.
+///
+/// Returns the number of bundles imported this call. Errors per bundle are
+/// collected (never fatal) in the returned `Vec<(PathBuf, String)>`. Does NOT
+/// touch third-party folders: extraction always targets `data`'s own `packs/`.
+pub fn import_bundles_cached(
+    data: &DataDir,
+    catalog: &mut Catalog,
+    bundles: &[PathBuf],
+    stamp_path: &Path,
+) -> (usize, Vec<(PathBuf, String)>) {
+    let mut imported: std::collections::HashMap<String, Option<(u64, u64)>> =
+        std::collections::HashMap::new();
+    for line in std::fs::read_to_string(stamp_path)
+        .unwrap_or_default()
+        .lines()
+    {
+        let mut parts = line.rsplitn(3, '|');
+        let mtime = parts.next().and_then(|s| s.parse::<u64>().ok());
+        let len = parts.next().and_then(|s| s.parse::<u64>().ok());
+        let path = parts.next().unwrap_or(line).to_owned();
+        imported.insert(
+            path,
+            match (len, mtime) {
+                (Some(l), Some(m)) => Some((l, m)),
+                _ => None,
+            },
+        );
+    }
+
+    let mut count = 0usize;
+    let mut errors = Vec::new();
+    let mut now: Vec<String> = Vec::new();
+    let mut changed = false;
+    // Deterministic order so the stamp is stable.
+    let mut sorted: Vec<PathBuf> = bundles.to_vec();
+    sorted.sort();
+    for bundle in &sorted {
+        let key = bundle.to_string_lossy().to_string();
+        let current = bundle_fingerprint(bundle);
+        let unchanged = match (imported.get(&key), current) {
+            (Some(Some(prev)), Some(cur)) => *prev == cur,
+            (Some(None), _) => true, // legacy bare-path stamp line
+            _ => false,
+        };
+        if unchanged {
+            if let Some(m) = current {
+                now.push(format!("{key}|{}|{}", m.0, m.1));
+            } else {
+                now.push(key);
+            }
+            continue;
+        }
+        match import_bundle(data, catalog, bundle) {
+            Ok(_) => {
+                match current {
+                    Some((l, m)) => now.push(format!("{key}|{l}|{m}")),
+                    None => now.push(key),
+                }
+                count += 1;
+                changed = true;
+            }
+            Err(e) => errors.push((bundle.clone(), e.to_string())),
+        }
+    }
+    if changed {
+        now.sort();
+        let _ = std::fs::write(stamp_path, now.join("\n"));
+    }
+    (count, errors)
+}
+
 /// Removes an installed pack: deletes `<data>/packs/<slug>/` and its library.
 pub fn remove_bundle(data: &DataDir, catalog: &mut Catalog, slug: &str) -> std::io::Result<()> {
     let dir = data.pack_dir(slug);

@@ -94,21 +94,43 @@ impl Catalog {
         // Also import the `.bundle` packs sitting directly in this root: real
         // Krita installs keep most brush tips/images inside `*.bundle` zips, so a
         // loose-folder walk alone misses them (a preset then resolves its tip by
-        // name to nothing — the `Lineart Books`/`SK3-11` bug). Bundles are
-        // extracted into `<root>/.crita-bundles/<slug>/` and registered as their
-        // own Bundle libraries (skipped silently when a bundle can't be read).
-        catalog.scan_root_bundles(root);
+        // name to nothing — the `Lineart Books`/`SK3-11` bug).
+        //
+        // Extraction goes to Crita's OWN data dir (`CRITA_DATA_DIR` or the OS
+        // default), never inside the scanned (possibly third-party, read-only)
+        // root. Use `scan_with_data(root, &data)` to place the cache explicitly.
+        let data = crate::DataDir::from_env();
+        catalog.scan_bundles_into(root, &data);
         (catalog, report)
     }
 
-    /// Imports every `*.bundle` directly under `root` as an installed pack
-    /// (idempotent by slug: a re-scan reuses the already-extracted dir). Missing
-    /// or unreadable bundles are ignored (they never abort the whole scan).
-    pub fn scan_root_bundles(&mut self, root: &Path) -> usize {
+    /// Like [`Catalog::scan`] but with an explicit data dir for the bundle cache
+    /// (and its `bundle_stamp`). Preferred in the GUI / tests so the pack cache
+    /// lives next to the app data rather than in `CRITA_DATA_DIR`.
+    pub fn scan_with_data(root: &Path, data: &crate::DataDir) -> (Catalog, ScanReport) {
+        let mut catalog = Catalog::default();
+        let lib = LibraryInfo::new(
+            LibraryId::derived(LibraryKind::User, root),
+            "User",
+            LibraryKind::User,
+            root.to_path_buf(),
+        );
+        let report = catalog.scan_into_library(&lib);
+        catalog.scan_bundles_into(root, data);
+        (catalog, report)
+    }
+
+    /// Imports the `*.bundle` files directly under `root` as installed packs,
+    /// using `data` for the extraction cache and the shared
+    /// [`bundle::import_bundles_cached`] stamp (len|mtime), then (re)indexes each
+    /// already-extracted pack. Idempotent: a re-scan with unchanged bundles
+    /// imports nothing and just re-indexes the cached packs (with manifest tags).
+    /// The scanned `root` itself is never written to.
+    pub fn scan_bundles_into(&mut self, root: &Path, data: &crate::DataDir) -> usize {
         let Ok(entries) = std::fs::read_dir(root) else {
             return 0;
         };
-        let mut bundles: Vec<std::path::PathBuf> = entries
+        let bundles: Vec<std::path::PathBuf> = entries
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
@@ -119,30 +141,25 @@ impl Catalog {
                         .unwrap_or(false)
             })
             .collect();
-        bundles.sort();
-        let mut imported = 0;
-        // Extracted bundles live under `<root>/.crita-bundles/packs/<slug>/`
-        // (the same layout `DataDir::pack_dir`/`import_bundle` use — the dir is
-        // dot-prefixed so the loose-file walker skips it and never double-indexes).
-        let packs = root.join(".crita-bundles");
-        let data = crate::DataDir::at(packs.clone());
-        let _ = std::fs::create_dir_all(&packs);
-        for bundle in bundles {
-            let slug = super::bundle::slug_for(&bundle);
-            let dest = data.pack_dir(&slug); // single source of truth
+        if bundles.is_empty() {
+            return 0;
+        }
+        let _ = std::fs::create_dir_all(data.packs_root());
+        let stamp = data.root().join("bundle_stamp");
+        // Shared import+cache (single source of truth with the GUI bootstrap).
+        let _ = super::bundle::import_bundles_cached(data, self, &bundles, &stamp);
+        // (Re)index every extracted pack so a cache HIT also populates assets
+        // (with manifest tags) without re-extracting the ZIP.
+        let mut count = 0;
+        for bundle in &bundles {
+            let slug = super::bundle::slug_for(bundle);
+            let dest = data.pack_dir(&slug);
             if dest.is_dir() {
-                // Already extracted by a previous scan: re-index WITHOUT
-                // re-extracting the ZIP. Reuse the installed-bundle path so the
-                // assets (and manifest tags) are populated, not just the library.
                 super::bundle::index_installed_bundle(self, &dest);
-                imported += 1;
-                continue;
-            }
-            if super::bundle::import_bundle(&data, self, &bundle).is_ok() {
-                imported += 1;
+                count += 1;
             }
         }
-        imported
+        count
     }
 
     /// Scans a built-in root (the internal `assets/` bundle). Assets get the
@@ -1181,8 +1198,11 @@ mod tests {
         let bundle_path = dir.path().join("Books.bundle");
         std::fs::write(&bundle_path, &zipbytes).unwrap();
 
-        // Scan #1: imports the bundle and extracts it to `.crita-bundles/packs`.
-        let (cat1, _rep) = Catalog::scan(dir.path());
+        // Scan #1 with an explicit Crita data dir: imported + extracted into
+        // `data/packs/<slug>` (NOT into the scanned root).
+        let data_root = TempDir::new("bundle_scan_data");
+        let data = crate::DataDir::at(data_root.path().to_path_buf());
+        let (cat1, _rep) = Catalog::scan_with_data(dir.path(), &data);
         let tips1: Vec<String> = cat1
             .assets()
             .iter()
@@ -1194,19 +1214,23 @@ mod tests {
             "tip 'books' imported from the bundle; tips={tips1:?}"
         );
         let slug = super::super::bundle::slug_for(&bundle_path);
-        let extracted = dir.path().join(".crita-bundles").join("packs").join(&slug);
+        let extracted = data.pack_dir(&slug);
         assert!(
             extracted.is_dir(),
-            "bundle extracted to <root>/.crita-bundles/packs/<slug>"
+            "bundle extracted to <data>/packs/<slug>"
+        );
+        assert!(
+            !dir.path().join(".crita-bundles").exists(),
+            "no cache written inside the scanned (third-party) root"
         );
 
-        // Scan #2 on the SAME root (zip still there, extraction cached): the
-        // bundle must NOT be re-extracted and its assets MUST still be present.
+        // Scan #2 on the SAME root/data (zip still there, extraction cached):
+        // must NOT re-extract and assets MUST still be present.
         let stamp = std::fs::metadata(&extracted)
             .and_then(|m| m.modified())
             .ok();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let (cat2, _rep2) = Catalog::scan(dir.path());
+        let (cat2, _rep2) = Catalog::scan_with_data(dir.path(), &data);
         let tips2: Vec<String> = cat2
             .assets()
             .iter()
@@ -1224,6 +1248,32 @@ mod tests {
         assert_eq!(
             stamp, stamp2,
             "cached extraction was NOT re-extracted on scan #2"
+        );
+
+        // Stale bundle: replacing the file (new len) re-imports it.
+        let mut zip2 = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip2));
+            let opts: zip::write::FileOptions = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("meta.xml", opts).unwrap();
+            w.write_all(b"<meta><name>Books Pack</name></meta>")
+                .unwrap();
+            w.start_file("brushes/books2.gih", opts).unwrap();
+            w.write_all(&format::tests::gih_bytes(
+                "books2",
+                &[format::tests::gbr_bytes(4, 8, 1, 10, &[0u8; 32])],
+            ))
+            .unwrap();
+            w.finish().unwrap();
+        }
+        std::fs::write(&bundle_path, &zip2).unwrap();
+        let (cat3, _) = Catalog::scan_with_data(dir.path(), &data);
+        assert!(
+            cat3.assets()
+                .iter()
+                .any(|m| m.kind.is_tip() && m.name == "books2"),
+            "replaced bundle (new len) was re-imported"
         );
     }
 }
