@@ -34,6 +34,7 @@
 //! `lightnessStrength` (KisAutoBrush::mask, Q_UNUSED); a opção só atua em
 //! brush tips com Lightness mode — item 4 do ADR-0002.
 
+mod coverage;
 mod dynamics;
 mod masked;
 mod op;
