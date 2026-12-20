@@ -2247,3 +2247,52 @@ fn texture_resolves_by_pattern_md5_base64_and_hex() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn brush_application_camelcase_and_enum_indices() {
+    use crita_brush_engine::BrushApplication;
+    // Krita: 0=ALPHAMASK, 1=IMAGESTAMP, 2=LIGHTNESSMAP, 3=GRADIENTMAP, spelled
+    // `brushApplication` (camelCase). Guard against the old off-by-one + case bug.
+    // A real RGBA .gbr (Image kind) is needed so the app isn't coerced to
+    // AlphaMask (Mask tips only support AlphaMask).
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("crita_kpp_app_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tips = dir.join("tips");
+    std::fs::create_dir_all(&tips).unwrap();
+    // RGBA bpp=4 with varying alpha → decoded as Image/Mask? A colour tip is Image.
+    let px: Vec<u8> = (0..16).flat_map(|i| [i as u8 * 10, 0, 0, 255]).collect();
+    std::fs::write(
+        tips.join("x.gbr"),
+        crate::format::tests::gbr_bytes(4, 4, 4, 25, &px),
+    )
+    .unwrap();
+    let (mut cat, _) = Catalog::scan(&dir);
+
+    let cases = [
+        ("0", BrushApplication::AlphaMask),
+        ("1", BrushApplication::ColorImage),
+        ("2", BrushApplication::LightnessMap),
+        ("3", BrushApplication::GradientMap),
+    ];
+    for (v, want) in cases {
+        let xml = format!(
+            r#"<Preset name="P" paintopid="paintbrush">
+                <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="x.gbr" brushApplication="{v}"/>]]></param>
+            </Preset>"#
+        );
+        let (p, _) = map_preset_xml(&xml, &mut cat, None).unwrap();
+        assert_eq!(
+            p.sampled.application, want,
+            "brushApplication={v} (camelCase) maps to {want:?} (got kind {:?})",
+            p.sampled.kind
+        );
+    }
+    // PascalCase alias still accepted.
+    let xml = r#"<Preset name="P" paintopid="paintbrush">
+            <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="x.gbr" BrushApplication="2"/>]]></param>
+        </Preset>"#;
+    let (p, _) = map_preset_xml(xml, &mut cat, None).unwrap();
+    assert_eq!(p.sampled.application, BrushApplication::LightnessMap);
+    let _ = std::fs::remove_dir_all(&dir);
+}

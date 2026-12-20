@@ -1698,3 +1698,72 @@ mod density_tests {
         assert!(sparse.iter().any(|v| *v > 0.01), "ainda pinta algo");
     }
 }
+
+#[cfg(test)]
+mod sampled_aspect_tests {
+    use super::super::*;
+    use crate::tip::{GrayTile, SampledTip};
+
+    /// A wide (h<w) or tall (w<h) sampled tip must keep its native aspect ratio:
+    /// the long axis spans the full diameter, the short axis is `diameter*min/max`
+    /// — NOT stretched into a square.
+    #[test]
+    fn from_sampled_preserves_aspect_ratio() {
+        let geom = DabGeometry::default(); // ratio 1, no rotation
+        let r = 30.0;
+
+        // Tall tip 20x40 (spine): a vertical bar with full coverage on the centre
+        // column and zero to the left/right beyond the short half-extent.
+        let tall = SampledTip {
+            bitmap: GrayTile::from_fn(20, 40, |_, _| 1.0),
+            ..SampledTip::default()
+        };
+        let m = AutoBrushMask::from_sampled(r, &geom, &tall, [0.0, 0.0]);
+        // Width ≈ 2 * (r * 20/40) = r = 30 → ~30 px; height ≈ 2r = 60 px.
+        assert!(
+            (m.width as f32) < 2.0 * r - 5.0,
+            "tall tip is NARROW (width {} < 2r {})",
+            m.width,
+            2.0 * r
+        );
+        assert!(
+            (m.height as f32) > m.width as f32,
+            "tall tip: height {} > width {}",
+            m.height,
+            m.width
+        );
+        // Centre covered (the aspect checks above already prove the shape).
+        assert!(m.at(m.width / 2, m.height / 2) > 0.5, "centre ink");
+
+        // Wide tip 40x20: the mirror image (wide, short height).
+        let wide = SampledTip {
+            bitmap: GrayTile::from_fn(40, 20, |_, _| 1.0),
+            ..SampledTip::default()
+        };
+        let w = AutoBrushMask::from_sampled(r, &geom, &wide, [0.0, 0.0]);
+        assert!(
+            w.width as f32 > w.height as f32,
+            "wide tip: width {} > height {}",
+            w.width,
+            w.height
+        );
+        assert!(
+            (w.height as f32) < 2.0 * r - 5.0,
+            "wide tip is SHORT (height {} < 2r)",
+            w.height
+        );
+
+        // Square tip unchanged: still a full square diameter.
+        let sq = SampledTip {
+            bitmap: GrayTile::from_fn(30, 30, |_, _| 1.0),
+            ..SampledTip::default()
+        };
+        let s = AutoBrushMask::from_sampled(r, &geom, &sq, [0.0, 0.0]);
+        assert!(
+            (s.width as f32 - 2.0 * r).abs() < 3.0 && (s.height as f32 - 2.0 * r).abs() < 3.0,
+            "square tip stays 2r x 2r ({} x {})",
+            s.width,
+            s.height
+        );
+    }
+}

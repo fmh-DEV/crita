@@ -350,26 +350,69 @@ impl AutoBrushMask {
                 data: vec![0.0],
             };
         }
-        let (hx, hy, width, height) = dab_bounds(radius, geom);
-        let (sin, cos) = geom.rotation.sin_cos();
-        let rx = radius;
-        let ry = radius * ratio;
         let bmp = &tip.bitmap;
+        // Preserve the tip's NATIVE aspect ratio. The predefined `size` is
+        // `max(bmp_w, bmp_h)` (kpp: Krita `KisBrush::scale`), so the long axis
+        // spans the full diameter and the short axis is scaled by
+        // `min/max` (a 117x512 spine stays tall & narrow instead of being
+        // stretched into a square). `ratio` (the Ratio dynamics) still squeezes
+        // the vertical axis on top of that, as in Krita's predefined brush.
+        let aspect = if bmp.width >= bmp.height {
+            if bmp.width == 0 {
+                1.0
+            } else {
+                bmp.height as f32 / bmp.width as f32
+            }
+        } else if bmp.height == 0 {
+            1.0
+        } else {
+            bmp.width as f32 / bmp.height as f32
+        };
+        // Half-extents in tip space: the LONG axis spans `radius`; the SHORT
+        // axis is `radius * (short/long)`, then the Ratio dynamics still squeezes
+        // the vertical by `geom.ratio`. Wide tip -> squeeze Y; tall tip -> squeeze X.
+        let short_frac = aspect; // min/max in (0,1]
+        let gr = geom.ratio.clamp(0.0, 1.0);
+        let (rx, ry) = if bmp.width >= bmp.height {
+            (radius, radius * short_frac * gr)
+        } else {
+            (radius * short_frac, radius * gr)
+        };
+        // bbox of the rotated ellipse with (rx, ry) — same formula as `dab_bounds`
+        // but with independent radii (Krita: mapRect of the scaled brush rect).
+        let (sin, cos) = geom.rotation.sin_cos();
+        let snap = |v: f32| {
+            let r = v.round();
+            if (v - r).abs() < 1e-4 {
+                r
+            } else {
+                v
+            }
+        };
+        let hx = rx * cos.abs() + ry * sin.abs();
+        let hy = rx * sin.abs() + ry * cos.abs();
+        let width = tip::aligned_len(2.0 * snap(hx));
+        let height = tip::aligned_len(2.0 * snap(hy));
         let mut data = std::mem::take(buf);
         data.clear();
         data.resize(width * height, 0.0);
+        // When the tip is taller than wide, the LONG axis is vertical; map the
+        // full [0,1] bitmap across the long (2r) extent and the short axis across
+        // 2r*aspect. Here `rx` is the horizontal radius (2r if wide, else
+        // 2r*aspect) and `ry` the vertical.
+        let (rw, rh) = (rx, ry);
         for my in 0..height {
             for mx in 0..width {
                 // Same texel-centre convention as `with_tip`: the grid cell
                 // (mx,my) sits at (mx+sx/n) and the centre is hotSpot−0.5.
                 let dx = mx as f32 + 0.5 - hx - subpixel[0];
                 let dy = my as f32 + 0.5 - hy - subpixel[1];
-                // Inverse rotate, then normalise by the (ratio-scaled) radii to
-                // [0,1] tip space centred at 0.5.
+                // Inverse rotate, then normalise by the (aspect/ratio-scaled)
+                // radii to [0,1] tip space centred at 0.5.
                 let lx = cos * dx + sin * dy;
                 let ly = -sin * dx + cos * dy;
-                let u = lx / (2.0 * rx) + 0.5;
-                let v = ly / (2.0 * ry) + 0.5;
+                let u = lx / (2.0 * rw) + 0.5;
+                let v = ly / (2.0 * rh) + 0.5;
                 let coverage = if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
                     bilinear(bmp, u, v)
                 } else {

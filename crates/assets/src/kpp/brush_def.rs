@@ -164,11 +164,22 @@ pub(super) fn map_brush_definition(
 
 /// Maps `Brush@BrushApplication` / `preserveColor` to a `BrushApplication`.
 pub(super) fn map_brush_application(brush: &roxmltree::Node<'_, '_>) -> BrushApplication {
-    if let Some(v) = brush.attribute("BrushApplication") {
+    // Krita writes the attribute as `brushApplication` (camelCase) — see
+    // kis_brush.cpp (`e.setAttribute("brushApplication", ...)`); accept the
+    // PascalCase spelling too. Enum (libs/brush/kis_brush.h):
+    //   0 = ALPHAMASK, 1 = IMAGESTAMP, 2 = LIGHTNESSMAP, 3 = GRADIENTMAP
+    if let Some(v) = brush
+        .attribute("brushApplication")
+        .or_else(|| brush.attribute("BrushApplication"))
+    {
+        let v = v.trim();
         return match v {
-            "1" | "lightnessmap" | "LightnessMap" => BrushApplication::LightnessMap,
-            "2" | "gradientmap" | "GradientMap" => BrushApplication::GradientMap,
-            "3" | "colorimage" | "ColorImage" => BrushApplication::ColorImage,
+            "0" | "alphamask" | "AlphaMask" => BrushApplication::AlphaMask,
+            "1" | "imagestamp" | "ImageStamp" | "colorimage" | "ColorImage" => {
+                BrushApplication::ColorImage
+            }
+            "2" | "lightnessmap" | "LightnessMap" => BrushApplication::LightnessMap,
+            "3" | "gradientmap" | "GradientMap" => BrushApplication::GradientMap,
             _ => BrushApplication::AlphaMask,
         };
     }
@@ -176,7 +187,8 @@ pub(super) fn map_brush_application(brush: &roxmltree::Node<'_, '_>) -> BrushApp
         .attribute("preserveColor")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         || brush
-            .attribute("useColorAsMask")
+            .attribute("ColorAsMask")
+            .or_else(|| brush.attribute("useColorAsMask"))
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
     {
         return BrushApplication::ColorImage;

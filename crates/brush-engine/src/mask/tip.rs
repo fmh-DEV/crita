@@ -263,7 +263,7 @@ pub fn dab_bounds(radius: f32, geom: &DabGeometry) -> (f32, f32, usize, usize) {
 /// it is already integral (float noise), otherwise the containing rect is
 /// `ceil`. `2·extent` of an integer diameter is integral, so even brushes keep
 /// their real size instead of growing by one pixel.
-fn aligned_len(v: f32) -> usize {
+pub(crate) fn aligned_len(v: f32) -> usize {
     let r = v.round();
     let snapped = if (v - r).abs() < 1e-4 { r } else { v };
     snapped.ceil().max(1.0) as usize
