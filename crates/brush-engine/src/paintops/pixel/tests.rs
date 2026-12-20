@@ -2867,13 +2867,26 @@ mod texture_mode_tests {
 
     #[test]
     fn subtract_is_linear_and_clamped() {
+        // Krita COMPOSITE_SUBTRACT: d = eff * t (dark texels preserve, bright carve).
         let t = Texture {
             mode: TexturingMode::Subtract,
             ..Texture::default()
         };
-        assert!((apply_texture(&t, 0.5, 0.0, 1.0) - 0.0).abs() < 1e-6);
-        assert!((apply_texture(&t, 1.0, 0.25, 1.0) - 0.25).abs() < 1e-6);
-        assert!((apply_texture(&t, 1.0, 1.0, 1.0) - 1.0).abs() < 1e-6);
+        // t=0 (dark) preserves the whole mask.
+        assert!((apply_texture(&t, 0.5, 0.0, 1.0) - 0.5).abs() < 1e-6);
+        // t=0.75 on msk=1 subtracts 0.75 -> 0.25.
+        assert!((apply_texture(&t, 1.0, 0.75, 1.0) - 0.25).abs() < 1e-6);
+        // t=1 (bright) subtracts the full eff (msk 1 -> 0).
+        assert!((apply_texture(&t, 1.0, 1.0, 1.0) - 0.0).abs() < 1e-6);
+        // Lower t gives MORE coverage than higher t (monotonic decrease in t).
+        let lo = apply_texture(&t, 1.0, 0.2, 1.0);
+        let hi = apply_texture(&t, 1.0, 0.8, 1.0);
+        assert!(
+            lo > hi,
+            "t=0.2 (mask {lo}) keeps more than t=0.8 (mask {hi})"
+        );
+        // Strength scales the subtraction.
+        assert!((apply_texture(&t, 1.0, 0.5, 0.5) - 0.75).abs() < 1e-6);
     }
 
     #[test]

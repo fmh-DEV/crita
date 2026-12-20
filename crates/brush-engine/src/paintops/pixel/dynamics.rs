@@ -882,7 +882,12 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
             msk * (1.0 - d)
         }
         TexturingMode::Subtract => {
-            let d = (eff * (1.0 - t)).clamp(0.0, 1.0);
+            // Krita COMPOSITE_SUBTRACT: the DARK texels preserve the mask and the
+            // BRIGHT ones carve it (`d = eff * t`, NOT `1 - t`). Verified against
+            // Krita 6 with Graphite (mean t=0.35): SUBTRACT darkened/opened holes
+            // vs MULTIPLY, and lowering t (0.35 -> 0.17) darkened further — the
+            // opposite of the old `1 - t`.
+            let d = (eff * t).clamp(0.0, 1.0);
             (msk - d).max(0.0)
         }
         TexturingMode::Darken => {
