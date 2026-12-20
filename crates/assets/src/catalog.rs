@@ -121,28 +121,23 @@ impl Catalog {
             .collect();
         bundles.sort();
         let mut imported = 0;
+        // Extracted bundles live under `<root>/.crita-bundles/packs/<slug>/`
+        // (the same layout `DataDir::pack_dir`/`import_bundle` use — the dir is
+        // dot-prefixed so the loose-file walker skips it and never double-indexes).
+        let packs = root.join(".crita-bundles");
+        let data = crate::DataDir::at(packs.clone());
+        let _ = std::fs::create_dir_all(&packs);
         for bundle in bundles {
             let slug = super::bundle::slug_for(&bundle);
-            let packs = root.join(".crita-bundles");
-            let dest = packs.join(&slug);
-            let lib_id = LibraryId::derived(LibraryKind::Bundle, &dest);
+            let dest = data.pack_dir(&slug); // single source of truth
             if dest.is_dir() {
-                // Already extracted in a previous scan: just (re)index it.
-                if self.add_library(LibraryInfo {
-                    id: lib_id,
-                    name: slug.clone(),
-                    kind: LibraryKind::Bundle,
-                    root_path: dest,
-                    author: String::new(),
-                    description: String::new(),
-                    enabled: true,
-                }) {
-                    imported += 1;
-                }
+                // Already extracted by a previous scan: re-index WITHOUT
+                // re-extracting the ZIP. Reuse the installed-bundle path so the
+                // assets (and manifest tags) are populated, not just the library.
+                super::bundle::index_installed_bundle(self, &dest);
+                imported += 1;
                 continue;
             }
-            let _ = std::fs::create_dir_all(&packs);
-            let data = crate::DataDir::at(packs.clone());
             if super::bundle::import_bundle(&data, self, &bundle).is_ok() {
                 imported += 1;
             }
@@ -1183,21 +1178,52 @@ mod tests {
             .unwrap();
             w.finish().unwrap();
         }
-        std::fs::write(dir.path().join("Books.bundle"), &zipbytes).unwrap();
+        let bundle_path = dir.path().join("Books.bundle");
+        std::fs::write(&bundle_path, &zipbytes).unwrap();
 
-        let (cat, _rep) = Catalog::scan(dir.path());
-        let has_tip = cat
+        // Scan #1: imports the bundle and extracts it to `.crita-bundles/packs`.
+        let (cat1, _rep) = Catalog::scan(dir.path());
+        let tips1: Vec<String> = cat1
             .assets()
             .iter()
-            .any(|m| m.kind.is_tip() && m.name == "books");
+            .filter(|m| m.kind.is_tip())
+            .map(|m| m.name.clone())
+            .collect();
         assert!(
-            has_tip,
-            "tip 'books' from the bundle was imported; assets={}",
-            cat.assets()
-                .iter()
-                .map(|m| m.name.clone())
-                .collect::<Vec<_>>()
-                .join(",")
+            tips1.iter().any(|n| n == "books"),
+            "tip 'books' imported from the bundle; tips={tips1:?}"
+        );
+        let slug = super::super::bundle::slug_for(&bundle_path);
+        let extracted = dir.path().join(".crita-bundles").join("packs").join(&slug);
+        assert!(
+            extracted.is_dir(),
+            "bundle extracted to <root>/.crita-bundles/packs/<slug>"
+        );
+
+        // Scan #2 on the SAME root (zip still there, extraction cached): the
+        // bundle must NOT be re-extracted and its assets MUST still be present.
+        let stamp = std::fs::metadata(&extracted)
+            .and_then(|m| m.modified())
+            .ok();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (cat2, _rep2) = Catalog::scan(dir.path());
+        let tips2: Vec<String> = cat2
+            .assets()
+            .iter()
+            .filter(|m| m.kind.is_tip())
+            .map(|m| m.name.clone())
+            .collect();
+        assert!(
+            tips2.iter().any(|n| n == "books"),
+            "tip 'books' present on the second scan (cache-hit re-index); tips={tips2:?}"
+        );
+        assert_eq!(tips1, tips2, "same tip set on re-scan (no dupes, no loss)");
+        let stamp2 = std::fs::metadata(&extracted)
+            .and_then(|m| m.modified())
+            .ok();
+        assert_eq!(
+            stamp, stamp2,
+            "cached extraction was NOT re-extracted on scan #2"
         );
     }
 }
