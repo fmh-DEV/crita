@@ -59,6 +59,7 @@ mod catalog;
 mod id;
 mod kind;
 mod library;
+mod md5;
 mod metadata;
 mod paths;
 mod prepared;

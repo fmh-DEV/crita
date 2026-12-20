@@ -818,6 +818,11 @@ pub fn map_preset_xml(
         .unwrap_or(false);
     p.texture.enabled = tex_enabled;
     if tex_enabled {
+        // `PatternMD5` (base64) / `PatternMD5Sum` (hex) identify the real pattern
+        // by CONTENT even when `PatternFileName`/`Name` are empty (SK2/SK3 store
+        // only the hash). Resolve by name first, then by MD5.
+        let md5_b64 = param("Texture/Pattern/PatternMD5").map(str::to_owned);
+        let md5_hex = param("Texture/Pattern/PatternMD5Sum").map(str::to_owned);
         let name = param("Texture/Pattern/PatternFileName")
             .map(str::to_owned)
             .or_else(|| {
@@ -936,15 +941,38 @@ pub fn map_preset_xml(
         if let Some(v) = bool_param("Texture/Pattern/AutoInvertForEraser") {
             p.texture.auto_invert_for_eraser = v;
         }
+        let mut resolved = false;
         if !name.is_empty() {
             if let Some(bitmap) = resolve_texture(catalog, &name) {
                 p.texture.bitmap = Some(bitmap);
                 report.mapped_fields.push(format!("texture: {name}"));
-            } else {
-                report.warnings.push(format!("texture '{name}' not found"));
+                resolved = true;
             }
-        } else {
+        }
+        if !resolved {
+            if let Some((bitmap, label)) =
+                resolve_texture_by_md5(catalog, md5_b64.as_deref(), md5_hex.as_deref())
+            {
+                p.texture.bitmap = Some(bitmap);
+                report
+                    .mapped_fields
+                    .push(format!("texture by md5: {label}"));
+                resolved = true;
+            }
+        }
+        if !resolved {
+            // Honest: never silently paint with the Checker placeholder — warn
+            // so a missing/empty texture reference is visible (UI banner shows it).
+            let what = match (&md5_b64, &md5_hex, &name) {
+                (Some(m), _, _) if !m.is_empty() => format!("md5 {m}"),
+                (_, Some(h), _) if !h.is_empty() => format!("md5sum {h}"),
+                (_, _, n) if !n.is_empty() => format!("'{n}'"),
+                _ => "empty reference".to_owned(),
+            };
             p.texture.pattern = TexturePattern::Checker;
+            report
+                .warnings
+                .push(format!("texture not found ({what}); using Checker"));
         }
     }
 
@@ -1535,8 +1563,6 @@ fn report_unsupported(
         ("Texture/Pattern/Pattern", None),
         ("Texture/Pattern/AutoInvertOnErase", None),
         ("Texture/Pattern/UseSoftTexturing", None),
-        ("Texture/Pattern/PatternMD5", None),
-        ("Texture/Pattern/PatternMD5Sum", None),
     ];
     // Exact-key recognized keys (safe: no prefix swallowing). The `h`/`s`/`v`
     // families (Hue/Saturation/Value of `KisHSVOption`) are mapped in the
@@ -1704,6 +1730,86 @@ fn resolve_tip_with_app(
     let name = meta.name.clone();
     let sampled = catalog_to_sampled(catalog, &id, application)?;
     Some((sampled, name))
+}
+
+/// Resolves a catalogued texture by CONTENT hash: `md5_b64` (Krita
+/// `PatternMD5`, base64) or `md5_hex` (Krita `PatternMD5Sum`, hex). Computes
+/// each candidate pattern's MD5 lazily on first miss. Returns the tile and a
+/// short label (the matched asset name) for reporting.
+fn resolve_texture_by_md5(
+    catalog: &mut Catalog,
+    md5_b64: Option<&str>,
+    md5_hex: Option<&str>,
+) -> Option<(crita_brush_engine::GrayTile, String)> {
+    let target = md5_hex
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 32 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .or_else(|| md5_b64.and_then(base64_to_hex))?;
+    // Collect texture candidates (clone metadata to release the borrow before
+    // decoding, which needs `&mut catalog` indirectly).
+    let candidates: Vec<(String, std::path::PathBuf)> = catalog
+        .assets()
+        .iter()
+        .filter(|m| m.kind.is_texture() || m.kind.is_tip())
+        .filter(|m| {
+            m.source
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "pat"))
+                .unwrap_or(false)
+        })
+        .map(|m| (m.name.clone(), m.source.clone()))
+        .collect();
+    for (name, path) in candidates {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if crate::md5::md5_hex(&bytes) == target {
+            if let Some(bitmap) = resolve_texture(catalog, &name) {
+                return Some((bitmap, name));
+            }
+        }
+    }
+    None
+}
+
+/// Decodes Krita's base64 `PatternMD5` into a lowercase hex string.
+fn base64_to_hex(b64: &str) -> Option<String> {
+    let bytes = base64_decode(b64.trim())?;
+    if bytes.len() != 16 {
+        return None;
+    }
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Minimal standard base64 decoder (no deps). Returns `None` on invalid input.
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => u32::from(c - b'A'),
+            b'a'..=b'z' => u32::from(c - b'a') + 26,
+            b'0'..=b'9' => u32::from(c - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    }
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &c in s.as_bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = val(c)?;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn resolve_texture(catalog: &mut Catalog, filename: &str) -> Option<crita_brush_engine::GrayTile> {

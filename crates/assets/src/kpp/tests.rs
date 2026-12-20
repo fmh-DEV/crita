@@ -2167,3 +2167,83 @@ fn thumbnail_supports_indexed_and_16bit_png() {
         "16-bit → verde preservado"
     );
 }
+
+#[test]
+fn texture_resolves_by_pattern_md5_base64_and_hex() {
+    // A real grayscale .pat pattern; its MD5 identifies it when the preset has
+    // no filename (SK2/SK3 store only PatternMD5/PatternMD5Sum).
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("crita_kpp_texmd5_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pats = dir.join("patterns");
+    std::fs::create_dir_all(&pats).unwrap();
+    let pat = crate::format::tests::pat_bytes(4, 4, 1, &[90u8; 16]);
+    std::fs::write(pats.join("grain.pat"), &pat).unwrap();
+    let (mut cat, _) = Catalog::scan(&dir);
+
+    let md5_bytes = crate::md5::md5(&pat);
+    let hex: String = md5_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    // Standard base64 of the 16 raw bytes.
+    let b64 = {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for c in md5_bytes.chunks(3) {
+            let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            s.push(T[(n >> 18) as usize & 63] as char);
+            s.push(T[(n >> 12) as usize & 63] as char);
+            s.push(if c.len() > 1 {
+                T[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            s.push(if c.len() > 2 {
+                T[n as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+        s
+    };
+
+    // base64 PatternMD5
+    let xml = format!(
+        r#"<Preset name="P" paintopid="paintbrush">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/PatternFileName" type="string"></param>
+            <param name="Texture/Pattern/PatternMD5" type="string">{b64}</param>
+        </Preset>"#
+    );
+    let (p, rep) = map_preset_xml(&xml, &mut cat, None).unwrap();
+    assert!(
+        p.texture.bitmap.is_some(),
+        "resolved by base64 MD5: {rep:?}"
+    );
+    assert!(rep.warnings.is_empty(), "no warning: {rep:?}");
+
+    // hex PatternMD5Sum
+    let xml2 = format!(
+        r#"<Preset name="P" paintopid="paintbrush">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/PatternMD5Sum" type="string">{hex}</param>
+        </Preset>"#
+    );
+    let (p2, rep2) = map_preset_xml(&xml2, &mut cat, None).unwrap();
+    assert!(p2.texture.bitmap.is_some(), "resolved by hex MD5: {rep2:?}");
+
+    // Unknown MD5 → warning (never silently Checker).
+    let xml3 = r#"<Preset name="P" paintopid="paintbrush">
+            <param name="Texture/Pattern/Enabled" type="bool">true</param>
+            <param name="Texture/Pattern/PatternMD5" type="string">AAAAAAAAAAAAAAAAAAAAAA==</param>
+        </Preset>"#;
+    let (_p3, rep3) = map_preset_xml(xml3, &mut cat, None).unwrap();
+    assert!(
+        rep3.warnings
+            .iter()
+            .any(|w| w.contains("texture not found")),
+        "missing MD5 warns: {:?}",
+        rep3.warnings
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
