@@ -91,7 +91,63 @@ impl Catalog {
             root.to_path_buf(),
         );
         let report = catalog.scan_into_library(&lib);
+        // Also import the `.bundle` packs sitting directly in this root: real
+        // Krita installs keep most brush tips/images inside `*.bundle` zips, so a
+        // loose-folder walk alone misses them (a preset then resolves its tip by
+        // name to nothing — the `Lineart Books`/`SK3-11` bug). Bundles are
+        // extracted into `<root>/.crita-bundles/<slug>/` and registered as their
+        // own Bundle libraries (skipped silently when a bundle can't be read).
+        catalog.scan_root_bundles(root);
         (catalog, report)
+    }
+
+    /// Imports every `*.bundle` directly under `root` as an installed pack
+    /// (idempotent by slug: a re-scan reuses the already-extracted dir). Missing
+    /// or unreadable bundles are ignored (they never abort the whole scan).
+    pub fn scan_root_bundles(&mut self, root: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return 0;
+        };
+        let mut bundles: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("bundle"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        bundles.sort();
+        let mut imported = 0;
+        for bundle in bundles {
+            let slug = super::bundle::slug_for(&bundle);
+            let packs = root.join(".crita-bundles");
+            let dest = packs.join(&slug);
+            let lib_id = LibraryId::derived(LibraryKind::Bundle, &dest);
+            if dest.is_dir() {
+                // Already extracted in a previous scan: just (re)index it.
+                if self.add_library(LibraryInfo {
+                    id: lib_id,
+                    name: slug.clone(),
+                    kind: LibraryKind::Bundle,
+                    root_path: dest,
+                    author: String::new(),
+                    description: String::new(),
+                    enabled: true,
+                }) {
+                    imported += 1;
+                }
+                continue;
+            }
+            let _ = std::fs::create_dir_all(&packs);
+            let data = crate::DataDir::at(packs.clone());
+            if super::bundle::import_bundle(&data, self, &bundle).is_ok() {
+                imported += 1;
+            }
+        }
+        imported
     }
 
     /// Scans a built-in root (the internal `assets/` bundle). Assets get the
@@ -1102,6 +1158,46 @@ mod tests {
         assert!(
             names_of(&catalog, AssetKind::BrushTip).contains(&"loose".to_owned()),
             ".gbr em pasta desconhecida ainda é tip"
+        );
+    }
+
+    #[test]
+    fn scan_imports_bundle_files_in_root() {
+        // A real Krita root keeps tips inside `*.bundle` zips; `Catalog::scan`
+        // must import them so a preset's tip resolves by name.
+        use std::io::Write;
+        let dir = TempDir::new("bundle_scan");
+        let mut zipbytes = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zipbytes));
+            let opts: zip::write::FileOptions = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("meta.xml", opts).unwrap();
+            w.write_all(b"<meta><name>Books Pack</name></meta>")
+                .unwrap();
+            w.start_file("brushes/books.gih", opts).unwrap();
+            w.write_all(&format::tests::gih_bytes(
+                "books",
+                &[format::tests::gbr_bytes(4, 8, 1, 10, &[0u8; 32])],
+            ))
+            .unwrap();
+            w.finish().unwrap();
+        }
+        std::fs::write(dir.path().join("Books.bundle"), &zipbytes).unwrap();
+
+        let (cat, _rep) = Catalog::scan(dir.path());
+        let has_tip = cat
+            .assets()
+            .iter()
+            .any(|m| m.kind.is_tip() && m.name == "books");
+        assert!(
+            has_tip,
+            "tip 'books' from the bundle was imported; assets={}",
+            cat.assets()
+                .iter()
+                .map(|m| m.name.clone())
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
 }

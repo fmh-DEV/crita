@@ -1633,11 +1633,32 @@ fn map_brush_definition(
 
     if predefined {
         let application = map_brush_application(&brush);
+        // Krita's predefined size = `scale` × the tip's NATURAL diameter (max of
+        // width/height of the decoded bitmap), NOT the default brush size (24).
+        // Track whether the tip really resolved so a missing tip falls back to
+        // the old default instead of scaling a leftover 1x1 dot.
+        let mut resolved = false;
         match resolve_tip_with_app(catalog, filename, application) {
             Some((sampled, name)) => {
                 p.sampled = sampled;
                 p.brush_type = BrushType::Predefined;
+                resolved = true;
                 report.mapped_fields.push(format!("tip: {btype} {name}"));
+                // Multi-frame `.gih` (image hose): only cell 0 is imported today.
+                // Don't pretend full support — surface it (v1 keeps scope tight).
+                if is_gih {
+                    if let Some(meta) = find_asset_by_name(catalog, filename, |k| k.is_tip()) {
+                        if let Ok(bytes) = std::fs::read(&meta.source) {
+                            if let Some(n) = crate::format::gih_cell_count(&bytes) {
+                                if n > 1 {
+                                    report.unsupported_fields.push(format!(
+                                        "gih multi-frame ({n} cells; only cell 0 imported)"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             None => report
                 .warnings
@@ -1649,7 +1670,14 @@ fn map_brush_definition(
         }
         if let Some(sc) = scale {
             if sc > 0.0 {
-                p.size = (p.size * sc).clamp(1.0, 1000.0);
+                let base = if resolved {
+                    let (w, h) = (p.sampled.bitmap.width, p.sampled.bitmap.height);
+                    w.max(h).max(1) as f32
+                } else {
+                    // No tip decoded: keep the default-relative behaviour.
+                    p.size
+                };
+                p.size = (base * sc).clamp(1.0, 1000.0);
             }
         }
         if let Some(a) = angle_rad {
@@ -3625,6 +3653,58 @@ mod tests {
             "chave consumida em unmapped: {:?}",
             rep.unmapped_keys
         );
+    }
+
+    #[test]
+    fn predefined_size_is_scale_times_natural_tip_diameter() {
+        // Real-world bug: a predefined `.gbr` brush imported at ~9 px because the
+        // size used the DEFAULT 24 instead of the tip's natural width × scale.
+        // Create a 40x20 grayscale `.gbr`, index it, and import a preset that
+        // references it with scale=0.5 → size must be 40*0.5 = 20 (width), not
+        // 24*0.5 = 12.
+        let dir = std::env::temp_dir().join("crita_scale_predef_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tip_path = dir.join("chisel.gbr");
+        let px: Vec<u8> = (0..(40 * 20)).map(|i| (i % 256) as u8).collect();
+        let gbr = crate::format::tests::gbr_bytes(40, 20, 1, 10, &px);
+        std::fs::write(&tip_path, &gbr).unwrap();
+
+        let mut cat = Catalog::default();
+        cat.index_single_file(&tip_path, Some(crate::AssetKind::BrushTip), &[])
+            .unwrap();
+
+        let xml = r#"<Preset paintopid="paintbrush" name="Predef">
+            <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="chisel.gbr" scale="0.5" spacing="0.1"/>]]></param>
+        </Preset>"#;
+        let (p, rep) = map_preset_xml(xml, &mut cat, Some("Predef")).unwrap();
+        assert!(
+            rep.warnings.is_empty(),
+            "tip should resolve: {:?}",
+            rep.warnings
+        );
+        assert_eq!(p.brush_type, BrushType::Predefined);
+        assert_eq!(
+            (p.sampled.bitmap.width, p.sampled.bitmap.height),
+            (40, 20),
+            "tip decoded at natural size"
+        );
+        assert!(
+            (p.size - 20.0).abs() < 0.01,
+            "size = width × scale = 20, got {}",
+            p.size
+        );
+
+        // Missing tip: warning emitted and size falls back (no panic, no 1x1
+        // natural scale producing 0).
+        let miss = r#"<Preset paintopid="paintbrush" name="Miss">
+            <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="nope.gbr" scale="0.5"/>]]></param>
+        </Preset>"#;
+        let (pm, rm) = map_preset_xml(miss, &mut cat, Some("Miss")).unwrap();
+        assert!(rm.warnings.iter().any(|w| w.contains("not found")));
+        assert!(pm.size >= 1.0, "fallback size sane: {}", pm.size);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

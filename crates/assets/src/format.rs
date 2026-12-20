@@ -346,6 +346,21 @@ fn decode_gimp_brush(b: &[u8]) -> Result<DecodedImage, FormatError> {
 /// `<ncells> <params…>` — followed by `ncells` concatenated `.gbr` blocks.
 /// Returns the offset just past the second `\n` (start of the first frame).
 /// Validates that both lines exist and `ncells >= 1`.
+/// Number of image-hose cells declared by a `.gih` header (`<ncells>` on line 2).
+/// Returns `None` when the header can't be parsed. Used to surface that only
+/// cell 0 is imported (multi-frame `.gih` is not fully supported in v1).
+pub fn gih_cell_count(b: &[u8]) -> Option<usize> {
+    let l1_end = b.iter().position(|&c| c == b'\n')?;
+    let l2_start = l1_end + 1;
+    let l2_rel_end = b[l2_start..].iter().position(|&c| c == b'\n')?;
+    let line = std::str::from_utf8(&b[l2_start..l2_start + l2_rel_end]).ok()?;
+    line.split_whitespace()
+        .next()?
+        .trim_end_matches(',')
+        .parse()
+        .ok()
+}
+
 fn parse_gih_first_frame_offset(b: &[u8]) -> Result<usize, FormatError> {
     // Line 1: brush name (ignored) up to the first '\n'.
     let l1_end = b
@@ -901,5 +916,22 @@ pub(crate) mod tests {
         let bytes = png_rgb(4, 4, &[0u8; 48]);
         let truncated = &bytes[..bytes.len() - 10];
         assert!(decode_for_tip(Path::new("t.png"), truncated).is_err());
+    }
+
+    #[test]
+    fn gih_cell_count_and_frame0_decode() {
+        // Two 4x3 BPP=1 frames: frame 0 fully black ink (0), frame 1 white (255).
+        let f0 = gbr_bytes(4, 3, 1, 10, &[0u8; 12]);
+        let f1 = gbr_bytes(4, 3, 1, 10, &[255u8; 12]);
+        let gih = gih_bytes("two cell hose", &[f0.clone(), f1]);
+        assert_eq!(gih_cell_count(&gih), Some(2), "declares 2 cells");
+        // Decoding uses only cell 0 → coverage must be the first frame (all 0),
+        // NOT a frame-1 all-white (255) or a bogus opaque square.
+        let img = decode_for_tip(Path::new("h.gih"), &gih).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert!(img.coverage.iter().all(|&c| c == 0), "frame 0 preserved");
+        // A single-cell hose is reported as 1 (not flagged multi-frame).
+        let one = gih_bytes("one", &[f0]);
+        assert_eq!(gih_cell_count(&one), Some(1));
     }
 }

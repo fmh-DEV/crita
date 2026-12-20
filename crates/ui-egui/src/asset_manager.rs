@@ -845,14 +845,23 @@ fn apply_asset(
                 } else {
                     format!(" [unmapped: {}]", applied.unmapped_keys.join(", "))
                 };
+                // `report.warnings` (missing tip in catalog, decode errors, …)
+                // were stored but never shown — surface them so a preset whose
+                // tip failed to load can't apply "successfully" in silence.
+                let warnings_suffix = if applied.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [warnings: {}]", applied.warnings.join("; "))
+                };
                 if !applied.unsupported_fields.is_empty() {
                     state.set_status(format!(
-                        "Preset applied; not yet supported in the pixel engine: {}{}",
+                        "Preset applied; not yet supported in the pixel engine: {}{}{}",
                         applied.unsupported_fields.join(", "),
-                        unmapped_suffix
+                        unmapped_suffix,
+                        warnings_suffix
                     ));
                 } else {
-                    state.set_status(format!("Preset applied{unmapped_suffix}"));
+                    state.set_status(format!("Preset applied{unmapped_suffix}{warnings_suffix}"));
                 }
             } else {
                 state.set_status("Could not read the preset (.kpp)".to_owned());
