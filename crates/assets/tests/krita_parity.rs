@@ -348,6 +348,9 @@ struct CaseReport {
     pct_diff_over_5: Option<f64>,
     mean_coverage_krita: Option<f64>,
     mean_coverage_crita: Option<f64>,
+    /// covC / covK (relative ink). >2 or <0.5 means the stroke paints very
+    /// differently even when MAE looks small (white bg dominates MAE).
+    cov_ratio: Option<f64>,
     std_inside_krita: Option<f64>,
     std_inside_crita: Option<f64>,
     bbox_delta_px: Option<u32>,
@@ -389,6 +392,7 @@ fn krita_parity() {
                     pct_diff_over_5: None,
                     mean_coverage_krita: None,
                     mean_coverage_crita: None,
+                    cov_ratio: None,
                     std_inside_krita: None,
                     std_inside_crita: None,
                     bbox_delta_px: None,
@@ -424,6 +428,7 @@ fn krita_parity() {
         let mut pct_diff_over_5 = None;
         let mut mean_coverage_krita = None;
         let mut mean_coverage_crita = None;
+        let mut cov_ratio: Option<f64> = None;
         let mut std_inside_krita = None;
         let mut std_inside_crita = None;
         let mut bbox_delta_px = None;
@@ -447,13 +452,25 @@ fn krita_parity() {
                         );
                         let max_mae = case.thresholds.max_mae;
                         let max_cov = case.thresholds.max_mean_alpha_delta;
+                        // Relative coverage is the honest metric: a 10x under/over
+                        // painted stroke keeps MAE small (white bg dominates) but
+                        // cov_ratio exposes it. Flag as fail when covK is meaningful
+                        // (>0.002) and the ratio is outside a sane band.
+                        let ratio = if m.mean_coverage_krita > 0.002 {
+                            Some(m.mean_coverage_crita / m.mean_coverage_krita)
+                        } else {
+                            None
+                        };
+                        let ratio_bad = ratio.is_some_and(|r| r > 2.0 || r < 0.5);
                         let pass = max_mae.map(|t| m.mae_rgb <= t).unwrap_or(true)
-                            && max_cov.map(|t| m.mean_alpha_delta() <= t).unwrap_or(true);
+                            && max_cov.map(|t| m.mean_alpha_delta() <= t).unwrap_or(true)
+                            && !ratio_bad;
                         status = if pass { "pass".into() } else { "fail".into() };
                         mae_rgb = Some(m.mae_rgb);
                         pct_diff_over_5 = Some(m.pct_diff_over_5);
                         mean_coverage_krita = Some(m.mean_coverage_krita);
                         mean_coverage_crita = Some(m.mean_coverage_crita);
+                        cov_ratio = Some(ratio.unwrap_or(f64::NAN));
                         std_inside_krita = Some(m.std_inside_krita);
                         std_inside_crita = Some(m.std_inside_crita);
                         bbox_delta_px = Some(m.bbox_delta_px);
@@ -474,6 +491,7 @@ fn krita_parity() {
             pct_diff_over_5,
             mean_coverage_krita,
             mean_coverage_crita,
+            cov_ratio,
             std_inside_krita,
             std_inside_crita,
             bbox_delta_px,
@@ -497,18 +515,21 @@ fn krita_parity() {
     let _ = save_json(&out_dir.join("report.json"), &reports);
 
     println!(
-        "\n{:<26} {:<14} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>4} {:>4}",
-        "id", "status", "mae", "covK", "covC", "stdK", "stdC", "ms", "unm", "uns"
+        "\n{:<26} {:<14} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>4} {:>4}",
+        "id", "status", "mae", "covK", "covC", "ratio", "stdK", "stdC", "ms", "unm", "uns"
     );
     for r in &reports {
         let f = |v: Option<f64>| v.map(|x| format!("{x:.3}")).unwrap_or_else(|| "-".into());
         println!(
-            "{:<26} {:<14} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8.1} {:>4} {:>4}",
+            "{:<26} {:<14} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8.1} {:>4} {:>4}",
             r.id,
             r.status,
             f(r.mae_rgb),
             f(r.mean_coverage_krita),
             f(r.mean_coverage_crita),
+            r.cov_ratio
+                .map(|x| format!("{x:.2}x"))
+                .unwrap_or_else(|| "-".into()),
             f(r.std_inside_krita),
             f(r.std_inside_crita),
             r.elapsed_ms,
