@@ -521,6 +521,54 @@ pub fn map_preset_xml(
             opt.sensors.clear();
         }
     }
+    // ---- Color dynamics (Krita KisColorfulBrush / KisHSVOption / ...) ------
+    // These engine options (ColorDynamics: darken/mix/hsv/sat/val) are tested
+    // in the brush-engine, so map the real `.kpp` keys instead of only
+    // reporting them. Same authoritativeness rule as the OptSlot loop:
+    // `Pressure<Opt>` is the master switch (false => clear sensors), and the
+    // `<Opt>Sensor` blob / `<Sensor><Opt>` flags fill sensors via the shared
+    // `map_curve_option_params_into`. Krita spells the HSV families with single
+    // letters: `h` (Hue -> hsv), `s` (Saturation -> sat), `v` (Value -> val);
+    // legacy `Hue`/`Saturation`/`Value` are accepted as fallbacks.
+    for (master, aliases, slot) in [
+        ("PressureDarken", &["Darken"][..], ColorDynSlot::Darken),
+        ("PressureMix", &["Mix"][..], ColorDynSlot::Mix),
+        ("Pressureh", &["h", "Hue"][..], ColorDynSlot::Hsv),
+        ("Pressures", &["s", "Saturation"][..], ColorDynSlot::Sat),
+        ("Pressurev", &["v", "Value"][..], ColorDynSlot::Val),
+    ] {
+        let on = bool_param(master);
+        // Try each alias; the first whose keys are present (or the primary)
+        // drives the mapping. `map_curve_option_params_into` is a no-op-safe
+        // function: it returns false when none of the option keys exist.
+        let mut mapped = false;
+        for opt in aliases {
+            let target = color_dyn_slot_mut(&mut p, slot);
+            if map_curve_option_params_into(target, &params, opt, "") {
+                mapped = true;
+                break;
+            }
+        }
+        let target = color_dyn_slot_mut(&mut p, slot);
+        if let Some(on) = on {
+            target.is_checked = on;
+            if !on {
+                // Master switch OFF => no sensor/curve (a residual sensor must
+                // not re-enable it, same as OptSlot).
+                target.sensors.clear();
+            }
+            report.mapped_fields.push(format!(
+                "color dynamics {} {}",
+                slot.label(),
+                if on { "on" } else { "off" }
+            ));
+        } else if mapped {
+            report
+                .mapped_fields
+                .push(format!("color dynamics {}", slot.label()));
+        }
+    }
+
     // ---- option invariants (contract) -----------------------------------
     // Opacity's scalar lives ONLY in `p.opacity` (OpacityValue, norm01); its
     // curve option must stay a pure 0..1 multiplier (strength pinned to 1.0) so
@@ -1032,6 +1080,42 @@ pub fn map_preset_xml(
             .push(format!("paintop '{paintop_id}' (non-pixel)"));
     }
     Ok((p, report))
+}
+
+/// Color-dynamics slots (Krita KisColorfulBrush / KisHSVOption tests in the
+/// engine). Mapped like OptSlot but touching `p.color_dynamics` fields.
+#[derive(Clone, Copy)]
+enum ColorDynSlot {
+    Darken,
+    Mix,
+    Hsv,
+    Sat,
+    Val,
+}
+
+impl ColorDynSlot {
+    fn label(self) -> &'static str {
+        match self {
+            ColorDynSlot::Darken => "Darken",
+            ColorDynSlot::Mix => "Mix",
+            ColorDynSlot::Hsv => "Hue",
+            ColorDynSlot::Sat => "Saturation",
+            ColorDynSlot::Val => "Value",
+        }
+    }
+}
+
+fn color_dyn_slot_mut(
+    p: &mut PixelBrushParams,
+    slot: ColorDynSlot,
+) -> &mut crita_brush_engine::CurveOption {
+    match slot {
+        ColorDynSlot::Darken => &mut p.color_dynamics.darken,
+        ColorDynSlot::Mix => &mut p.color_dynamics.mix,
+        ColorDynSlot::Hsv => &mut p.color_dynamics.hsv,
+        ColorDynSlot::Sat => &mut p.color_dynamics.sat,
+        ColorDynSlot::Val => &mut p.color_dynamics.val,
+    }
 }
 
 /// A slot in `PixelBrushParams` a curve option maps into.
@@ -1887,22 +1971,15 @@ fn report_unsupported(
         ("SmudgeLength", Some("SmudgeLength")),
         ("ColorRate", Some("ColorRate")),
         ("Texture/Pattern/Mode", Some("Texture mode")),
-        // Color dynamics (Krita Darken/Mix/Hue/Saturation/Value/Rate): the engine
-        // has ColorDynamics fields but this importer does not map the `.kpp` keys
-        // yet — report them explicitly (never silent).
-        ("Darken", Some("Color dynamics: Darken")),
-        ("Mix", Some("Color dynamics: Mix")),
-        ("Hue", Some("Color dynamics: Hue")),
-        ("Saturation", Some("Color dynamics: Saturation")),
+        // Color dynamics NOT ported (still reported, never silent): Rate and
+        // LightnessStrength have no engine equivalent yet. Darken/Mix/Hue/
+        // Saturation/Value ARE mapped now (see the color-dynamics block), so
+        // they are no longer listed here.
         ("Rate", Some("Color dynamics: Rate")),
-        ("Value", Some("Color dynamics: Value")),
         (
             "LightnessStrength",
             Some("Color dynamics: Lightness strength"),
         ),
-        // Their `Pressure<Opt>` master switches too.
-        ("PressureDarken", Some("Color dynamics: Darken")),
-        ("PressureMix", Some("Color dynamics: Mix")),
         ("PressureRate", Some("Color dynamics: Rate")),
         (
             "PressureLightnessStrength",
@@ -1946,45 +2023,16 @@ fn report_unsupported(
         ("Texture/Pattern/PatternMD5", None),
         ("Texture/Pattern/PatternMD5Sum", None),
     ];
-    // Exact-key recognized keys (safe: no prefix swallowing). In Krita 5 the
-    // `h`/`s`/`v` families are the **Hue/Saturation/Value** dynamics of
-    // `KisHSVOption` (NOT the horizontal/vertical fade — those come from the
-    // `<MaskGenerator hfade/vfade>`). Their `Pressureh`/`Pressures`/`Pressurev`
-    // master switches stay silent when `false` (so presets like SK2-06 that
-    // merely disable them are not polluted); when any is `true` the importer
-    // reports "Color dynamics: Hue/Saturation/Value" below. NOT matched by a
-    // 1-letter prefix, so a `hardness_typo`/`scatter_typo`/`version_typo` still
-    // surfaces. `PressureTexture/Strength/` is the Texture Strength master
-    // switch, mapped in the texture block.
+    // Exact-key recognized keys (safe: no prefix swallowing). The `h`/`s`/`v`
+    // families (Hue/Saturation/Value of `KisHSVOption`) are mapped in the
+    // color-dynamics block, not here. `PressureTexture/Strength/` is the Texture
+    // Strength master switch, mapped in the texture block. No 1-letter prefixes,
+    // so a `hardness_typo`/`scatter_typo`/`version_typo` still surfaces.
     const EXACT_RECOGNIZED: &[&str] = &[
         "ColorSource/Type",
         "paintop",
         "lodUserAllowed",
         "PressureTexture/Strength/",
-        // H family
-        "hSensor",
-        "hUseCurve",
-        "hUseSameCurve",
-        "hValue",
-        "hcommonCurve",
-        "hcurveMode",
-        "Pressureh",
-        // S family
-        "sSensor",
-        "sUseCurve",
-        "sUseSameCurve",
-        "sValue",
-        "scommonCurve",
-        "scurveMode",
-        "Pressures",
-        // V family
-        "vSensor",
-        "vUseCurve",
-        "vUseSameCurve",
-        "vValue",
-        "vcommonCurve",
-        "vcurveMode",
-        "Pressurev",
     ];
 
     // Classify every present key. Already-consumed keys are ALWAYS recognized
@@ -2019,21 +2067,6 @@ fn report_unsupported(
             }
         }
     }
-    // Hue/Saturation/Value dynamics (Krita `KisHSVOption`): the h/s/v keys are
-    // recognized silently, but if any of their master switches is ON the preset
-    // actually drives HSV per-dab — not modeled here, so report it once.
-    let hsv_on = ["Pressureh", "Pressures", "Pressurev"].iter().any(|k| {
-        params
-            .iter()
-            .any(|(kk, v)| kk == k && (v == "1" || v.eq_ignore_ascii_case("true")))
-    });
-    if hsv_on {
-        push_unique(
-            &mut report.unsupported_fields,
-            "Color dynamics: Hue/Saturation/Value",
-        );
-    }
-
     // Legacy element tags. `MaskedBrush` is mapped now (`MaskingBrush/*`), so a
     // bare legacy `<MaskedBrush/>` stub with no data under `MaskingBrush/` is
     // the only case worth flagging.
@@ -3734,10 +3767,10 @@ mod tests {
     }
 
     #[test]
-    fn hsv_dynamics_silent_when_off_reported_when_on() {
-        // Krita `KisHSVOption`: h/s/v + Pressureh/Pressures/Pressurev. When all
-        // switches are false the keys stay silent (e.g. SK2-06); when any is true
-        // the unported Hue/Saturation/Value dynamics is reported once.
+    fn hsv_dynamics_off_and_on_are_mapped_not_reported() {
+        // Krita `KisHSVOption`: h/s/v + Pressureh/Pressures/Pressurev, mapped
+        // into color_dynamics.hsv/sat/val. OFF => options disabled, no HSV
+        // unsupported entry, no unmapped keys.
         let off = r#"<Preset paintopid="paintbrush" name="Off">
             <param name="Pressureh" type="bool">false</param>
             <param name="Pressures" type="bool">false</param>
@@ -3747,42 +3780,109 @@ mod tests {
             <param name="vUseCurve" type="bool">true</param>
         </Preset>"#;
         let mut cat = Catalog::default();
-        let (_, rep) = map_preset_xml(off, &mut cat, Some("Off")).unwrap();
+        let (p, rep) = map_preset_xml(off, &mut cat, Some("Off")).unwrap();
         assert!(
             rep.unmapped_keys.is_empty(),
-            "chaves h/s/v reconhecidas e silenciosas: {:?}",
+            "off unmapped: {:?}",
             rep.unmapped_keys
         );
         assert!(
             !rep.unsupported_fields
                 .iter()
                 .any(|f| f.contains("Hue/Saturation/Value")),
-            "sem switch ligado não reporta: {:?}",
+            "off não reporta HSV: {:?}",
             rep.unsupported_fields
         );
-
-        let on = r#"<Preset paintopid="paintbrush" name="On">
-            <param name="Pressureh" type="bool">false</param>
-            <param name="Pressures" type="bool">true</param>
-            <param name="Pressurev" type="bool">false</param>
-            <param name="sValue" type="float">1</param>
-        </Preset>"#;
-        let (_, rep2) = map_preset_xml(on, &mut cat, Some("On")).unwrap();
+        assert!(!p.color_dynamics.hsv.is_checked, "hsv OFF");
         assert!(
-            rep2.unsupported_fields
-                .iter()
-                .any(|f| f == "Color dynamics: Hue/Saturation/Value"),
-            "switch ON reporta HSV: {:?}",
-            rep2.unsupported_fields
+            !p.color_dynamics.sat.is_checked,
+            "sat OFF (residual sSensor ignorado)"
         );
+        assert!(!p.color_dynamics.val.is_checked, "val OFF");
+        assert!(p.color_dynamics.hsv.sensors.is_empty());
+
+        // ON with an hSensor blob => hsv checked + sensor loaded, NOT reported.
+        let on = r#"<Preset paintopid="paintbrush" name="On">
+            <param name="Pressureh" type="bool">true</param>
+            <param name="hSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"><curve>0,0;1,1;</curve></params>]]></param>
+        </Preset>"#;
+        let (p2, rep2) = map_preset_xml(on, &mut cat, Some("On")).unwrap();
+        assert!(p2.color_dynamics.hsv.is_checked, "hsv ON");
+        assert_eq!(p2.color_dynamics.hsv.sensors.len(), 1, "hSensor carregado");
+        assert_eq!(p2.color_dynamics.hsv.sensors[0].id, SensorId::Pressure);
         assert!(
             !rep2
-                .unmapped_keys
+                .unsupported_fields
                 .iter()
-                .any(|k| k == "Pressures" || k == "sValue"),
-            "{:?}",
-            rep2.unmapped_keys
+                .any(|f| f.contains("Hue/Saturation/Value")),
+            "ON não reporta HSV (mapeado): {:?}",
+            rep2.unsupported_fields
         );
+        assert!(!rep2
+            .unmapped_keys
+            .iter()
+            .any(|k| k == "Pressureh" || k == "hSensor"));
+    }
+
+    #[test]
+    fn darken_and_mix_are_mapped_with_master_switch() {
+        // ON: Darken/Mix checked + sensors loaded; not reported.
+        let on = r#"<Preset paintopid="paintbrush" name="DM">
+            <param name="PressureDarken" type="bool">true</param>
+            <param name="DarkenSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+            <param name="PressureMix" type="bool">true</param>
+            <param name="MixValue" type="float">0.5</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(on, &mut cat, Some("DM")).unwrap();
+        assert!(p.color_dynamics.darken.is_checked);
+        assert!(p.color_dynamics.mix.is_checked);
+        assert!(!p.color_dynamics.darken.sensors.is_empty());
+        assert!(
+            !rep.unsupported_fields
+                .iter()
+                .any(|f| f.contains("Darken") || f.contains("Mix")),
+            "mapeados não reportados: {:?}",
+            rep.unsupported_fields
+        );
+        assert!(rep.unmapped_keys.is_empty(), "{:?}", rep.unmapped_keys);
+
+        // OFF with a residual sensor: master switch re-imposes OFF (clears).
+        let off = r#"<Preset paintopid="paintbrush" name="DM">
+            <param name="PressureDarken" type="bool">false</param>
+            <param name="DarkenSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+            <param name="PressureMix" type="bool">false</param>
+        </Preset>"#;
+        let (p2, _) = map_preset_xml(off, &mut cat, Some("DM")).unwrap();
+        assert!(
+            !p2.color_dynamics.darken.is_checked,
+            "Darken OFF vence sensor"
+        );
+        assert!(
+            p2.color_dynamics.darken.sensors.is_empty(),
+            "sensores limpos"
+        );
+        assert!(!p2.color_dynamics.mix.is_checked, "Mix OFF");
+    }
+
+    #[test]
+    fn rate_and_lightness_strength_stay_reported() {
+        // Not ported: Rate + LightnessStrength remain explicitly reported.
+        let xml = r#"<Preset paintopid="paintbrush" name="RL">
+            <param name="PressureRate" type="bool">true</param>
+            <param name="RateValue" type="float">1</param>
+            <param name="LightnessStrengthValue" type="float">1</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (_, rep) = map_preset_xml(xml, &mut cat, Some("RL")).unwrap();
+        assert!(rep
+            .unsupported_fields
+            .iter()
+            .any(|f| f == "Color dynamics: Rate"));
+        assert!(rep
+            .unsupported_fields
+            .iter()
+            .any(|f| f == "Color dynamics: Lightness strength"));
     }
 
     #[test]
