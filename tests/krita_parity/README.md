@@ -114,8 +114,29 @@ This Krita build (6.0.2.1) does **not** expose `StrokePoint` /
 reproduce tilt-driven presets — their automated `ref/*.png` are degenerate
 (tilt zero) and are compared only on coverage/std/bbox (`deterministic:false`).
 
-For a real tilt reference, trace the stroke by hand with the actual brush, then
-export the active document:
+### Assisted mode (menu, one click each)
+
+After restarting Krita with the bridge enabled, use:
+
+1. `Tools ▸ Scripts ▸ Crita Parity: Prepare manual capture` → pick the case; a
+   pre-configured document (size, white bg, fg colour, the case preset) opens.
+2. Draw the stroke with the real tablet (tilt included).
+3. `Tools ▸ Scripts ▸ Crita Parity: Export manual capture` → exports to
+   `ref/<id>.png` and updates `krita_meta.json`.
+
+Equivalent over HTTP (no UI):
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/prepare_manual -H 'Content-Type: application/json' \
+  -d '{"parity_dir":"'$PWD'/tests/krita_parity","case":{"id":"sk2_06_tilt_ramp"}}'
+# ... draw in the opened document ...
+curl -s -X POST http://127.0.0.1:8765/export_manual -H 'Content-Type: application/json' \
+  -d '{"case_id":"sk2_06_tilt_ramp"}'
+```
+
+### Scripted manual export
+
+Or trace the stroke by hand and export the active document directly:
 
 ```python
 import os

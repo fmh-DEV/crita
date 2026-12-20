@@ -97,19 +97,127 @@ class CritaParityBridgeExtension(Extension):
 
             _log("createActions FAILED: %r\n%s" % (e, traceback.format_exc()))
 
-        # Tools ▸ Scripts ▸ Crita Parity Bridge (toggle). `createAction` adds it
-        # to Krita's menus on this window (PyQt6/PyQt5 compatible).
+        # Tools ▸ Scripts entries (PyQt6/PyQt5 via Window.createAction):
+        #  - Crita Parity Bridge (toggle): start/stop the HTTP bridge
+        #  - Crita Parity: Prepare manual capture: pre-configured doc for a
+        #    hand-traced TILT stroke (this build has no StrokePoint)
+        #  - Crita Parity: Export manual capture: export the drawn doc to ref/
+        self._add_action(window, "crita_parity_bridge_toggle",
+                         "Crita Parity Bridge (toggle)", self._toggle)
+        self._add_action(window, "crita_parity_prepare_manual",
+                         "Crita Parity: Prepare manual capture", self._prepare_manual_ui)
+        self._add_action(window, "crita_parity_export_manual",
+                         "Crita Parity: Export manual capture", self._export_manual_ui)
+
+    def _add_action(self, window, action_id, text, cb):
         try:
-            action = window.createAction(
-                "crita_parity_bridge_toggle",
-                "Crita Parity Bridge (toggle)",
-                "tools/scripts",
-            )
+            action = window.createAction(action_id, text, "tools/scripts")
             if action is not None:
-                action.triggered.connect(self._toggle)
+                action.triggered.connect(cb)
                 self._actions.append(action)
         except Exception as e:  # pragma: no cover
-            print("crita_parity_bridge: could not create menu action:", e)
+            _log("could not create action %s: %r" % (action_id, e))
+
+    # -- assisted manual (tilt) capture, driven by the menu ----------------
+    def _parity_dir_guess(self):
+        # The manifest dir: env override, else <this repo>/tests/krita_parity
+        # (the package is tools/krita_plugin/crita_parity_bridge -> repo root is
+        # three levels up).
+        env = os.environ.get("KRITA_PARITY_DIR")
+        if env and os.path.isdir(env):
+            return env
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
+        cand = os.path.join(repo, "tests", "krita_parity")
+        return cand if os.path.isdir(cand) else None
+
+    def _cases(self):
+        parity_dir = self._parity_dir_guess()
+        if not parity_dir:
+            return None, None, []
+        try:
+            import json
+
+            with open(os.path.join(parity_dir, "manifest.json"), encoding="utf-8") as f:
+                m = json.load(f)
+            return parity_dir, m, m.get("cases", [])
+        except Exception as e:
+            _log("cannot read manifest: %r" % (e,))
+            return parity_dir, None, []
+
+    def _ask_case(self, title):
+        from PyQt6.QtWidgets import QInputDialog
+        parity_dir, manifest, cases = self._cases()
+        if not cases:
+            self._toast("Crita Parity: no manifest.json found")
+            return None, None
+        ids = [c["id"] for c in cases]
+        item, ok = QInputDialog.getItem(None, title, "Case:", ids, 0, False)
+        if not ok or not item:
+            return None, None
+        for c in cases:
+            if c["id"] == item:
+                return parity_dir, c
+        return None, None
+
+    def _toast(self, msg):
+        try:
+            from krita import Krita, InfoObject  # noqa: F401
+            from PyQt6.QtGui import QIcon
+
+            view = Krita.instance().activeWindow().activeView()
+            view.showFloatingMessage(msg, QIcon(), 3000, 0)
+        except Exception:
+            _log(msg)
+        _log(msg)
+
+    def _prepare_manual_ui(self, _checked=False):
+        try:
+            parity_dir, case = self._ask_case("Prepare manual capture")
+            if not case:
+                return
+            if self.bridge is None:
+                Bridge = _import_bridge()
+                self.bridge = Bridge()
+            r = self.bridge.run_now(
+                self.bridge._prepare_manual,
+                ({"parity_dir": parity_dir, "case": case},),
+            )
+            if r.get("ok"):
+                self._toast(
+                    "Prepared '%s' (%s). Draw the stroke, then Export manual capture."
+                    % (case["id"], r.get("preset_resolved"))
+                )
+            else:
+                self._toast("Prepare failed: %s" % r.get("error"))
+        except Exception as e:  # pragma: no cover
+            _log("prepare_manual_ui FAILED: %r" % (e,))
+
+    def _export_manual_ui(self, _checked=False):
+        try:
+            if self.bridge is None:
+                self._toast("Bridge not initialised")
+                return
+            # If exactly one prepared case, export it; else ask.
+            prepared = list(getattr(self.bridge, "_prepared", {}).keys())
+            if not prepared:
+                self._toast("No prepared capture. Use 'Prepare manual capture' first.")
+                return
+            if len(prepared) == 1:
+                cid = prepared[0]
+            else:
+                from PyQt6.QtWidgets import QInputDialog
+
+                cid, ok = QInputDialog.getItem(None, "Export manual capture", "Case:", prepared, 0, False)
+                if not ok:
+                    return
+            r = self.bridge.run_now(self.bridge._export_manual, ({"case_id": cid},))
+            self._toast(
+                "Exported '%s' -> %s" % (cid, r.get("output_png"))
+                if r.get("ok")
+                else "Export failed: %s" % r.get("error")
+            )
+        except Exception as e:  # pragma: no cover
+            _log("export_manual_ui FAILED: %r" % (e,))
 
     def _toggle(self, _checked=False):
         try:

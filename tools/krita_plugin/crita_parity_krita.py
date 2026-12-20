@@ -248,6 +248,79 @@ def render(payload, allowed_roots=None):
                 pass
 
 
+def prepare_manual(payload, parity_dir):
+    """Create a pre-configured document for a HUMAN to draw a tilt stroke.
+
+    Unlike `render()`, the document is left OPEN and returned so the user can
+    paint with the real tablet (tilt included), then call `export_manual`.
+    Returns `{ok, doc?, ref_path?, preset_resolved?, error?}`.
+    """
+    instance = Krita.instance()
+    ok, out_path = core.validate_output_png(payload.get("output_png"), [parity_dir])
+    if not ok:
+        return {"ok": False, "error": out_path}
+    res, resolved_name, err = resolve_preset(
+        instance, payload.get("preset_name"), payload.get("kpp_path")
+    )
+    if res is None:
+        return {"ok": False, "preset_resolved": None, "error": err}
+    w, h = int(payload["width"]), int(payload["height"])
+    bg, fg = payload["background_rgb"], payload["fg_rgb"]
+    try:
+        doc = instance.createDocument(w, h, "manual", "RGBA", "U8", "", 72.0)
+        if doc is None:
+            return {"ok": False, "error": "createDocument failed"}
+        window = instance.activeWindow()
+        if window is None:
+            return {"ok": False, "error": "no active window"}
+        window.addView(doc)
+        view = window.activeView()
+        root = doc.rootNode()
+        kids = root.childNodes()
+        layer = kids[0] if kids else doc.createNode("paint", "paintlayer")
+        if not kids:
+            root.addChildNode(layer, None)
+        _fill_layer_bg(layer, w, h, bg)
+        try:
+            doc.setBackgroundColor(QColor(bg[0], bg[1], bg[2]))
+        except Exception:
+            pass
+        _set_foreground(view, fg)
+        view.setCurrentBrushPreset(res)
+        return {"ok": True, "doc": doc, "ref_path": out_path, "preset_resolved": resolved_name}
+    except Exception as e:
+        return {"ok": False, "preset_resolved": resolved_name, "error": repr(e)}
+
+
+def export_manual(doc, ref_path, parity_dir, case_id):
+    """Export the (hand-drawn) document to `ref_path` and record krita_meta."""
+    try:
+        doc.waitForDone()
+        doc.refreshProjection()
+        ok = bool(doc.exportImage(ref_path, InfoObject())) and os.path.exists(ref_path)
+    except Exception as e:
+        return {"ok": False, "error": repr(e)}
+    try:
+        meta_path = os.path.join(parity_dir, "krita_meta.json")
+        meta = {}
+        if os.path.exists(meta_path):
+            try:
+                meta = json.load(open(meta_path))
+            except Exception:
+                meta = {}
+        meta.setdefault("cases", {})[case_id] = {
+            "exported": bool(ok),
+            "krita_elapsed_ms": None,
+            "preset": None,
+            "reason": "manual tilt-capable capture",
+        }
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+    except Exception:
+        pass
+    return {"ok": bool(ok), "output_png": ref_path}
+
+
 def run_manifest(parity_dir):
     """Render every case of `<parity_dir>/manifest.json` into ref/*.png and
     write krita_meta.json. MAIN THREAD ONLY. Returns a summary dict."""

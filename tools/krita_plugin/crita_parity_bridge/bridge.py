@@ -84,6 +84,8 @@ class Bridge:
         self._thread = None
         self._timer = None
         self._running = False
+        # Assisted manual capture: case_id -> {"doc", "ref_path", "parity_dir"}
+        self._prepared = {}
 
     # -- main-thread dispatch ------------------------------------------------
     def start_timer(self):
@@ -106,6 +108,12 @@ class Bridge:
                 job.error = repr(e)
             finally:
                 job.done.set()
+
+    def run_now(self, fn, args=()):
+        """Run `fn` DIRECTLY — for callers already on the Qt main thread (menu
+        actions). `call_on_main` must NOT be used there: it blocks waiting for
+        the very QTimer that the call is itself blocking."""
+        return fn(*args)
 
     def call_on_main(self, fn, args=(), timeout=60.0):
         """Block the CALLER (HTTP thread) until the main thread runs `fn`."""
@@ -218,6 +226,65 @@ class Bridge:
         roots = [payload.get("parity_dir"), tempfile.gettempdir()]
         return k.render(norm, allowed_roots=[r for r in roots if r])
 
+    def _prepare_manual(self, payload):
+        """Open a pre-configured document for a human to draw (tilt). Keeps the
+        doc open and remembers it by case_id for a later /export_manual."""
+        parity_dir = payload.get("parity_dir") if isinstance(payload, dict) else None
+        case = payload.get("case") if isinstance(payload, dict) else None
+        if not parity_dir or not os.path.isdir(parity_dir):
+            return {"ok": False, "error": "parity_dir missing or not a directory"}
+        if not isinstance(case, dict) or not case.get("id"):
+            return {"ok": False, "error": "case object with an id is required"}
+        cid = case["id"]
+        manifest, err = core.load_manifest(parity_dir)
+        if manifest is None:
+            return {"ok": False, "error": "manifest.json: %s" % err}
+        out = case.get("reference_png") or ("ref/%s.png" % cid)
+        if not os.path.isabs(out):
+            out = os.path.join(parity_dir, out)
+        norm, perr = core.validate_render_payload(
+            {
+                "width": manifest.get("canvas_width", 512),
+                "height": manifest.get("canvas_height", 512),
+                "background_rgb": manifest.get("background_rgb", [255, 255, 255]),
+                "fg_rgb": manifest.get("fg_rgb", [20, 20, 26]),
+                "preset_name": case.get("krita_preset_name"),
+                "kpp_path": os.path.join(parity_dir, case["kpp_path"]) if case.get("kpp_path") else None,
+                "stroke": case.get("stroke") or [{"x": 0, "y": 0}],
+                "output_png": out,
+            }
+        )
+        if norm is None:
+            return {"ok": False, "error": perr}
+        r = k.prepare_manual(norm, parity_dir)
+        if r.get("ok"):
+            self._prepared[cid] = {
+                "doc": r["doc"],
+                "ref_path": r["ref_path"],
+                "parity_dir": parity_dir,
+            }
+        return {
+            "ok": bool(r.get("ok")),
+            "case_id": cid,
+            "preset_resolved": r.get("preset_resolved"),
+            "ref_path": r.get("ref_path"),
+            "error": r.get("error"),
+            "hint": "Draw the stroke in the opened document, then POST /export_manual",
+        }
+
+    def _export_manual(self, payload):
+        cid = payload.get("case_id") if isinstance(payload, dict) else None
+        if not cid or cid not in self._prepared:
+            return {"ok": False, "error": "no prepared document for case_id %r" % (cid,)}
+        entry = self._prepared.pop(cid)
+        r = k.export_manual(entry["doc"], entry["ref_path"], entry["parity_dir"], cid)
+        try:
+            entry["doc"].close()
+        except Exception:
+            pass
+        r["case_id"] = cid
+        return r
+
     def _run_manifest(self, payload):
         parity_dir = payload.get("parity_dir") if isinstance(payload, dict) else None
         if not parity_dir or not os.path.isdir(parity_dir):
@@ -283,6 +350,10 @@ def _make_handler(bridge):
                     self._send(200, bridge.call_on_main(bridge._render, (data,), timeout=180))
                 elif p == "/run_manifest":
                     self._send(200, bridge.call_on_main(bridge._run_manifest, (data,), timeout=1800))
+                elif p == "/prepare_manual":
+                    self._send(200, bridge.call_on_main(bridge._prepare_manual, (data,), timeout=60))
+                elif p == "/export_manual":
+                    self._send(200, bridge.call_on_main(bridge._export_manual, (data,), timeout=60))
                 else:
                     self._send(404, {"ok": False, "error": "unknown route %r" % p})
             except Exception as e:
