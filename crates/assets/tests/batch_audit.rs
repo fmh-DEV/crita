@@ -152,7 +152,7 @@ fn batch_audit() {
 
         // ---- deterministic max-pressure render smoke ----
         let orig_size = params.size;
-        let size = params.size.min(SIZE_CLAMP).max(1.0);
+        let size = params.size.clamp(1.0, SIZE_CLAMP);
         params.size = size;
         params.color = Rgba::rgb(0.0, 0.0, 0.0);
         let opacity = params.opacity;
