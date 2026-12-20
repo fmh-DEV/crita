@@ -9,8 +9,8 @@
 //! anything. Ignored by default so CI stays fast.
 
 use crita_brush_engine::{
-    Airbrush, Image, MaskedBrush, MaskingCompositeOp, PaintOp, PaintingMode, PenSample, PixelBrush,
-    PixelBrushParams, Rgba, Texture, TexturePattern, TexturingMode,
+    Airbrush, GrayTile, Image, MaskedBrush, MaskingCompositeOp, PaintOp, PaintingMode, PenSample,
+    PixelBrush, PixelBrushParams, Rgba, Texture, TexturePattern, TexturingMode,
 };
 use std::time::Instant;
 
@@ -153,6 +153,13 @@ fn thin_tilt_ratio_02(isotropic: bool) -> PixelBrushParams {
 }
 
 fn textured_subtract_wash() -> PixelBrushParams {
+    // A real 256x256 bitmap (like a Krita grain map) so the row sampler
+    // (`sample_texture_bitmap_row`) is on the hot path, not a procedural pattern.
+    let bitmap = GrayTile::from_fn(256, 256, |x, y| {
+        // Deterministic grain (checkerish hash), stable across runs.
+        let h: u32 = x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663);
+        ((h >> 13) & 0xff) as f32 / 255.0
+    });
     let mut p = base_params();
     p.size = 200.0;
     p.color_dynamics.painting_mode = PaintingMode::Wash;
@@ -164,6 +171,7 @@ fn textured_subtract_wash() -> PixelBrushParams {
         contrast: 1.53,
         neutral_point: 0.5,
         pattern: TexturePattern::Noise,
+        bitmap: Some(bitmap),
         ..Texture::default()
     };
     p

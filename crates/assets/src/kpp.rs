@@ -1251,6 +1251,12 @@ fn map_curve_option_params_into(
     let raw_strength = param(&format!("{opt}Value"))
         .or_else(|| param(&format!("{opt}Strength")))
         .and_then(|t| t.parse::<f64>().ok());
+    // Opacity/Flow are always a 0..1 multiplier (their `Value` may arrive as
+    // 0..255 in some presets). The ColorDynamics options (Darken/Mix/h/s/v) and
+    // the other curve options are already stored 0..1 by Krita 5: a scan of the
+    // real `.kpp` set shows DarkenValue/MixValue always 1.0 and hValue/sValue/
+    // vValue within 0.18..1.0 — never 0..100 or 0..255 — so they are passed
+    // through unchanged. `color_dynamics_value_range_is_0_1` locks this.
     let strength = raw_strength.map(|v| {
         if opt == "Opacity" || opt == "Flow" {
             norm01(v)
@@ -3863,6 +3869,60 @@ mod tests {
             "sensores limpos"
         );
         assert!(!p2.color_dynamics.mix.is_checked, "Mix OFF");
+    }
+
+    #[test]
+    fn color_dynamics_value_range_is_0_1() {
+        // Krita 5 writes Darken/Mix/h/s/v `Value` in 0..1 (real-preset scan:
+        // Darken/Mix = 1.0; h/s/v within 0.18..1.0). Lock that these import
+        // verbatim (no unexpected normalization) so a future 0..255 regression
+        // would surface here.
+        let xml = r#"<Preset paintopid="paintbrush" name="CD">
+            <param name="PressureDarken" type="bool">true</param>
+            <param name="DarkenValue" type="float">1</param>
+            <param name="PressureMix" type="bool">true</param>
+            <param name="MixValue" type="float">1</param>
+            <param name="Pressureh" type="bool">true</param>
+            <param name="hValue" type="float">0.18</param>
+            <param name="Pressures" type="bool">true</param>
+            <param name="sValue" type="float">0.53</param>
+            <param name="Pressurev" type="bool">true</param>
+            <param name="vValue" type="float">0.48</param>
+        </Preset>"#;
+        let mut cat = Catalog::default();
+        let (p, _) = map_preset_xml(xml, &mut cat, Some("CD")).unwrap();
+        let cd = &p.color_dynamics;
+        assert!((cd.darken.strength - 1.0).abs() < 1e-6);
+        assert!((cd.mix.strength - 1.0).abs() < 1e-6);
+        assert!(
+            (cd.hsv.strength - 0.18).abs() < 1e-6,
+            "hValue {}",
+            cd.hsv.strength
+        );
+        assert!(
+            (cd.sat.strength - 0.53).abs() < 1e-6,
+            "sValue {}",
+            cd.sat.strength
+        );
+        assert!(
+            (cd.val.strength - 0.48).abs() < 1e-6,
+            "vValue {}",
+            cd.val.strength
+        );
+        // All within 0..1 (no 0..100 / 0..255 leak).
+        for (name, o) in [
+            ("darken", &cd.darken),
+            ("mix", &cd.mix),
+            ("hsv", &cd.hsv),
+            ("sat", &cd.sat),
+            ("val", &cd.val),
+        ] {
+            assert!(
+                (0.0..=1.0).contains(&o.strength),
+                "{name} strength {} fora de 0..1",
+                o.strength
+            );
+        }
     }
 
     #[test]

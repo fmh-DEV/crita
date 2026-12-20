@@ -112,6 +112,12 @@ pub struct PixelBrush {
     /// fast path allocates nothing per dab.
     wash_covs: Vec<f32>,
     wash_out: Vec<(usize, usize, Rgba)>,
+    /// Reusable per-row scratch for the masked-brush source (`get_row`) — one
+    /// tile lookup per 64 px instead of per pixel. Cleared/reused per row.
+    masked_row_scratch: Vec<f32>,
+    /// Reusable per-row scratch for the pre-sampled texture bitmap values
+    /// (`sample_texture_bitmap_row`), avoiding a `Vec::new()` per dab.
+    tex_row_scratch: Vec<f32>,
 }
 
 /// Per-pixel dab coverage AFTER the masked brush and the texture, exactly as
@@ -139,6 +145,10 @@ fn dab_coverage_at(
     // Pre-fetched masked source value for this pixel (row fast paths fetch a
     // whole row via `MaskingBuffer::get_row`); `None` = read from `mask_buffer`.
     src_row: Option<f32>,
+    // Pre-fetched TEXTURE value for this pixel (row fast paths sample a whole
+    // row via `sample_texture_bitmap_row`); `None` = sample per pixel with the
+    // scalar `texture_pattern_value_at` (procedural patterns / generic loop).
+    tex_row: Option<f32>,
     texture: &Texture,
     tex_active: bool,
     erasing: bool,
@@ -163,8 +173,15 @@ fn dab_coverage_at(
     if tex_active && msk > 0.0 {
         // Krita: sample the texture at the canvas pixel, adjust it (invert/
         // brightness/contrast/neutral/cutoff), then apply the texturing mode
-        // (and Soft texturing) to the dab coverage.
-        let t = texture_pattern_value_at(texture, px as f32 + 0.5, py as f32 + 0.5, texture_offset);
+        // (and Soft texturing) to the dab coverage. A row fast path may supply
+        // the bitmap sample pre-fetched (`tex_row`); procedural patterns and the
+        // generic loop use the scalar sampler (identical math).
+        let t = match tex_row {
+            Some(t) => t,
+            None => {
+                texture_pattern_value_at(texture, px as f32 + 0.5, py as f32 + 0.5, texture_offset)
+            }
+        };
         let t = texture.adjust(t, erasing);
         msk = apply_texture(texture, msk, t, tex_strength);
         // Cut Off Brush: the cut applies to the resulting mask.
@@ -217,6 +234,8 @@ impl PixelBrush {
             mask_scratch: Vec::new(),
             wash_covs: Vec::new(),
             wash_out: Vec::new(),
+            masked_row_scratch: Vec::new(),
+            tex_row_scratch: Vec::new(),
         }
     }
 
@@ -390,6 +409,8 @@ impl PixelBrush {
             None,
             None,
             None,
+            None,
+            None,
         )
     }
 
@@ -420,6 +441,8 @@ impl PixelBrush {
         scrub: Option<&mut Vec<f32>>,
         wash_covs: Option<&mut Vec<f32>>,
         wash_out: Option<&mut Vec<(usize, usize, Rgba)>>,
+        masked_row_scratch: Option<&mut Vec<f32>>,
+        tex_row_scratch: Option<&mut Vec<f32>>,
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
         let opacity = params.opacity * dyn_.opacity;
@@ -539,6 +562,9 @@ impl PixelBrush {
         // 17-arg `dab_coverage_at` per pixel measurably regressed big plain
         // dabs). Only the (rarer) textured/masked cases pay the helper call.
         let plain_cov = !tex_active && !masked_active;
+        // Row pre-sampling only applies to a bound BITMAP texture (procedural
+        // patterns keep the scalar per-pixel `texture_pattern_value_at`).
+        let tex_bitmap_row = tex_active && texture.bitmap.as_ref().is_some_and(|b| b.is_valid());
 
         // Clip the dab's mask bbox to the canvas ONCE, then iterate only the
         // visible sub-rectangle. Previously every pixel of the (unclipped) grid
@@ -592,7 +618,22 @@ impl PixelBrush {
             covs.clear();
             out.clear();
             let w = wash.as_deref_mut().unwrap();
-            let mut masked_row_local = Vec::new();
+            let mut masked_row_local;
+            let mut tex_row_local;
+            let masked_row_buf: &mut Vec<f32> = match masked_row_scratch {
+                Some(v) => v,
+                None => {
+                    masked_row_local = Vec::new();
+                    &mut masked_row_local
+                }
+            };
+            let tex_row_buf: &mut Vec<f32> = match tex_row_scratch {
+                Some(v) => v,
+                None => {
+                    tex_row_local = Vec::new();
+                    &mut tex_row_local
+                }
+            };
             let span = (mx1 - mx0) as usize;
             for my in my0..my1 {
                 let py = top + my;
@@ -601,12 +642,43 @@ impl PixelBrush {
                 // Fetch the whole masked-brush source row once (1 tile lookup
                 // per 64 px) instead of a HashMap `get` per pixel.
                 let masked_row: Option<&[f32]> = if masked_active {
-                    masked_row_local.clear();
-                    masked_row_local.resize(span, 0.0);
-                    mask_buffer
-                        .unwrap()
-                        .get_row(left + mx0, py, &mut masked_row_local);
-                    Some(&masked_row_local)
+                    masked_row_buf.clear();
+                    masked_row_buf.resize(span, 0.0);
+                    mask_buffer.unwrap().get_row(left + mx0, py, masked_row_buf);
+                    Some(&*masked_row_buf)
+                } else {
+                    None
+                };
+                // Pre-sample the bitmap texture for the whole row (one row
+                // sampler call instead of one scalar sample per pixel).
+                let tex_row: Option<&[f32]> = if tex_bitmap_row {
+                    tex_row_buf.clear();
+                    tex_row_buf.resize(span, 0.0);
+                    let xs: Vec<f32> = (0..span)
+                        .map(|i| (left + mx0 + i as i32) as f32 + 0.5)
+                        .collect();
+                    let ty = py as f32 + 0.5;
+                    let scale = texture.effective_scale();
+                    let ox = if texture.random_offset_x {
+                        texture_offset.0
+                    } else {
+                        texture.offset.0
+                    };
+                    let oy = if texture.random_offset_y {
+                        texture_offset.1
+                    } else {
+                        texture.offset.1
+                    };
+                    super::dynamics::sample_texture_bitmap_row(
+                        texture.bitmap.as_ref().unwrap(),
+                        scale,
+                        ox,
+                        oy,
+                        ty,
+                        &xs,
+                        tex_row_buf,
+                    );
+                    Some(&*tex_row_buf)
                 } else {
                     None
                 };
@@ -633,6 +705,7 @@ impl PixelBrush {
                             masked_active,
                             mask_opacity,
                             masked_row.map(|r| r[k]),
+                            tex_row.map(|t| t[k]),
                             texture,
                             tex_active,
                             erase,
@@ -698,21 +771,65 @@ impl PixelBrush {
         if buildup_fast && surface.row_mut(my0.max(0) as usize).is_some() {
             let is_normal = params.composite_op == crate::composite::BrushCompositeOp::Normal;
             let span = (mx1 - mx0) as usize;
-            let mut masked_row_local = Vec::new();
+            let mut masked_row_local;
+            let mut tex_row_local;
+            let masked_row_buf: &mut Vec<f32> = match masked_row_scratch {
+                Some(v) => v,
+                None => {
+                    masked_row_local = Vec::new();
+                    &mut masked_row_local
+                }
+            };
+            let tex_row_buf: &mut Vec<f32> = match tex_row_scratch {
+                Some(v) => v,
+                None => {
+                    tex_row_local = Vec::new();
+                    &mut tex_row_local
+                }
+            };
             for my in my0..my1 {
                 let py = top + my;
                 let Some(dst_row) = surface.row_mut(py as usize) else {
                     continue;
                 };
                 let masked_row: Option<&[f32]> = if masked_active {
-                    masked_row_local.clear();
-                    masked_row_local.resize(span, 0.0);
+                    masked_row_buf.clear();
+                    masked_row_buf.resize(span, 0.0);
                     // Borrow ends before `dst_row` (already borrowed mutably
                     // above); `mask_buffer` is a separate shared ref.
-                    mask_buffer
-                        .unwrap()
-                        .get_row(left + mx0, py, &mut masked_row_local);
-                    Some(&masked_row_local)
+                    mask_buffer.unwrap().get_row(left + mx0, py, masked_row_buf);
+                    Some(&*masked_row_buf)
+                } else {
+                    None
+                };
+                let tex_row: Option<&[f32]> = if tex_bitmap_row {
+                    tex_row_buf.clear();
+                    tex_row_buf.resize(span, 0.0);
+                    let xs: Vec<f32> = (0..span)
+                        .map(|i| (left + mx0 + i as i32) as f32 + 0.5)
+                        .collect();
+                    let ty = py as f32 + 0.5;
+                    let scale = texture.effective_scale();
+                    let ox = if texture.random_offset_x {
+                        texture_offset.0
+                    } else {
+                        texture.offset.0
+                    };
+                    let oy = if texture.random_offset_y {
+                        texture_offset.1
+                    } else {
+                        texture.offset.1
+                    };
+                    super::dynamics::sample_texture_bitmap_row(
+                        texture.bitmap.as_ref().unwrap(),
+                        scale,
+                        ox,
+                        oy,
+                        ty,
+                        &xs,
+                        tex_row_buf,
+                    );
+                    Some(&*tex_row_buf)
                 } else {
                     None
                 };
@@ -742,6 +859,7 @@ impl PixelBrush {
                             masked_active,
                             mask_opacity,
                             masked_row.map(|r| r[k]),
+                            tex_row.map(|t| t[k]),
                             texture,
                             tex_active,
                             erase,
@@ -802,6 +920,7 @@ impl PixelBrush {
                     mask_buffer,
                     masked_active,
                     mask_opacity,
+                    None,
                     None,
                     texture,
                     tex_active,
@@ -1118,6 +1237,8 @@ impl PixelBrush {
                 Some(&mut self.mask_scratch),
                 Some(&mut self.wash_covs),
                 Some(&mut self.wash_out),
+                Some(&mut self.masked_row_scratch),
+                Some(&mut self.tex_row_scratch),
             );
             self.average_opacity = avg;
             let (min, max) = dab_bbox(&self.params, &dyn_, sample.pos, size);
@@ -1227,6 +1348,8 @@ impl PaintOp for PixelBrush {
         let mask_scratch = &mut self.mask_scratch;
         let wash_covs = &mut self.wash_covs;
         let wash_out = &mut self.wash_out;
+        let masked_row_scratch = &mut self.masked_row_scratch;
+        let tex_row_scratch = &mut self.tex_row_scratch;
         let wash = &mut self.wash;
         let wash_active = matches!(
             crate::paintops::pixel::dynamics::effective_painting_mode(&params),
@@ -1427,6 +1550,8 @@ impl PaintOp for PixelBrush {
                     Some(&mut *mask_scratch),
                     Some(&mut *wash_covs),
                     Some(&mut *wash_out),
+                    Some(&mut *masked_row_scratch),
+                    Some(&mut *tex_row_scratch),
                 );
                 *last_dab_color = Some(color);
                 *last_dab_pos = Some((dx, dy));

@@ -3617,6 +3617,38 @@ mod fastpath_equivalence_tests {
     }
 
     #[test]
+    fn wash_fastpath_bitmap_row_matches_generic() {
+        // The row fast path pre-samples a BITMAP texture via
+        // sample_texture_bitmap_row; the generic loop uses the scalar sampler
+        // per pixel. They must be bit-identical (also at an offset/scale where
+        // texel wrapping matters).
+        use crate::TexturePattern;
+        for (scale, offset) in [(1.0f32, 0.0f32), (2.3, 11.7), (0.5, -9.3)] {
+            let mut p = params_with(48.0);
+            p.color_dynamics.painting_mode = PaintingMode::Wash;
+            p.texture = Texture {
+                enabled: true,
+                mode: TexturingMode::Subtract,
+                strength: 1.0,
+                contrast: 1.4,
+                neutral_point: 0.5,
+                scale,
+                offset: (offset, offset),
+                pattern: TexturePattern::Noise,
+                bitmap: Some(bitmap()),
+                ..Texture::default()
+            };
+            let fast = render_single(p.clone(), false);
+            let gen = render_single(p, true);
+            assert!(
+                max_abs_diff(&fast, &gen) <= 1e-6,
+                "bitmap wash fast vs generic diff {} (scale {scale}, off {offset})",
+                max_abs_diff(&fast, &gen)
+            );
+        }
+    }
+
+    #[test]
     fn buildup_fastpath_matches_generic_with_texture() {
         let mut p = params_with(40.0);
         tex_btn(&mut p);
