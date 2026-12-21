@@ -550,19 +550,36 @@ pub fn jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32), FormatError> {
 /// has no alpha, so `is_color` reflects whether the RGB channels vary.
 fn decode_jpeg(bytes: &[u8], role: DecodeRole) -> Result<DecodedImage, FormatError> {
     let mut dec = zune_jpeg::JpegDecoder::new(bytes);
-    let ncomp = {
-        dec.decode_headers()
-            .map_err(|e| FormatError::Decode(format!("jpeg: {e:?}")))?;
-        dec.info()
-            .ok_or(FormatError::BadHeader("jpeg: no info"))?
-            .components
+    // Read + validate dimensions BEFORE decoding so an oversized image is
+    // rejected (guard_pixels) without allocating its pixel buffer.
+    dec.decode_headers()
+        .map_err(|e| FormatError::Decode(format!("jpeg: {e:?}")))?;
+    let info = dec.info().ok_or(FormatError::BadHeader("jpeg: no info"))?;
+    let (w, h, ncomp) = (
+        u32::from(info.width),
+        u32::from(info.height),
+        info.components,
+    );
+    if w == 0 || h == 0 {
+        return Err(FormatError::BadDimensions);
+    }
+    guard_pixels(u64::from(w) * u64::from(h))?;
+    // zune-jpeg outputs 1 channel for greyscale and 3 for RGB; a 4-channel
+    // (CMYK/YCCK) JPEG is not supported here — reject cleanly instead of
+    // indexing with the wrong stride.
+    let channels = match ncomp {
+        1 => 1usize,
+        3 => 3usize,
+        other => {
+            return Err(FormatError::Decode(format!(
+                "jpeg: unsupported {other} components (only 1/3)"
+            )))
+        }
     };
     let pixels = dec
         .decode()
         .map_err(|e| FormatError::Decode(format!("jpeg: {e:?}")))?;
-    let (w, h) = jpeg_dimensions(bytes)?;
     let n = (w as usize) * (h as usize);
-    let channels = if ncomp >= 3 { 3usize } else { 1 };
     if pixels.len() < n * channels {
         return Err(FormatError::Truncated);
     }
@@ -1416,6 +1433,24 @@ mod jpeg_tests {
         assert_eq!(read_dimensions(Path::new("a.jpeg"), JPEG8X8).unwrap().0, 8);
     }
 
+    #[test]
+    fn decode_jpeg_rejects_oversized_dimensions_before_allocating() {
+        // SOF0 declares 20000x20000 (400M px > MAX_PIXELS) -> Err from
+        // guard_pixels BEFORE decode() is called (no huge allocation).
+        const HUGE: &[u8] = &[
+            255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0,
+            67, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 255, 192, 0, 17, 8, 78, 32, 78, 32, 3, 1, 17, 0, 2, 17, 0, 3,
+            17, 0, 255, 196, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0,
+            12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0, 255, 217,
+        ];
+        assert!(
+            decode_for_texture(Path::new("huge.jpg"), HUGE).is_err(),
+            "oversized JPEG must be rejected"
+        );
+        assert!(jpeg_dimensions(HUGE).is_err(), "dimensions guard too");
+    }
     #[test]
     fn invalid_jpeg_returns_clean_error() {
         assert!(jpeg_dimensions(b"not a jpeg").is_err());
