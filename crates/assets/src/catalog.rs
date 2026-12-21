@@ -321,10 +321,23 @@ impl Catalog {
         report
     }
 
-    /// Adds a pre-built metadata entry. A duplicate id replaces the existing one.
+    /// Adds a pre-built metadata entry. Content-addressed: a duplicate `id`
+    /// (byte-identical file under a DIFFERENT name, common in Krita bundles)
+    /// does NOT duplicate the card — the existing entry keeps its `name`/
+    /// `source`, and the new file's names are recorded as `aliases` so
+    /// `find_asset_by_name` can resolve every alias without extra RAM/cards.
     pub fn insert(&mut self, meta: AssetMetadata) {
         if let Some(&i) = self.by_id.get(&meta.id) {
-            self.assets[i] = meta;
+            let incoming = alias_keys(&meta.name, &meta.source);
+            let existing = &mut self.assets[i];
+            for key in incoming {
+                if key == existing.name.to_ascii_lowercase()
+                    || existing.aliases.iter().any(|a| a == &key)
+                {
+                    continue;
+                }
+                existing.aliases.push(key);
+            }
             return;
         }
         self.by_id.insert(meta.id.clone(), self.assets.len());
@@ -404,6 +417,7 @@ impl Catalog {
             last_used_at: None,
             source: path.to_path_buf(),
             paintop_id,
+            aliases: Vec::new(),
         });
         Ok(())
     }
@@ -725,6 +739,23 @@ fn ext_lower(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
+}
+
+/// Lowercased names under which an asset can be looked up: its stem and its
+/// full file name. Used for content-collision aliases.
+fn alias_keys(name: &str, source: &Path) -> Vec<String> {
+    let mut v = Vec::new();
+    let stem = name.to_ascii_lowercase();
+    if !stem.is_empty() {
+        v.push(stem);
+    }
+    if let Some(fname) = source.file_name().and_then(|s| s.to_str()) {
+        let fname = fname.to_ascii_lowercase();
+        if !fname.is_empty() && fname != v.first().map(|s| s.as_str()).unwrap_or("") {
+            v.push(fname);
+        }
+    }
+    v
 }
 
 fn matches_ext(path: &Path, kind: AssetKind) -> bool {

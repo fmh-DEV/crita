@@ -25,7 +25,7 @@ use crita_brush_engine::{
     SensorId, Stabilization, TexturePattern, TexturingMode, TipShape,
 };
 
-use crate::{AssetId, Catalog};
+use crate::Catalog;
 
 // Cohesive private submodules (mechanical split; items re-imported below).
 mod brush_def;
@@ -1752,16 +1752,22 @@ fn map_stabilization(doc: &roxmltree::Document<'_>) -> Stabilization {
 }
 
 /// Like [`resolve_tip`] but with an explicit `BrushApplication`.
+/// Resolves a tip by name. `Ok((sampled, name))` on success; `Err(msg)` where
+/// `msg` distinguishes "not found in catalog" from "found but failed to
+/// decode" (the old `.ok()?` chain masked decode errors as not-found).
 fn resolve_tip_with_app(
     catalog: &mut Catalog,
     filename: &str,
     application: BrushApplication,
-) -> Option<(crita_brush_engine::SampledTip, String)> {
-    let meta = find_asset_by_name(catalog, filename, |k| k.is_tip())?;
-    let id = meta.id.clone();
+) -> Result<(crita_brush_engine::SampledTip, String), String> {
+    let meta = find_asset_by_name(catalog, filename, |k| k.is_tip())
+        .ok_or_else(|| "not found in catalog".to_owned())?;
     let name = meta.name.clone();
-    let sampled = catalog_to_sampled(catalog, &id, application)?;
-    Some((sampled, name))
+    let prepared = crate::prepare_tip(meta.id.clone(), meta.name.clone(), &meta.source)
+        .map_err(|e| format!("found but failed to decode: {e:?}"))?;
+    Some(prepared.to_sampled_tip(application))
+        .map(|s| (s, name))
+        .ok_or_else(|| "found but failed to prepare".to_owned())
 }
 
 /// Resolves a catalogued texture by CONTENT hash: `md5_b64` (Krita
@@ -1897,32 +1903,44 @@ fn find_asset_by_name(
         .and_then(|s| s.to_str())
         .unwrap_or(filename)
         .to_ascii_lowercase();
-    catalog
+    // Does the request spell an extension explicitly? Then prefer the asset
+    // whose source/name carries that exact extension, so a `foo.png` request
+    // does not resolve to a byte-colliding `foo.gbr`.
+    let want_ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    let name_matches = |m: &crate::AssetMetadata| -> bool {
+        let n = m.name.to_ascii_lowercase();
+        n == want_stem
+            || n == want_full
+            || m.aliases.iter().any(|a| a == &want_stem || a == &want_full)
+            || m.source
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|f| f.eq_ignore_ascii_case(filename))
+                .unwrap_or(false)
+    };
+    let candidates: Vec<&crate::AssetMetadata> = catalog
         .assets()
         .iter()
         .filter(|m| kind_ok(m.kind))
-        .find(|m| {
-            let n = m.name.to_ascii_lowercase();
-            n == want_stem
-                || n == want_full
-                || m.source
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|f| f.eq_ignore_ascii_case(filename))
+        .collect();
+    // Exact-extension preference first (only when an extension was requested).
+    if let Some(ext) = &want_ext {
+        if let Some(m) = candidates.iter().find(|m| {
+            name_matches(m)
+                && m.source
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case(ext))
                     .unwrap_or(false)
-        })
-        .cloned()
-}
-
-/// Builds an engine `SampledTip` from a catalogued tip asset (bitmap decoded).
-fn catalog_to_sampled(
-    catalog: &mut Catalog,
-    id: &AssetId,
-    application: BrushApplication,
-) -> Option<crita_brush_engine::SampledTip> {
-    let meta = catalog.get(id)?;
-    let prepared = crate::prepare_tip(meta.id.clone(), meta.name.clone(), &meta.source).ok()?;
-    Some(prepared.to_sampled_tip(application))
+        }) {
+            return Some((*m).clone());
+        }
+    }
+    candidates.into_iter().find(|m| name_matches(m)).cloned()
 }
 
 /// Extracts a preset display name from the XML (for `KppHeader`/`read_kpp`).

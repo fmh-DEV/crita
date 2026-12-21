@@ -43,6 +43,13 @@ pub struct AssetMetadata {
     /// (e.g. `defaultbrush` / Pixel Engine, `colorsmudge`, `deformbrush`).
     /// `None` for kinds other than `BrushPreset`.
     pub paintop_id: Option<String>,
+    /// OTHER names (lowercased stems / file names) that point to the same
+    /// content — added when a second file with the same `AssetId` (identical
+    /// bytes) but a different name is indexed. `name`/`source` keep the FIRST
+    /// occurrence; aliases let `find_asset_by_name` resolve every name without
+    /// duplicating the card/bitmap (Krita ships byte-identical tips under
+    /// different names, e.g. `U_Circle_shape_5.gbr` == `bokey_circle.gbr`).
+    pub aliases: Vec<String>,
 }
 
 impl AssetMetadata {

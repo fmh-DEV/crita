@@ -45,7 +45,7 @@ pub(super) fn map_brush_definition(
         // the old default instead of scaling a leftover 1x1 dot.
         let mut resolved = false;
         match resolve_tip_with_app(catalog, filename, application) {
-            Some((sampled, name)) => {
+            Ok((sampled, name)) => {
                 p.sampled = sampled;
                 p.brush_type = BrushType::Predefined;
                 resolved = true;
@@ -71,9 +71,7 @@ pub(super) fn map_brush_definition(
                     }
                 }
             }
-            None => report
-                .warnings
-                .push(format!("tip '{filename}' not found in catalog")),
+            Err(why) => report.warnings.push(format!("tip '{filename}' {why}")),
         }
         // Predefined tips ALSO carry `useAutoSpacing`/`autoSpacingCoeff` on the
         // <Brush> (e.g. cd_hsv_impressionism: useAutoSpacing=1 coeff=0.11).
@@ -258,14 +256,13 @@ pub(super) fn map_legacy_inline_tip(
     let filename = a("filename").unwrap_or("");
     let def_type = a("type").unwrap_or("");
     if !filename.is_empty() || matches!(def_type, "gbr" | "gih" | "png") {
-        if let Some((sampled, name)) =
-            resolve_tip_with_app(catalog, filename, BrushApplication::AlphaMask)
-        {
-            p.sampled = sampled;
-            p.brush_type = BrushType::Predefined;
-            report.mapped_fields.push(format!("tip: {def_type} {name}"));
-        } else {
-            report.warnings.push(format!("tip '{filename}' not found"));
+        match resolve_tip_with_app(catalog, filename, BrushApplication::AlphaMask) {
+            Ok((sampled, name)) => {
+                p.sampled = sampled;
+                p.brush_type = BrushType::Predefined;
+                report.mapped_fields.push(format!("tip: {def_type} {name}"));
+            }
+            Err(why) => report.warnings.push(format!("tip '{filename}' {why}")),
         }
     } else {
         map_auto_attrs(def, &mut p.tip);

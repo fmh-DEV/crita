@@ -2483,3 +2483,130 @@ fn rate_and_lightness_are_gated_by_their_switches() {
         rep2.unsupported_fields
     );
 }
+
+#[test]
+fn content_identical_tips_resolve_under_both_names() {
+    // Two byte-identical files under different names (Krita ships
+    // U_Circle_shape_5.gbr == bokey_circle.gbr). One AssetId (one card), but a
+    // preset asking for EITHER name must resolve.
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("crita_alias_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tips = dir.join("tips");
+    std::fs::create_dir_all(&tips).unwrap();
+    let bytes = crate::format::tests::gbr_bytes(8, 8, 1, 10, &[200u8; 64]);
+    std::fs::write(tips.join("U_Circle_shape_5.gbr"), &bytes).unwrap();
+    std::fs::write(tips.join("bokey_circle.gbr"), &bytes).unwrap();
+    let (mut cat, _) = Catalog::scan(&dir);
+
+    // ONE card (same content => same AssetId), with the other name as an alias.
+    let tips_count = cat.assets().iter().filter(|m| m.kind.is_tip()).count();
+    assert_eq!(tips_count, 1, "byte-identical tips collapse to one card");
+    let names: Vec<String> = cat
+        .assets()
+        .iter()
+        .flat_map(|m| {
+            let mut v = vec![m.name.to_ascii_lowercase()];
+            v.extend(m.aliases.iter().cloned());
+            v
+        })
+        .collect();
+    assert!(
+        names.contains(&"u_circle_shape_5".to_string()),
+        "alias present: {names:?}"
+    );
+    assert!(
+        names.contains(&"bokey_circle".to_string()),
+        "alias present: {names:?}"
+    );
+
+    // Either name resolves to the same bitmap.
+    for want in ["U_Circle_shape_5.gbr", "bokey_circle.gbr"] {
+        let xml = format!(
+            r#"<Preset name="P" paintopid="paintbrush">
+                <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="{want}" scale="1" spacing="0.1"/>]]></param>
+            </Preset>"#
+        );
+        let (p, rep) = map_preset_xml(&xml, &mut cat, Some(want)).unwrap();
+        assert!(
+            rep.warnings.is_empty(),
+            "{want} resolved: {:?}",
+            rep.warnings
+        );
+        assert_eq!(p.brush_type, BrushType::Predefined);
+        assert_eq!((p.sampled.bitmap.width, p.sampled.bitmap.height), (8, 8));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_asset_by_name_prefers_requested_extension() {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("crita_ext_pref_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tips = dir.join("tips");
+    std::fs::create_dir_all(&tips).unwrap();
+    // Same stem "foo", different extensions, DIFFERENT sizes (so we can tell them
+    // apart): foo.png 8x8, foo.gbr 12x12.
+    let mut png = Vec::new();
+    {
+        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut png), 8, 8);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[90u8; 64]).unwrap();
+    }
+    std::fs::write(tips.join("foo.png"), &png).unwrap();
+    std::fs::write(
+        tips.join("foo.gbr"),
+        crate::format::tests::gbr_bytes(12, 12, 1, 10, &[10u8; 144]),
+    )
+    .unwrap();
+    let (mut cat, _) = Catalog::scan(&dir);
+
+    for (want, w) in [("foo.png", 8u32), ("foo.gbr", 12u32)] {
+        let xml = format!(
+            r#"<Preset name="P" paintopid="paintbrush">
+                <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="{want}" scale="1" spacing="0.1"/>]]></param>
+            </Preset>"#
+        );
+        let (p, rep) = map_preset_xml(&xml, &mut cat, Some(want)).unwrap();
+        assert!(rep.warnings.is_empty(), "{want}: {:?}", rep.warnings);
+        assert_eq!(
+            p.sampled.bitmap.width, w,
+            "{want} resolved to the requested extension ({}x{})",
+            p.sampled.bitmap.width, p.sampled.bitmap.height
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tip_found_but_undecodable_reports_decode_warning() {
+    // A .gbr file with a valid header but truncated pixel data → decode fails.
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("crita_decode_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tips = dir.join("tips");
+    std::fs::create_dir_all(&tips).unwrap();
+    // Valid 8x8 header but only 4 pixel bytes (truncated) → decode error.
+    let bytes = crate::format::tests::gbr_bytes(8, 8, 1, 10, &[7u8; 4]);
+    std::fs::write(tips.join("broken.gbr"), &bytes).unwrap();
+    let (mut cat, _) = Catalog::scan(&dir);
+
+    let xml = r#"<Preset name="P" paintopid="paintbrush">
+        <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="broken.gbr" scale="1" spacing="0.1"/>]]></param>
+    </Preset>"#;
+    let (_, rep) = map_preset_xml(xml, &mut cat, Some("P")).unwrap();
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("failed to decode")),
+        "decode warning (not 'not found'): {:?}",
+        rep.warnings
+    );
+    assert!(
+        !rep.warnings.iter().any(|w| w.contains("not found")),
+        "must NOT say 'not found': {:?}",
+        rep.warnings
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -55,6 +55,7 @@ fn meta(id: &str, name: &str, kind: BrushAssetKind, tags: &[&str], source: &str)
         last_used_at: None,
         source: PathBuf::from(source),
         paintop_id: None,
+        aliases: Vec::new(),
     }
 }
 

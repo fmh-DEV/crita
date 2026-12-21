@@ -501,6 +501,7 @@ fn index_bundle_file(
         last_used_at: None,
         source: path.to_path_buf(),
         paintop_id,
+        aliases: Vec::new(),
     });
     Ok(())
 }
