@@ -102,6 +102,47 @@ def _set_foreground(view, rgb):
         pass
 
 
+def _png_export_info():
+    """A PNG `InfoObject` with explicit default options so `exportImage` does not
+    pop the interactive "PNG options" dialog. `InfoObject` only accepts known
+    keys; each set is guarded so an older/newer Krita can't raise."""
+    info = InfoObject()
+    opts = {
+        "alpha": True,
+        "compression": 6,
+        "interlaced": False,
+        "indexed": False,
+        "forceSRGB": False,
+        "saveSRGBProfile": False,
+        "storeAuthor": False,
+        "storeMetaData": False,
+        "transparencyFillcolor": [255, 255, 255],
+    }
+    for k, v in opts.items():
+        try:
+            info.setProperty(k, v)
+        except Exception:
+            pass
+    return info
+
+
+def _silent_close(doc):
+    """Close a temporary document without the "Save changes?" prompt, so the
+    bridge never blocks on a modal dialog."""
+    try:
+        doc.setBatchmode(True)
+    except Exception:
+        pass
+    try:
+        doc.setModified(False)
+    except Exception:
+        pass
+    try:
+        doc.close()
+    except Exception:
+        pass
+
+
 def _stroke_point_class():
     """Return the LibKis `StrokePoint` class if this Krita exposes it, else None.
 
@@ -188,11 +229,20 @@ def render(payload, allowed_roots=None):
     w, h = int(payload["width"]), int(payload["height"])
     bg, fg = payload["background_rgb"], payload["fg_rgb"]
     doc = None
-    was_batch = None
+    prev_batch = None
     try:
+        try:
+            prev_batch = instance.batchmode()
+            instance.setBatchmode(True)
+        except Exception:
+            prev_batch = None
         doc = instance.createDocument(w, h, "parity_render", "RGBA", "U8", "", 72.0)
         if doc is None:
             return {"ok": False, "preset_resolved": resolved_name, "error": "createDocument failed"}
+        try:
+            doc.setBatchmode(True)
+        except Exception:
+            pass
         window = instance.activeWindow()
         if window is None:
             return {
@@ -223,7 +273,7 @@ def render(payload, allowed_roots=None):
         doc.waitForDone()
         elapsed_ms = (time.time() - t0) * 1000.0
         doc.refreshProjection()
-        exported = bool(doc.exportImage(out_path, InfoObject())) and os.path.exists(out_path)
+        exported = bool(doc.exportImage(out_path, _png_export_info())) and os.path.exists(out_path)
         if not exported:
             return {
                 "ok": False,
@@ -242,8 +292,10 @@ def render(payload, allowed_roots=None):
         return {"ok": False, "preset_resolved": resolved_name, "error": repr(e)}
     finally:
         if doc is not None:
+            _silent_close(doc)
+        if prev_batch is not None:
             try:
-                doc.close()
+                instance.setBatchmode(prev_batch)
             except Exception:
                 pass
 
@@ -294,12 +346,29 @@ def prepare_manual(payload, parity_dir):
 
 def export_manual(doc, ref_path, parity_dir, case_id):
     """Export the (hand-drawn) document to `ref_path` and record krita_meta."""
+    instance = Krita.instance()
+    prev_batch = None
     try:
+        try:
+            prev_batch = instance.batchmode()
+            instance.setBatchmode(True)
+        except Exception:
+            prev_batch = None
+        try:
+            doc.setBatchmode(True)
+        except Exception:
+            pass
         doc.waitForDone()
         doc.refreshProjection()
-        ok = bool(doc.exportImage(ref_path, InfoObject())) and os.path.exists(ref_path)
+        ok = bool(doc.exportImage(ref_path, _png_export_info())) and os.path.exists(ref_path)
     except Exception as e:
         return {"ok": False, "error": repr(e)}
+    finally:
+        if prev_batch is not None:
+            try:
+                instance.setBatchmode(prev_batch)
+            except Exception:
+                pass
     try:
         meta_path = os.path.join(parity_dir, "krita_meta.json")
         meta = {}

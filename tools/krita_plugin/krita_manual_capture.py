@@ -39,12 +39,40 @@ def save_current_as(parity_dir, case_id):
     if doc is None:
         print("No active document. Open the drawing you traced, then re-run.")
         return None
-    doc.waitForDone()
-    doc.refreshProjection()
-    ref_dir = os.path.join(parity_dir, "ref")
-    os.makedirs(ref_dir, exist_ok=True)
-    out = os.path.join(ref_dir, case_id + ".png")
-    ok = doc.exportImage(out, InfoObject()) and os.path.exists(out)
+    # Disable the interactive PNG-options dialog (batch mode + explicit options).
+    prev_batch = None
+    try:
+        prev_batch = instance.batchmode()
+        instance.setBatchmode(True)
+    except Exception:
+        prev_batch = None
+    try:
+        doc.setBatchmode(True)
+    except Exception:
+        pass
+    try:
+        doc.waitForDone()
+        doc.refreshProjection()
+        ref_dir = os.path.join(parity_dir, "ref")
+        os.makedirs(ref_dir, exist_ok=True)
+        out = os.path.join(ref_dir, case_id + ".png")
+        info = InfoObject()
+        for _k, _v in {
+            "alpha": True, "compression": 6, "interlaced": False, "indexed": False,
+            "forceSRGB": False, "saveSRGBProfile": False, "storeAuthor": False,
+            "storeMetaData": False, "transparencyFillcolor": [255, 255, 255],
+        }.items():
+            try:
+                info.setProperty(_k, _v)
+            except Exception:
+                pass
+        ok = doc.exportImage(out, info) and os.path.exists(out)
+    finally:
+        if prev_batch is not None:
+            try:
+                instance.setBatchmode(prev_batch)
+            except Exception:
+                pass
     print(("[%s] exported %s -> %s" % (case_id, ok, out)))
 
     meta_path = os.path.join(parity_dir, "krita_meta.json")

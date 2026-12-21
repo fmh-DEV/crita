@@ -166,7 +166,7 @@ class Bridge:
                 kids = root.childNodes()
                 layer = kids[0] if kids else root
                 has_pl = hasattr(layer, "paintLine")
-                doc.close()
+                k._silent_close(doc)
         except Exception:
             pass
         return {
@@ -191,7 +191,7 @@ class Bridge:
                 kids = root.childNodes()
                 layer = kids[0] if kids else root
                 node_methods = [m for m in dir(layer) if m.startswith("paint")]
-                doc.close()
+                k._silent_close(doc)
         except Exception:
             pass
         return {
@@ -278,10 +278,7 @@ class Bridge:
             return {"ok": False, "error": "no prepared document for case_id %r" % (cid,)}
         entry = self._prepared.pop(cid)
         r = k.export_manual(entry["doc"], entry["ref_path"], entry["parity_dir"], cid)
-        try:
-            entry["doc"].close()
-        except Exception:
-            pass
+        k._silent_close(entry["doc"])
         r["case_id"] = cid
         return r
 
