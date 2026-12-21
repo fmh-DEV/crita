@@ -90,6 +90,36 @@ pub(super) fn map_brush_definition(
                 p.size = (base * sc).clamp(1.0, 1000.0);
             }
         }
+        // Brush Mode adjustments (Krita KisColorfulBrush): only meaningful for
+        // LightnessMap/GradientMap (`uses_lightness_adjustments`), but harmless
+        // otherwise (adjust() ignores them for AlphaMask/ColorImage). Krita
+        // writes PascalCase (`AutoAdjustMidPoint`/`AdjustmentMidPoint`/…); accept
+        // camelCase too.
+        let attr =
+            |pascal: &str, camel: &str| brush.attribute(pascal).or_else(|| brush.attribute(camel));
+        if let Some(v) = attr("AutoAdjustMidPoint", "autoAdjustMidPoint") {
+            p.sampled.auto_midpoint = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Some(v) = attr("AdjustmentMidPoint", "adjustmentMidPoint")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            p.sampled.midpoint = v.clamp(0, 255) as u8;
+        }
+        if let Some(v) = attr("BrightnessAdjustment", "brightnessAdjustment")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+        {
+            p.sampled.brightness = v.clamp(-1.0, 1.0);
+        }
+        if let Some(v) = attr("ContrastAdjustment", "contrastAdjustment")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+        {
+            p.sampled.contrast = v.clamp(-1.0, 1.0);
+        }
+        // Refresh the auto midpoint cache so `adjust()` does not use a stale
+        // estimate after the tip/application changed.
+        if p.sampled.auto_midpoint {
+            p.sampled.refresh_auto_midpoint();
+        }
         if let Some(a) = angle_rad {
             p.tip.angle = a;
         }

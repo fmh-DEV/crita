@@ -2839,3 +2839,58 @@ fn real_texture_spellings_set_flags() {
         rep.unmapped_keys
     );
 }
+
+#[test]
+fn predefined_imports_brush_mode_adjustments() {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("crita_adj_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tips = dir.join("tips");
+    std::fs::create_dir_all(&tips).unwrap();
+    std::fs::write(
+        tips.join("t.gbr"),
+        crate::format::tests::gbr_bytes(8, 8, 1, 10, &[128u8; 64]),
+    )
+    .unwrap();
+    let (mut cat, _) = Catalog::scan(&dir);
+
+    // Manual midpoint + brightness/contrast (autoAdjustMidPoint=0).
+    let xml = r#"<Preset name="P" paintopid="paintbrush">
+        <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="t.gbr" brushApplication="2" AutoAdjustMidPoint="0" AdjustmentMidPoint="180" BrightnessAdjustment="0.25" ContrastAdjustment="-0.4"/>]]></param>
+    </Preset>"#;
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("P")).unwrap();
+    // (application is coerced to AlphaMask because this is a grayscale MASK tip;
+    // the adjustments are still imported and only take effect for Lightness/
+    // Gradient app on an IMAGE tip.)
+    assert!(!p.sampled.auto_midpoint, "AutoAdjustMidPoint=0 → manual");
+    assert_eq!(p.sampled.midpoint, 180, "AdjustmentMidPoint 180");
+    assert!(
+        (p.sampled.brightness - 0.25).abs() < 1e-6,
+        "brightness 0.25"
+    );
+    assert!((p.sampled.contrast - (-0.4)).abs() < 1e-6, "contrast -0.4");
+
+    // Auto midpoint: cache refreshed (non-zero), value in 0..=1.
+    let xml2 = r#"<Preset name="P" paintopid="paintbrush">
+        <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="t.gbr" brushApplication="2" AutoAdjustMidPoint="1" BrightnessAdjustment="0.1"/>]]></param>
+    </Preset>"#;
+    let (p2, _) = map_preset_xml(xml2, &mut cat, Some("P")).unwrap();
+    assert!(p2.sampled.auto_midpoint, "AutoAdjustMidPoint=1 → auto");
+    assert!(
+        (0.0..=1.0).contains(&p2.sampled.auto_midpoint_value)
+            && p2.sampled.auto_midpoint_value > 0.0,
+        "auto midpoint refreshed to the tip mean ({})",
+        p2.sampled.auto_midpoint_value
+    );
+    assert!((p2.sampled.brightness - 0.1).abs() < 1e-6);
+
+    // camelCase spelling also accepted.
+    let xml3 = r#"<Preset name="P" paintopid="paintbrush">
+        <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="t.gbr" brushApplication="2" autoAdjustMidPoint="0" adjustmentMidPoint="90" brightnessAdjustment="-0.2"/>]]></param>
+    </Preset>"#;
+    let (p3, _) = map_preset_xml(xml3, &mut cat, Some("P")).unwrap();
+    assert!(!p3.sampled.auto_midpoint);
+    assert_eq!(p3.sampled.midpoint, 90);
+    assert!((p3.sampled.brightness - (-0.2)).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
