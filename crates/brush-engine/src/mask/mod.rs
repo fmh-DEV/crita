@@ -409,8 +409,13 @@ impl AutoBrushMask {
                 let dy = my as f32 + 0.5 - hy - subpixel[1];
                 // Inverse rotate, then normalise by the (aspect/ratio-scaled)
                 // radii to [0,1] tip space centred at 0.5.
-                let lx = cos * dx + sin * dy;
-                let ly = -sin * dx + cos * dy;
+                // Same rotation convention as `with_tip_into_impl`
+                // (rx = cos*dx - sin*dy, ry = sin*dx + cos*dy): CCW in screen
+                // (Y-down) coords, matching Krita. The previous inverse rotation
+                // turned rotated Predefined/Text tips the wrong way (e.g. the
+                // 117x512 `books*.gih` spine drew `|||` instead of `===`).
+                let lx = cos * dx - sin * dy;
+                let ly = sin * dx + cos * dy;
                 let u = lx / (2.0 * rw) + 0.5;
                 let v = ly / (2.0 * rh) + 0.5;
                 let coverage = if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
