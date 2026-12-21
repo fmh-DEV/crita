@@ -1120,7 +1120,7 @@ pub fn map_preset_xml(
     let consumed = CONSUMED_KEYS
         .with(|c| c.borrow_mut().take())
         .unwrap_or_default();
-    report_unsupported(&params, &doc, &mut report, &consumed);
+    report_unsupported(&params, &doc, &mut report, &consumed, is_pixel);
     finish_key_audit(&params, &mut report, consumed);
     if !is_pixel {
         report
@@ -1516,6 +1516,7 @@ fn report_unsupported(
     doc: &roxmltree::Document<'_>,
     report: &mut KppImportReport,
     consumed: &HashSet<String>,
+    is_pixel: bool,
 ) {
     // Prefix groups: real `.kpp` families that are intentionally NOT mapped here
     // (owned by another paint op, unported, or purely informational). A `None`
@@ -1532,7 +1533,6 @@ fn report_unsupported(
         ("ColorSource", Some("ColorSource")),
         ("SmudgeRadius", Some("SmudgeRadius")),
         ("SmudgeLength", Some("SmudgeLength")),
-        ("ColorRate", Some("ColorRate")),
         ("Texture/Pattern/Mode", Some("Texture mode")),
         // NOTE: `Rate*`/`PressureRate` (Krita KisRateOption — airbrush/timing) and
         // `LightnessStrength*`/`PressureLightnessStrength` (LightnessMap option)
@@ -1602,6 +1602,18 @@ fn report_unsupported(
             continue;
         }
         if EXACT_RECOGNIZED.contains(&k.as_str()) {
+            if !report.recognized_keys.iter().any(|r| r == k) {
+                report.recognized_keys.push(k.clone());
+            }
+            continue;
+        }
+        // ColorRate is exclusive to Color Smudge; the 30 paintbrush presets carry
+        // it as inert leftovers. For the Pixel Engine silence it; keep it
+        // reported for other (non-pixel) engines.
+        if k.starts_with("ColorRate") {
+            if !is_pixel {
+                push_unique(&mut report.unsupported_fields, "ColorRate");
+            }
             if !report.recognized_keys.iter().any(|r| r == k) {
                 report.recognized_keys.push(k.clone());
             }

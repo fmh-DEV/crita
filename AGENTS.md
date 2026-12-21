@@ -21,11 +21,15 @@ Paint-style production workflow). Rust, GPL-3.0-or-later. Name: Crita
    comments. Everything stays GPL-3.0-or-later.
 6. One task per request. Small diffs, reviewed by the human before applying.
 
-## Status: phase 0 (design)
+## Status: Pixel Engine parity validation
 
-Do NOT scaffold crates, do NOT add dependencies, do NOT restructure the repo
-without explicit instruction. Architecture is still being decided. Open
-questions live in docs/decisions/ (ADRs).
+Six active crates: `brush-engine` (zero-dependency painting core), `assets`
+(Krita resource/catalog/import), `engine`, `input`, `render` and `ui-egui`.
+The Pixel Engine (paintopid `paintbrush` / `KisBrushOp` / `defaultbrush`) is
+being validated for visual parity against Krita 6: a deterministic golden test
+and a `krita_parity` side-by-side bridge (tools/krita_plugin) drive the
+comparison. Other paint engines (colorsmudge, mypaint, sketch, spray, …) are
+out of the current scope. Open questions live in docs/decisions/ (ADRs).
 
 ## Environment (dev machine)
 

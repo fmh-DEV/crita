@@ -2974,6 +2974,56 @@ mod texture_mode_tests {
     }
 
     #[test]
+    fn hard_mix_threshold_is_neutral_point_via_adjust_remap() {
+        // `Texture::adjust` now remaps the sample piecewise so the ORIGINAL
+        // neutral_point lands on 0.5. HardMixPhoto/Sof t cut at 0.5 in the
+        // adjusted domain == the original neutral_point (no double offset).
+        for n in [0.25f32, 0.5, 0.75] {
+            let t = Texture {
+                mode: TexturingMode::HardMixPhotoshop,
+                neutral_point: n,
+                ..Texture::default()
+            };
+            // A raw sample just above n must be bright (1); just below n dark (0).
+            let above = t.adjust((n + 0.05).min(0.95), false);
+            let below = t.adjust((n - 0.05).max(0.05), false);
+            assert!(
+                (apply_texture(&t, 0.5, above, 1.0) - 1.0).abs() < 1e-6,
+                "n={n}: acima do neutral → 1 (adjusted {above})"
+            );
+            assert!(
+                (apply_texture(&t, 0.5, below, 1.0) - 0.0).abs() < 1e-6,
+                "n={n}: abaixo do neutral → 0 (adjusted {below})"
+            );
+            // At the neutral point the adjusted sample is exactly 0.5 (the cut).
+            assert!(
+                (t.adjust(n, false) - 0.5).abs() < 1e-3,
+                "n={n}: adjust(neutral) == 0.5 ({})",
+                t.adjust(n, false)
+            );
+        }
+        // Softer variant cuts at the same place at half weight.
+        let ts = Texture {
+            mode: TexturingMode::HardMixSofterPhotoshop,
+            neutral_point: 0.25,
+            strength: 1.0,
+            ..Texture::default()
+        };
+        let a = ts.adjust(0.30, false);
+        let b = ts.adjust(0.20, false);
+        // Softer: msk + (target-msk)*eff*0.5; target=1 so at msk=1 → 1.0.
+        assert!(
+            (apply_texture(&ts, 1.0, a, 1.0) - 1.0).abs() < 1e-6,
+            "softer acima → 1"
+        );
+        // Below neutral: target 0 → msk + (0-1)*1*0.5 = 0.5 at msk=1.
+        assert!(
+            (apply_texture(&ts, 1.0, b, 1.0) - 0.5).abs() < 1e-6,
+            "softer abaixo → 0.5"
+        );
+    }
+
+    #[test]
     fn height_modes_use_the_sample_as_height() {
         let h = Texture {
             mode: TexturingMode::Height,

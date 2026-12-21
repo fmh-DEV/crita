@@ -2894,3 +2894,33 @@ fn predefined_imports_brush_mode_adjustments() {
     assert!((p3.sampled.brightness - (-0.2)).abs() < 1e-6);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn color_rate_silenced_for_pixel_reported_for_smudge() {
+    let keys = r#"
+        <param name="ColorRateValue" type="float">0.28</param>
+        <param name="ColorRateUseCurve" type="bool">true</param>
+        <param name="ColorRateSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>"#;
+    // paintbrush → silent (inert leftover; ColorRate is Color Smudge-only).
+    let px = format!("<Preset paintopid=\"paintbrush\" name=\"P\">{keys}</Preset>");
+    let mut cat = Catalog::default();
+    let (_, rep) = map_preset_xml(&px, &mut cat, Some("P")).unwrap();
+    assert!(
+        !rep.unsupported_fields.iter().any(|f| f == "ColorRate"),
+        "pixel: ColorRate silenciado: {:?}",
+        rep.unsupported_fields
+    );
+    assert!(
+        !rep.unmapped_keys.iter().any(|k| k.starts_with("ColorRate")),
+        "pixel: não unmapped: {:?}",
+        rep.unmapped_keys
+    );
+    // colorsmudge → still reported.
+    let sm = format!("<Preset paintopid=\"colorsmudge\" name=\"S\">{keys}</Preset>");
+    let (_, rep2) = map_preset_xml(&sm, &mut cat, Some("S")).unwrap();
+    assert!(
+        rep2.unsupported_fields.iter().any(|f| f == "ColorRate"),
+        "smudge: ColorRate reportado: {:?}",
+        rep2.unsupported_fields
+    );
+}

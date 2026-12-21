@@ -1018,16 +1018,16 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
             msk + (target - msk) * eff
         }
         TexturingMode::HardMixPhotoshop => {
-            // Binary around the neutral point: near-white samples keep the mask,
-            // dark samples open it fully.
-            let n = texture.neutral_point.clamp(0.0, 1.0);
-            let target = if t >= n { 1.0 } else { 0.0 };
+            // Binary cut AFTER `Texture::adjust`, which already remapped the
+            // sample so the original `neutral_point` sits at 0.5 (Krita
+            // KisTextureMaskInfo). So the threshold is 0.5 — applying the
+            // (pre-remap) neutral_point again here would double-offset it.
+            let target = if t >= 0.5 { 1.0 } else { 0.0 };
             msk + (target - msk) * eff
         }
         TexturingMode::HardMixSofterPhotoshop => {
             // Softer hard mix: the same binary target mixed at half weight.
-            let n = texture.neutral_point.clamp(0.0, 1.0);
-            let target = if t >= n { 1.0 } else { 0.0 };
+            let target = if t >= 0.5 { 1.0 } else { 0.0 };
             msk + (target - msk) * eff * 0.5
         }
         // Height: the sample caps the mask (a raised ridge keeps coverage only
