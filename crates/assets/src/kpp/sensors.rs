@@ -32,6 +32,57 @@ pub(super) fn find_attr_value<'a>(slice: &'a str, name: &str) -> Option<&'a str>
     None
 }
 
+/// One parsed sensor entry from a Krita sensor blob: the id, its own curve, the
+/// `is_active` flag, and the extra attributes the brush-engine `SensorData`
+/// already models (DrawingAngle angleOffset/lockedAngleMode/fanCorners*, and
+/// Fade/Distance/Time length/isPeriodic).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SensorSpec {
+    pub id: SensorId,
+    pub curve: Option<CubicCurve>,
+    pub active: bool,
+    pub angle_offset: f64,
+    pub locked_angle_mode: bool,
+    pub fan_corners: bool,
+    pub fan_corners_step: i32,
+    pub length: Option<i32>,
+    pub is_periodic: bool,
+}
+
+/// Parses the shared attributes (both <params>/<ChildSensor> and the textual
+/// fallback operate on the same names). `get` returns an attribute value.
+fn parse_extra<'a>(
+    mut get: impl FnMut(&str) -> Option<&'a str>,
+) -> (f64, bool, bool, i32, Option<i32>, bool) {
+    let angle_offset = get("angleOffset")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let locked_angle_mode = get("lockedAngleMode")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let fan_corners = get("fanCornersEnabled")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let fan_corners_step = get("fanCornersStep")
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(30);
+    let length = get("length")
+        .or_else(|| get("duration"))
+        .and_then(|v| v.trim().parse::<i32>().ok());
+    let is_periodic = get("is_periodic")
+        .or_else(|| get("isPeriodic"))
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    (
+        angle_offset,
+        locked_angle_mode,
+        fan_corners,
+        fan_corners_step,
+        length,
+        is_periodic,
+    )
+}
+
 /// Handles:
 /// - `<params id="sensorslist">` with nested `<params id="…">` children (each
 ///   may carry `is_active` and a `<curve>`);
@@ -40,8 +91,8 @@ pub(super) fn find_attr_value<'a>(slice: &'a str, name: &str) -> Option<&'a str>
 ///
 /// A textual fallback (regex-free scan for `id="…"`) is used only when the XML
 /// fails to parse.
-pub(super) fn sensors_from_blob(blob: &str) -> Vec<(SensorId, Option<CubicCurve>, bool)> {
-    let mut out: Vec<(SensorId, Option<CubicCurve>, bool)> = Vec::new();
+pub(super) fn sensors_from_blob(blob: &str) -> Vec<SensorSpec> {
+    let mut out: Vec<SensorSpec> = Vec::new();
     let cleaned = strip_doctype(blob);
     if let Ok(doc) = roxmltree::Document::parse(cleaned.trim()) {
         // Real Krita 5 `sensorslist` blobs use `<ChildSensor id="…">` children;
@@ -69,7 +120,25 @@ pub(super) fn sensors_from_blob(blob: &str) -> Vec<(SensorId, Option<CubicCurve>
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(CubicCurve::from_string);
-            out.push((sid, curve, active));
+            let (
+                angle_offset,
+                locked_angle_mode,
+                fan_corners,
+                fan_corners_step,
+                length,
+                is_periodic,
+            ) = parse_extra(|k| n.attribute(k));
+            out.push(SensorSpec {
+                id: sid,
+                curve,
+                active,
+                angle_offset,
+                locked_angle_mode,
+                fan_corners,
+                fan_corners_step,
+                length,
+                is_periodic,
+            });
         };
         // Any `<params>` node carrying a sensor id (covers both the single-blob
         // and the sensorslist-with-children shapes; the outer `sensorslist`
@@ -135,7 +204,25 @@ pub(super) fn sensors_from_blob(blob: &str) -> Vec<(SensorId, Option<CubicCurve>
                 Some(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
                 None => true,
             };
-            out.push((sid, curve, active));
+            let (
+                angle_offset,
+                locked_angle_mode,
+                fan_corners,
+                fan_corners_step,
+                length,
+                is_periodic,
+            ) = parse_extra(|k| find_attr_value(scope, k));
+            out.push(SensorSpec {
+                id: sid,
+                curve,
+                active,
+                angle_offset,
+                locked_angle_mode,
+                fan_corners,
+                fan_corners_step,
+                length,
+                is_periodic,
+            });
         }
         rest = consumed;
     }

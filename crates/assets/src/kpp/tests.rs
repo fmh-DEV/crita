@@ -582,14 +582,17 @@ fn sensors_from_blob_textual_fallback_does_not_steal_next_curve() {
     let broken = r#"<params id="fuzzy"></params><params id="pressure" x=%><curve>0,0;0.1,1;1,1;</curve></params>"#;
     let parsed = sensors_from_blob(broken);
     assert_eq!(parsed.len(), 2, "dois sensores: {parsed:?}");
-    assert_eq!(parsed[0].0, SensorId::FuzzyPerDab);
+    assert_eq!(parsed[0].id, SensorId::FuzzyPerDab);
     assert!(
-        parsed[0].1.is_none(),
+        parsed[0].curve.is_none(),
         "fuzzy sem <curve> fica None: {:?}",
-        parsed[0].1
+        parsed[0].curve
     );
-    assert_eq!(parsed[1].0, SensorId::Pressure);
-    let curve = parsed[1].1.as_ref().expect("pressure tem a própria curva");
+    assert_eq!(parsed[1].id, SensorId::Pressure);
+    let curve = parsed[1]
+        .curve
+        .as_ref()
+        .expect("pressure tem a própria curva");
     assert!(
         (curve.value(0.1) - 1.0).abs() < 0.05,
         "curva do pressure value(0.1)≈1 ({})",
@@ -608,10 +611,10 @@ fn sensors_from_blob_parses_childsensor_is_active() {
         </params>"#;
     let parsed = sensors_from_blob(blob);
     assert_eq!(parsed.len(), 2, "{parsed:?}");
-    assert_eq!(parsed[0].0, SensorId::Pressure);
-    assert!(!parsed[0].2, "pressure is_active=false preservado");
-    assert_eq!(parsed[1].0, SensorId::TiltElevation);
-    assert!(parsed[1].2, "declination is_active=true");
+    assert_eq!(parsed[0].id, SensorId::Pressure);
+    assert!(!parsed[0].active, "pressure is_active=false preservado");
+    assert_eq!(parsed[1].id, SensorId::TiltElevation);
+    assert!(parsed[1].active, "declination is_active=true");
 }
 
 #[test]
@@ -622,10 +625,14 @@ fn sensors_from_blob_childsensor_textual_fallback_scopes_curves() {
     let broken = r#"<ChildSensor id="fuzzy"></ChildSensor><ChildSensor id="pressure" x=%><curve>0,0;0.1,1;1,1;</curve></ChildSensor>"#;
     let parsed = sensors_from_blob(broken);
     assert_eq!(parsed.len(), 2, "{parsed:?}");
-    assert_eq!(parsed[0].0, SensorId::FuzzyPerDab);
-    assert!(parsed[0].1.is_none(), "fuzzy sem curva: {:?}", parsed[0].1);
-    assert_eq!(parsed[1].0, SensorId::Pressure);
-    let c = parsed[1].1.as_ref().expect("pressure tem curva");
+    assert_eq!(parsed[0].id, SensorId::FuzzyPerDab);
+    assert!(
+        parsed[0].curve.is_none(),
+        "fuzzy sem curva: {:?}",
+        parsed[0].curve
+    );
+    assert_eq!(parsed[1].id, SensorId::Pressure);
+    let c = parsed[1].curve.as_ref().expect("pressure tem curva");
     assert!((c.value(0.1) - 1.0).abs() < 0.05);
 
     // is_active=false in the textual fallback.
@@ -633,7 +640,7 @@ fn sensors_from_blob_childsensor_textual_fallback_scopes_curves() {
         r#"<ChildSensor id='pressure' is_active='0' x=%><curve>0,0;1,1;</curve></ChildSensor>"#;
     let p2 = sensors_from_blob(broken2);
     assert_eq!(p2.len(), 1);
-    assert!(!p2[0].2, "is_active=0 no fallback textual");
+    assert!(!p2[0].active, "is_active=0 no fallback textual");
 }
 
 #[test]
@@ -772,7 +779,7 @@ fn sensor_blob_parses_krita_ids_and_sensorslist() {
             <params id="pressure" is_active="false"><curve>0,1;1,0;</curve></params>
         </params>"#;
     let parsed = sensors_from_blob(blob);
-    let ids: Vec<SensorId> = parsed.iter().map(|(id, _, _)| *id).collect();
+    let ids: Vec<SensorId> = parsed.iter().map(|s| s.id).collect();
     assert_eq!(
         ids,
         vec![
@@ -783,14 +790,14 @@ fn sensor_blob_parses_krita_ids_and_sensorslist() {
             SensorId::Pressure,
         ]
     );
-    assert!((parsed[0].1.as_ref().unwrap().value(0.5) - 1.0).abs() < 0.05);
-    assert!(!parsed[4].2, "is_active=false respeitado");
-    assert!((parsed[4].1.as_ref().unwrap().value(0.0) - 1.0).abs() < 0.05);
+    assert!((parsed[0].curve.as_ref().unwrap().value(0.5) - 1.0).abs() < 0.05);
+    assert!(!parsed[4].active, "is_active=false respeitado");
+    assert!((parsed[4].curve.as_ref().unwrap().value(0.0) - 1.0).abs() < 0.05);
 
     // Single-sensor blob.
     let one = sensors_from_blob(r#"<params id="fuzzy"><curve>0,0;1,1;</curve></params>"#);
     assert_eq!(one.len(), 1);
-    assert_eq!(one[0].0, SensorId::FuzzyPerDab);
+    assert_eq!(one[0].id, SensorId::FuzzyPerDab);
     assert_eq!(
         sensor_id_from_blob(r#"<params id='declination'/>"#),
         Some(SensorId::TiltElevation),
@@ -2751,4 +2758,84 @@ fn b64_encode(bytes: &[u8]) -> String {
         });
     }
     s
+}
+
+#[test]
+fn childsensor_drawingangle_propagates_extra_attrs() {
+    let xml = r#"<Preset name="P" paintopid="paintbrush">
+        <param name="PressureRotation" type="bool">true</param>
+        <param name="RotationSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="sensorslist"> <ChildSensor id="drawingangle" angleOffset="90" lockedAngleMode="1" fanCornersEnabled="1" fanCornersStep="15"/> </params>]]></param>
+    </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("P")).unwrap();
+    let da = p
+        .rotation_option
+        .sensors
+        .iter()
+        .find(|s| s.id == SensorId::DrawingAngle)
+        .expect("DrawingAngle present");
+    assert_eq!(da.angle_offset, 90.0, "angleOffset 90");
+    assert!(da.locked_angle_mode, "lockedAngleMode 1");
+    assert!(da.fan_corners, "fanCornersEnabled 1");
+    assert_eq!(da.fan_corners_step, 15, "fanCornersStep 15");
+}
+
+#[test]
+fn textual_fallback_preserves_drawingangle_attrs() {
+    // Malformed XML → textual fallback must still read the attributes.
+    let blob = r#"<ChildSensor id="drawingangle" angleOffset="45" lockedAngleMode="1" fanCornersEnabled="1" fanCornersStep="20" x=%/>"#;
+    let parsed = sensors_from_blob(blob);
+    assert_eq!(parsed.len(), 1);
+    let s = &parsed[0];
+    assert_eq!(s.id, SensorId::DrawingAngle);
+    assert_eq!(s.angle_offset, 45.0);
+    assert!(s.locked_angle_mode);
+    assert!(s.fan_corners);
+    assert_eq!(s.fan_corners_step, 20);
+}
+
+#[test]
+fn length_and_periodic_propagate_for_fade() {
+    let xml = r#"<Preset name="P" paintopid="paintbrush">
+        <param name="PressureSize" type="bool">true</param>
+        <param name="SizeSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="sensorslist"> <ChildSensor id="fade" length="60" is_periodic="1"/> </params>]]></param>
+    </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("P")).unwrap();
+    let fade = p
+        .size_option
+        .sensors
+        .iter()
+        .find(|s| s.id == SensorId::Fade)
+        .expect("Fade present");
+    assert_eq!(fade.length, 60, "length propagated");
+    assert!(fade.is_periodic, "is_periodic propagated");
+}
+
+#[test]
+fn real_texture_spellings_set_flags() {
+    // Krita writes UseSoftTexturing + AutoInvertOnErase.
+    let xml = r#"<Preset name="P" paintopid="paintbrush">
+        <param name="Texture/Pattern/Enabled" type="bool">true</param>
+        <param name="Texture/Pattern/PatternFileName" type="string"><![CDATA[Graphite_RealGrain_01.png]]></param>
+        <param name="Texture/Pattern/UseSoftTexturing" type="bool">true</param>
+        <param name="Texture/Pattern/AutoInvertOnErase" type="bool">true</param>
+    </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("P")).unwrap();
+    assert!(
+        p.texture.soft_texturing,
+        "UseSoftTexturing → soft_texturing"
+    );
+    assert!(
+        p.texture.auto_invert_for_eraser,
+        "AutoInvertOnErase → auto_invert_for_eraser"
+    );
+    assert!(
+        !rep.unmapped_keys
+            .iter()
+            .any(|k| k.contains("SoftTexturing") || k.contains("AutoInvert")),
+        "consumed, not unmapped: {:?}",
+        rep.unmapped_keys
+    );
 }

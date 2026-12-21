@@ -908,7 +908,10 @@ pub fn map_preset_xml(
                     .push(format!("Texture/Pattern/TexturingMode ({})", mode.label()));
             }
         }
-        if let Some(v) = bool_param("Texture/Pattern/SoftTexturing") {
+        // Krita writes `UseSoftTexturing`; accept the older `SoftTexturing` too.
+        if let Some(v) = bool_param("Texture/Pattern/UseSoftTexturing")
+            .or_else(|| bool_param("Texture/Pattern/SoftTexturing"))
+        {
             p.texture.soft_texturing = v;
         }
         if let Some(v) = f32_param("Texture/Pattern/Brightness") {
@@ -946,7 +949,10 @@ pub fn map_preset_xml(
         if let Some(v) = bool_param("Texture/Pattern/Invert") {
             p.texture.invert = v;
         }
-        if let Some(v) = bool_param("Texture/Pattern/AutoInvertForEraser") {
+        // Krita writes `AutoInvertOnErase`; accept `AutoInvertForEraser` too.
+        if let Some(v) = bool_param("Texture/Pattern/AutoInvertOnErase")
+            .or_else(|| bool_param("Texture/Pattern/AutoInvertForEraser"))
+        {
             p.texture.auto_invert_for_eraser = v;
         }
         let mut resolved = false;
@@ -1313,17 +1319,16 @@ fn map_curve_option_params_into(
 
     // ---- sensors from the `<Opt>Sensor` blob (Krita 5, authoritative) ------
     let sensor_blob = param(&format!("{opt}Sensor"));
-    let blob_sensors: Vec<(SensorId, Option<CubicCurve>, bool)> =
-        sensor_blob.map(sensors_from_blob).unwrap_or_default();
+    let blob_sensors: Vec<SensorSpec> = sensor_blob.map(sensors_from_blob).unwrap_or_default();
     // A real (non-identity) curve on an ACTIVE sensor is the one we promote as
     // the common curve; only when no active sensor carries one do we fall back
     // to an inactive sensor's curve (explained at the promotion site below).
     let active_curve = blob_sensors
         .iter()
-        .find(|(_, c, active)| *active && c.as_ref().is_some_and(|cv| !cv.is_identity()));
+        .find(|sp| sp.active && sp.curve.as_ref().is_some_and(|cv| !cv.is_identity()));
     let inactive_curve = blob_sensors
         .iter()
-        .find(|(_, c, active)| !*active && c.as_ref().is_some_and(|cv| !cv.is_identity()));
+        .find(|sp| !sp.active && sp.curve.as_ref().is_some_and(|cv| !cv.is_identity()));
     let promoted_curve = active_curve.or(inactive_curve);
     let blob_has_valid = promoted_curve.is_some();
 
@@ -1355,12 +1360,22 @@ fn map_curve_option_params_into(
     let mut replaced = false;
     if !blob_sensors.is_empty() {
         let mut list: Vec<SensorData> = Vec::new();
-        for (sid, curve, active) in &blob_sensors {
-            let mut sd = SensorData::new(*sid);
-            sd.is_active = *active;
-            if let Some(cv) = curve {
+        for sp in &blob_sensors {
+            let mut sd = SensorData::new(sp.id);
+            sd.is_active = sp.active;
+            if let Some(cv) = &sp.curve {
                 sd.curve = cv.clone();
             }
+            // DrawingAngle extra attrs + Fade/Distance/Time length/isPeriodic
+            // (already modelled by the brush-engine `SensorData`).
+            sd.angle_offset = sp.angle_offset;
+            sd.locked_angle_mode = sp.locked_angle_mode;
+            sd.fan_corners = sp.fan_corners;
+            sd.fan_corners_step = sp.fan_corners_step;
+            if let Some(len) = sp.length {
+                sd.length = len;
+            }
+            sd.is_periodic = sp.is_periodic;
             list.push(sd);
         }
         target.sensors = list;
@@ -1431,7 +1446,7 @@ fn map_curve_option_params_into(
         && target.use_same_curve
         && blob_has_valid
     {
-        if let Some((_, Some(cv), _)) = promoted_curve {
+        if let Some(cv) = promoted_curve.and_then(|sp| sp.curve.as_ref()) {
             target.common_curve = cv.clone();
             any = true;
         }
@@ -1480,10 +1495,7 @@ fn map_sensor_id(id: &str) -> Option<SensorId> {
 /// tests use it; the importer calls `sensors_from_blob` directly).
 #[cfg(test)]
 fn sensor_id_from_blob(blob: &str) -> Option<SensorId> {
-    sensors_from_blob(blob)
-        .into_iter()
-        .next()
-        .map(|(id, _, _)| id)
+    sensors_from_blob(blob).into_iter().next().map(|s| s.id)
 }
 
 /// Parses a Krita sensor blob into `(SensorId, curve?, is_active)` entries.
@@ -1559,8 +1571,6 @@ fn report_unsupported(
         ("Sharpness/alignoutline", None),
         ("Texture/Pattern/Name", None), // display name (PatternFileName used)
         ("Texture/Pattern/Pattern", None),
-        ("Texture/Pattern/AutoInvertOnErase", None),
-        ("Texture/Pattern/UseSoftTexturing", None),
     ];
     // Exact-key recognized keys (safe: no prefix swallowing). The `h`/`s`/`v`
     // families (Hue/Saturation/Value of `KisHSVOption`) are mapped in the
