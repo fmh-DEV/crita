@@ -80,11 +80,30 @@ pub(crate) fn effective_spacing_px(
 /// the short axis, otherwise a 200 px circle's spacing is used for a thin
 /// ellipse and the stroke gets dotted/seamed (e.g. `SK2-06`, whose tip ratio is
 /// 1.0 with the thinning done entirely by a tilt-driven `Ratio` curve).
+#[cfg(test)]
 pub(crate) fn effective_spacing_px_ratio(
     params: &PixelBrushParams,
     scale: f32,
     spacing_val: f32,
     ratio: f32,
+) -> (f32, f32) {
+    // Static convention: the tip's own angle (no dynamic Rotation option).
+    effective_spacing_px_ratio_rot(params, scale, spacing_val, ratio, params.tip.angle)
+}
+
+/// Rotation-aware spacing. For Predefined/Text BITMAP tips Krita's
+/// `characteristicSize` is the **axis-aligned bounding box of the tip AFTER
+/// rotation** (`transform.mapRect(originalRect).size()`, with
+/// `normalizeAngle(shape.rotation() + brush@angle)`), so a 117x512 tip at 15 deg
+/// is 136x292 px, not 65x284 — the step must use the AABB, otherwise the narrow
+/// pre-rotation axis (26 px) makes the stroke ~2x too dense. Auto / spikes>2
+/// tips keep the plain (non-AABB) behaviour.
+pub(crate) fn effective_spacing_px_ratio_rot(
+    params: &PixelBrushParams,
+    scale: f32,
+    spacing_val: f32,
+    ratio: f32,
+    rotation: f32,
 ) -> (f32, f32) {
     let ds = params.device_scale.max(1.0);
     let width_doc = (params.size * scale) / ds;
@@ -112,13 +131,17 @@ pub(crate) fn effective_spacing_px_ratio(
         None
     };
     let (wx_doc, wy_doc) = if let Some(short_frac) = bitmap_aspect {
-        // Long axis = full diameter; short axis = diameter * (short/long), then
-        // the dynamic Ratio still squeezes the vertical axis on top.
-        if params.sampled.bitmap.width >= params.sampled.bitmap.height {
+        // Pre-rotation tip extents: long axis = full diameter, short axis =
+        // diameter * (short/long), the dynamic Ratio squeezing the vertical.
+        let (w0, h0) = if params.sampled.bitmap.width >= params.sampled.bitmap.height {
             (width_doc, width_doc * short_frac * ratio.clamp(0.0, 1.0))
         } else {
             (width_doc * short_frac, width_doc * ratio.clamp(0.0, 1.0))
-        }
+        };
+        // Krita `characteristicSize` = AABB of the ROTATED tip: |w0*cos|+|h0*sin|.
+        let c = rotation.cos().abs();
+        let s = rotation.sin().abs();
+        (w0 * c + h0 * s, w0 * s + h0 * c)
     } else if params.tip.spikes > 2 {
         (width_doc, width_doc)
     } else {
@@ -160,8 +183,16 @@ pub(crate) fn spacing_for(
     metrics: &StrokeMetrics,
 ) -> (f32, f32) {
     let spacing_val = option_scale(&params.spacing_option, input, metrics);
-    // Use the per-dab (dynamic) ratio, not just the tip's static ratio.
-    effective_spacing_px_ratio(params, dyn_.size, spacing_val, dyn_.geometry.ratio)
+    // Use the per-dab (dynamic) ratio AND the per-dab total rotation
+    // (`dyn_.geometry.rotation` = tip.angle + Rotation option) so the
+    // Predefined-tip step follows Krita's post-rotation AABB.
+    effective_spacing_px_ratio_rot(
+        params,
+        dyn_.size,
+        spacing_val,
+        dyn_.geometry.ratio,
+        dyn_.geometry.rotation,
+    )
 }
 
 /// Marca (inclusive, px do documento) tocada por um dab na posição `pos`

@@ -3761,3 +3761,72 @@ mod predefined_spacing_tests {
         assert!((ax - 240.0 * 0.83).abs() < 0.5 && (ay - 240.0 * 0.83).abs() < 0.5);
     }
 }
+
+#[cfg(test)]
+mod post_rotation_aabb_tests {
+    use super::super::*;
+    use crate::tip::{BrushType, GrayTile, SampledTip};
+
+    fn books_params() -> PixelBrushParams {
+        // 117x512 tip, size such that H0 = 284.4 (size*512/512) and W0 = 65.0
+        // (size*117/512); spacing 0.41; ratio 1.
+        let mut p = PixelBrushParams {
+            size: 284.4,
+            spacing: 0.41,
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        p.tip.ratio = 1.0;
+        p.tip.spikes = 2;
+        p.brush_type = BrushType::Predefined;
+        p.sampled = SampledTip {
+            bitmap: GrayTile::from_fn(117, 512, |_, _| 1.0),
+            ..SampledTip::default()
+        };
+        p
+    }
+
+    #[test]
+    fn predefined_bitmap_step_uses_post_rotation_aabb() {
+        let p = books_params();
+        let close = |a: f32, b: f32| (a - b).abs() < 0.6;
+
+        // 0° → identical to the pre-rotation step (W0=65, H0=284.4).
+        let (sx0, sy0) = effective_spacing_px_ratio_rot(&p, 1.0, 1.0, 1.0, 0.0);
+        assert!(close(sx0, 26.65), "0°: sx~26.65 (got {sx0})");
+        assert!(close(sy0, 116.60), "0°: sy~116.60 (got {sy0})");
+
+        // 15° → AABB widens X to ~136.4 → sx ~55.93; sy ~119.55.
+        let (sx15, sy15) = effective_spacing_px_ratio_rot(&p, 1.0, 1.0, 1.0, 15f32.to_radians());
+        assert!(close(sx15, 55.93), "15°: sx~55.93 (got {sx15})");
+        assert!(close(sy15, 119.55), "15°: sy~119.55 (got {sy15})");
+
+        // 90° → axes swapped.
+        let (sx90, sy90) =
+            effective_spacing_px_ratio_rot(&p, 1.0, 1.0, 1.0, std::f32::consts::FRAC_PI_2);
+        assert!(close(sx90, 116.60), "90°: sx~116.60 (got {sx90})");
+        assert!(close(sy90, 26.65), "90°: sy~26.65 (got {sy90})");
+    }
+
+    #[test]
+    fn auto_circular_tip_does_not_inflate_at_45deg() {
+        // Auto/spikes<=2 (circle) must NOT get the rectangular AABB (which would
+        // inflate a circle by sqrt(2) at 45°); the plain ratio behaviour stays.
+        let mut p = PixelBrushParams {
+            size: 100.0,
+            spacing: 0.5,
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        p.tip.spikes = 2;
+        p.tip.ratio = 1.0;
+        p.brush_type = BrushType::Auto;
+        let a = effective_spacing_px_ratio_rot(&p, 1.0, 1.0, 1.0, 0.0);
+        let b = effective_spacing_px_ratio_rot(&p, 1.0, 1.0, 1.0, std::f32::consts::FRAC_PI_4);
+        assert_eq!(
+            a, b,
+            "auto circle: 45° == 0° (no sqrt2 inflation): {a:?} vs {b:?}"
+        );
+        assert!((a.0 - 50.0).abs() < 0.5 && (a.1 - 50.0).abs() < 0.5);
+    }
+}
