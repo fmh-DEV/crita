@@ -1675,8 +1675,10 @@ fn color_dynamics_value_range_is_0_1() {
 }
 
 #[test]
-fn rate_and_lightness_strength_stay_reported() {
-    // Not ported: Rate + LightnessStrength remain explicitly reported.
+fn rate_reported_as_airbrush_lightness_only_when_active() {
+    // Rate is KisRateOption (airbrush), NOT Color dynamics: reported with the
+    // "Airbrush: Rate" label only when PressureRate=true. LightnessStrength is
+    // only reported when PressureLightnessStrength=true (here absent → silent).
     let xml = r#"<Preset paintopid="paintbrush" name="RL">
             <param name="PressureRate" type="bool">true</param>
             <param name="RateValue" type="float">1</param>
@@ -1684,14 +1686,26 @@ fn rate_and_lightness_strength_stay_reported() {
         </Preset>"#;
     let mut cat = Catalog::default();
     let (_, rep) = map_preset_xml(xml, &mut cat, Some("RL")).unwrap();
-    assert!(rep
-        .unsupported_fields
-        .iter()
-        .any(|f| f == "Color dynamics: Rate"));
-    assert!(rep
-        .unsupported_fields
-        .iter()
-        .any(|f| f == "Color dynamics: Lightness strength"));
+    assert!(
+        rep.unsupported_fields.iter().any(|f| f == "Airbrush: Rate"),
+        "{:?}",
+        rep.unsupported_fields
+    );
+    assert!(
+        !rep.unsupported_fields
+            .iter()
+            .any(|f| f.contains("Color dynamics")),
+        "no 'Color dynamics' labels: {:?}",
+        rep.unsupported_fields
+    );
+    // Lightness switch absent → silent.
+    assert!(
+        !rep.unsupported_fields
+            .iter()
+            .any(|f| f.contains("Lightness")),
+        "inactive Lightness not reported: {:?}",
+        rep.unsupported_fields
+    );
 }
 
 #[test]
@@ -2405,4 +2419,67 @@ fn predefined_svg_tip_resolves_with_scale_times_max_dimension() {
         p.size
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rate_and_lightness_are_gated_by_their_switches() {
+    // Rate keys present but PressureRate=false → silent (recognized, not
+    // unsupported, not unmapped). It is KisRateOption (airbrush), not Color
+    // dynamics, so even when ON the label must be "Airbrush: Rate".
+    let off = r#"<Preset paintopid="paintbrush" name="R">
+        <param name="PressureRate" type="bool">false</param>
+        <param name="RateValue" type="float">1</param>
+        <param name="RateSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+        <param name="PressureLightnessStrength" type="bool">false</param>
+        <param name="LightnessStrengthValue" type="float">1</param>
+        <param name="LightnessStrengthSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+    </Preset>"#;
+    let mut cat = Catalog::default();
+    let (_, rep) = map_preset_xml(off, &mut cat, Some("R")).unwrap();
+    assert!(
+        !rep.unsupported_fields
+            .iter()
+            .any(|f| f.contains("Rate") || f.contains("Lightness")),
+        "OFF: no Rate/Lightness unsupported: {:?}",
+        rep.unsupported_fields
+    );
+    assert!(
+        !rep.unmapped_keys.iter().any(|k| k.starts_with("Rate")
+            || k.starts_with("Lightness")
+            || k == "PressureRate"
+            || k == "PressureLightnessStrength"),
+        "OFF: not unmapped: {:?}",
+        rep.unmapped_keys
+    );
+
+    // ON → the CORRECT labels.
+    let on = r#"<Preset paintopid="paintbrush" name="R">
+        <param name="PressureRate" type="bool">true</param>
+        <param name="RateValue" type="float">1</param>
+        <param name="PressureLightnessStrength" type="bool">true</param>
+        <param name="LightnessStrengthValue" type="float">1</param>
+    </Preset>"#;
+    let (_, rep2) = map_preset_xml(on, &mut cat, Some("R")).unwrap();
+    assert!(
+        rep2.unsupported_fields
+            .iter()
+            .any(|f| f == "Airbrush: Rate"),
+        "Rate ON → 'Airbrush: Rate': {:?}",
+        rep2.unsupported_fields
+    );
+    assert!(
+        !rep2
+            .unsupported_fields
+            .iter()
+            .any(|f| f.contains("Color dynamics")),
+        "never 'Color dynamics' for Rate/Lightness: {:?}",
+        rep2.unsupported_fields
+    );
+    assert!(
+        rep2.unsupported_fields
+            .iter()
+            .any(|f| f == "Lightness strength"),
+        "Lightness ON → 'Lightness strength': {:?}",
+        rep2.unsupported_fields
+    );
 }

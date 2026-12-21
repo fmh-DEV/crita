@@ -1522,20 +1522,10 @@ fn report_unsupported(
         ("SmudgeLength", Some("SmudgeLength")),
         ("ColorRate", Some("ColorRate")),
         ("Texture/Pattern/Mode", Some("Texture mode")),
-        // Color dynamics NOT ported (still reported, never silent): Rate and
-        // LightnessStrength have no engine equivalent yet. Darken/Mix/Hue/
-        // Saturation/Value ARE mapped now (see the color-dynamics block), so
-        // they are no longer listed here.
-        ("Rate", Some("Color dynamics: Rate")),
-        (
-            "LightnessStrength",
-            Some("Color dynamics: Lightness strength"),
-        ),
-        ("PressureRate", Some("Color dynamics: Rate")),
-        (
-            "PressureLightnessStrength",
-            Some("Color dynamics: Lightness strength"),
-        ),
+        // NOTE: `Rate*`/`PressureRate` (Krita KisRateOption — airbrush/timing) and
+        // `LightnessStrength*`/`PressureLightnessStrength` (LightnessMap option)
+        // are NOT Color dynamics and are gated at runtime below: reported only
+        // when their Pressure<Opt> switch is true, otherwise silently recognized.
         // ---- recognized / informational (silent) ----
         ("PaintOpSettings/", None), // airbrush: also mapped in the airbrush block
         ("AirbrushOption/", None),  // airbrush: mapped in the airbrush block
@@ -1588,6 +1578,15 @@ fn report_unsupported(
     // (skip from unsupported), so a mapped key that shares a prefix with a
     // KNOWN_GROUP (e.g. `ColorSource/Type` vs `ColorSource`) never becomes a
     // false positive.
+    // Krita `KisRateOption` (airbrush/timing) and `LightnessStrength` (LightnessMap)
+    // are distinct options, NOT Color dynamics. Report them only when their
+    // `Pressure<Opt>` switch is actually on; otherwise the presence of the keys is
+    // just the (always-written) curve/sensor bundle and must be silent.
+    let as_bool = |v: &str| v == "1" || v.eq_ignore_ascii_case("true");
+    let switch_on = |name: &str| params.iter().any(|(k, v)| k == name && as_bool(v));
+    let rate_on = switch_on("PressureRate");
+    let lightness_on = switch_on("PressureLightnessStrength");
+
     for (k, _) in params {
         if consumed.contains(k) {
             continue;
@@ -1598,6 +1597,31 @@ fn report_unsupported(
             }
             continue;
         }
+        // Gated families: Rate (airbrush) + LightnessStrength (LightnessMap).
+        // On → reported with the CORRECT label; Off → silently recognized.
+        let is_rate = k.starts_with("Rate") || k == "PressureRate";
+        let is_lightness = k.starts_with("LightnessStrength") || k == "PressureLightnessStrength";
+        let gated_label: Option<&'static str> = if is_rate {
+            Some(if rate_on { "Airbrush: Rate" } else { "" })
+        } else if is_lightness {
+            Some(if lightness_on {
+                "Lightness strength"
+            } else {
+                ""
+            })
+        } else {
+            None
+        };
+        if let Some(label) = gated_label {
+            if !label.is_empty() {
+                push_unique(&mut report.unsupported_fields, label);
+            }
+            if !report.recognized_keys.iter().any(|r| r == k) {
+                report.recognized_keys.push(k.clone());
+            }
+            continue;
+        }
+
         let mut best: Option<(usize, Option<&'static str>)> = None;
         for (prefix, label) in KNOWN_GROUPS {
             if k.starts_with(prefix) {
