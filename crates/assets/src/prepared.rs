@@ -57,6 +57,11 @@ pub struct PreparedBrushTip {
     /// Suggested spacing (fraction of the diameter) from the source header, if
     /// any; the UI may seed the Spacing field from it (never applied silently).
     pub suggested_spacing: Option<f32>,
+    /// Extra `.gih` frames beyond frame 0 (multi-frame image hose); empty for a
+    /// single-frame tip. Shared via `Arc`.
+    pub frames: std::sync::Arc<[GrayTile]>,
+    /// Image-hose selection (mirrors the `.gih` header); `None` if single-frame.
+    pub hose: Option<crita_brush_engine::GihHose>,
 }
 
 impl PreparedBrushTip {
@@ -78,6 +83,8 @@ impl PreparedBrushTip {
             application,
             auto_midpoint: true,
             auto_midpoint_value: self.auto_midpoint,
+            frames: self.frames.clone(),
+            hose: self.hose,
             ..SampledTip::default()
         };
         // Coerce the application to what the tip supports (Krita clamps it).
@@ -130,7 +137,24 @@ fn tip_from_decoded(
         },
         auto_midpoint: mean,
         suggested_spacing: img.spacing,
+        frames: std::sync::Arc::from(Vec::new()),
+        hose: None,
     })
+}
+
+/// Maps the assets `GihSelectMode` to the engine's dependency-free `GihMode`.
+fn map_gih_mode(m: format::GihSelectMode) -> crita_brush_engine::GihMode {
+    use crita_brush_engine::GihMode as G;
+    match m {
+        format::GihSelectMode::Incremental => G::Incremental,
+        format::GihSelectMode::Random => G::Random,
+        format::GihSelectMode::Angular => G::Angular,
+        format::GihSelectMode::Pressure => G::Pressure,
+        format::GihSelectMode::TiltX => G::TiltX,
+        format::GihSelectMode::TiltY => G::TiltY,
+        format::GihSelectMode::Constant => G::Constant,
+        format::GihSelectMode::Unknown => G::Constant,
+    }
 }
 
 /// Builds a `PreparedTexture` from an already-decoded image.
@@ -178,7 +202,48 @@ pub fn prepare_tip_bytes(
     bytes: &[u8],
 ) -> Result<PreparedBrushTip, PrepareError> {
     let img = format::decode_for_tip(path, bytes)?;
-    tip_from_decoded(id, name, img)
+    let mut tip = tip_from_decoded(id, name, img)?;
+    // Multi-frame `.gih`: decode every cell and the selection ranks so the
+    // engine can pick a frame per dab. Frame 0 stays in `bitmap`.
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gih"))
+        .unwrap_or(false)
+    {
+        if let Ok(all) = format::decode_gih_all(bytes) {
+            if all.frames.len() > 1 {
+                let mut extra: Vec<GrayTile> = Vec::with_capacity(all.frames.len() - 1);
+                for f in all.frames.into_iter().skip(1) {
+                    if f.width == 0 || f.height == 0 {
+                        // A malformed cell would break dab sampling; skip it
+                        // (the hose still works with the remaining frames).
+                        continue;
+                    }
+                    extra.push(GrayTile::from_u8(f.width, f.height, f.coverage));
+                }
+                if !extra.is_empty() {
+                    let ranks = &all.header.ranks;
+                    let mode = ranks
+                        .first()
+                        .map(|r| map_gih_mode(r.mode))
+                        .unwrap_or(crita_brush_engine::GihMode::Incremental);
+                    let mut arr = [1u32, 1, 1];
+                    for (i, r) in ranks.iter().take(3).enumerate() {
+                        arr[i] = r.count.max(1);
+                    }
+                    tip.hose = Some(crita_brush_engine::GihHose {
+                        mode,
+                        ranks: arr,
+                        dim: all.header.dim,
+                        counter: 0,
+                    });
+                    tip.frames = std::sync::Arc::from(extra);
+                }
+            }
+        }
+    }
+    Ok(tip)
 }
 
 /// Decodes a texture/pattern file into a `PreparedTexture`.

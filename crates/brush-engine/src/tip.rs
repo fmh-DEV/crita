@@ -158,6 +158,59 @@ pub struct SampledTip {
     pub brightness: f32,
     /// Contrast adjustment in -1..=1 (Krita: contrastAdjustment).
     pub contrast: f32,
+    /// Extra `.gih` frames BEYOND frame 0 (the multi-frame image hose). Empty for
+    /// single-frame tips. `bitmap` stays = frame 0 (thumbnails/back-compat). Shared
+    /// via `Arc` so cloning a brush per dab is cheap.
+    pub frames: std::sync::Arc<[GrayTile]>,
+    /// Image-hose selection ranks (mirrors the `.gih` header). `None` for a
+    /// single-frame tip (no per-dab frame selection).
+    pub hose: Option<GihHose>,
+}
+
+/// `.gih` image-hose selection state (pure, per-stroke). Mirrors Krita
+/// `KisGihBrush`'s rank selection; the engine advances `counter` for
+/// `Incremental` and draws for `Random`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GihHose {
+    /// First rank's selection mode (the common single-rank case).
+    pub mode: crate::tip::GihMode,
+    /// Rank cell counts (product = total frames; index = flat cell index).
+    pub ranks: [u32; 3],
+    pub dim: u32,
+    /// Mutable incremental cursor (stored in the tip; the engine advances it
+    /// through `StrokeMetrics` instead, so this stays 0 in the brush params).
+    pub counter: u32,
+}
+
+/// Selection mode of a `.gih` hose (mirrors `format::GihSelectMode` so the
+/// engine stays dependency-free).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GihMode {
+    #[default]
+    Incremental,
+    Random,
+    Angular,
+    Pressure,
+    TiltX,
+    TiltY,
+    Constant,
+}
+
+impl GihHose {
+    /// Total frames declared (product of the rank counts).
+    pub fn total_frames(&self) -> u32 {
+        self.ranks
+            .iter()
+            .copied()
+            .filter(|&c| c > 0)
+            .product::<u32>()
+            .max(1)
+    }
+
+    /// Whether any rank uses Random (only then do we consume the RNG).
+    pub fn uses_random(&self) -> bool {
+        self.mode == GihMode::Random
+    }
 }
 
 impl Default for SampledTip {
@@ -171,6 +224,8 @@ impl Default for SampledTip {
             auto_midpoint_value: 0.5,
             brightness: 0.0,
             contrast: 0.0,
+            frames: std::sync::Arc::from(Vec::new()),
+            hose: None,
         }
     }
 }
@@ -199,6 +254,70 @@ impl SampledTip {
             self.application
         } else {
             supported[0]
+        }
+    }
+
+    /// Whether this tip is a multi-frame `.gih` image hose (frame selection active).
+    pub fn has_multiple_frames(&self) -> bool {
+        self.hose.is_some() && !self.frames.is_empty()
+    }
+
+    /// Frame at flat `index` (wraps), falling back to `bitmap` (frame 0).
+    pub fn frame_at(&self, index: u32) -> &GrayTile {
+        if self.frames.is_empty() {
+            return &self.bitmap;
+        }
+        // Frame 0 lives in `bitmap`; index 1..n lives in `frames`.
+        if index == 0 {
+            &self.bitmap
+        } else {
+            &self.frames[(index as usize - 1) % self.frames.len()]
+        }
+    }
+
+    /// PURE frame selection for one dab — no allocation, no RNG unless the hose
+    /// mode is Random. `counter` is the per-stroke incremental cursor, `rand01`
+    /// a caller-supplied uniform [0,1) (only used for Random), `input` provides
+    /// pressure/angle/tilt for the corresponding modes.
+    ///
+    /// Returns the flat frame index (0..total_frames). Single-frame tips return 0.
+    pub fn select_frame(
+        &self,
+        counter: u32,
+        rand01: f32,
+        input: &crate::sensors::SensorInput,
+    ) -> u32 {
+        let Some(hose) = &self.hose else {
+            return 0;
+        };
+        let total = hose.total_frames();
+        if total <= 1 {
+            return 0;
+        }
+        match hose.mode {
+            GihMode::Incremental => counter % total,
+            GihMode::Random => {
+                ((rand01.clamp(0.0, 0.999_999) * total as f32) as u32).min(total - 1)
+            }
+            GihMode::Angular => {
+                // Normalise the drawing angle to [0,1) of a full turn.
+                let a = input.drawing_angle.rem_euclid(std::f64::consts::TAU);
+                let f = (a / std::f64::consts::TAU) as f32;
+                ((f * total as f32) as u32).min(total - 1)
+            }
+            GihMode::Pressure => {
+                let p = input.sample.pressure.clamp(0.0, 1.0);
+                ((p * total as f32) as u32).min(total - 1)
+            }
+            GihMode::TiltX => {
+                let t = (input.sample.tilt.0.clamp(-1.0, 1.0) + 1.0) * 0.5;
+                ((t * total as f32) as u32).min(total - 1)
+            }
+            GihMode::TiltY => {
+                let t = (input.sample.tilt.1.clamp(-1.0, 1.0) + 1.0) * 0.5;
+                ((t * total as f32) as u32).min(total - 1)
+            }
+            GihMode::Constant => 0,
         }
     }
 
@@ -471,5 +590,127 @@ mod tests {
         assert!(s.effective_midpoint().is_finite());
         s.midpoint = 255;
         assert!((s.effective_midpoint() - 1.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod gih_select_tests {
+    use super::*;
+    use crate::sensors::{SensorInput, StrokeMetrics};
+    use crate::PenSample;
+
+    fn tip_with(hose: GihHose, frames: usize) -> SampledTip {
+        let extra: Vec<GrayTile> = (0..frames - 1).map(|_| GrayTile::dot()).collect();
+        SampledTip {
+            frames: std::sync::Arc::from(extra),
+            hose: Some(hose),
+            ..SampledTip::default()
+        }
+    }
+    fn input(
+        metrics: &mut StrokeMetrics,
+        pressure: f32,
+        tilt: (f32, f32),
+        angle: f64,
+    ) -> SensorInput {
+        let s = PenSample {
+            pos: (10.0, 0.0),
+            pressure,
+            tilt,
+            ..PenSample::mouse(10.0, 0.0)
+        };
+        let mut inp = metrics.register_dab(&s);
+        inp.drawing_angle = angle;
+        inp
+    }
+
+    #[test]
+    fn incremental_cycles_and_is_deterministic() {
+        let hose = GihHose {
+            mode: GihMode::Incremental,
+            ranks: [4, 1, 1],
+            dim: 1,
+            counter: 0,
+        };
+        let tip = tip_with(hose, 4);
+        let m = &mut StrokeMetrics::new(7);
+        let inp = input(m, 1.0, (0.0, 0.0), 0.0);
+        let seq: Vec<u32> = (0..8).map(|c| tip.select_frame(c, 0.0, &inp)).collect();
+        assert_eq!(seq, vec![0, 1, 2, 3, 0, 1, 2, 3]);
+        // Same counter → same frame (deterministic).
+        assert_eq!(
+            tip.select_frame(2, 0.9, &inp),
+            tip.select_frame(2, 0.1, &inp)
+        );
+    }
+
+    #[test]
+    fn random_uses_rand01_and_is_bounded() {
+        let hose = GihHose {
+            mode: GihMode::Random,
+            ranks: [4, 1, 1],
+            dim: 1,
+            counter: 0,
+        };
+        let tip = tip_with(hose, 4);
+        let m = &mut StrokeMetrics::new(1);
+        let inp = input(m, 1.0, (0.0, 0.0), 0.0);
+        assert_eq!(tip.select_frame(0, 0.0, &inp), 0);
+        assert_eq!(tip.select_frame(0, 0.99, &inp), 3);
+        assert_eq!(tip.select_frame(0, 0.5, &inp), 2);
+        for r in [0.0, 0.1, 0.3, 0.7, 0.99] {
+            assert!(tip.select_frame(0, r, &inp) < 4);
+        }
+    }
+
+    #[test]
+    fn pressure_angular_tilt_modes() {
+        let m = &mut StrokeMetrics::new(1);
+        let hose = |mode| GihHose {
+            mode,
+            ranks: [4, 1, 1],
+            dim: 1,
+            counter: 0,
+        };
+        // Pressure maps 0..1 → frame 0..3.
+        let tp = tip_with(hose(GihMode::Pressure), 4);
+        // Fresh metrics per sample: `register_dab` smooths pressure, so feeding
+        // 0 then 1 into the same metrics would read ~0.5.
+        let mut m0 = StrokeMetrics::new(1);
+        assert_eq!(
+            tp.select_frame(0, 0.0, &input(&mut m0, 0.0, (0.0, 0.0), 0.0)),
+            0
+        );
+        let mut m1 = StrokeMetrics::new(1);
+        assert_eq!(
+            tp.select_frame(0, 0.0, &input(&mut m1, 1.0, (0.0, 0.0), 0.0)),
+            3
+        );
+        // Angular maps a quarter turn (π/2 = 0.25) → frame 1 of 4.
+        let ta = tip_with(hose(GihMode::Angular), 4);
+        assert_eq!(
+            ta.select_frame(
+                0,
+                0.0,
+                &input(m, 1.0, (0.0, 0.0), std::f64::consts::FRAC_PI_2)
+            ),
+            1
+        );
+        // TiltX maps -1..1 → 0..3.
+        let tx = tip_with(hose(GihMode::TiltX), 4);
+        assert_eq!(tx.select_frame(0, 0.0, &input(m, 1.0, (-1.0, 0.0), 0.0)), 0);
+        assert_eq!(tx.select_frame(0, 0.0, &input(m, 1.0, (1.0, 0.0), 0.0)), 3);
+        // Constant always 0.
+        let tc = tip_with(hose(GihMode::Constant), 4);
+        assert_eq!(tc.select_frame(99, 0.9, &input(m, 1.0, (1.0, 1.0), 1.0)), 0);
+    }
+
+    #[test]
+    fn single_frame_returns_zero_no_rng() {
+        let tip = SampledTip::default(); // no hose, no frames
+        assert!(!tip.has_multiple_frames());
+        let m = &mut StrokeMetrics::new(1);
+        let inp = input(m, 1.0, (0.0, 0.0), 0.0);
+        assert_eq!(tip.select_frame(5, 0.9, &inp), 0);
     }
 }

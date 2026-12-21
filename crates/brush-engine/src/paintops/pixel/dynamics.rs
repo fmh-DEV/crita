@@ -304,6 +304,9 @@ pub(crate) struct DabDynamics {
     /// do diâmetro efetivo. 1 = subpixel puro (fast path); <1 arredonda o
     /// centro proporcionalmente. Nunca aloca.
     pub(crate) precision: f32,
+    /// Selected `.gih` frame index for this dab (0 for single-frame tips). The
+    /// frame is chosen here (`select_frame`); only Random consumes the RNG.
+    pub(crate) gih_frame: u32,
 }
 
 /// Krita: KisPaintOpUtils::paintFan — step (radians) of the drawing-angle
@@ -426,6 +429,24 @@ pub(crate) fn dynamics(
         }
         _ => 0,
     };
+    // Multi-frame `.gih`: pick this dab's frame. Only Random consumes the RNG
+    // (single-frame tips and other modes keep the exact same RNG stream).
+    let gih_frame = if params.sampled.has_multiple_frames() {
+        let counter = metrics.next_gih_counter();
+        let rand01 = if params
+            .sampled
+            .hose
+            .as_ref()
+            .is_some_and(|h| h.uses_random())
+        {
+            metrics.random_normalized() as f32
+        } else {
+            0.0
+        };
+        params.sampled.select_frame(counter, rand01, input)
+    } else {
+        0
+    };
     DabDynamics {
         size,
         opacity: option_scale(&params.opacity_option, input, metrics),
@@ -440,6 +461,7 @@ pub(crate) fn dynamics(
         background: params.background,
         source_seed,
         precision,
+        gih_frame,
     }
 }
 

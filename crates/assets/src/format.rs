@@ -346,49 +346,168 @@ fn decode_gimp_brush(b: &[u8]) -> Result<DecodedImage, FormatError> {
 /// `<ncells> <params…>` — followed by `ncells` concatenated `.gbr` blocks.
 /// Returns the offset just past the second `\n` (start of the first frame).
 /// Validates that both lines exist and `ncells >= 1`.
-/// Number of image-hose cells declared by a `.gih` header (`<ncells>` on line 2).
-/// Returns `None` when the header can't be parsed. Used to surface that only
-/// cell 0 is imported (multi-frame `.gih` is not fully supported in v1).
-pub fn gih_cell_count(b: &[u8]) -> Option<usize> {
-    let l1_end = b.iter().position(|&c| c == b'\n')?;
-    let l2_start = l1_end + 1;
-    let l2_rel_end = b[l2_start..].iter().position(|&c| c == b'\n')?;
-    let line = std::str::from_utf8(&b[l2_start..l2_start + l2_rel_end]).ok()?;
-    line.split_whitespace()
-        .next()?
-        .trim_end_matches(',')
-        .parse()
-        .ok()
+/// How a `.gih` image hose picks the cell for each dab (`sel0:<mode>` in the
+/// header, or higher `rankN` for multi-dimensional hoses). Mirrors GIMP/Krita
+/// `KisGihBrush` selection modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GihSelectMode {
+    Incremental,
+    Random,
+    Angular,
+    Pressure,
+    TiltX,
+    TiltY,
+    Constant,
+    /// A mode token we don't recognise (reported, not silently guessed).
+    Unknown,
 }
 
-fn parse_gih_first_frame_offset(b: &[u8]) -> Result<usize, FormatError> {
-    // Line 1: brush name (ignored) up to the first '\n'.
+impl GihSelectMode {
+    fn from_token(t: &str) -> GihSelectMode {
+        match t.to_ascii_lowercase().as_str() {
+            "incremental" => GihSelectMode::Incremental,
+            "random" => GihSelectMode::Random,
+            "angular" => GihSelectMode::Angular,
+            "pressure" => GihSelectMode::Pressure,
+            "tiltx" | "x" => GihSelectMode::TiltX,
+            "tilty" | "y" => GihSelectMode::TiltY,
+            "constant" => GihSelectMode::Constant,
+            _ => GihSelectMode::Unknown,
+        }
+    }
+}
+
+/// One selection "rank" of a hose (`rank{n}:<count> <sel{n}:<mode>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GihRank {
+    pub count: u32,
+    pub mode: GihSelectMode,
+}
+
+/// Parsed `.gih` header (two ASCII lines) — the SINGLE source of truth, shared
+/// by `decode_gih_all`, `gih_cell_count` and `parse_gih_first_frame_offset`.
+pub struct GihHeader {
+    pub ncells: u32,
+    /// `dim:1..3`.
+    pub dim: u32,
+    pub ranks: Vec<GihRank>,
+    /// Byte offset where the first `.gbr` frame begins (past the 2nd `\n`).
+    pub data_offset: usize,
+}
+
+/// Parses the two `.gih` header lines: name, then
+/// `<ncells> ncells:<n> dim:<d> rank0:<c> sel0:<mode> [rank1... sel1...] ...`.
+pub fn parse_gih_header(b: &[u8]) -> Result<GihHeader, FormatError> {
     let l1_end = b
         .iter()
         .position(|&c| c == b'\n')
         .ok_or(FormatError::BadHeader("gih missing first header line"))?;
     let l2_start = l1_end + 1;
-    // Line 2: "<ncells> <params…>" up to the next '\n'.
     let l2_rel_end = b[l2_start..]
         .iter()
         .position(|&c| c == b'\n')
         .ok_or(FormatError::BadHeader("gih missing second header line"))?;
     let l2_end = l2_start + l2_rel_end;
-    // First whitespace-separated integer token is `ncells`.
-    let line2 = &b[l2_start..l2_end];
-    let first_tok = line2
-        .split(|&c| c == b' ' || c == b'\t' || c == b'\r')
-        .find(|t| !t.is_empty())
-        .ok_or(FormatError::BadHeader("gih missing ncells"))?;
-    let ncells_str = std::str::from_utf8(first_tok)
-        .map_err(|_| FormatError::BadHeader("gih ncells not ASCII"))?;
-    let ncells: u32 = ncells_str
+    let line = std::str::from_utf8(&b[l2_start..l2_end])
+        .map_err(|_| FormatError::BadHeader("gih header not ASCII"))?;
+    let mut toks = line.split_whitespace();
+    let ncells: u32 = toks
+        .next()
+        .ok_or(FormatError::BadHeader("gih missing ncells"))?
+        .trim_end_matches(',')
         .parse()
         .map_err(|_| FormatError::BadHeader("gih ncells not an integer"))?;
     if ncells == 0 {
         return Err(FormatError::BadHeader("gih ncells == 0"));
     }
-    Ok(l2_end + 1)
+    let mut dim = 1u32;
+    let mut rank_counts: Vec<(usize, u32)> = Vec::new();
+    let mut rank_modes: Vec<(usize, GihSelectMode)> = Vec::new();
+    for tok in toks {
+        // Tokens are `key:value` (e.g. `dim:2`, `rank0:3`, `sel0:random`).
+        let Some((k, v)) = tok.split_once(':') else {
+            continue;
+        };
+        let v = v.trim_end_matches(',');
+        if k == "dim" {
+            dim = v.parse().unwrap_or(1).clamp(1, 3);
+        } else if let Some(idx) = k.strip_prefix("rank") {
+            if let Ok(i) = idx.parse::<usize>() {
+                rank_counts.push((i, v.parse().unwrap_or(1).max(1)));
+            }
+        } else if let Some(idx) = k.strip_prefix("sel") {
+            if let Ok(i) = idx.parse::<usize>() {
+                rank_modes.push((i, GihSelectMode::from_token(v)));
+            }
+        }
+    }
+    // Build one GihRank per declared rank index (default count 1, Constant).
+    let mut ranks: Vec<GihRank> = Vec::new();
+    if rank_counts.is_empty() {
+        ranks.push(GihRank {
+            count: ncells,
+            mode: rank_modes
+                .iter()
+                .find(|(i, _)| *i == 0)
+                .map(|(_, m)| *m)
+                .unwrap_or(GihSelectMode::Incremental),
+        });
+    } else {
+        rank_counts.sort_by_key(|(i, _)| *i);
+        for (i, count) in rank_counts {
+            let mode = rank_modes
+                .iter()
+                .find(|(mi, _)| *mi == i)
+                .map(|(_, m)| *m)
+                .unwrap_or(GihSelectMode::Incremental);
+            ranks.push(GihRank { count, mode });
+        }
+    }
+    Ok(GihHeader {
+        ncells,
+        dim,
+        ranks,
+        data_offset: l2_end + 1,
+    })
+}
+
+/// All decoded frames of a `.gih` (one `DecodedImage` per cell).
+pub struct DecodedGih {
+    pub header: GihHeader,
+    pub frames: Vec<DecodedImage>,
+}
+
+/// Decodes EVERY `.gbr` frame of a `.gih`.
+pub fn decode_gih_all(b: &[u8]) -> Result<DecodedGih, FormatError> {
+    let header = parse_gih_header(b)?;
+    let mut frames = Vec::with_capacity(header.ncells as usize);
+    let mut off = header.data_offset;
+    for _ in 0..header.ncells {
+        if off >= b.len() {
+            return Err(FormatError::Truncated);
+        }
+        let f = decode_gimp_brush(&b[off..])?;
+        // Advance past this frame: header_size(4) + width*height*bpp at the
+        // frame's own header (checked to avoid overrun on a truncated hose).
+        let fh = parse_gimp_brush_header(&b[off..])?;
+        let frame_len =
+            fh.data_offset as u64 + (fh.width as u64) * (fh.height as u64) * (fh.bpp as u64);
+        off = off
+            .checked_add(frame_len as usize)
+            .filter(|o| *o <= b.len())
+            .ok_or(FormatError::Truncated)?;
+        frames.push(f);
+    }
+    Ok(DecodedGih { header, frames })
+}
+
+/// Number of image-hose cells declared by a `.gih` header (`<ncells>` on line 2).
+pub fn gih_cell_count(b: &[u8]) -> Option<usize> {
+    parse_gih_header(b).ok().map(|h| h.ncells as usize)
+}
+
+fn parse_gih_first_frame_offset(b: &[u8]) -> Result<usize, FormatError> {
+    Ok(parse_gih_header(b)?.data_offset)
 }
 
 // ---- GIMP pattern (.pat) -----------------------------------------------------
@@ -933,5 +1052,71 @@ pub(crate) mod tests {
         // A single-cell hose is reported as 1 (not flagged multi-frame).
         let one = gih_bytes("one", &[f0]);
         assert_eq!(gih_cell_count(&one), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod gih_multi_tests {
+    use super::tests::*;
+    use super::*;
+
+    #[test]
+    fn parse_gih_header_multi_dim_ranks_modes() {
+        // dim:2 with two ranks; sel0:random, sel1:pressure.
+        let f = gbr_bytes(4, 4, 1, 10, &[0u8; 16]);
+        let mut gih =
+            b"hose\n4 ncells:4 dim:2 rank0:2 sel0:random rank1:2 sel1:pressure\n".to_vec();
+        for _ in 0..4 {
+            gih.extend_from_slice(&f);
+        }
+        let h = parse_gih_header(&gih).unwrap();
+        assert_eq!(h.ncells, 4);
+        assert_eq!(h.dim, 2);
+        assert_eq!(h.ranks.len(), 2);
+        assert_eq!(h.ranks[0].count, 2);
+        assert_eq!(h.ranks[0].mode, GihSelectMode::Random);
+        assert_eq!(h.ranks[1].count, 2);
+        assert_eq!(h.ranks[1].mode, GihSelectMode::Pressure);
+    }
+
+    #[test]
+    fn parse_gih_header_unknown_mode() {
+        let f = gbr_bytes(4, 4, 1, 10, &[0u8; 16]);
+        let mut gih = b"h\n2 ncells:2 dim:1 rank0:2 sel0:weirdmode\n".to_vec();
+        gih.extend_from_slice(&f);
+        gih.extend_from_slice(&f);
+        let h = parse_gih_header(&gih).unwrap();
+        assert_eq!(h.ranks[0].mode, GihSelectMode::Unknown);
+    }
+
+    #[test]
+    fn decode_gih_all_distinct_frames() {
+        // 3 frames with distinct coverage so we can prove they're all decoded.
+        let f0 = gbr_bytes(4, 3, 1, 10, &[0u8; 12]);
+        let f1 = gbr_bytes(4, 3, 1, 10, &[128u8; 12]);
+        let f2 = gbr_bytes(4, 3, 1, 10, &[255u8; 12]);
+        let mut gih = b"h\n3 ncells:3 dim:1 rank0:3 sel0:incremental\n".to_vec();
+        for f in [&f0, &f1, &f2] {
+            gih.extend_from_slice(f);
+        }
+        let all = decode_gih_all(&gih).unwrap();
+        assert_eq!(all.frames.len(), 3);
+        assert!(all.frames[0].coverage.iter().all(|&c| c == 0));
+        assert!(all.frames[1].coverage.iter().all(|&c| c == 128));
+        assert!(all.frames[2].coverage.iter().all(|&c| c == 255));
+    }
+
+    #[test]
+    fn decode_gih_all_variable_frame_dims_does_not_panic() {
+        // Real G_Sparks.gih has one frame with a different size — must not panic.
+        let f0 = gbr_bytes(4, 4, 1, 10, &[10u8; 16]);
+        let f1 = gbr_bytes(3, 4, 1, 10, &[20u8; 12]); // 3x4 vs 4x4
+        let mut gih = b"h\n2 ncells:2 dim:1 rank0:2 sel0:random\n".to_vec();
+        gih.extend_from_slice(&f0);
+        gih.extend_from_slice(&f1);
+        let all = decode_gih_all(&gih).unwrap();
+        assert_eq!(all.frames.len(), 2);
+        assert_eq!((all.frames[0].width, all.frames[0].height), (4, 4));
+        assert_eq!((all.frames[1].width, all.frames[1].height), (3, 4));
     }
 }

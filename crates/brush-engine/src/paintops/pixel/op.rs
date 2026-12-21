@@ -409,16 +409,26 @@ impl PixelBrush {
                 dyn_.tip_seed,
                 subpixel,
             ),
-            // Predefined and Text: a sampled bitmap (Krita uses the same
-            // KisImageMaskGenerator path for both). No per-dab randomness.
+            // Predefined and Text: a sampled bitmap. A multi-frame `.gih` picks a
+            // frame per dab (`dyn_.gih_frame`, chosen in `dynamics`); frame 0 is
+            // used otherwise (identical to before for single-frame tips).
             crate::tip::BrushType::Predefined | crate::tip::BrushType::Text => {
-                AutoBrushMask::from_sampled_into(
-                    buf,
-                    radius,
-                    &dyn_.geometry,
-                    &params.sampled,
-                    subpixel,
-                )
+                if params.sampled.has_multiple_frames() {
+                    let frame = params.sampled.frame_at(dyn_.gih_frame).clone();
+                    let tip = crate::tip::SampledTip {
+                        bitmap: frame,
+                        ..params.sampled.clone()
+                    };
+                    AutoBrushMask::from_sampled_into(buf, radius, &dyn_.geometry, &tip, subpixel)
+                } else {
+                    AutoBrushMask::from_sampled_into(
+                        buf,
+                        radius,
+                        &dyn_.geometry,
+                        &params.sampled,
+                        subpixel,
+                    )
+                }
             }
         };
         // Fonte de cor (Krita colorSource): Plain/Gradient/UUniform resolvem

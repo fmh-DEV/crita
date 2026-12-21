@@ -362,13 +362,39 @@ pub(crate) fn rasterize_secondary_segment(
                 tip_seed,
                 [0.0, 0.0],
             ),
-            BrushType::Predefined | BrushType::Text => AutoBrushMask::from_sampled_into(
-                &mut state.mask_scratch,
-                r,
-                &geom,
-                &mb.sampled,
-                [0.0, 0.0],
-            ),
+            BrushType::Predefined | BrushType::Text => {
+                if mb.sampled.has_multiple_frames() {
+                    // Multi-frame `.gih` 2nd tip: pick the frame per secondary
+                    // dab (same rules as the primary; only Random uses RNG).
+                    let counter = state.metrics.next_gih_counter();
+                    let rand01 = if mb.sampled.hose.as_ref().is_some_and(|h| h.uses_random()) {
+                        state.metrics.random_normalized() as f32
+                    } else {
+                        0.0
+                    };
+                    let idx = mb.sampled.select_frame(counter, rand01, &input);
+                    let frame = mb.sampled.frame_at(idx).clone();
+                    let tip = crate::tip::SampledTip {
+                        bitmap: frame,
+                        ..mb.sampled.clone()
+                    };
+                    AutoBrushMask::from_sampled_into(
+                        &mut state.mask_scratch,
+                        r,
+                        &geom,
+                        &tip,
+                        [0.0, 0.0],
+                    )
+                } else {
+                    AutoBrushMask::from_sampled_into(
+                        &mut state.mask_scratch,
+                        r,
+                        &geom,
+                        &mb.sampled,
+                        [0.0, 0.0],
+                    )
+                }
+            }
         };
         // Opacity/Flow are Krita "not checkable" options: they are ALWAYS
         // applied. The base value is modulated by the curve factor only when

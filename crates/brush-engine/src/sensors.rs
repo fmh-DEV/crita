@@ -233,9 +233,24 @@ pub struct StrokeMetrics {
     /// lento cada evento curto traz poucos dabs, e o ruído de pressão por
     /// evento vira salto de dab; suavizar remove isso. None = sem amostra.
     pressure_smoothed: Option<f32>,
+    /// Cursor for `.gih` Incremental frame selection (advances per dab only when
+    /// the tip is a multi-frame hose).
+    gih_counter: u32,
 }
 
 impl StrokeMetrics {
+    /// Current `.gih` incremental frame cursor (read by the paintop).
+    pub fn gih_counter(&self) -> u32 {
+        self.gih_counter
+    }
+
+    /// Advances the `.gih` incremental cursor by one and returns the previous.
+    pub fn next_gih_counter(&mut self) -> u32 {
+        let c = self.gih_counter;
+        self.gih_counter = self.gih_counter.wrapping_add(1);
+        c
+    }
+
     /// `seed` inicializa o RNG do traço (Krita: o stroke semeia o
     /// KisRandomSource). Determinístico: mesma seed, mesma sequência.
     pub fn new(seed: u64) -> StrokeMetrics {
@@ -256,6 +271,7 @@ impl StrokeMetrics {
             speed_window_time: 0.0,
             speed_smoothed: 0.0,
             pressure_smoothed: None,
+            gih_counter: 0,
         }
     }
 

@@ -50,16 +50,21 @@ pub(super) fn map_brush_definition(
                 p.brush_type = BrushType::Predefined;
                 resolved = true;
                 report.mapped_fields.push(format!("tip: {btype} {name}"));
-                // Multi-frame `.gih` (image hose): only cell 0 is imported today.
-                // Don't pretend full support — surface it (v1 keeps scope tight).
+                // Multi-frame `.gih` (image hose): all cells are now decoded and
+                // selected per dab. Only report if a rank uses a mode we don't
+                // support (Unknown) — otherwise it is fully handled.
                 if is_gih {
                     if let Some(meta) = find_asset_by_name(catalog, filename, |k| k.is_tip()) {
                         if let Ok(bytes) = std::fs::read(&meta.source) {
-                            if let Some(n) = crate::format::gih_cell_count(&bytes) {
-                                if n > 1 {
-                                    report.unsupported_fields.push(format!(
-                                        "gih multi-frame ({n} cells; only cell 0 imported)"
-                                    ));
+                            if let Ok(hdr) = crate::format::parse_gih_header(&bytes) {
+                                if hdr
+                                    .ranks
+                                    .iter()
+                                    .any(|r| r.mode == crate::format::GihSelectMode::Unknown)
+                                {
+                                    report
+                                        .unsupported_fields
+                                        .push(format!("gih unknown select mode ({})", hdr.ncells));
                                 }
                             }
                         }

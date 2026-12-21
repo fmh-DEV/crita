@@ -48,4 +48,4 @@ pub use sensors::{
 pub use stabilization::{Stabilization, StabilizationFilter, StabilizationMode, StrokeSample};
 pub use stroke::{finish_smoothed, paint_smoothed, StrokeCommand, StrokeSession};
 pub use surface::{Image, Rgba, SampleMode, Surface};
-pub use tip::{BrushApplication, BrushType, GrayTile, SampledTip, TipKind};
+pub use tip::{BrushApplication, BrushType, GihHose, GihMode, GrayTile, SampledTip, TipKind};
