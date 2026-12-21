@@ -1837,16 +1837,16 @@ mod color_tests {
     }
 
     #[test]
-    fn value_decreases_monotonically_and_is_finite() {
-        // Krita: the curve value rises with pressure; Value is INVERTED so
-        // higher factor → darker. The factor sweep must be monotone DECREASING
-        // in brightness, and finite.
+    fn value_increases_monotonically_and_is_finite() {
+        // Krita HSVTransform: dv >= 0 (curve value > 0.5) BRIGHTENS (moves v
+        // toward 1), dv < 0 darkens (toward 0). The factor sweep therefore
+        // brightens monotonically NON-DECREASING, and all outputs are finite.
         let base = Rgba::rgb(0.4, 0.25, 0.15);
         let mut cd = ColorDynamics::default();
         cd.val.is_checked = true;
         cd.val.strength = 1.0;
         let val = |c: Rgba| c.r.max(c.g).max(c.b);
-        let mut prev = 2.0f32;
+        let mut prev = -1.0f32;
         for i in 0..=20 {
             let v = i as f32 / 20.0;
             let c = apply_f(
@@ -1863,23 +1863,37 @@ mod color_tests {
             );
             let vv = val(c);
             assert!(
-                vv <= prev + 1e-4,
-                "valor monotônico decrescente: {prev} -> {vv}"
+                vv >= prev - 1e-4,
+                "valor monotônico crescente: {prev} -> {vv}"
             );
             prev = vv;
         }
-        // 0 (baixa pressão) → clareia; 1 (alta pressão) → escurece.
-        let low = val(apply_f(
-            &cd,
-            base,
-            base,
-            ColorFactors {
-                val: 0.0,
-                ..Default::default()
-            },
-        ));
-        let high = val(apply_f(
-            &cd,
+        let f = |v: f32| {
+            val(apply_f(
+                &cd,
+                base,
+                base,
+                ColorFactors {
+                    val: v,
+                    ..Default::default()
+                },
+            ))
+        };
+        let zero = val(base); // val=0.5 → neutral (== base)
+        let mid = f(0.5);
+        let low = f(0.0); // dv < 0 → darker
+        let high = f(1.0); // dv > 0 → brighter
+        assert!(
+            (mid - zero).abs() < 1e-3,
+            "val 0.5 preserva a cor: {mid} vs {zero}"
+        );
+        assert!(high > mid && mid > low, "high>mid>low: {high}/{mid}/{low}");
+
+        // strength scales the effect; strength 0 is a no-op.
+        let mut cd0 = cd.clone();
+        cd0.val.strength = 0.0;
+        let noop = val(apply_f(
+            &cd0,
             base,
             base,
             ColorFactors {
@@ -1888,8 +1902,8 @@ mod color_tests {
             },
         ));
         assert!(
-            low > high,
-            "pressão baixa clara > alta escura: {low} vs {high}"
+            (noop - zero).abs() < 1e-3,
+            "strength 0 → no-op: {noop} vs {zero}"
         );
     }
 
@@ -2108,8 +2122,8 @@ mod color_tests {
         let mut cd = ColorDynamics::default();
         cd.val.is_checked = true;
         cd.val.strength = 1.0;
-        // Krita: curve value rises with pressure; high pressure → darker.
-        // value 1.0 (high pressure) → darker.
+        // Krita HSVTransform: dv>=0 brightens toward white, dv<0 darkens toward
+        // black. So value 1.0 (high pressure) → BRIGHTER; value 0.0 → darker.
         let fpos = ColorFactors {
             darken: 0.0,
             mix: 0.0,
@@ -2119,10 +2133,9 @@ mod color_tests {
         };
         let hi = apply_f(&cd, base, base, fpos);
         assert!(
-            hi.r < base.r - 0.3,
-            "value alto (pressão alta) escurece: {hi:?}"
+            hi.r > base.r + 0.3,
+            "value alto (pressão alta) CLAREIA: {hi:?}"
         );
-        // value 0.0 (low pressure) → brighter (toward white).
         let fneg = ColorFactors {
             darken: 0.0,
             mix: 0.0,
@@ -2132,19 +2145,13 @@ mod color_tests {
         };
         let lo = apply_f(&cd, base, base, fneg);
         assert!(
-            lo.r > base.r + 0.3,
-            "value baixo (pressão baixa) clareia: {lo:?}"
+            lo.r < base.r - 0.1,
+            "value baixo (pressão baixa) ESCURECE: {lo:?}"
         );
-        // Neutral value 0.5, strength 1 → delta 0 → unchanged.
-        let fmid = ColorFactors {
-            darken: 0.0,
-            mix: 0.0,
-            hue: 0.0,
-            sat: 0.0,
-            val: 0.5,
-        };
-        let mid = apply_f(&cd, base, base, fmid);
-        assert!((mid.r - base.r).abs() < 1e-3, "{mid:?}");
+        assert!(
+            hi.r > lo.r,
+            "delta positivo clareia mais que o negativo: {hi:?} vs {lo:?}"
+        );
     }
 
     #[test]
@@ -2185,7 +2192,8 @@ mod color_tests {
             s.pressure = i as f32 / 200.0;
             brush.line_to(&mut img, &s);
         }
-        // Brightness along the stroke should be (mostly) DECREASING.
+        // Brightness along the stroke should be (mostly) INCREASING (Krita:
+        // higher pressure/curve → dv>0 → value moves toward white).
         let v_at = |x: usize| {
             let c = img.get(x, 60);
             c.r.max(c.g).max(c.b)
@@ -2194,17 +2202,17 @@ mod color_tests {
         let mid = v_at(300);
         let hi = v_at(560);
         assert!(
-            lo > mid && mid > hi,
-            "value decresce com pressão (claro→escuro): lo={lo} mid={mid} hi={hi}"
+            lo < mid && mid < hi,
+            "value cresce com pressão (escuro→claro): lo={lo} mid={mid} hi={hi}"
         );
         assert!(
-            lo - hi > 0.2,
+            hi - lo > 0.2,
             "variação visível (não achatada): lo={lo} hi={hi}"
         );
-        // Low pressure is bright (near/over the base 0.9); high pressure darker.
+        // Low pressure darker; high pressure brighter (toward white).
         assert!(
-            lo > 0.6 && hi < lo,
-            "pressão baixa clara, alta escura: lo={lo} hi={hi}"
+            hi > lo && hi > 0.6,
+            "pressão alta clara, baixa escura: lo={lo} hi={hi}"
         );
     }
 }

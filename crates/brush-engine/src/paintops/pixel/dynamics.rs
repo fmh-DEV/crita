@@ -667,10 +667,18 @@ pub(crate) fn apply_color_dynamics(
             s = (s + hsv_delta(f.sat.clamp(0.0, 1.0), cd.sat.strength as f32)).clamp(0.0, 1.0);
         }
         if cd.val.is_checked && cd.val.strength > 0.0 {
-            // Krita: low pressure → brighter (higher value), high pressure →
-            // darker. The curve value rises with pressure, so the delta is
-            // negated: value goes UP at low pressure and DOWN at high pressure.
-            v = (v - hsv_delta(f.val.clamp(0.0, 1.0), cd.val.strength as f32)).clamp(0.0, 1.0);
+            // Krita `HSVTransform` (kis_hsv_adjustment.cpp): the value moves
+            // PROPORTIONALLY toward 1 when dv >= 0 (curve value > 0.5 brightens)
+            // and toward 0 when dv < 0 (curve value < 0.5 darkens):
+            //   v += |dv| * (dst - v),  dst = (dv >= 0 ? 1 : 0)
+            //   dv >= 0 -> v + dv*(1-v);  dv < 0 -> v + dv*v
+            let dv = hsv_delta(f.val.clamp(0.0, 1.0), cd.val.strength as f32);
+            v = if dv >= 0.0 {
+                v + dv * (1.0 - v)
+            } else {
+                v + dv * v
+            }
+            .clamp(0.0, 1.0);
         }
         c = hsv_to_rgb(h, s, v);
     }
