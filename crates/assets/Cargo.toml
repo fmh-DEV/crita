@@ -19,3 +19,5 @@ serde_json = "1"
 # SVG brush-tip rasterisation (pure Rust; text shaping disabled — brush tips are
 # paths/shapes only). tiny-skia is pulled transitively.
 resvg = { version = "0.45", default-features = false, features = ["text"] }
+# Pure-Rust JPEG decode for .jpg/.jpeg textures (Krita patterns). No native deps.
+zune-jpeg = "0.4"

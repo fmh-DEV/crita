@@ -45,6 +45,8 @@ pub enum AssetFormat {
     Png,
     /// Scalable Vector Graphics (`.svg`), rasterised via `resvg`.
     Svg,
+    /// JPEG image (`.jpg`/`.jpeg`), decoded via `zune-jpeg`.
+    Jpeg,
 }
 
 impl AssetFormat {
@@ -57,6 +59,7 @@ impl AssetFormat {
             "pat" => Some(AssetFormat::Pat),
             "png" => Some(AssetFormat::Png),
             "svg" => Some(AssetFormat::Svg),
+            "jpg" | "jpeg" => Some(AssetFormat::Jpeg),
             _ => None,
         }
     }
@@ -69,6 +72,7 @@ impl AssetFormat {
             AssetFormat::Pat => "pat",
             AssetFormat::Png => "png",
             AssetFormat::Svg => "svg",
+            AssetFormat::Jpeg => "jpg",
         }
     }
 
@@ -164,6 +168,10 @@ pub fn read_dimensions(path: &Path, bytes: &[u8]) -> Result<(u32, u32, f32), For
             let (w, h) = svg_dimensions(bytes)?;
             Ok((w, h, 1.0))
         }
+        AssetFormat::Jpeg => {
+            let (w, h) = jpeg_dimensions(bytes)?;
+            Ok((w, h, 1.0))
+        }
     }
 }
 
@@ -207,6 +215,7 @@ pub fn decode_as(path: &Path, bytes: &[u8], role: DecodeRole) -> Result<DecodedI
         AssetFormat::Pat => decode_gpat(bytes),
         AssetFormat::Png => decode_png(bytes, role),
         AssetFormat::Svg => decode_svg(bytes, role),
+        AssetFormat::Jpeg => decode_jpeg(bytes, role),
     }
 }
 
@@ -517,6 +526,72 @@ pub fn gih_cell_count(b: &[u8]) -> Option<usize> {
 
 fn parse_gih_first_frame_offset(b: &[u8]) -> Result<usize, FormatError> {
     Ok(parse_gih_header(b)?.data_offset)
+}
+
+// ---- JPEG (.jpg/.jpeg) ------------------------------------------------------
+
+/// `(width, height)` of a JPEG, read from its headers only (cheap; used by the
+/// catalog scan). Guarded by `guard_pixels`.
+pub fn jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32), FormatError> {
+    let mut dec = zune_jpeg::JpegDecoder::new(bytes);
+    dec.decode_headers()
+        .map_err(|e| FormatError::Decode(format!("jpeg: {e:?}")))?;
+    let info = dec.info().ok_or(FormatError::BadHeader("jpeg: no info"))?;
+    let (w, h) = (u32::from(info.width), u32::from(info.height));
+    if w == 0 || h == 0 {
+        return Err(FormatError::BadDimensions);
+    }
+    guard_pixels(u64::from(w) * u64::from(h))?;
+    Ok((w, h))
+}
+
+/// Decodes a JPEG to coverage bytes. Textures use the real LUMINANCE (grey) of
+/// the image; a brush tip inverts it (black-on-white), like the PNG path. JPEG
+/// has no alpha, so `is_color` reflects whether the RGB channels vary.
+fn decode_jpeg(bytes: &[u8], role: DecodeRole) -> Result<DecodedImage, FormatError> {
+    let mut dec = zune_jpeg::JpegDecoder::new(bytes);
+    let ncomp = {
+        dec.decode_headers()
+            .map_err(|e| FormatError::Decode(format!("jpeg: {e:?}")))?;
+        dec.info()
+            .ok_or(FormatError::BadHeader("jpeg: no info"))?
+            .components
+    };
+    let pixels = dec
+        .decode()
+        .map_err(|e| FormatError::Decode(format!("jpeg: {e:?}")))?;
+    let (w, h) = jpeg_dimensions(bytes)?;
+    let n = (w as usize) * (h as usize);
+    let channels = if ncomp >= 3 { 3usize } else { 1 };
+    if pixels.len() < n * channels {
+        return Err(FormatError::Truncated);
+    }
+    let mut coverage = Vec::with_capacity(n);
+    let mut color = false;
+    for i in 0..n {
+        let (r, g, b) = if channels == 3 {
+            (pixels[i * 3], pixels[i * 3 + 1], pixels[i * 3 + 2])
+        } else {
+            (pixels[i], pixels[i], pixels[i])
+        };
+        if r != g || g != b {
+            color = true;
+        }
+        let lum = ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8;
+        let cov = if role == DecodeRole::Texture {
+            lum
+        } else {
+            255 - lum
+        };
+        coverage.push(cov);
+    }
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        coverage,
+        is_color: color,
+        spacing: None,
+    })
 }
 
 // ---- SVG (.svg) --------------------------------------------------------------
@@ -1291,5 +1366,59 @@ mod svg_tests {
         let (w, h, sp) = read_dimensions(Path::new("a.svg"), TRANSPARENT_SVG.as_bytes()).unwrap();
         assert_eq!((w, h), (40, 30));
         assert!((sp - 1.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod jpeg_tests {
+    use super::*;
+    use std::path::Path;
+
+    // A minimal valid 8x8 grey JPEG (all 128) generated with libjpeg.
+    const JPEG8X8: &[u8] = &[
+        255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0, 67,
+        0, 8, 6, 6, 7, 6, 5, 8, 7, 7, 7, 9, 9, 8, 10, 12, 20, 13, 12, 11, 11, 12, 25, 18, 19, 15,
+        20, 29, 26, 31, 30, 29, 26, 28, 28, 32, 36, 46, 39, 32, 34, 44, 35, 28, 28, 40, 55, 41, 44,
+        48, 49, 52, 52, 52, 31, 39, 57, 61, 56, 50, 60, 46, 51, 52, 50, 255, 192, 0, 11, 8, 0, 8,
+        0, 8, 1, 1, 17, 0, 255, 196, 0, 31, 0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255, 196, 0, 181, 16, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4,
+        4, 0, 0, 1, 125, 1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50,
+        129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23,
+        24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73,
+        74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117,
+        118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150,
+        151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182,
+        183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214,
+        215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244,
+        245, 246, 247, 248, 249, 250, 255, 218, 0, 8, 1, 1, 0, 0, 63, 0, 43, 255, 217,
+    ];
+
+    #[test]
+    fn jpeg_dimensions_and_decode() {
+        assert_eq!(jpeg_dimensions(JPEG8X8).unwrap(), (8, 8));
+        // Texture role keeps luminance (~128).
+        let tex = decode_for_texture(Path::new("t.jpg"), JPEG8X8).unwrap();
+        assert_eq!((tex.width, tex.height), (8, 8));
+        let mean = tex.coverage.iter().map(|&c| c as f64).sum::<f64>() / tex.coverage.len() as f64;
+        assert!((mean - 128.0).abs() < 12.0, "grey ~128 (got {mean})");
+        // Tip role inverts (black-on-white => ink).
+        let tip = decode_for_tip(Path::new("t.jpg"), JPEG8X8).unwrap();
+        let tmean = tip.coverage.iter().map(|&c| c as f64).sum::<f64>() / tip.coverage.len() as f64;
+        assert!(
+            (tmean - 127.0).abs() < 12.0,
+            "tip inverts grey to ~127 ({tmean})"
+        );
+        // Extension mapping + dimensions via read_dimensions.
+        assert_eq!(
+            AssetFormat::from_extension(Path::new("a.jpg")),
+            Some(AssetFormat::Jpeg)
+        );
+        assert_eq!(read_dimensions(Path::new("a.jpeg"), JPEG8X8).unwrap().0, 8);
+    }
+
+    #[test]
+    fn invalid_jpeg_returns_clean_error() {
+        assert!(jpeg_dimensions(b"not a jpeg").is_err());
+        assert!(decode_for_texture(Path::new("bad.jpg"), b"\xff\xd8garbage").is_err());
     }
 }

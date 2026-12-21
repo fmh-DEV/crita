@@ -117,7 +117,9 @@ impl AssetKind {
         match self {
             AssetKind::BrushTip => &["gbr", "gih", "png", "svg"],
             AssetKind::BrushPreset => &["kpp", "json"],
-            AssetKind::PaperTexture | AssetKind::Pattern | AssetKind::Tone => &["pat", "png"],
+            AssetKind::PaperTexture | AssetKind::Pattern | AssetKind::Tone => {
+                &["pat", "png", "jpg", "jpeg"]
+            }
             AssetKind::Gradient => &["ggr", "json"],
             AssetKind::Palette => &["kpl", "gpl", "json"],
             AssetKind::FramingTemplate | AssetKind::Balloon => &["svg", "png", "json"],
@@ -142,7 +144,7 @@ impl AssetKind {
             "kpl" | "gpl" => AssetKind::Palette,
             "obj" | "gltf" | "glb" => AssetKind::Model3D,
             "svg" => AssetKind::FramingTemplate,
-            "png" => AssetKind::Pattern, // refined by folder during a scan
+            "png" | "jpg" | "jpeg" => AssetKind::Pattern, // refined by folder during a scan
             _ => return None,
         })
     }
@@ -161,7 +163,7 @@ impl AssetKind {
         match format {
             AssetFormat::Pat => AssetKind::Pattern,
             AssetFormat::Gbr | AssetFormat::Gih => AssetKind::BrushTip,
-            AssetFormat::Png | AssetFormat::Svg => AssetKind::BrushTip,
+            AssetFormat::Png | AssetFormat::Svg | AssetFormat::Jpeg => AssetKind::BrushTip,
         }
     }
 }

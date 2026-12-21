@@ -822,7 +822,7 @@ fn kind_for_external(path: &Path, root: &Path, format: AssetFormat) -> Option<As
         AssetFormat::Pat => Some(AssetKind::Pattern),
         // `.svg` in a known brushes folder is a tip (handled above); a bare one
         // is not assumed.
-        AssetFormat::Png | AssetFormat::Svg => None,
+        AssetFormat::Png | AssetFormat::Svg | AssetFormat::Jpeg => None,
     }
 }
 

@@ -1826,7 +1826,12 @@ fn resolve_texture_by_md5(
             m.source
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "pat"))
+                .map(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "png" | "pat" | "jpg" | "jpeg"
+                    )
+                })
                 .unwrap_or(false)
         })
         .map(|m| (m.name.clone(), m.source.clone()))
