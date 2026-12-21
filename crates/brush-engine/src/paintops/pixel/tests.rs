@@ -2716,27 +2716,81 @@ mod texture_options_tests {
 
     #[test]
     fn brightness_contrast_neutral_point() {
+        // Krita `KisTextureMaskInfo`: brightness SUBTRACTS, contrast pivots at a
+        // FIXED 0.5, then a piecewise neutral-point remap.
         let mk = |brightness, contrast, neutral_point| Texture {
             brightness,
             contrast,
             neutral_point,
             ..tex(ramp4())
         };
-        // Contrast pivots around the neutral point.
+        // Brightness subtracts: +0.35 darkens, -0.35 brightens.
+        let bplus = mk(0.35, 1.0, 0.5);
+        assert!(
+            (bplus.adjust(0.51, false) - 0.16).abs() < 0.01,
+            "+0.35 escurece: {}",
+            bplus.adjust(0.51, false)
+        );
+        let bminus = mk(-0.35, 1.0, 0.5);
+        assert!(
+            (bminus.adjust(0.51, false) - 0.86).abs() < 0.01,
+            "-0.35 clareia: {}",
+            bminus.adjust(0.51, false)
+        );
+        // Contrast pivots at 0.5 (regardless of neutral_point).
         let c = mk(0.0, 2.0, 0.5);
-        assert!((c.adjust(0.5, false) - 0.5).abs() < 1e-3, "pivot stays");
-        assert!((c.adjust(0.25, false) - 0.0).abs() < 1e-3, "pull toward 0");
-        assert!((c.adjust(0.75, false) - 1.0).abs() < 1e-3, "pull toward 1");
-        // Brightness shifts then clamps.
-        let b = mk(0.25, 1.0, 0.5);
-        assert!((b.adjust(0.5, false) - 0.75).abs() < 1e-3);
-        assert!((b.adjust(0.9, false) - 1.0).abs() < 1e-3, "clamped");
-        // Neutral point moves the contrast pivot.
-        let n = mk(0.0, 1.0, 0.25);
-        assert!((n.adjust(0.25, false) - 0.25).abs() < 1e-3, "neutral fixed");
+        assert!((c.adjust(0.5, false) - 0.5).abs() < 1e-3, "pivot 0.5");
+        assert!(c.adjust(0.25, false) < 1e-3, "pull toward 0");
+        assert!(c.adjust(0.75, false) > 1.0 - 1e-3, "pull toward 1");
+        // Contrast pivots at 0.5 regardless of neutral_point: at input 0.5 the
+        // contrast is neutral (0.5) BEFORE the remap; then n=0.25 remaps
+        // 0.5 -> 0.5 + (0.5-0.25)/(2-0.5) = 0.6667.
         let nc = mk(0.0, 2.0, 0.25);
-        assert!((nc.adjust(0.125, false) - 0.0).abs() < 1e-3);
-        assert!((nc.adjust(0.5, false) - 0.75).abs() < 1e-3);
+        assert!(
+            (nc.adjust(0.5, false) - 0.6667).abs() < 2e-3,
+            "contrast neutral at 0.5 then remap n=0.25: {}",
+            nc.adjust(0.5, false)
+        );
+        // Neutral remap: n=0.5 identity; n=0.25 maps 0.25→0.5, 0.5→0.667.
+        let n05 = mk(0.0, 1.0, 0.5);
+        assert!(
+            (n05.adjust(0.3, false) - 0.3).abs() < 1e-3,
+            "n=0.5 identity"
+        );
+        let n25 = mk(0.0, 1.0, 0.25);
+        assert!(
+            (n25.adjust(0.25, false) - 0.5).abs() < 1e-3,
+            "n=0.25: 0.25→0.5"
+        );
+        assert!(
+            (n25.adjust(0.5, false) - 0.6667).abs() < 2e-3,
+            "n=0.25: 0.5→0.667"
+        );
+        // n=1.0 → t/2 ; n=0.0 → 0.5 + t/2 ; no NaN/Inf.
+        let n1 = mk(0.0, 1.0, 1.0);
+        assert!((n1.adjust(0.4, false) - 0.2).abs() < 1e-3, "n=1: t/2");
+        let n0 = mk(0.0, 1.0, 0.0);
+        let v0 = n0.adjust(0.4, false);
+        assert!((v0 - 0.7).abs() < 1e-3, "n=0: 0.5+t/2 ({v0})");
+        for n in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            for t in [0.0f32, 0.1, 0.5, 0.9, 1.0] {
+                let v = mk(0.2, 1.7, n).adjust(t, false);
+                assert!(
+                    v.is_finite() && (0.0..=1.0).contains(&v),
+                    "finite n={n} t={t} -> {v}"
+                );
+            }
+        }
+        // Invert happens AFTER brightness/contrast and BEFORE the neutral remap:
+        // invert(true) + n=0.5 → 1 - (adjusted).
+        let inv = Texture {
+            invert: true,
+            ..mk(0.0, 1.0, 0.5)
+        };
+        assert!(
+            (inv.adjust(0.2, false) - 0.8).abs() < 1e-3,
+            "invert after bright"
+        );
     }
 
     #[test]

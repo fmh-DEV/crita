@@ -123,26 +123,46 @@ impl Texture {
         (s * self.scale_multiplier.factor()).max(0.01)
     }
 
-    /// Ajusta uma amostra crua `t` (0..1) na ordem do Krita:
-    /// invert (e auto-invert em apagar) → brilho/contraste em torno do ponto
-    /// neutro → corte (`CutoffPattern`).
+    /// Adjusts a raw sample `t` (0..1) in Krita's exact order
+    /// (`KisTextureMaskInfo::mask()`, KisTextureMaskInfo.cpp:185-233):
+    ///   1. subtract `brightness` (Krita SUBTRACTS it — a positive brightness
+    ///      DARKENS the mask),
+    ///   2. apply `contrast` pivoted at a FIXED 0.5 (`(t-0.5)*contrast+0.5`),
+    ///   3. invert (and auto-invert when erasing),
+    ///   4. piecewise `neutral_point` remap (`v/(2n)` below n, `0.5+(v-n)/(2-2n)`
+    ///      above — preserves detail without clipping),
+    ///   5. Cutoff (`CutoffPattern`).
     pub fn adjust(&self, t: f32, erasing: bool) -> f32 {
         let mut t = t.clamp(0.0, 1.0);
-        if self.invert ^ (erasing && self.auto_invert_for_eraser) {
-            t = 1.0 - t;
-        }
-        let n = self.neutral_point.clamp(0.0, 1.0);
-        let contrast = if self.contrast.is_finite() {
-            self.contrast
-        } else {
-            1.0
-        };
         let brightness = if self.brightness.is_finite() {
             self.brightness.clamp(-1.0, 1.0)
         } else {
             0.0
         };
-        t = ((t - n) * contrast + n + brightness).clamp(0.0, 1.0);
+        let contrast = if self.contrast.is_finite() {
+            self.contrast
+        } else {
+            1.0
+        };
+        // 1. Brightness SUBTRACTS (Krita: `maskValue = maskValue - m_brightness`).
+        t -= brightness;
+        // 2. Contrast pivots at 0.5 (Krita: `((maskValue - 0.5)*contrast)+0.5`).
+        t = (t - 0.5) * contrast + 0.5;
+        t = t.clamp(0.0, 1.0);
+        // 3. Invert after brightness/contrast.
+        if self.invert ^ (erasing && self.auto_invert_for_eraser) {
+            t = 1.0 - t;
+        }
+        // 4. Piecewise neutral-point remap (n==0.5 → identity; n==1 → t/(2);
+        //    n==0 → else-branch → 0.5 + (t-0)/(2) = 0.5 + t/2).
+        let n = self.neutral_point.clamp(0.0, 1.0);
+        t = if n >= 1.0 || (n > 0.0 && t <= n) {
+            t / (2.0 * n)
+        } else {
+            0.5 + (t - n) / (2.0 - 2.0 * n)
+        };
+        t = t.clamp(0.0, 1.0);
+        // 5. Cutoff.
         if self.cutoff_policy == CutoffPolicy::CutoffPattern {
             t = cut(t, self.cutoff_lo(), self.cutoff_hi());
         }
