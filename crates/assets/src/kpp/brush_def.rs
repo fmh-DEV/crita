@@ -255,7 +255,7 @@ pub(super) fn map_legacy_inline_tip(
     let a = |k: &str| def.attribute(k);
     let filename = a("filename").unwrap_or("");
     let def_type = a("type").unwrap_or("");
-    if !filename.is_empty() || matches!(def_type, "gbr" | "gih" | "png") {
+    if !filename.is_empty() || matches!(def_type, "gbr" | "gih" | "png" | "svg") {
         match resolve_tip_with_app(catalog, filename, BrushApplication::AlphaMask) {
             Ok((sampled, name)) => {
                 p.sampled = sampled;

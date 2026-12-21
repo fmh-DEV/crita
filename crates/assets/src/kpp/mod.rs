@@ -1850,10 +1850,22 @@ fn resolve_texture_by_md5(
 /// Decodes Krita's base64 `PatternMD5` into a lowercase hex string.
 fn base64_to_hex(b64: &str) -> Option<String> {
     let bytes = base64_decode(b64.trim())?;
-    if bytes.len() != 16 {
-        return None;
+    if bytes.len() == 16 {
+        return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
     }
-    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    // Double-base64: some presets store base64 of the base64 string (24 ASCII
+    // bytes = the inner base64 text). Decode it once more; if the inner decodes
+    // to 16 bytes it is the real MD5.
+    if bytes.len() == 24 && bytes.iter().all(|c| c.is_ascii_graphic()) {
+        if let Ok(inner) = std::str::from_utf8(&bytes) {
+            if let Some(inner_bytes) = base64_decode(inner.trim()) {
+                if inner_bytes.len() == 16 {
+                    return Some(inner_bytes.iter().map(|b| format!("{b:02x}")).collect());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Minimal standard base64 decoder (no deps). Returns `None` on invalid input.

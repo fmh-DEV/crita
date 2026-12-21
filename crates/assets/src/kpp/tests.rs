@@ -2700,3 +2700,55 @@ fn jpeg_pattern_resolves_by_name_and_md5() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pattern_md5_handles_single_and_double_base64() {
+    // Single base64 of a 16-byte MD5 stays as before.
+    // 16 bytes 0x11..0x22 -> base64.
+    let single16 = [
+        0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x01,
+    ];
+    let b64 = b64_encode(&single16);
+    let hex = base64_to_hex(&b64).expect("single base64");
+    assert_eq!(
+        hex,
+        single16
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+
+    // Double base64: base64 of the base64 string (24 ASCII chars).
+    let inner = b64_encode(&single16);
+    let outer = b64_encode(inner.as_bytes());
+    let hex2 = base64_to_hex(&outer).expect("double base64");
+    assert_eq!(hex2, hex, "double base64 decodes to the same md5");
+
+    // Garbage / wrong length -> None.
+    assert!(base64_to_hex("AAAA").is_none());
+    assert!(base64_to_hex("not base64!!!").is_none());
+}
+
+// Small base64 encoder for the test.
+fn b64_encode(bytes: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in bytes.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        s.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    s
+}
