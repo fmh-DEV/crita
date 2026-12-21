@@ -115,7 +115,7 @@ impl AssetKind {
     /// Recognised file extensions (lowercase) for this kind.
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
-            AssetKind::BrushTip => &["gbr", "gih", "png"],
+            AssetKind::BrushTip => &["gbr", "gih", "png", "svg"],
             AssetKind::BrushPreset => &["kpp", "json"],
             AssetKind::PaperTexture | AssetKind::Pattern | AssetKind::Tone => &["pat", "png"],
             AssetKind::Gradient => &["ggr", "json"],
@@ -161,7 +161,7 @@ impl AssetKind {
         match format {
             AssetFormat::Pat => AssetKind::Pattern,
             AssetFormat::Gbr | AssetFormat::Gih => AssetKind::BrushTip,
-            AssetFormat::Png => AssetKind::BrushTip,
+            AssetFormat::Png | AssetFormat::Svg => AssetKind::BrushTip,
         }
     }
 }

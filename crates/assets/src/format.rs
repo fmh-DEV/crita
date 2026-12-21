@@ -43,6 +43,8 @@ pub enum AssetFormat {
     Pat,
     /// Plain PNG image (`.png`), decoded via the `png` crate.
     Png,
+    /// Scalable Vector Graphics (`.svg`), rasterised via `resvg`.
+    Svg,
 }
 
 impl AssetFormat {
@@ -54,6 +56,7 @@ impl AssetFormat {
             "gih" => Some(AssetFormat::Gih),
             "pat" => Some(AssetFormat::Pat),
             "png" => Some(AssetFormat::Png),
+            "svg" => Some(AssetFormat::Svg),
             _ => None,
         }
     }
@@ -65,6 +68,7 @@ impl AssetFormat {
             AssetFormat::Gih => "gih",
             AssetFormat::Pat => "pat",
             AssetFormat::Png => "png",
+            AssetFormat::Svg => "svg",
         }
     }
 
@@ -156,6 +160,10 @@ pub fn read_dimensions(path: &Path, bytes: &[u8]) -> Result<(u32, u32, f32), For
             guard_pixels(u64::from(info.width) * u64::from(info.height))?;
             Ok((info.width, info.height, 1.0))
         }
+        AssetFormat::Svg => {
+            let (w, h) = svg_dimensions(bytes)?;
+            Ok((w, h, 1.0))
+        }
     }
 }
 
@@ -198,6 +206,7 @@ pub fn decode_as(path: &Path, bytes: &[u8], role: DecodeRole) -> Result<DecodedI
         }
         AssetFormat::Pat => decode_gpat(bytes),
         AssetFormat::Png => decode_png(bytes, role),
+        AssetFormat::Svg => decode_svg(bytes, role),
     }
 }
 
@@ -508,6 +517,97 @@ pub fn gih_cell_count(b: &[u8]) -> Option<usize> {
 
 fn parse_gih_first_frame_offset(b: &[u8]) -> Result<usize, FormatError> {
     Ok(parse_gih_header(b)?.data_offset)
+}
+
+// ---- SVG (.svg) --------------------------------------------------------------
+
+/// Parse an SVG document into a usvg tree with sane defaults (no external
+/// resources are loaded — tips are self-contained; missing fonts fall back).
+fn parse_svg(bytes: &[u8]) -> Result<resvg::usvg::Tree, FormatError> {
+    let opt = resvg::usvg::Options::default();
+    resvg::usvg::Tree::from_data(bytes, &opt).map_err(|e| FormatError::Decode(format!("svg: {e}")))
+}
+
+/// Raster size (w, h) for an SVG: the root `width`/`height` if present, else the
+/// viewBox extent. Guarded by `MAX_PIXELS`. Returns integer px (ceil).
+pub fn svg_dimensions(bytes: &[u8]) -> Result<(u32, u32), FormatError> {
+    let tree = parse_svg(bytes)?;
+    let size = tree.size();
+    let w = size.width().ceil() as u32;
+    let h = size.height().ceil() as u32;
+    if w == 0 || h == 0 {
+        return Err(FormatError::BadDimensions);
+    }
+    guard_pixels(u64::from(w) * u64::from(h))?;
+    Ok((w, h))
+}
+
+/// Rasterises an SVG to coverage bytes. Same role rules as `decode_png`:
+/// BrushTip/Texture both take the rendered ALPHA when the SVG has transparency
+/// (the common Krita tip case: solid paths on a transparent canvas), else
+/// invert the luminance for an opaque black-on-white shape.
+fn decode_svg(bytes: &[u8], role: DecodeRole) -> Result<DecodedImage, FormatError> {
+    let tree = parse_svg(bytes)?;
+    let size = tree.size();
+    let w = size.width().ceil().max(1.0) as u32;
+    let h = size.height().ceil().max(1.0) as u32;
+    guard_pixels(u64::from(w) * u64::from(h))?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h).ok_or(FormatError::BadDimensions)?;
+    // Render at the SVG's intrinsic size (identity transform).
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::default(),
+        &mut pixmap.as_mut(),
+    );
+    let data = pixmap.data(); // RGBA8, premultiplied
+    let n = (w as usize) * (h as usize);
+    // `has_transparency`: any pixel with alpha < 255 → the shape lives in alpha
+    // (solid paths on a transparent canvas). Opacity via `fill-opacity` also
+    // lands here.
+    let has_transparency = (0..n).any(|i| data[i * 4 + 3] < 255);
+    // `is_color`: a fully-opaque opaque SVG whose RGB varies (colour artwork).
+    let mut color = false;
+    let mut coverage = Vec::with_capacity(n);
+    for i in 0..n {
+        let (r, g, b, a) = (
+            data[i * 4],
+            data[i * 4 + 1],
+            data[i * 4 + 2],
+            data[i * 4 + 3],
+        );
+        // tiny-skia premultiplies; un-premultiply to recover true RGB for both
+        // the colour test and the luminance fallback.
+        let un = |v: u8| -> u8 {
+            if a == 0 {
+                0
+            } else {
+                ((u16::from(v) * 255) / u16::from(a)).min(255) as u8
+            }
+        };
+        let (ur, ug, ub) = (un(r), un(g), un(b));
+        if a == 255 && (ur != ug || ug != ub) {
+            color = true;
+        }
+        let cov = if has_transparency {
+            // Mask in alpha (shape on transparent background).
+            a
+        } else if role == DecodeRole::Texture {
+            // Texture: real luminance, never inverted.
+            ((u16::from(ur) + u16::from(ug) + u16::from(ub)) / 3) as u8
+        } else {
+            // Opaque black-on-white brush tip: invert so black = ink.
+            let lum = ((u16::from(ur) + u16::from(ug) + u16::from(ub)) / 3) as u8;
+            255 - lum
+        };
+        coverage.push(cov);
+    }
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        coverage,
+        is_color: color && !has_transparency,
+        spacing: None,
+    })
 }
 
 // ---- GIMP pattern (.pat) -----------------------------------------------------
@@ -1118,5 +1218,78 @@ mod gih_multi_tests {
         assert_eq!(all.frames.len(), 2);
         assert_eq!((all.frames[0].width, all.frames[0].height), (4, 4));
         assert_eq!((all.frames[1].width, all.frames[1].height), (3, 4));
+    }
+}
+
+#[cfg(test)]
+mod svg_tests {
+    use super::*;
+    use std::path::Path;
+
+    // A filled black triangle on a transparent (no background rect) canvas.
+    const TRANSPARENT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30" viewBox="0 0 40 30">
+        <path d="M20 2 L38 28 L2 28 Z" fill="#000000"/></svg>"##;
+
+    // A black shape on an opaque white background (no transparency).
+    const OPAQUE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
+        <rect width="20" height="20" fill="#ffffff"/>
+        <rect x="5" y="5" width="10" height="10" fill="#000000"/></svg>"##;
+
+    #[test]
+    fn svg_dimensions_from_width_height_and_viewbox() {
+        assert_eq!(
+            svg_dimensions(TRANSPARENT_SVG.as_bytes()).unwrap(),
+            (40, 30)
+        );
+        // Only a viewBox (no width/height) is accepted by usvg too.
+        let vb_only = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 24"><rect width="32" height="24" fill="#000"/></svg>"##;
+        assert_eq!(svg_dimensions(vb_only.as_bytes()).unwrap(), (32, 24));
+    }
+
+    #[test]
+    fn svg_transparent_preserves_alpha_as_coverage() {
+        let img = decode_for_tip(Path::new("t.svg"), TRANSPARENT_SVG.as_bytes()).unwrap();
+        assert_eq!((img.width, img.height), (40, 30));
+        let min = *img.coverage.iter().min().unwrap();
+        let max = *img.coverage.iter().max().unwrap();
+        assert_eq!(min, 0, "outside the triangle is transparent (0)");
+        assert!(max > 200, "inside the triangle is ink ({max})");
+        // Not treated as a colour tip.
+        assert!(!img.is_color);
+    }
+
+    #[test]
+    fn svg_opaque_black_on_white_inverts_for_tip_and_texture_keeps_luma() {
+        let tip = decode_for_tip(Path::new("o.svg"), OPAQUE_SVG.as_bytes()).unwrap();
+        // Centre (in the black square) is ink (255 after inversion); the white
+        // border is 0.
+        let c = tip.coverage[(10 * 20 + 10) as usize];
+        let corner = tip.coverage[0];
+        assert!(c > 200, "black square inverts to ink ({c})");
+        assert!(corner < 40, "white background inverts to ~0 ({corner})");
+        // Texture role keeps luminance (black square stays dark).
+        let tex = decode_for_texture(Path::new("o.svg"), OPAQUE_SVG.as_bytes()).unwrap();
+        assert!(
+            tex.coverage[(10 * 20 + 10) as usize] < 40,
+            "texture keeps black dark"
+        );
+        assert!(tex.coverage[0] > 200, "texture keeps white bright");
+    }
+
+    #[test]
+    fn svg_invalid_returns_clean_error() {
+        assert!(decode_for_tip(Path::new("bad.svg"), b"<svg><not closed").is_err());
+        assert!(svg_dimensions(b"not an svg").is_err());
+    }
+
+    #[test]
+    fn svg_extension_maps_to_format_and_dimensions() {
+        assert_eq!(
+            AssetFormat::from_extension(Path::new("a.svg")),
+            Some(AssetFormat::Svg)
+        );
+        let (w, h, sp) = read_dimensions(Path::new("a.svg"), TRANSPARENT_SVG.as_bytes()).unwrap();
+        assert_eq!((w, h), (40, 30));
+        assert!((sp - 1.0).abs() < 1e-6);
     }
 }

@@ -2376,3 +2376,33 @@ fn masked_tip_rct_maps_to_rectangle_and_size_copied() {
     );
     assert!((m.spacing - 0.1).abs() < 1e-6);
 }
+
+#[test]
+fn predefined_svg_tip_resolves_with_scale_times_max_dimension() {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("crita_kpp_svg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let brushes = dir.join("tips");
+    std::fs::create_dir_all(&brushes).unwrap();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30" viewBox="0 0 40 30"><path d="M20 2 L38 28 L2 28 Z" fill="#000"/></svg>"##;
+    std::fs::write(brushes.join("tri.svg"), svg).unwrap();
+    let (mut cat, _rep2) = Catalog::scan(&dir);
+
+    let xml = r#"<Preset name="P" paintopid="paintbrush">
+        <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="tri.svg" scale="0.5" spacing="0.1"/>]]></param>
+    </Preset>"#;
+    let (p, rep) = map_preset_xml(xml, &mut cat, Some("P")).unwrap();
+    assert!(
+        rep.warnings.is_empty(),
+        "svg tip resolved: {:?}",
+        rep.warnings
+    );
+    assert_eq!(p.brush_type, BrushType::Predefined);
+    assert_eq!((p.sampled.bitmap.width, p.sampled.bitmap.height), (40, 30));
+    assert!(
+        (p.size - 20.0).abs() < 0.5,
+        "size = scale * max(w,h) = 40*0.5 = 20 (got {})",
+        p.size
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

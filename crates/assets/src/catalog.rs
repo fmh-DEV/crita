@@ -789,7 +789,9 @@ fn kind_for_external(path: &Path, root: &Path, format: AssetFormat) -> Option<As
     match format {
         AssetFormat::Gbr | AssetFormat::Gih => Some(AssetKind::BrushTip),
         AssetFormat::Pat => Some(AssetKind::Pattern),
-        AssetFormat::Png => None,
+        // `.svg` in a known brushes folder is a tip (handled above); a bare one
+        // is not assumed.
+        AssetFormat::Png | AssetFormat::Svg => None,
     }
 }
 
