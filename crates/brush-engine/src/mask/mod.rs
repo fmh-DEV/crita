@@ -339,9 +339,25 @@ impl AutoBrushMask {
         tip: &crate::tip::SampledTip,
         subpixel: [f32; 2],
     ) -> AutoBrushMask {
+        // Use tip.bitmap (frame 0) — no clone; the multi-frame path calls
+        // `from_sampled_tile_into` with the selected frame directly.
+        Self::from_sampled_tile_into(buf, radius, geom, tip, &tip.bitmap, subpixel)
+    }
+
+    /// Like [`from_sampled_into`](Self::from_sampled_into) but with the bitmap
+    /// supplied explicitly (e.g. the frame selected for THIS dab of a multi-frame
+    /// `.gih`), so no `GrayTile`/`SampledTip` is cloned per dab.
+    pub fn from_sampled_tile_into(
+        buf: &mut Vec<f32>,
+        radius: f32,
+        geom: &DabGeometry,
+        tip: &crate::tip::SampledTip,
+        bmp: &crate::tip::GrayTile,
+        subpixel: [f32; 2],
+    ) -> AutoBrushMask {
         assert!(radius > 0.0, "raio deve ser positivo");
         let ratio = geom.ratio.clamp(0.0, 1.0);
-        if ratio == 0.0 || !tip.bitmap.is_valid() {
+        if ratio == 0.0 || !bmp.is_valid() {
             return AutoBrushMask {
                 extent_x: 0.0,
                 extent_y: 0.0,
@@ -350,7 +366,6 @@ impl AutoBrushMask {
                 data: vec![0.0],
             };
         }
-        let bmp = &tip.bitmap;
         // Preserve the tip's NATIVE aspect ratio. The predefined `size` is
         // `max(bmp_w, bmp_h)` (kpp: Krita `KisBrush::scale`), so the long axis
         // spans the full diameter and the short axis is scaled by

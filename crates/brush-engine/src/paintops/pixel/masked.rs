@@ -373,16 +373,13 @@ pub(crate) fn rasterize_secondary_segment(
                         0.0
                     };
                     let idx = mb.sampled.select_frame(counter, rand01, &input);
-                    let frame = mb.sampled.frame_at(idx).clone();
-                    let tip = crate::tip::SampledTip {
-                        bitmap: frame,
-                        ..mb.sampled.clone()
-                    };
-                    AutoBrushMask::from_sampled_into(
+                    let frame = mb.sampled.frame_at(idx);
+                    AutoBrushMask::from_sampled_tile_into(
                         &mut state.mask_scratch,
                         r,
                         &geom,
-                        &tip,
+                        &mb.sampled,
+                        frame,
                         [0.0, 0.0],
                     )
                 } else {

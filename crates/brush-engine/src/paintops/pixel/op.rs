@@ -414,12 +414,16 @@ impl PixelBrush {
             // used otherwise (identical to before for single-frame tips).
             crate::tip::BrushType::Predefined | crate::tip::BrushType::Text => {
                 if params.sampled.has_multiple_frames() {
-                    let frame = params.sampled.frame_at(dyn_.gih_frame).clone();
-                    let tip = crate::tip::SampledTip {
-                        bitmap: frame,
-                        ..params.sampled.clone()
-                    };
-                    AutoBrushMask::from_sampled_into(buf, radius, &dyn_.geometry, &tip, subpixel)
+                    // Selected frame passed directly (no SampledTip/GrayTile clone).
+                    let frame = params.sampled.frame_at(dyn_.gih_frame);
+                    AutoBrushMask::from_sampled_tile_into(
+                        buf,
+                        radius,
+                        &dyn_.geometry,
+                        &params.sampled,
+                        frame,
+                        subpixel,
+                    )
                 } else {
                     AutoBrushMask::from_sampled_into(
                         buf,

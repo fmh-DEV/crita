@@ -224,16 +224,19 @@ pub fn prepare_tip_bytes(
                 }
                 if !extra.is_empty() {
                     let ranks = &all.header.ranks;
-                    let mode = ranks
-                        .first()
-                        .map(|r| map_gih_mode(r.mode))
-                        .unwrap_or(crita_brush_engine::GihMode::Incremental);
+                    // Per-rank modes (rank 0 = outermost dimension).
+                    let mut modes = [crita_brush_engine::GihMode::Constant; 3];
                     let mut arr = [1u32, 1, 1];
+                    if ranks.is_empty() {
+                        modes[0] = crita_brush_engine::GihMode::Incremental;
+                        arr[0] = all.header.ncells.max(1);
+                    }
                     for (i, r) in ranks.iter().take(3).enumerate() {
+                        modes[i] = map_gih_mode(r.mode);
                         arr[i] = r.count.max(1);
                     }
                     tip.hose = Some(crita_brush_engine::GihHose {
-                        mode,
+                        modes,
                         ranks: arr,
                         dim: all.header.dim,
                         counter: 0,

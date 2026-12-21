@@ -172,8 +172,9 @@ pub struct SampledTip {
 /// `Incremental` and draws for `Random`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GihHose {
-    /// First rank's selection mode (the common single-rank case).
-    pub mode: crate::tip::GihMode,
+    /// Per-rank selection modes (rank 0..dim; unused slots = Constant). Rank 0
+    /// is the OUTERMOST dimension (largest stride) as in GIMP/Krita `.gih`.
+    pub modes: [GihMode; 3],
     /// Rank cell counts (product = total frames; index = flat cell index).
     pub ranks: [u32; 3],
     pub dim: u32,
@@ -207,9 +208,17 @@ impl GihHose {
             .max(1)
     }
 
-    /// Whether any rank uses Random (only then do we consume the RNG).
+    /// Whether ANY active rank (0..dim) uses Random (only then do we consume the
+    /// RNG — exactly one draw per dab, same as the single-rank case).
     pub fn uses_random(&self) -> bool {
-        self.mode == GihMode::Random
+        let d = self.dim.clamp(1, 3) as usize;
+        self.modes[..d].contains(&GihMode::Random)
+    }
+
+    /// Total frames for the first `dim` ranks (product of their counts).
+    fn dim_total(&self) -> u32 {
+        let d = self.dim.clamp(1, 3) as usize;
+        self.ranks[..d].iter().copied().product::<u32>().max(1)
     }
 }
 
@@ -290,35 +299,21 @@ impl SampledTip {
         let Some(hose) = &self.hose else {
             return 0;
         };
-        let total = hose.total_frames();
+        let total = hose.dim_total();
         if total <= 1 {
             return 0;
         }
-        match hose.mode {
-            GihMode::Incremental => counter % total,
-            GihMode::Random => {
-                ((rand01.clamp(0.0, 0.999_999) * total as f32) as u32).min(total - 1)
-            }
-            GihMode::Angular => {
-                // Normalise the drawing angle to [0,1) of a full turn.
-                let a = input.drawing_angle.rem_euclid(std::f64::consts::TAU);
-                let f = (a / std::f64::consts::TAU) as f32;
-                ((f * total as f32) as u32).min(total - 1)
-            }
-            GihMode::Pressure => {
-                let p = input.sample.pressure.clamp(0.0, 1.0);
-                ((p * total as f32) as u32).min(total - 1)
-            }
-            GihMode::TiltX => {
-                let t = (input.sample.tilt.0.clamp(-1.0, 1.0) + 1.0) * 0.5;
-                ((t * total as f32) as u32).min(total - 1)
-            }
-            GihMode::TiltY => {
-                let t = (input.sample.tilt.1.clamp(-1.0, 1.0) + 1.0) * 0.5;
-                ((t * total as f32) as u32).min(total - 1)
-            }
-            GihMode::Constant => 0,
+        let d = hose.dim.clamp(1, 3) as usize;
+        // Pick a cell per rank, then combine rank 0 as the OUTERMOST dimension
+        // (largest stride): flat = ((c0 * rank1) + c1) * rank2 + c2 — the GIMP
+        // /Krita `.gih` layout (ncells = product of the rank counts).
+        let mut flat = 0u32;
+        for i in 0..d {
+            let count = hose.ranks[i].max(1);
+            let cell = rank_cell(hose.modes[i], count, counter, rand01, input);
+            flat = flat * count + cell;
         }
+        flat.min(total - 1)
     }
 
     /// Mean luminance (0..=1) of the bitmap (`KisColorfulBrush::estimateImageAverage`).
@@ -593,6 +588,41 @@ mod tests {
     }
 }
 
+/// Cell index (0..count) for ONE rank, by its selection mode. `counter` is the
+/// per-stroke incremental cursor; `rand01` a caller-supplied uniform [0,1) used
+/// only for Random; `input` supplies pressure/angle/tilt.
+fn rank_cell(
+    mode: GihMode,
+    count: u32,
+    counter: u32,
+    rand01: f32,
+    input: &crate::sensors::SensorInput,
+) -> u32 {
+    let c = count.max(1);
+    match mode {
+        GihMode::Incremental => counter % c,
+        GihMode::Random => ((rand01.clamp(0.0, 0.999_999) * c as f32) as u32).min(c - 1),
+        GihMode::Angular => {
+            let a = input.drawing_angle.rem_euclid(std::f64::consts::TAU);
+            let f = (a / std::f64::consts::TAU) as f32;
+            ((f * c as f32) as u32).min(c - 1)
+        }
+        GihMode::Pressure => {
+            let p = input.sample.pressure.clamp(0.0, 1.0);
+            ((p * c as f32) as u32).min(c - 1)
+        }
+        GihMode::TiltX => {
+            let t = (input.sample.tilt.0.clamp(-1.0, 1.0) + 1.0) * 0.5;
+            ((t * c as f32) as u32).min(c - 1)
+        }
+        GihMode::TiltY => {
+            let t = (input.sample.tilt.1.clamp(-1.0, 1.0) + 1.0) * 0.5;
+            ((t * c as f32) as u32).min(c - 1)
+        }
+        GihMode::Constant => 0,
+    }
+}
+
 #[cfg(test)]
 mod gih_select_tests {
     use super::*;
@@ -627,7 +657,7 @@ mod gih_select_tests {
     #[test]
     fn incremental_cycles_and_is_deterministic() {
         let hose = GihHose {
-            mode: GihMode::Incremental,
+            modes: [GihMode::Incremental, GihMode::Constant, GihMode::Constant],
             ranks: [4, 1, 1],
             dim: 1,
             counter: 0,
@@ -647,7 +677,7 @@ mod gih_select_tests {
     #[test]
     fn random_uses_rand01_and_is_bounded() {
         let hose = GihHose {
-            mode: GihMode::Random,
+            modes: [GihMode::Random, GihMode::Constant, GihMode::Constant],
             ranks: [4, 1, 1],
             dim: 1,
             counter: 0,
@@ -667,7 +697,7 @@ mod gih_select_tests {
     fn pressure_angular_tilt_modes() {
         let m = &mut StrokeMetrics::new(1);
         let hose = |mode| GihHose {
-            mode,
+            modes: [mode, GihMode::Constant, GihMode::Constant],
             ranks: [4, 1, 1],
             dim: 1,
             counter: 0,
@@ -712,5 +742,102 @@ mod gih_select_tests {
         let m = &mut StrokeMetrics::new(1);
         let inp = input(m, 1.0, (0.0, 0.0), 0.0);
         assert_eq!(tip.select_frame(5, 0.9, &inp), 0);
+    }
+}
+
+#[cfg(test)]
+mod gih_multi_dim_tests {
+    use super::*;
+    use crate::sensors::{SensorInput, StrokeMetrics};
+    use crate::PenSample;
+
+    fn tip(hose: GihHose, frames: usize) -> SampledTip {
+        let extra: Vec<GrayTile> = (0..frames - 1).map(|_| GrayTile::dot()).collect();
+        SampledTip {
+            frames: std::sync::Arc::from(extra),
+            hose: Some(hose),
+            ..SampledTip::default()
+        }
+    }
+    fn inp(m: &mut StrokeMetrics, pressure: f32, angle: f64) -> SensorInput {
+        let s = PenSample {
+            pressure,
+            ..PenSample::mouse(10.0, 0.0)
+        };
+        let mut i = m.register_dab(&s);
+        i.drawing_angle = angle;
+        i
+    }
+
+    #[test]
+    fn dim2_pressure_times_angular_covers_all_six() {
+        // rank0 = Pressure [2] (outermost), rank1 = Angular [3].
+        let t = tip(
+            GihHose {
+                modes: [GihMode::Pressure, GihMode::Angular, GihMode::Constant],
+                ranks: [2, 3, 1],
+                dim: 2,
+                counter: 0,
+            },
+            6,
+        );
+        // pressure 0 -> rank0=0; pressure 1 -> rank0=1. angle quarters -> rank1 0,1,2.
+        let mut seen = std::collections::BTreeSet::new();
+        for (p, a) in [
+            (0.0, 0.0),
+            (0.0, std::f64::consts::TAU / 3.0),
+            (0.0, 2.0 * std::f64::consts::TAU / 3.0),
+            (1.0, 0.0),
+            (1.0, std::f64::consts::TAU / 3.0),
+            (1.0, 2.0 * std::f64::consts::TAU / 3.0),
+        ] {
+            let mut m = StrokeMetrics::new(1);
+            let i = inp(&mut m, p, a);
+            seen.insert(t.select_frame(0, 0.0, &i));
+        }
+        assert_eq!(seen.len(), 6, "all 6 distinct indices: {seen:?}");
+        assert_eq!(seen.iter().copied().min(), Some(0));
+        assert_eq!(seen.iter().copied().max(), Some(5));
+        // Rank0 outermost: pressure 1 → indices 3,4,5 (stride 3).
+        let mut m = StrokeMetrics::new(1);
+        let hi = inp(&mut m, 1.0, 0.0);
+        assert_eq!(t.select_frame(0, 0.0, &hi), 3, "flat = 1*3 + 0");
+    }
+
+    #[test]
+    fn only_rank1_random_consumes_one_draw() {
+        // rank0 = Angular (deterministic), rank1 = Random → uses_random true,
+        // and ONE RNG draw is consumed per dab (same as dim=1 Random).
+        let hose = GihHose {
+            modes: [GihMode::Angular, GihMode::Random, GihMode::Constant],
+            ranks: [2, 4, 1],
+            dim: 2,
+            counter: 0,
+        };
+        assert!(hose.uses_random());
+        // Non-random (Constant rank1) doesn't consume.
+        let hose_const = GihHose {
+            modes: [GihMode::Angular, GihMode::Constant, GihMode::Constant],
+            ranks: [2, 4, 1],
+            dim: 2,
+            counter: 0,
+        };
+        assert!(!hose_const.uses_random());
+        // dim=1 Incremental → no RNG.
+        let d1 = GihHose {
+            modes: [GihMode::Incremental, GihMode::Constant, GihMode::Constant],
+            ranks: [4, 1, 1],
+            dim: 1,
+            counter: 0,
+        };
+        assert!(!d1.uses_random());
+        // The random rank's cell follows rand01; rank0 (angular) is unaffected.
+        let t = tip(hose, 8);
+        let mut m = StrokeMetrics::new(1);
+        let i = inp(&mut m, 1.0, 0.0);
+        let lo = t.select_frame(0, 0.0, &i); // rank1=0 -> flat = 0*4+0 = 0
+        let hi = t.select_frame(0, 0.99, &i); // rank1=3 -> flat = 0*4+3 = 3
+        assert_eq!(lo, 0);
+        assert_eq!(hi, 3);
     }
 }
