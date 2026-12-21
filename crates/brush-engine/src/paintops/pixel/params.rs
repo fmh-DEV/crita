@@ -728,8 +728,8 @@ impl MaskingCompositeOp {
             "burn" | "color_burn" | "colorburn" => MaskingCompositeOp::Burn,
             "linear_burn" => MaskingCompositeOp::LinearBurn,
             "linear_dodge" | "lighter" => MaskingCompositeOp::LinearDodge,
-            "hard_mix" => MaskingCompositeOp::HardMix,
-            "hard_mix_softer" => MaskingCompositeOp::HardMixSofter,
+            "hard_mix" | "hard_mix_photoshop" => MaskingCompositeOp::HardMix,
+            "hard_mix_softer" | "hard_mix_softer_photoshop" => MaskingCompositeOp::HardMixSofter,
             "subtract" => MaskingCompositeOp::Subtract,
             _ => return None,
         })

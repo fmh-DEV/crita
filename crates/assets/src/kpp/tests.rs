@@ -2924,3 +2924,38 @@ fn color_rate_silenced_for_pixel_reported_for_smudge() {
         rep2.unsupported_fields
     );
 }
+
+#[test]
+fn masked_hard_mix_photoshop_op_imports_not_unsupported() {
+    for (op, want) in [
+        (
+            "hard_mix_photoshop",
+            crita_brush_engine::MaskingCompositeOp::HardMix,
+        ),
+        (
+            "hard_mix_softer_photoshop",
+            crita_brush_engine::MaskingCompositeOp::HardMixSofter,
+        ),
+    ] {
+        let xml = format!(
+            r#"<Preset name="M" paintopid="paintbrush">
+                <param name="MaskingBrush/Enabled" type="bool">true</param>
+                <param name="MaskingBrush/MaskingCompositeOp" type="string"><![CDATA[{op}]]></param>
+            </Preset>"#
+        );
+        let mut cat = Catalog::default();
+        let (p, rep) = map_preset_xml(&xml, &mut cat, Some("M")).unwrap();
+        assert_eq!(p.masked_brush.composite_op, want, "{op} mapped");
+        assert_ne!(
+            p.masked_brush.composite_op,
+            crita_brush_engine::MaskingCompositeOp::Multiply
+        );
+        assert!(
+            !rep.unsupported_fields
+                .iter()
+                .any(|f| f.to_lowercase().contains("composite")),
+            "{op} not unsupported: {:?}",
+            rep.unsupported_fields
+        );
+    }
+}

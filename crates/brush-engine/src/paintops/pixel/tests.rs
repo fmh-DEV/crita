@@ -3934,3 +3934,31 @@ mod post_rotation_aabb_tests {
         assert!((a.0 - 50.0).abs() < 0.5 && (a.1 - 50.0).abs() < 0.5);
     }
 }
+
+#[cfg(test)]
+mod masking_op_id_tests {
+    use super::super::params::MaskingCompositeOp;
+    #[test]
+    fn hard_mix_photoshop_ids_map_to_hardmix() {
+        for id in ["hard_mix_photoshop", "HARD_MIX_PHOTOSHOP", "hard_mix"] {
+            assert_eq!(
+                MaskingCompositeOp::from_krita_id(id),
+                Some(MaskingCompositeOp::HardMix),
+                "{id} → HardMix"
+            );
+        }
+        for id in ["hard_mix_softer_photoshop", "hard_mix_softer"] {
+            assert_eq!(
+                MaskingCompositeOp::from_krita_id(id),
+                Some(MaskingCompositeOp::HardMixSofter),
+                "{id} → HardMixSofter"
+            );
+        }
+        // Unknown still None (reported), never a silent Multiply.
+        assert_eq!(MaskingCompositeOp::from_krita_id("bogus_op"), None);
+        assert_ne!(
+            MaskingCompositeOp::from_krita_id("hard_mix_photoshop"),
+            Some(MaskingCompositeOp::Multiply)
+        );
+    }
+}
