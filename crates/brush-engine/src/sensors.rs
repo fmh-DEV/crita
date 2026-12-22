@@ -30,9 +30,10 @@ use crate::curve::{interpolate_linear, CubicCurve};
 use crate::pen::PenSample;
 
 /// Pixels por milissegundo que correspondem a velocidade == 1.0 no sensor
-/// Speed (saturação). Uma caneta rápida cobre ~0.5 px/ms; valores acima disso
-/// já são "cheio". Simples escala, não recalculada por dab.
-const SPEED_FULL_SCALE: f64 = 0.5;
+/// Speed (saturação). Krita 6 normaliza por `maxAllowedSpeedValue`
+/// (KisPaintingInformationBuilder, default 30 px/ms); valores acima disso
+/// já são "cheio".
+const SPEED_FULL_SCALE: f64 = 30.0;
 
 /// Sensores do Krita (KisDynamicSensorIds). As strings são os ids usados
 /// nos presets .kpp — incluindo os legados "ascension"/"declination" para
@@ -392,8 +393,8 @@ impl StrokeMetrics {
         if self.speed_smoothed < 0.0 || !self.speed_smoothed.is_finite() {
             self.speed_smoothed = 0.0;
         }
-        // Normaliza px/ms → 0..1, saturando. 0.5 px/ms ≈ traço rápido; clamp
-        // garante que a curva do sensor receba 0..1 previsível.
+        // Normaliza px/ms → 0..1, saturando. Escala cheia = 30 px/ms
+        // (Krita: `maxAllowedSpeedValue` default); clamp garante curva 0..1.
         let speed = (self.speed_smoothed / SPEED_FULL_SCALE).clamp(0.0, 1.0);
         // Reinicia a janela a cada dab (distância desde o dab anterior).
         self.speed_window_dist = 0.0;
@@ -1309,16 +1310,16 @@ mod tests {
         // Dab 1: origem, sem velocidade.
         let i0 = m.register_dab(&timed(0.0, 0.0, 0.0));
         assert!(approx(s.raw_value(&i0, &m, "x").unwrap(), 0.0));
-        // Dab 2: 10 px em 5 ms → 2 px/ms, acima da escala cheia (0.5) → 1.0.
-        let i1 = m.register_dab(&timed(10.0, 0.0, 5.0));
+        // Dab 2: 300 px em 5 ms → 60 px/ms, acima da escala cheia (30) → 1.0.
+        let i1 = m.register_dab(&timed(300.0, 0.0, 5.0));
         assert!(
             approx(s.raw_value(&i1, &m, "x").unwrap(), 1.0),
             "rápido satura em 1"
         );
         // Dois dabs lentos seguidos: a média exponencial (alpha 0.5) cai de
-        // 1.0 → 0.5 → 0.25 px/ms; com escala cheia 0.5, o segundo já lê 0.5.
-        m.register_dab(&timed(10.05, 0.0, 2005.0));
-        let i3 = m.register_dab(&timed(10.10, 0.0, 3005.0));
+        // 30 → 15 → 7.5 px/ms (passos de 0.05 px); escala cheia 30 → 0.25.
+        m.register_dab(&timed(300.05, 0.0, 2005.0));
+        let i3 = m.register_dab(&timed(300.10, 0.0, 3005.0));
         let v = s.raw_value(&i3, &m, "x").unwrap();
         assert!(v > 0.0 && v < 1.0, "velocidade cai ao desacelerar: {v}");
     }
