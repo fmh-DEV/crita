@@ -3507,6 +3507,7 @@ mod wash_accumulation_tests {
         opacity: f32,
         flow: f32,
         avg: f32,
+        base: f32,
         op: BrushCompositeOp,
     ) -> f32 {
         let mut w = WashBuffer::default();
@@ -3520,7 +3521,7 @@ mod wash_accumulation_tests {
         let mut last = BASE;
         for _ in 0..n {
             if let Some(out) =
-                w.paint_texel_with_op(10, 10, orig, color, msk, opacity, flow, avg, op)
+                w.paint_texel_with_op(10, 10, orig, color, msk, opacity, flow, avg, base, op)
             {
                 last = out;
             }
@@ -3533,9 +3534,9 @@ mod wash_accumulation_tests {
         // msk=0.4, opacity=flow=1.0: repeated dabs keep raising alpha toward 1
         // (not stalled at 0.4 by a plain max). Also holds with texture Subtract.
         for op in [BrushCompositeOp::Normal, BrushCompositeOp::Subtract] {
-            let a1 = accumulate(1, 0.4, 1.0, 1.0, 1.0, op);
-            let a4 = accumulate(4, 0.4, 1.0, 1.0, 1.0, op);
-            let a16 = accumulate(16, 0.4, 1.0, 1.0, 1.0, op);
+            let a1 = accumulate(1, 0.4, 1.0, 1.0, 1.0, 1.0, op);
+            let a4 = accumulate(4, 0.4, 1.0, 1.0, 1.0, 1.0, op);
+            let a16 = accumulate(16, 0.4, 1.0, 1.0, 1.0, 1.0, op);
             assert!((a1 - 0.4).abs() < 0.05, "{op:?}: 1 dab ≈ 0.4 (veio {a1})");
             assert!(a4 > a1 + 0.05, "{op:?}: 4 dabs acumulam ({a1}→{a4})");
             assert!(
@@ -3549,16 +3550,16 @@ mod wash_accumulation_tests {
     #[test]
     fn wash_never_exceeds_opacity() {
         // opacity=0.5: accumulates between dabs but caps at 0.5.
-        let a1 = accumulate(1, 0.4, 0.5, 1.0, 0.5, BrushCompositeOp::Normal);
-        let a16 = accumulate(16, 0.4, 0.5, 1.0, 0.5, BrushCompositeOp::Normal);
+        let a1 = accumulate(1, 0.4, 1.0, 1.0, 0.5, 0.5, BrushCompositeOp::Normal);
+        let a16 = accumulate(16, 0.4, 1.0, 1.0, 0.5, 0.5, BrushCompositeOp::Normal);
         assert!(a16 > a1, "acumula entre dabs ({a1}→{a16})");
         assert!(a16 <= 0.5 + 1e-3, "nunca passa de opacity 0.5 (veio {a16})");
     }
 
     #[test]
     fn wash_flow_scales_accumulation_rate() {
-        let slow = accumulate(4, 0.4, 1.0, 0.2, 1.0, BrushCompositeOp::Normal);
-        let fast = accumulate(4, 0.4, 1.0, 1.0, 1.0, BrushCompositeOp::Normal);
+        let slow = accumulate(4, 0.4, 1.0, 0.2, 1.0, 1.0, BrushCompositeOp::Normal);
+        let fast = accumulate(4, 0.4, 1.0, 1.0, 1.0, 1.0, BrushCompositeOp::Normal);
         assert!(
             slow < fast,
             "flow 0.2 acumula mais devagar ({slow} < {fast})"
@@ -3581,9 +3582,37 @@ mod wash_accumulation_tests {
             1.0,
             0.0,
             1.0,
+            1.0,
             BrushCompositeOp::Normal,
         );
         assert!(out.is_none(), "flow 0 = noop (None)");
+    }
+
+    #[test]
+    fn wash_indirect_dab_opacity_is_not_the_ceiling() {
+        // Krita Wash: o buffer indireto acumula com a opacidade do painter em
+        // 1.0; a opacidade da curva (0.35) entra só como averageOpacity. Dois
+        // dabs sobrepostos passam de 0.35 (não travam nela).
+        let a1 = accumulate(1, 0.3, 1.0, 1.0, 0.35, 1.0, BrushCompositeOp::Normal);
+        let a2 = accumulate(2, 0.3, 1.0, 1.0, 0.35, 1.0, BrushCompositeOp::Normal);
+        assert!((a1 - 0.3).abs() < 0.02, "1 dab = msk (veio {a1})");
+        assert!(
+            a2 > 0.35,
+            "2 dabs passam do averageOpacity 0.35 (veio {a2})"
+        );
+    }
+
+    #[test]
+    fn wash_base_opacity_caps_the_final_merge() {
+        // Wash com OpacityValue=0.3 e sem curva: painter opacity 1.0 + merge
+        // base 0.3 → teto real 0.3, mesmo com muitos dabs.
+        let a1 = accumulate(1, 1.0, 1.0, 1.0, 1.0, 0.3, BrushCompositeOp::Normal);
+        let a16 = accumulate(16, 1.0, 1.0, 1.0, 1.0, 0.3, BrushCompositeOp::Normal);
+        assert!(
+            (a1 - 0.3).abs() < 0.02,
+            "1 dab já compõe em 0.3 (veio {a1})"
+        );
+        assert!(a16 <= 0.3 + 1e-3, "nunca passa de base 0.3 (veio {a16})");
     }
 }
 

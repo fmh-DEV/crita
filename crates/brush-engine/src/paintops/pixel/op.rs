@@ -363,6 +363,9 @@ impl PixelBrush {
         tex_xs_scratch: Option<&mut Vec<f32>>,
     ) {
         let radius = (params.size * dyn_.size * 0.5).max(0.5);
+        // Wash (Krita): a opacidade por dab vem da curva sem o strength do
+        // preset; o strength é aplicado uma vez no merge final do buffer.
+        let wash_mode = wash.is_some();
         let opacity = params.opacity * dyn_.opacity;
         let x = x + dyn_.scatter.0;
         let y = y + dyn_.scatter.1;
@@ -473,7 +476,10 @@ impl PixelBrush {
         }
         // Krita: averageOpacity entra com a opacidade deste dab ANTES de
         // compor (KoCompositeOp::ParameterInfo::updateOpacityAndAverage).
-        let average_opacity = update_average_opacity(average_opacity, opacity);
+        let average_opacity = update_average_opacity(
+            average_opacity,
+            if wash_mode { dyn_.opacity } else { opacity },
+        );
         let flow = dyn_.flow.clamp(0.0, 1.0);
         // Textura: só amostra o padrão quando ativa (fast path intacto).
         let tex_strength = dyn_.texture_strength.clamp(0.0, 1.0);
@@ -538,7 +544,11 @@ impl PixelBrush {
                 b: src.b,
                 a: 1.0,
             };
-            let eff_opacity = (opacity * src.a).clamp(0.0, 1.0);
+            let eff_opacity = if wash_mode {
+                src.a.clamp(0.0, 1.0)
+            } else {
+                (opacity * src.a).clamp(0.0, 1.0)
+            };
             let flow_c = flow.clamp(0.0, 1.0);
             let avg_op = average_opacity;
             // Reusable scratch (no per-dab allocation): taken out of `self` at
@@ -657,6 +667,7 @@ impl PixelBrush {
                     eff_opacity,
                     flow_c,
                     avg_op,
+                    params.opacity,
                     params.composite_op,
                     out,
                 );
@@ -939,7 +950,11 @@ impl PixelBrush {
                         (src.r, src.g, src.b)
                     };
                     let (iw, ih) = (surface.width(), surface.height());
-                    let eff_opacity = (opacity * src.a).clamp(0.0, 1.0);
+                    let eff_opacity = if wash_mode {
+                        src.a.clamp(0.0, 1.0)
+                    } else {
+                        (opacity * src.a).clamp(0.0, 1.0)
+                    };
                     let out = w.paint_texel_with_op(
                         px,
                         py,
@@ -953,6 +968,7 @@ impl PixelBrush {
                         eff_opacity,
                         flow,
                         average_opacity,
+                        params.opacity,
                         params.composite_op,
                     );
                     // `None` = the composed pixel is byte-identical to what is

@@ -129,6 +129,7 @@ impl WashBuffer {
             1.0,
             1.0,
             1.0,
+            1.0,
             crate::composite::BrushCompositeOp::Normal,
         )
     }
@@ -151,6 +152,7 @@ impl WashBuffer {
         opacity: f32,
         flow: f32,
         average_opacity: f32,
+        base_opacity: f32,
         op: crate::composite::BrushCompositeOp,
     ) -> Option<Rgba> {
         if msk <= f32::EPSILON || opacity <= f32::EPSILON || flow <= f32::EPSILON {
@@ -169,6 +171,7 @@ impl WashBuffer {
             opacity,
             flow,
             average_opacity,
+            base_opacity,
             op,
         );
         if out.is_some() {
@@ -196,6 +199,7 @@ impl WashBuffer {
         opacity: f32,
         flow: f32,
         average_opacity: f32,
+        base_opacity: f32,
         op: crate::composite::BrushCompositeOp,
         out: &mut Vec<(usize, usize, Rgba)>,
     ) {
@@ -224,6 +228,7 @@ impl WashBuffer {
                     opacity,
                     flow,
                     average_opacity,
+                    base_opacity,
                     op,
                 ) {
                     self.touched = true;
@@ -253,6 +258,7 @@ impl WashBuffer {
         opacity: f32,
         flow: f32,
         average_opacity: f32,
+        base_opacity: f32,
         op: crate::composite::BrushCompositeOp,
         out: &mut Vec<(usize, usize, Rgba)>,
     ) {
@@ -280,6 +286,7 @@ impl WashBuffer {
                     opacity,
                     flow,
                     average_opacity,
+                    base_opacity,
                     op,
                 ) {
                     self.touched = true;
@@ -401,12 +408,18 @@ fn compose_texel(
     opacity: f32,
     flow: f32,
     average_opacity: f32,
+    base_opacity: f32,
     op: crate::composite::BrushCompositeOp,
 ) -> Option<Rgba> {
     let msk = msk.clamp(0.0, 1.0);
     let opacity = opacity.clamp(0.0, 1.0);
     let flow = flow.clamp(0.0, 1.0);
-    if msk <= f32::EPSILON || opacity <= f32::EPSILON || flow <= f32::EPSILON {
+    let base_opacity = base_opacity.clamp(0.0, 1.0);
+    if msk <= f32::EPSILON
+        || opacity <= f32::EPSILON
+        || flow <= f32::EPSILON
+        || base_opacity <= f32::EPSILON
+    {
         return None;
     }
     let src_alpha = (msk * opacity).clamp(0.0, 1.0);
@@ -453,7 +466,9 @@ fn compose_texel(
     {
         return None;
     }
-    let a = new_alpha;
+    // Krita: o buffer indireto é mesclado no destino com a opacidade base do
+    // preset (`temporaryOpacity`), não com a opacidade por dab.
+    let a = (new_alpha * base_opacity).clamp(0.0, 1.0);
     let stroke = Rgba {
         r: st.color.r,
         g: st.color.g,
@@ -513,6 +528,7 @@ mod span_tests {
                 1.0,
                 1.0,
                 1.0,
+                1.0,
                 BrushCompositeOp::Normal,
             ) {
                 want.insert((x, py), out);
@@ -531,6 +547,7 @@ mod span_tests {
             orig,
             &covs,
             &cols,
+            1.0,
             1.0,
             1.0,
             1.0,
@@ -602,6 +619,7 @@ mod uniform_span_tests {
                 1.0,
                 1.0,
                 1.0,
+                1.0,
                 BrushCompositeOp::Normal,
             ) {
                 want.insert((x, py), out);
@@ -629,6 +647,7 @@ mod uniform_span_tests {
             py,
             &covs,
             col,
+            1.0,
             1.0,
             1.0,
             1.0,
