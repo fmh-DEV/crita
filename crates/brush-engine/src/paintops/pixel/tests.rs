@@ -189,12 +189,17 @@ mod core_tests {
         }
         // Unknown falls back to Multiply.
         assert_eq!(TexturingMode::from_index(999), TexturingMode::Multiply);
-        // Lightness/Gradient (colour-only) and the unported heights are reported
-        // as unsupported (not modeled), while SUBTRACT (SK2-06's mode) is.
+        // Lightness/Gradient (colour-only) and the unported blend modes are
+        // reported as unsupported (not modeled); SUBTRACT (SK2-06's mode), the
+        // heights, ColorBurn and Linear Height (Photoshop) are modeled.
         assert!(!TexturingMode::Lightness.is_supported());
         assert!(!TexturingMode::Gradient.is_supported());
+        assert!(!TexturingMode::ColorDodge.is_supported());
         assert!(TexturingMode::Subtract.is_supported());
         assert!(TexturingMode::Height.is_supported());
+        assert!(TexturingMode::ColorBurn.is_supported());
+        assert!(TexturingMode::LinearHeight.is_supported());
+        assert!(TexturingMode::LinearHeightPhotoshop.is_supported());
     }
 
     #[test]
@@ -3035,7 +3040,9 @@ mod texture_mode_tests {
             mode: TexturingMode::LinearHeight,
             ..Texture::default()
         };
-        assert!((apply_texture(&lh, 1.0, 0.5, 1.0) - 0.5).abs() < 1e-6);
+        // Krita LINEAR_HEIGHT (s=0.99, inv_s=0.01): mD = msk/inv_s - inv_s
+        // saturates on a full dab, so max(multiply, height) clamps to 1.
+        assert!((apply_texture(&lh, 1.0, 0.5, 1.0) - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -3101,23 +3108,99 @@ mod texture_mode_tests {
                 neutral_point: 0.5,
                 ..Texture::default()
             };
-            // strength 0 = identity for every mode.
-            let identity = apply_texture(&t, msk, sample, 0.0);
-            assert!(
-                (identity - msk).abs() < 1e-6,
-                "{mode:?}: strength 0 should keep msk ({identity} vs {msk})"
-            );
-            // strength 0.5 stays between the identity and the full effect
-            // (inclusive — some modes, e.g. Darken, are non-linear in strength).
-            let full = apply_texture(&t, msk, sample, 1.0);
-            let half = apply_texture(&t, msk, sample, 0.5);
-            let lo = msk.min(full) - 1e-6;
-            let hi = msk.max(full) + 1e-6;
-            assert!(
-                half >= lo && half <= hi,
-                "{mode:?}: strength 0.5 not between msk/{msk} and full/{full} (got {half})"
-            );
+            let zero = apply_texture(&t, msk, sample, 0.0);
+            if mode == TexturingMode::ColorBurn {
+                // Krita BURN pre-scales the dab coverage by strength, so
+                // strength 0 is burn(src, 0) = 0 — NOT identity.
+                assert_eq!(zero, 0.0, "ColorBurn strength 0 should burn to 0");
+            } else {
+                assert!(
+                    (zero - msk).abs() < 1e-6,
+                    "{mode:?}: strength 0 should keep msk ({zero} vs {msk})"
+                );
+            }
+            // Every mode stays finite and inside the unit range at every
+            // strength (the height forms are not monotone, so no "between"
+            // assertion here).
+            for s in [0.0, 0.5, 1.0] {
+                let v = apply_texture(&t, msk, sample, s);
+                assert!(
+                    v.is_finite() && (0.0..=1.0).contains(&v),
+                    "{mode:?}: strength {s} out of range ({v})"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn linear_height_photoshop_matches_krita_formula() {
+        // Krita LINEAR_HEIGHT_PHOTOSHOP (non-soft): weight = 10·s,
+        // modified_dst = msk·weight, out = max((1-t)·mD, mD - t) clamped.
+        let t = Texture {
+            mode: TexturingMode::LinearHeightPhotoshop,
+            ..Texture::default()
+        };
+        // s=0.1, msk=0.5, t=0.5 → mD=0.5, max(0.25, 0.0) = 0.25.
+        assert!((apply_texture(&t, 0.5, 0.5, 0.1) - 0.25).abs() < 1e-6);
+        // Full strength on a full dab saturates to 1 (Krita paints solid).
+        assert!((apply_texture(&t, 1.0, 0.3, 1.0) - 1.0).abs() < 1e-6);
+        // strength 0 is identity.
+        assert!((apply_texture(&t, 0.5, 0.5, 0.0) - 0.5).abs() < 1e-6);
+        // Soft: weight = 9·s, mD = msk + msk·weight, src_s = t·s.
+        let soft = Texture {
+            soft_texturing: true,
+            ..t
+        };
+        // s=0.1: mD=0.5+0.45=0.95, src_s=0.05,
+        // max(0.95·0.95, 0.95-0.05) = max(0.9025, 0.90) = 0.9025.
+        assert!((apply_texture(&soft, 0.5, 0.5, 0.1) - 0.9025).abs() < 1e-6);
+    }
+
+    #[test]
+    fn linear_height_matches_krita_formula() {
+        // Krita LINEAR_HEIGHT: s = 0.99·strength, inv_s = 1 - s,
+        // mD = msk/inv_s - inv_s (non-soft), out = max((1-t)·mD, mD - t).
+        let t = Texture {
+            mode: TexturingMode::LinearHeight,
+            ..Texture::default()
+        };
+        // s=0.5 → S=0.495, inv_s=0.505. msk=0.5 → mD=0.990099-0.505=0.485099.
+        // max(0.485099·0.5, 0.485099-0.5) = 0.2425495.
+        let v = apply_texture(&t, 0.5, 0.5, 0.5);
+        assert!((v - 0.2425495).abs() < 1e-5, "{v}");
+        // strength 0 is identity.
+        assert!((apply_texture(&t, 0.5, 0.5, 0.0) - 0.5).abs() < 1e-6);
+        // Soft: mD=msk/inv_s, src_s=t·S → mD=0.990099,
+        // max(0.990099·(1-0.2475), 0.990099-0.2475) = max(0.745, 0.742599).
+        let soft = Texture {
+            soft_texturing: true,
+            ..t
+        };
+        let v = apply_texture(&soft, 0.5, 0.5, 0.5);
+        assert!((v - 0.7450495).abs() < 1e-4, "{v}");
+    }
+
+    #[test]
+    fn color_burn_matches_krita_formula_with_strength() {
+        // Krita BURN (non-soft): colorBurnAlpha(src=t, dst=msk·strength).
+        let t = Texture {
+            mode: TexturingMode::ColorBurn,
+            ..Texture::default()
+        };
+        // msk=1, t=1, s=0.5 → burn(1, 0.5) = 1 - 0.5/1 = 0.5.
+        assert!((apply_texture(&t, 1.0, 1.0, 0.5) - 0.5).abs() < 1e-6);
+        // msk=1, t=0.5, s=0.5 → burn(0.5, 0.5) = 1 - 0.5/0.5 = 0.
+        assert_eq!(apply_texture(&t, 1.0, 0.5, 0.5), 0.0);
+        // msk=1, t=1, s=1 → burn(1, 1) = 1 (dst unit guard).
+        assert!((apply_texture(&t, 1.0, 1.0, 1.0) - 1.0).abs() < 1e-6);
+        // src 0 → 0 (dst not yet at unit).
+        assert_eq!(apply_texture(&t, 0.5, 0.0, 1.0), 0.0);
+        // Soft: src_s = t + (1-s) - t·(1-s); msk=1 → dst unit → 1.
+        let soft = Texture {
+            soft_texturing: true,
+            ..t
+        };
+        assert!((apply_texture(&soft, 1.0, 0.4, 0.5) - 1.0).abs() < 1e-6);
     }
 
     #[test]

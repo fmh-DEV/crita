@@ -945,6 +945,19 @@ pub(crate) fn stroke_texture_offset(texture: &Texture, seed: u64) -> (f32, f32) 
     )
 }
 
+/// Krita `CFColorBurn` on the alpha channel (`KoCompositeOpFunctions.h`):
+/// `inv(clamp(div(inv(dst), src)))`, with the unit/zero guards.
+#[inline]
+fn color_burn_alpha(src: f32, dst: f32) -> f32 {
+    if dst >= 1.0 {
+        1.0
+    } else if src <= 0.0 {
+        0.0
+    } else {
+        (1.0 - (1.0 - dst) / src).clamp(0.0, 1.0)
+    }
+}
+
 /// Applies the texturing mode + `Soft texturing` to a mask sample `msk`
 /// (0..1) with a texture sample `t` (already adjusted by
 /// [`Texture::adjust`]) and `strength` (0..1). Mirrors Krita's
@@ -999,15 +1012,23 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
             };
             msk + (blended - msk) * eff
         }
-        // Blend-library modes (Krita composites the pattern over the mask). Not
-        // modeled by the importer (reported), but kept total and finite here.
+        // Blend-library modes (Krita composites the pattern over the mask).
+        // ColorDodge is still reported, but kept total and finite here.
         TexturingMode::ColorDodge => {
             let target = (msk / (1.0 - t).max(1e-3)).min(1.0);
             msk + (target - msk) * eff
         }
+        // Krita `KisMaskingBrushCompositeOp.h` (BURN): `createForAlphaSrc`
+        // passes `maskScaled` as `src` and the dab alpha as `dst`; with
+        // strength the dab coverage is pre-scaled, with soft texturing the
+        // strength folds into `src` instead.
         TexturingMode::ColorBurn => {
-            let target = (1.0 - (1.0 - msk) / t.max(1e-3)).max(0.0);
-            msk + (target - msk) * eff
+            if texture.soft_texturing {
+                let src_s = t + (1.0 - strength) - t * (1.0 - strength);
+                color_burn_alpha(src_s.clamp(0.0, 1.0), msk)
+            } else {
+                color_burn_alpha(t, (msk * strength).clamp(0.0, 1.0))
+            }
         }
         TexturingMode::LinearDodge => {
             let target = (msk + t).min(1.0);
@@ -1043,10 +1064,47 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
             let target = (msk + t - 1.0).clamp(0.0, msk);
             msk + (target - msk) * eff
         }
-        // Linear height: the deficit `1 - t` is subtracted linearly.
-        TexturingMode::LinearHeight | TexturingMode::LinearHeightPhotoshop => {
-            let target = (msk - (1.0 - t)).max(0.0);
-            msk + (target - msk) * eff
+        // Linear height (Krita `LINEAR_HEIGHT`): `invertedStrength` (1 - 0.99·s)
+        // divides the dab height, then blend/multiply and height are maxed.
+        TexturingMode::LinearHeight => {
+            if strength <= f32::EPSILON {
+                return msk;
+            }
+            let s = (0.99 * strength).clamp(0.0, 0.99);
+            let inv_s = 1.0 - s;
+            if texture.soft_texturing {
+                let modified_dst = msk / inv_s;
+                let src_s = t * s;
+                (modified_dst * (1.0 - src_s))
+                    .max(modified_dst - src_s)
+                    .clamp(0.0, 1.0)
+            } else {
+                let modified_dst = (msk / inv_s) - inv_s;
+                (modified_dst * (1.0 - t))
+                    .max(modified_dst - t)
+                    .clamp(0.0, 1.0)
+            }
+        }
+        // Linear height (Photoshop) (Krita `LINEAR_HEIGHT_PHOTOSHOP`): weight
+        // 10·s (9·s soft) lifts the dab height before the max(multiply, height).
+        TexturingMode::LinearHeightPhotoshop => {
+            if strength <= f32::EPSILON {
+                return msk;
+            }
+            if texture.soft_texturing {
+                let weight = 9.0 * strength;
+                let modified_dst = msk + msk * weight;
+                let src_s = t * strength;
+                (modified_dst * (1.0 - src_s))
+                    .max(modified_dst - src_s)
+                    .clamp(0.0, 1.0)
+            } else {
+                let weight = 10.0 * strength;
+                let modified_dst = msk * weight;
+                ((1.0 - t) * modified_dst)
+                    .max(modified_dst - t)
+                    .clamp(0.0, 1.0)
+            }
         }
     };
     out.clamp(0.0, 1.0)

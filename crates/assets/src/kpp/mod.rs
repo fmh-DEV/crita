@@ -896,10 +896,9 @@ pub fn map_preset_xml(
             p.texture.mode = mode;
             // Report EVERY mode the engine does not model faithfully (not just
             // Lightness/Gradient). `is_supported()` is the single source of
-            // truth shared with the engine, so the blend-library modes
-            // (ColorDodge/Burn, LinearDodge/Burn), the Photoshop hard mixes and
-            // LinearHeightPhotoshop are reported too instead of being silently
-            // treated as "mapped".
+            // truth shared with the engine, so the still-unported modes
+            // (ColorDodge, LinearDodge/Burn, the Photoshop hard mixes) are
+            // reported too instead of being silently treated as "mapped".
             if mode.is_supported() {
                 report.mapped_fields.push("texture mode".to_owned());
             } else {

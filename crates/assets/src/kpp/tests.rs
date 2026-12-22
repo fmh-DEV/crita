@@ -1458,8 +1458,9 @@ fn texturing_mode_unsupported_modes_are_reported() {
             rep.unsupported_fields
         );
     }
-    // Modeled modes are NOT reported (Subtract=1, Multiply=0).
-    for idx in [1, 0] {
+    // Modeled modes are NOT reported (Subtract=1, Multiply=0, ColorBurn=7,
+    // LinearHeightPhotoshop=15).
+    for idx in [1, 0, 7, 15] {
         let (mode, rep) = one(idx);
         assert!(mode.is_supported(), "idx {idx} deve ser suportado");
         assert!(

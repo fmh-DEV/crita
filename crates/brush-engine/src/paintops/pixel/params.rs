@@ -314,9 +314,9 @@ impl TexturingMode {
     ];
 
     /// Whether the engine models this mode's alpha effect. `LIGHTNESS`,
-    /// `GRADIENT` (colour only), the blend-library modes and the unported
-    /// photoshop heights are not modeled; the importer reports them instead of
-    /// silently mapping them to a wrong mode.
+    /// `GRADIENT` (colour only), `COLOR_DODGE` and the unported hard-mix modes
+    /// are not modeled; the importer reports them instead of silently mapping
+    /// them to a wrong mode.
     pub fn is_supported(self) -> bool {
         matches!(
             self,
@@ -324,9 +324,11 @@ impl TexturingMode {
                 | TexturingMode::Subtract
                 | TexturingMode::Darken
                 | TexturingMode::Overlay
+                | TexturingMode::ColorBurn
                 | TexturingMode::Height
                 | TexturingMode::LinearHeight
                 | TexturingMode::HeightPhotoshop
+                | TexturingMode::LinearHeightPhotoshop
         )
     }
 
