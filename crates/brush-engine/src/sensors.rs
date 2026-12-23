@@ -27,6 +27,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::curve::{interpolate_linear, CubicCurve};
+use std::collections::VecDeque;
+
 use crate::pen::PenSample;
 
 /// Pixels por milissegundo que correspondem a velocidade == 1.0 no sensor
@@ -34,6 +36,36 @@ use crate::pen::PenSample;
 /// (KisPaintingInformationBuilder, default 30 px/ms); valores acima disso
 /// já são "cheio".
 const SPEED_FULL_SCALE: f64 = 30.0;
+
+/// Krita `kis_speed_smoother.cpp` defaults: distance history (MAX_SMOOTH_HISTORY),
+/// time-diff rolling window (`KisFilteredRollingMean(200, 0.8)`), the
+/// `speedValueSmoothing` sample gate and the tracking-distance gate.
+const SPEED_MAX_HISTORY: usize = 512;
+const SPEED_TIME_WINDOW: usize = 200;
+const SPEED_TIME_EFFECTIVE_PORTION: f64 = 0.8;
+const SPEED_SMOOTHING_SAMPLES: usize = 3;
+const SPEED_MIN_TRACKING_DISTANCE: f64 = 5.0;
+
+/// Krita `KisFilteredRollingMean::filteredMean`: drop the top/bottom
+/// `(1 - effective_portion) / 2` of the samples, then average the rest.
+fn filtered_rolling_mean(buf: &VecDeque<f64>, effective_portion: f64) -> f64 {
+    let mut v: Vec<f64> = buf
+        .iter()
+        .copied()
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .collect();
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    let cut = ((v.len() as f64) * (1.0 - effective_portion) * 0.5).floor() as usize;
+    let v = if cut * 2 >= v.len() {
+        &v[..]
+    } else {
+        &v[cut..v.len() - cut]
+    };
+    v.iter().sum::<f64>() / v.len() as f64
+}
 
 /// Sensores do Krita (KisDynamicSensorIds). As strings são os ids usados
 /// nos presets .kpp — incluindo os legados "ascension"/"declination" para
@@ -222,13 +254,12 @@ pub struct StrokeMetrics {
     start_time_ms: Option<f64>,
     /// Tempo do último dab em ms (para dt e stroke_time).
     last_time_ms: Option<f64>,
-    /// Distância acumulada desde a amostra de velocidade anterior e o tempo
-    /// dela — janela curta para a velocidade instantânea (Krita:
-    /// KisStrokeSpeedMeasurer, janela ~timeSmoothWindow).
-    speed_window_dist: f64,
-    speed_window_time: f64,
-    /// Velocidade crua suavizada (px/ms) da última medição; normalizada ao
-    /// sair em `Speed`. Suavização exponencial (sem alocação).
+    /// Distâncias/tempos recentes (Krita `KisSpeedSmoother` janelas de
+    /// distância e de dt; nunca zeradas por dab, só no início do stroke).
+    speed_distances: VecDeque<f64>,
+    speed_time_diffs: VecDeque<f64>,
+    /// Velocidade crua (px/ms) da última medição; normalizada ao sair em
+    /// `Speed`. Krita: rolling window (não zera por dab).
     speed_smoothed: f64,
     /// Passa-baixa da pressão entre dabs (Krita: sensor smoothing). Em traço
     /// lento cada evento curto traz poucos dabs, e o ruído de pressão por
@@ -268,8 +299,8 @@ impl StrokeMetrics {
             last_sample: None,
             start_time_ms: None,
             last_time_ms: None,
-            speed_window_dist: 0.0,
-            speed_window_time: 0.0,
+            speed_distances: VecDeque::new(),
+            speed_time_diffs: VecDeque::new(),
             speed_smoothed: 0.0,
             pressure_smoothed: None,
             gih_counter: 0,
@@ -380,25 +411,43 @@ impl StrokeMetrics {
         };
         self.last_time_ms = Some(now);
         let stroke_time_ms = (now - start).max(0.0);
-        // Acumula distância/tempo numa janela curta para a velocidade crua.
-        self.speed_window_dist += step_dist;
-        self.speed_window_time += dt;
-        let instant = if self.speed_window_time > 1e-3 {
-            self.speed_window_dist / self.speed_window_time
-        } else {
-            0.0
-        };
-        // Suavização exponencial (sem alocação): alpha fixo ~0.5 por dab.
-        self.speed_smoothed += (instant - self.speed_smoothed) * 0.5;
-        if self.speed_smoothed < 0.0 || !self.speed_smoothed.is_finite() {
+        // Krita `KisSpeedSmoother::getNextSpeedImpl`: first sample → speed 0;
+        // afterwards keep a rolling distance/dt window (NOT reset per dab) and
+        // recompute only once the recency gate passes.
+        if self.speed_distances.is_empty() && dt == 0.0 {
+            // Krita: first point (`lastPoint.isNull()`) → speed 0, not buffered.
             self.speed_smoothed = 0.0;
+        } else {
+            self.speed_distances.push_back(step_dist);
+            while self.speed_distances.len() > SPEED_MAX_HISTORY {
+                self.speed_distances.pop_front();
+            }
+            self.speed_time_diffs.push_back(dt);
+            while self.speed_time_diffs.len() > SPEED_TIME_WINDOW {
+                self.speed_time_diffs.pop_front();
+            }
+            let avg_dt =
+                filtered_rolling_mean(&self.speed_time_diffs, SPEED_TIME_EFFECTIVE_PORTION);
+            let mut items = 0usize;
+            let mut total_dist = 0.0f64;
+            let mut total_time = 0.0f64;
+            for d in self.speed_distances.iter().rev() {
+                items += 1;
+                total_dist += *d;
+                total_time += avg_dt;
+                if items > SPEED_SMOOTHING_SAMPLES && total_dist > SPEED_MIN_TRACKING_DISTANCE {
+                    break;
+                }
+            }
+            if total_time > 0.0 && total_dist > SPEED_MIN_TRACKING_DISTANCE {
+                self.speed_smoothed = total_dist / total_time;
+            }
+            if self.speed_smoothed < 0.0 || !self.speed_smoothed.is_finite() {
+                self.speed_smoothed = 0.0;
+            }
         }
-        // Normaliza px/ms → 0..1, saturando. Escala cheia = 30 px/ms
-        // (Krita: `maxAllowedSpeedValue` default); clamp garante curva 0..1.
+        // Normaliza px/ms → 0..1, saturando (Krita `maxAllowedSpeedValue` 30).
         let speed = (self.speed_smoothed / SPEED_FULL_SCALE).clamp(0.0, 1.0);
-        // Reinicia a janela a cada dab (distância desde o dab anterior).
-        self.speed_window_dist = 0.0;
-        self.speed_window_time = 0.0;
 
         self.last_pos = Some((x, y));
         self.last_angle = drawing_angle;
@@ -1322,6 +1371,36 @@ mod tests {
         let i3 = m.register_dab(&timed(300.10, 0.0, 3005.0));
         let v = s.raw_value(&i3, &m, "x").unwrap();
         assert!(v > 0.0 && v < 1.0, "velocidade cai ao desacelerar: {v}");
+    }
+
+    #[test]
+    fn speed_sensor_keeps_last_speed_below_min_distance() {
+        // Krita `KisSpeedSmoother`: the speed only updates once the recent
+        // window accumulates MORE than MIN_TRACKING_DISTANCE (5 px); below that
+        // the last value is kept (the buffer is never reset per dab).
+        let mut m = StrokeMetrics::new(1);
+        let s = SensorData::new(SensorId::Speed);
+        // (a) primeiro dab = 0.
+        let i0 = m.register_dab(&timed(0.0, 0.0, 0.0));
+        assert!(approx(s.raw_value(&i0, &m, "x").unwrap(), 0.0));
+        // (b) 6 px em 6 ms → 1 px/ms → 1/30 (just over the 5 px gate).
+        let i1 = m.register_dab(&timed(6.0, 0.0, 6.0));
+        let v1 = s.raw_value(&i1, &m, "x").unwrap();
+        assert!(approx(v1, 1.0 / 30.0), "6px/6ms: {v1}");
+        // (c) numa métrica nova, um passo curto inicial (< 5 px recentes) NÃO
+        // define a velocidade (mantém 0).
+        let mut m2 = StrokeMetrics::new(1);
+        let s2 = SensorData::new(SensorId::Speed);
+        m2.register_dab(&timed(0.0, 0.0, 0.0));
+        let a = m2.register_dab(&timed(2.0, 0.0, 10.0)); // 2 px em 10 ms: < 5 px
+        assert!(
+            approx(s2.raw_value(&a, &m2, "x").unwrap(), 0.0),
+            "abaixo de 5 px não define velocidade"
+        );
+        // (d) mais 4 px (total 6 px, > 5) passa a definir a velocidade.
+        let b = m2.register_dab(&timed(6.0, 0.0, 20.0));
+        let vb = s2.raw_value(&b, &m2, "x").unwrap();
+        assert!(vb > 0.0, "acima de 5 px define velocidade: {vb}");
     }
 
     #[test]
