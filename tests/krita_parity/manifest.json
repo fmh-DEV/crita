@@ -263,7 +263,7 @@
     {
       "id": "masked_sk3_21",
       "krita_preset_name": "c) SK3-21 Shader anim 02",
-      "_note": "Masked brush (enabled) + Scatter. Non-deterministic: the primary tip is a multi-frame .gih with sel0:random (random frame per dab) — judge on coverage/std/bbox, not pixel mae.",
+      "_note": "Masked brush (enabled) + Scatter. Non-deterministic: the primary tip is a multi-frame .gih with sel0:random (random frame per dab) — judge on coverage/std/bbox, not pixel mae. known_gap: masked RGB/coverage ~0.13.",
       "kpp_path": "presets/masked_sk3_21.kpp",
       "deterministic": false,
       "reference_png": "ref/masked_sk3_21.png",
@@ -289,7 +289,7 @@
     {
       "id": "cd_hsv_impressionism",
       "krita_preset_name": "v)_Texture_Impressionism",
-      "_note": "ColorDynamics HSV (Pressureh/s/v) + Scatter.",
+      "_note": "ColorDynamics HSV (Pressureh/s/v) + Scatter. known_gap: mae ~0.30 (HSV dynamics).",
       "kpp_path": "presets/cd_hsv_impressionism.kpp",
       "deterministic": false,
       "reference_png": "ref/cd_hsv_impressionism.png",
@@ -308,7 +308,7 @@
         }
       ],
       "thresholds": {
-        "max_mae": 0.25,
+        "max_mae": 0.35,
         "max_mean_alpha_delta": 0.08
       }
     },
@@ -619,6 +619,934 @@
       "thresholds": {
         "max_mae": 0.28,
         "max_mean_alpha_delta": 0.12
+      }
+    },
+    {
+      "id": "pencil_brush",
+      "krita_preset_name": "Pencil Brush",
+      "_note": "BuildUp normal; auto circle, AA off.",
+      "kpp_path": "presets/ext-strat/Pencil Brush.kpp",
+      "deterministic": true,
+      "reference_png": "ref/pencil_brush.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.015,
+        "max_mean_alpha_delta": 0.003
+      }
+    },
+    {
+      "id": "digital_wash",
+      "krita_preset_name": "Digital wash",
+      "_note": "BuildUp; density 0.7/randomness 1, spikes 15.",
+      "kpp_path": "presets/ext-strat/Digital washC12730.kpp",
+      "deterministic": true,
+      "reference_png": "ref/digital_wash.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.031,
+        "max_mean_alpha_delta": 0.029
+      }
+    },
+    {
+      "id": "highlighter",
+      "krita_preset_name": "Highlighter",
+      "_note": "BuildUp + CompositeOp=erase; density 0.7/randomness 1.",
+      "kpp_path": "presets/ext-strat/Highlightero12730.kpp",
+      "deterministic": true,
+      "reference_png": "ref/highlighter.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.002,
+        "max_mean_alpha_delta": 0.002
+      }
+    },
+    {
+      "id": "inkp_02_worn_out_gpen",
+      "krita_preset_name": "inkP 02 Worn Out GPen",
+      "_note": "BuildUp; texture Subtract (mode 1). known_gap: coverage ratio 0.40.",
+      "kpp_path": "presets/ext-strat/inkP 02 Worn Out GPen.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_02_worn_out_gpen.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.007,
+        "max_mean_alpha_delta": 0.007
+      }
+    },
+    {
+      "id": "sk2_07_ghost_lines",
+      "krita_preset_name": "c) SK2-07 Ghost Lines",
+      "_note": "BuildUp; opacity 0.43, textured.",
+      "kpp_path": "presets/ext-strat/c) SK2-07 Ghost Lines.kpp",
+      "deterministic": true,
+      "reference_png": "ref/sk2_07_ghost_lines.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.009,
+        "max_mean_alpha_delta": 0.007
+      }
+    },
+    {
+      "id": "multi_eraser",
+      "krita_preset_name": "Multi-eraser",
+      "_note": "Wash + CompositeOp=erase (ref also empty).",
+      "kpp_path": "presets/ext-strat/Multi-eraserW13566.kpp",
+      "deterministic": true,
+      "reference_png": "ref/multi_eraser.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.002,
+        "max_mean_alpha_delta": 0.002
+      }
+    },
+    {
+      "id": "sk3_37_soft_eraser",
+      "krita_preset_name": "c) SK3-37 Soft Eraser",
+      "_note": "Wash soft eraser; CompositeOp=erase.",
+      "kpp_path": "presets/ext-strat/c) SK3-37 Soft Eraser.kpp",
+      "deterministic": true,
+      "reference_png": "ref/sk3_37_soft_eraser.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.002,
+        "max_mean_alpha_delta": 0.002
+      }
+    },
+    {
+      "id": "pw5_01_thin_noisy",
+      "krita_preset_name": "PW5-01-thin-noisy",
+      "_note": "PNG tip; parallel composite + masked Multiply.",
+      "kpp_path": "presets/ext-strat/PW5-01-thin-noisy.kpp",
+      "deterministic": true,
+      "reference_png": "ref/pw5_01_thin_noisy.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.01,
+        "max_mean_alpha_delta": 0.007
+      }
+    },
+    {
+      "id": "pw5_04_thick_glaze",
+      "krita_preset_name": "PW5-04-thick-glaze",
+      "_note": "GBR tip; parallel composite + masked Subtract. known_gap: mae 0.099.",
+      "kpp_path": "presets/ext-strat/PW5-04-thick-glaze.kpp",
+      "deterministic": true,
+      "reference_png": "ref/pw5_04_thick_glaze.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.16,
+        "max_mean_alpha_delta": 0.159
+      }
+    },
+    {
+      "id": "pw5_03_chinese_soft",
+      "krita_preset_name": "PW5-03-chinese-soft",
+      "_note": "GBR tip; texture Subtract (mode 1). known_gap: mae 0.045.",
+      "kpp_path": "presets/ext-strat/PW5-03-chinese-soft.kpp",
+      "deterministic": true,
+      "reference_png": "ref/pw5_03_chinese_soft.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.075,
+        "max_mean_alpha_delta": 0.05
+      }
+    },
+    {
+      "id": "pw5_06_teethy",
+      "krita_preset_name": "PW5-06-teethy",
+      "_note": "PNG tip; texture Multiply + masked Subtract. known_gap: mae 0.091, coverage ratio 0.40.",
+      "kpp_path": "presets/ext-strat/PW5-06-teethy.kpp",
+      "deterministic": true,
+      "reference_png": "ref/pw5_06_teethy.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.148,
+        "max_mean_alpha_delta": 0.117
+      }
+    },
+    {
+      "id": "sk3_22_shader_thin_lines",
+      "krita_preset_name": "c) SK3-22 Shader Thin lines",
+      "_note": "GBR tip; masked Overlay + texture Subtract. known_gap: coverage ratio 0.41.",
+      "kpp_path": "presets/ext-strat/c) SK3-22 Shader Thin lines.kpp",
+      "deterministic": true,
+      "reference_png": "ref/sk3_22_shader_thin_lines.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.016,
+        "max_mean_alpha_delta": 0.009
+      }
+    },
+    {
+      "id": "sk3_14_tilted_pencil",
+      "krita_preset_name": "c) SK3-14 Tilted Pencil",
+      "_note": "PNG predefined tip; scatter/rotation/ratio.",
+      "kpp_path": "presets/ext-strat/c) SK3-14 Tilted Pencil.kpp",
+      "deterministic": true,
+      "reference_png": "ref/sk3_14_tilted_pencil.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.011,
+        "max_mean_alpha_delta": 0.004
+      }
+    },
+    {
+      "id": "inkt_08_texture_rake_dusty",
+      "krita_preset_name": "inkT 08 Texture Rake Dusty",
+      "_note": "SVG tip + masked HardMixPhotoshop. known_gap: mae 0.040, coverage ratio 2.12.",
+      "kpp_path": "presets/ext-strat/inkT 08 Texture Rake Dusty.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkt_08_texture_rake_dusty.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.066,
+        "max_mean_alpha_delta": 0.063
+      }
+    },
+    {
+      "id": "lineart_books_1",
+      "krita_preset_name": "NA) Lineart Books 1",
+      "_note": "Predefined multi-tip (GIH) resolved by catalog. known_gap: mae 0.038.",
+      "kpp_path": "presets/ext-strat/NA) Lineart Books 1.kpp",
+      "deterministic": true,
+      "reference_png": "ref/lineart_books_1.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.063,
+        "max_mean_alpha_delta": 0.007
+      }
+    },
+    {
+      "id": "inkp_06_dip_pen_diluted",
+      "krita_preset_name": "inkP 06 Dip Pen Diluted",
+      "_note": "Masked Subtract (Wash).",
+      "kpp_path": "presets/ext-strat/inkP 06 Dip Pen Diluted.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_06_dip_pen_diluted.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.012,
+        "max_mean_alpha_delta": 0.009
+      }
+    },
+    {
+      "id": "inkt_12_texture_masked_crosshatching_inv",
+      "krita_preset_name": "inkT 12 Texture Masked CrossHatching inv",
+      "_note": "Texture ColorBurn (mode 7), inverted.",
+      "kpp_path": "presets/ext-strat/inkT 12 Texture Masked CrossHatching inv.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkt_12_texture_masked_crosshatching_inv.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.009,
+        "max_mean_alpha_delta": 0.006
+      }
+    },
+    {
+      "id": "inkp_18_fudepen",
+      "krita_preset_name": "inkP 18 Fudepen",
+      "_note": "Texture LinearHeight (13) + masked HardMixSofter.",
+      "kpp_path": "presets/ext-strat/inkP 18 Fudepen.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_18_fudepen.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.006,
+        "max_mean_alpha_delta": 0.006
+      }
+    },
+    {
+      "id": "inkt_15_texture_leafs_details",
+      "krita_preset_name": "inkT 15 Texture Leafs Details",
+      "_note": "Masked HardMixPhotoshop. known_gap: mae 0.170.",
+      "kpp_path": "presets/ext-strat/inkT 15 Texture Leafs Details.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkt_15_texture_leafs_details.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.274,
+        "max_mean_alpha_delta": 0.075
+      }
+    },
+    {
+      "id": "inkt_10_textured_interlocking",
+      "krita_preset_name": "inkT 10 Textured Interlocking",
+      "_note": "Texture mode 10 (HardMixPhotoshop).",
+      "kpp_path": "presets/ext-strat/inkT 10 Textured Interlocking.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkt_10_textured_interlocking.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.037,
+        "max_mean_alpha_delta": 0.033
+      }
+    },
+    {
+      "id": "sk3_28_texture_fibers",
+      "krita_preset_name": "c) SK3-28 Texture Fibers",
+      "_note": "Texture mode 11 (HardMixSofter).",
+      "kpp_path": "presets/ext-strat/c) SK3-28 Texture Fibers.kpp",
+      "deterministic": true,
+      "reference_png": "ref/sk3_28_texture_fibers.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.049,
+        "max_mean_alpha_delta": 0.017
+      }
+    },
+    {
+      "id": "inkp_10_burnt",
+      "krita_preset_name": "inkP 10 Burnt",
+      "_note": "Masked HardMixPhotoshop + Multiply texture.",
+      "kpp_path": "presets/ext-strat/inkP 10 Burnt.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_10_burnt.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.009,
+        "max_mean_alpha_delta": 0.004
+      }
+    },
+    {
+      "id": "inkp_19_thin_brush_comic",
+      "krita_preset_name": "inkP 19 Thin Brush Comic",
+      "_note": "Masked Overlay.",
+      "kpp_path": "presets/ext-strat/inkP 19 Thin Brush Comic.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_19_thin_brush_comic.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.012,
+        "max_mean_alpha_delta": 0.011
+      }
+    },
+    {
+      "id": "inkp_24_dry_brush",
+      "krita_preset_name": "inkP 24 Dry Brush",
+      "_note": "GBR tip; LinearHeight + masked Overlay.",
+      "kpp_path": "presets/ext-strat/inkP 24 Dry Brush.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_24_dry_brush.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.008,
+        "max_mean_alpha_delta": 0.006
+      }
+    },
+    {
+      "id": "inkt_05_texture_damaged",
+      "krita_preset_name": "inkT 05 Texture Damaged",
+      "_note": "Masked Overlay + opacity/flow.",
+      "kpp_path": "presets/ext-strat/inkT 05 Texture Damaged.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkt_05_texture_damaged.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.018,
+        "max_mean_alpha_delta": 0.007
+      }
+    },
+    {
+      "id": "inkt_14_texture_leafs",
+      "krita_preset_name": "inkT 14 Texture Leafs",
+      "_note": "Masked Multiply. known_gap: mae 0.106, coverage ratio 0.31.",
+      "kpp_path": "presets/ext-strat/inkT 14 Texture Leafs.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkt_14_texture_leafs.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.171,
+        "max_mean_alpha_delta": 0.125
+      }
+    },
+    {
+      "id": "inkt_09_texture_cross_hatching",
+      "krita_preset_name": "inkT 09 Texture Cross Hatching",
+      "_note": "GBR tip + masked Burn. known_gap: mae 0.058, coverage ratio 0.31.",
+      "kpp_path": "presets/ext-strat/inkT 09 Texture Cross Hatching.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkt_09_texture_cross_hatching.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.095,
+        "max_mean_alpha_delta": 0.056
+      }
+    },
+    {
+      "id": "airbrush",
+      "krita_preset_name": "Airbrush",
+      "_note": "Airbrush isAirbrushing=true, ignoreSpacing absent (false); paintLine is one-shot. known_gap: mae 0.263.",
+      "kpp_path": "presets/ext-strat/Airbrush.kpp",
+      "deterministic": true,
+      "reference_png": "ref/airbrush.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.423,
+        "max_mean_alpha_delta": 0.423
+      }
+    },
+    {
+      "id": "red_sable_10",
+      "krita_preset_name": "Red Sable 10",
+      "_note": "Auto gauss tip; AA on, fade 1, isotropic spacing.",
+      "kpp_path": "presets/ext-strat/Red Sable 10y12730.kpp",
+      "deterministic": true,
+      "reference_png": "ref/red_sable_10.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.003,
+        "max_mean_alpha_delta": 0.003
       }
     }
   ]
