@@ -992,8 +992,15 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
             // Krita 6 with Graphite (mean t=0.35): SUBTRACT darkened/opened holes
             // vs MULTIPLY, and lowering t (0.35 -> 0.17) darkened further — the
             // opposite of the old `1 - t`.
-            let d = (eff * t).clamp(0.0, 1.0);
-            (msk - d).max(0.0)
+            if texture.soft_texturing {
+                // Krita SUBTRACT <true, true>: dst - mul(src, strength).
+                let d = (t * eff).clamp(0.0, 1.0);
+                (msk - d).max(0.0)
+            } else {
+                // Krita SUBTRACT <true, false>: dst - (src + inv(strength)).
+                let inv_s = 1.0 - strength.clamp(0.0, 1.0);
+                (msk - (t + inv_s)).max(0.0)
+            }
         }
         TexturingMode::Darken => {
             let d = (eff * (1.0 - t)).clamp(0.0, 1.0);

@@ -2990,8 +2990,15 @@ mod texture_mode_tests {
             lo > hi,
             "t=0.2 (mask {lo}) keeps more than t=0.8 (mask {hi})"
         );
-        // Strength scales the subtraction.
-        assert!((apply_texture(&t, 1.0, 0.5, 0.5) - 0.75).abs() < 1e-6);
+        // Non-soft SUBTRACT <true, false>: dst - (src + inv(strength)).
+        assert!((apply_texture(&t, 1.0, 0.5, 0.5) - 0.0).abs() < 1e-6);
+        assert!((apply_texture(&t, 1.0, 0.2, 0.7) - 0.5).abs() < 1e-6);
+        // Soft SUBTRACT <true, true>: dst - mul(src, strength * msk).
+        let t_soft = Texture {
+            soft_texturing: true,
+            ..t
+        };
+        assert!((apply_texture(&t_soft, 1.0, 0.5, 0.5) - 0.75).abs() < 1e-6);
     }
 
     #[test]
@@ -3147,10 +3154,11 @@ mod texture_mode_tests {
                 ..Texture::default()
             };
             let zero = apply_texture(&t, msk, sample, 0.0);
-            if mode == TexturingMode::ColorBurn {
-                // Krita BURN pre-scales the dab coverage by strength, so
-                // strength 0 is burn(src, 0) = 0 — NOT identity.
-                assert_eq!(zero, 0.0, "ColorBurn strength 0 should burn to 0");
+            if matches!(mode, TexturingMode::ColorBurn | TexturingMode::Subtract) {
+                // Krita BURN pre-scales coverage by strength and non-soft
+                // SUBTRACT adds inv(strength)=1, so strength 0 yields 0 — NOT
+                // identity.
+                assert_eq!(zero, 0.0, "{mode:?} strength 0 should yield 0");
             } else {
                 assert!(
                     (zero - msk).abs() < 1e-6,

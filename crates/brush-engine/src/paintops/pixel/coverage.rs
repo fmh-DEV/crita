@@ -71,10 +71,16 @@ pub(super) fn dab_coverage_at(
             }
         };
         let t = texture.adjust(t, erasing);
-        msk = apply_texture(texture, msk, t, tex_strength);
-        // Cut Off Brush: the cut applies to the resulting mask.
-        if texture.cutoff_policy == CutoffPolicy::CutoffBrush {
-            msk = cut(msk, texture.cutoff_lo(), texture.cutoff_hi());
+        // Krita `KisTextureMaskInfo::mask()` (m_cutoffPolicy == 1 / CutoffBrush):
+        // mask out the dab pixel when the adjusted TEXTURE falls outside
+        // [cutoff_lo, cutoff_hi]; inside the range, leave `msk` untouched (do
+        // NOT ramp-cut the dab alpha after apply_texture).
+        if texture.cutoff_policy == CutoffPolicy::CutoffBrush
+            && (t < texture.cutoff_lo() || t > texture.cutoff_hi())
+        {
+            msk = 0.0;
+        } else {
+            msk = apply_texture(texture, msk, t, tex_strength);
         }
     }
     if masked_active {
