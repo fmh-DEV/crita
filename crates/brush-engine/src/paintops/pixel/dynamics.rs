@@ -1077,18 +1077,30 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
             };
             (3.0 * dst - 2.0 * (1.0 - src)).clamp(0.0, 1.0)
         }
-        // Height: the sample caps the mask (a raised ridge keeps coverage only
-        // where the texture is high enough).
+        // Krita `KisMaskingBrushCompositeOp.h:555-588` (HEIGHT):
+        // StrengthBase(0.99 * strength), inv_s = 1 - s.
         TexturingMode::Height => {
-            let target = msk.min(t);
-            msk + (target - msk) * eff
+            let s = (0.99 * strength).clamp(0.0, 0.99);
+            let inv_s = 1.0 - s;
+            let raw = if texture.soft_texturing {
+                msk / inv_s - t * s
+            } else {
+                msk / inv_s - (t + inv_s)
+            };
+            raw.clamp(0.0, 1.0)
         }
-        // (Photoshop) Height: the texture's height combined with the tip's
-        // coverage — a smooth elevation that falls to 0 as the heights do not
-        // overlap (target ≤ msk, so it can only remove coverage).
+        // Krita `KisMaskingBrushCompositeOp.h:618-659` (HEIGHT_PHOTOSHOP):
+        // non-soft weight = 10*s; soft weight = 9*s.
         TexturingMode::HeightPhotoshop => {
-            let target = (msk + t - 1.0).clamp(0.0, msk);
-            msk + (target - msk) * eff
+            let s = strength.clamp(0.0, 1.0);
+            let raw = if texture.soft_texturing {
+                let weight = 9.0 * s;
+                msk + msk * weight - t * s
+            } else {
+                let weight = 10.0 * s;
+                msk * weight - t
+            };
+            raw.clamp(0.0, 1.0)
         }
         // Linear height (Krita `LINEAR_HEIGHT`): `invertedStrength` (1 - 0.99·s)
         // divides the dab height, then blend/multiply and height are maxed.

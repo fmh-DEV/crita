@@ -3154,8 +3154,32 @@ mod texture_mode_tests {
             mode: TexturingMode::Height,
             ..Texture::default()
         };
-        assert!((apply_texture(&h, 1.0, 0.4, 1.0) - 0.4).abs() < 1e-6);
-        assert!((apply_texture(&h, 0.3, 0.9, 1.0) - 0.3).abs() < 1e-6);
+        // HEIGHT non-soft: clamp(dst/inv_s - (src + inv_s)); s=0.99*strength.
+        // msk=1.0,t=0.4,strength=1.0 -> saturates to 1.0.
+        assert!((apply_texture(&h, 1.0, 0.4, 1.0) - 1.0).abs() < 1e-6);
+        // msk=0.5,t=0.5,strength=0.5 -> raw = 0.5/0.505 - 1.005 < 0 -> 0.0.
+        assert!((apply_texture(&h, 0.5, 0.5, 0.5) - 0.0).abs() < 1e-3);
+        // HEIGHT soft: clamp(dst/inv_s - src*s). msk=0.5,t=0.5,strength=0.5
+        // -> 0.5/0.505 - 0.5*0.495 = 0.7426.
+        let h_soft = Texture {
+            soft_texturing: true,
+            ..h
+        };
+        assert!((apply_texture(&h_soft, 0.5, 0.5, 0.5) - 0.7426).abs() < 1e-3);
+        // HEIGHT_PHOTOSHOP non-soft: weight=10*s; clamp(dst*weight - src).
+        // strength=1.0, msk=0.05, t=0.4 -> 0.5 - 0.4 = 0.1.
+        let hp = Texture {
+            mode: TexturingMode::HeightPhotoshop,
+            ..Texture::default()
+        };
+        assert!((apply_texture(&hp, 0.05, 0.4, 1.0) - 0.1).abs() < 1e-3);
+        // HEIGHT_PHOTOSHOP soft: weight=9*s; clamp(dst + dst*weight - src*s).
+        // strength=1.0, msk=0.1, t=0.4 -> 0.1 + 0.9 - 0.4 = 0.6.
+        let hp_soft = Texture {
+            soft_texturing: true,
+            ..hp
+        };
+        assert!((apply_texture(&hp_soft, 0.1, 0.4, 1.0) - 0.6).abs() < 1e-3);
         let lh = Texture {
             mode: TexturingMode::LinearHeight,
             ..Texture::default()
@@ -3235,6 +3259,8 @@ mod texture_mode_tests {
                     | TexturingMode::Subtract
                     | TexturingMode::HardMixPhotoshop
                     | TexturingMode::HardMixSofterPhotoshop
+                    | TexturingMode::Height
+                    | TexturingMode::HeightPhotoshop
             ) {
                 // Krita BURN and non-soft HardMix(Softer) pre-scale coverage by
                 // strength, and non-soft SUBTRACT adds inv(strength)=1, so
@@ -3332,8 +3358,9 @@ mod texture_mode_tests {
 
     #[test]
     fn height_photoshop_differs_from_height() {
-        // The two height modes are distinct: HeightPhotoshop uses the combined
-        // height (msk + t - 1) while Height caps by the raw sample (min(msk, t)).
+        // Krita literal formulas (non-soft):
+        // HEIGHT:           clamp(msk/inv_s - (t + inv_s)), s = 0.99*strength
+        // HEIGHT_PHOTOSHOP: clamp(msk*10*s - t)
         let h = Texture {
             mode: TexturingMode::Height,
             ..Texture::default()
@@ -3342,10 +3369,16 @@ mod texture_mode_tests {
             mode: TexturingMode::HeightPhotoshop,
             ..Texture::default()
         };
-        // msk 0.6, t 0.8 → Height = min(0.6, 0.8) = 0.6; HeightPhotoshop =
-        // (0.6 + 0.8 - 1)=0.4 ≤ msk.
-        assert!((apply_texture(&h, 0.6, 0.8, 1.0) - 0.6).abs() < 1e-6);
-        assert!((apply_texture(&hp, 0.6, 0.8, 1.0) - 0.4).abs() < 1e-6);
+        // Small dab, low mask: the two forms diverge away from saturation.
+        // msk=0.05, t=0.4, strength=1.0:
+        //   HEIGHT      = 0.05/0.01 - (0.4 + 0.01) = 4.59 -> 1.0
+        //   HEIGHT_PHOT = 0.05*10 - 0.4 = 0.1
+        assert!((apply_texture(&h, 0.05, 0.4, 1.0) - 1.0).abs() < 1e-3);
+        assert!((apply_texture(&hp, 0.05, 0.4, 1.0) - 0.1).abs() < 1e-3);
+        // Different results for the same inputs (they are distinct modes).
+        assert!(
+            (apply_texture(&h, 0.05, 0.4, 1.0) - apply_texture(&hp, 0.05, 0.4, 1.0)).abs() > 0.5
+        );
     }
 
     #[test]
