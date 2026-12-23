@@ -2899,7 +2899,8 @@ mod texture_options_tests {
             cutoff_right: hi,
             ..tex(ramp4())
         };
-        // Pattern: values below lo -> 0, above hi -> 1, ramp between.
+        // Pattern (Krita m_cutoffPolicy == 2): values outside [lo, hi] become
+        // OPACITY_OPAQUE_F (1.0); values inside stay untouched.
         let pattern = Texture {
             cutoff_policy: CutoffPolicy::CutoffPattern,
             cutoff_left: lo,
@@ -2909,11 +2910,20 @@ mod texture_options_tests {
         let lo_f = f32::from(lo) / 255.0;
         let hi_f = f32::from(hi) / 255.0;
         assert!((disabled.adjust(lo_f * 0.5, false) - lo_f * 0.5).abs() < 1e-3);
-        assert!(pattern.adjust(lo_f * 0.5, false) < 1e-3, "below lo -> 0");
-        assert!(pattern.adjust(hi_f + 0.01, false) > 0.999, "above hi -> 1");
-        // The `cut` ramp is monotonic and bounded.
-        let mid = pattern.adjust((lo_f + hi_f) * 0.5, false);
-        assert!(mid > 0.4 && mid < 0.6, "mid ramp {mid}");
+        assert!(
+            pattern.adjust(lo_f * 0.5, false) > 0.999,
+            "below lo -> OPACITY_OPAQUE_F (1.0)"
+        );
+        assert!(
+            pattern.adjust(hi_f + 0.01, false) > 0.999,
+            "above hi -> OPACITY_OPAQUE_F (1.0)"
+        );
+        // Inside [lo, hi] the sample is untouched (no ramp).
+        let mid = (lo_f + hi_f) * 0.5;
+        assert!(
+            (pattern.adjust(mid, false) - disabled.adjust(mid, false)).abs() < 1e-3,
+            "inside range stays untouched"
+        );
     }
 
     #[test]

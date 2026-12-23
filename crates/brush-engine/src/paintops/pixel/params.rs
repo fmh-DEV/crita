@@ -162,9 +162,13 @@ impl Texture {
             0.5 + (t - n) / (2.0 - 2.0 * n)
         };
         t = t.clamp(0.0, 1.0);
-        // 5. Cutoff.
-        if self.cutoff_policy == CutoffPolicy::CutoffPattern {
-            t = cut(t, self.cutoff_lo(), self.cutoff_hi());
+        // 5. Cutoff (`KisTextureMaskInfo.cpp:221-226`, m_cutoffPolicy == 2 /
+        // CutoffPattern): values outside [cutoff_lo, cutoff_hi] become
+        // OPACITY_OPAQUE_F (1.0); values inside stay untouched.
+        if self.cutoff_policy == CutoffPolicy::CutoffPattern
+            && (t < self.cutoff_lo() || t > self.cutoff_hi())
+        {
+            t = 1.0;
         }
         t
     }
