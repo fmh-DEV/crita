@@ -1357,14 +1357,25 @@ impl PaintOp for PixelBrush {
             let inp = peek.register_dab(sample);
             let dyn_end = dynamics(&params, &inp, &mut peek);
             let primary_diameter = params.size * dyn_end.size;
-            super::masked::rasterize_secondary_segment(
+            if let Some(dirty) = super::masked::rasterize_secondary_segment(
                 &params.masked_brush,
                 &params,
                 mask_buffer,
                 mask_state,
                 sample,
                 primary_diameter,
-            );
+            ) {
+                if wash_active {
+                    wash.reproject_masked_rect(
+                        surface,
+                        dirty,
+                        params.opacity,
+                        params.composite_op,
+                        &params.masked_brush,
+                        mask_buffer,
+                    );
+                }
+            }
         }
         self.state
             .line_to_aniso_dyn(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {

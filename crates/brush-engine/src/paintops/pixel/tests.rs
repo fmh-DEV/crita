@@ -2344,6 +2344,58 @@ mod masked_tests {
     }
 
     #[test]
+    fn krita_masked_multisegment_reprojects_earlier_pixels() {
+        // Krita composites the mask at projection time. A later segment that
+        // grows the secondary mask over a pixel painted by an EARLIER segment
+        // (with no new primary dab there) must re-project that pixel.
+        let make = || {
+            let mut pb = base();
+            pb.size = 8.0;
+            pb.spacing = 0.1;
+            pb.tip.auto_spacing = false;
+            pb.color_dynamics.painting_mode = crate::PaintingMode::Wash;
+            pb.masked_brush = MaskedBrush {
+                enabled: true,
+                behavior: crate::MaskingBehavior::Krita,
+                composite_op: MaskingCompositeOp::Subtract,
+                size: 40.0,
+                use_master_size: false,
+                spacing: 0.1,
+                flow: 0.1,
+                opacity: 1.0,
+                ..MaskedBrush::default()
+            };
+            pb
+        };
+        let (px, py) = (40usize, 30usize);
+        // A: segment 1 only (paints a band at y=30).
+        let mut img_a = Image::new(120, 90, Rgba::TRANSPARENT);
+        let mut a = PixelBrush::new(make());
+        a.reset_stroke();
+        a.line_to(&mut img_a, &PenSample::mouse(20.0, 30.0));
+        a.line_to(&mut img_a, &PenSample::mouse(60.0, 30.0));
+        let alpha_a = img_a.get(px, py).a;
+        // B: same segment 1, then a PARALLEL segment 2 at y=42. The primary
+        // (size 8) never reaches y=30, but the big secondary tip (size 40)
+        // sweeps over (px, py) and grows the mask there.
+        let mut img_b = Image::new(120, 90, Rgba::TRANSPARENT);
+        let mut b = PixelBrush::new(make());
+        b.reset_stroke();
+        b.line_to(&mut img_b, &PenSample::mouse(20.0, 30.0));
+        b.line_to(&mut img_b, &PenSample::mouse(60.0, 30.0));
+        b.line_to(&mut img_b, &PenSample::mouse(20.0, 42.0));
+        b.line_to(&mut img_b, &PenSample::mouse(60.0, 42.0));
+        let alpha_b = img_b.get(px, py).a;
+        assert!(alpha_a > 0.01, "segmento 1 não pintou (alpha {alpha_a})");
+        // Subtract carves coverage where the later mask is high → the earlier
+        // pixel must be LOWER after segment 2 (proof it was re-projected).
+        assert!(
+            alpha_b < alpha_a - 0.05,
+            "pixel antigo não reprojetado: alpha {alpha_a} -> {alpha_b}"
+        );
+    }
+
+    #[test]
     fn masked_zero_opacity_leaves_primary_intact() {
         // CSP/Photoshop uses opacity as the mix strength: opacity 0 ⇒ the
         // primary is untouched. (Krita bakes opacity into the mask and forces

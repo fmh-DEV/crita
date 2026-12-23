@@ -401,6 +401,64 @@ impl WashBuffer {
         }
     }
 
+    /// Re-projects previously accumulated primary stroke pixels inside `rect`
+    /// (inclusive `(x0, y0, x1, y1)`) using the updated Krita masking buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reproject_masked_rect(
+        &self,
+        surface: &mut dyn Surface,
+        rect: (i32, i32, i32, i32),
+        base_opacity: f32,
+        op: crate::composite::BrushCompositeOp,
+        masked: &MaskedBrush,
+        mask: &super::masked::MaskingBuffer,
+    ) {
+        if !self.touched {
+            return;
+        }
+        let (w, h) = (surface.width() as i32, surface.height() as i32);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = rect.0.clamp(0, w - 1);
+        let y0 = rect.1.clamp(0, h - 1);
+        let x1 = rect.2.clamp(0, w - 1);
+        let y1 = rect.3.clamp(0, h - 1);
+        if x1 < x0 || y1 < y0 {
+            return;
+        }
+        for ty in (y0 >> 6)..=(y1 >> 6) {
+            for tx in (x0 >> 6)..=(x1 >> 6) {
+                let (Some(base_tile), Some(stroke_tile)) =
+                    (self.baseline.get(&(tx, ty)), self.stroke.get(&(tx, ty)))
+                else {
+                    continue;
+                };
+                let rx0 = x0.max(tx << 6);
+                let rx1 = x1.min((tx << 6) + 63);
+                let ry0 = y0.max(ty << 6);
+                let ry1 = y1.min((ty << 6) + 63);
+                for py in ry0..=ry1 {
+                    for px in rx0..=rx1 {
+                        let idx = local_slot(px, py);
+                        if stroke_tile[idx].alpha <= f32::EPSILON {
+                            continue;
+                        }
+                        if let Some(res) = project_texel(
+                            base_tile[idx],
+                            &stroke_tile[idx],
+                            base_opacity,
+                            op,
+                            Some((masked, mask.get(px, py))),
+                        ) {
+                            surface.set_pixel(px as usize, py as usize, res);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Like [`ensure_tiles`](Self::ensure_tiles) but fills the baseline tile
     /// from `Surface::row` (whole-row slice copy) when available, falling back
     /// to per-pixel `get` otherwise. Off-canvas tile pixels are stored as

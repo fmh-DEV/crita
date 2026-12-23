@@ -302,16 +302,17 @@ pub(crate) fn rasterize_secondary_segment(
     state: &mut MaskedStroke,
     sample: &PenSample,
     primary_diameter: f32,
-) {
+) -> Option<(i32, i32, i32, i32)> {
     if !mb.enabled {
-        return;
+        return None;
     }
     let diameter = mb.effective_size(primary_diameter);
     if diameter <= 0.25 {
-        return;
+        return None;
     }
     let (step_x, step_y) = secondary_spacing(mb, params, diameter);
     let target = sample.pos;
+    let mut dirty: Option<(i32, i32, i32, i32)> = None;
     let stamp = |x: f32, y: f32| {
         let s = PenSample {
             pos: (x, y),
@@ -447,6 +448,22 @@ pub(crate) fn rasterize_secondary_segment(
                 }
             }
         }
+        // Record the stamped dab's bbox so the caller can reproject earlier
+        // primary pixels now that the masked buffer grew here.
+        if mask.width > 0 && mask.height > 0 {
+            let (bx0, by0, bx1, by1) = (
+                left,
+                top,
+                left + mask.width as i32 - 1,
+                top + mask.height as i32 - 1,
+            );
+            dirty = Some(match dirty {
+                None => (bx0, by0, bx1, by1),
+                Some((dx0, dy0, dx1, dy1)) => {
+                    (dx0.min(bx0), dy0.min(by0), dx1.max(bx1), dy1.max(by1))
+                }
+            });
+        }
         state.row_scratch = row_cov;
         // Reclaim the scratch buffer for the next secondary dab (zero alloc).
         state.mask_scratch = mask.into_data();
@@ -454,6 +471,7 @@ pub(crate) fn rasterize_secondary_segment(
     state
         .state
         .line_to_aniso(step_x, step_y, target.0, target.1, stamp);
+    dirty
 }
 
 /// Spikes used for the secondary dab grid / scatter diameter: only the
