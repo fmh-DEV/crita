@@ -1046,12 +1046,24 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
             msk + (target - msk) * eff
         }
         TexturingMode::HardMixPhotoshop => {
-            // Binary cut AFTER `Texture::adjust`, which already remapped the
-            // sample so the original `neutral_point` sits at 0.5 (Krita
-            // KisTextureMaskInfo). So the threshold is 0.5 — applying the
-            // (pre-remap) neutral_point again here would double-offset it.
-            let target = if t >= 0.5 { 1.0 } else { 0.0 };
-            msk + (target - msk) * eff
+            // Krita `KisMaskingBrushCompositeOp.h` HARD_MIX_PHOTOSHOP
+            // (`<true, false>` and `<true, true>`), using strict `>` from
+            // `CFHardMixPhotoshop` and `unionShapeOpacity(a, b) = a + b - a*b`.
+            let s = strength.clamp(0.0, 1.0);
+            if texture.soft_texturing {
+                let inv_s = 1.0 - s;
+                let src_u = t + inv_s - t * inv_s;
+                let dst_u = msk + s - msk * s;
+                let hm = if src_u + msk > 1.0 { 1.0 } else { 0.0 };
+                hm * dst_u
+            } else {
+                let dst_s = msk * s;
+                if t + dst_s > 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
         }
         TexturingMode::HardMixSofterPhotoshop => {
             // Krita `hardMixSofterPhotoshopAlpha` (KisMaskingBrushCompositeOp.h):

@@ -3021,6 +3021,17 @@ mod texture_mode_tests {
         };
         assert!((apply_texture(&t, 0.3, 0.9, 1.0) - 1.0).abs() < 1e-6);
         assert!((apply_texture(&t, 0.3, 0.1, 1.0) - 0.0).abs() < 1e-6);
+        // Non-soft scales dst by strength, strict `>`: 0.6 + 0.8*0.5 = 1.0 -> 0.0.
+        assert!((apply_texture(&t, 0.8, 0.6, 0.5) - 0.0).abs() < 1e-6);
+        // 0.61 + 0.8*0.5 = 1.01 -> 1.0.
+        assert!((apply_texture(&t, 0.8, 0.61, 0.5) - 1.0).abs() < 1e-6);
+        // Soft uses unionShapeOpacity: src_u = 0.2 + 0.5 - 0.1 = 0.6, 0.6 + 0.5 > 1 -> 1,
+        // dst_u = 0.5 + 0.5 - 0.25 = 0.75.
+        let t_soft = Texture {
+            soft_texturing: true,
+            ..t
+        };
+        assert!((apply_texture(&t_soft, 0.5, 0.2, 0.5) - 0.75).abs() < 1e-6);
     }
 
     #[test]
@@ -3160,9 +3171,10 @@ mod texture_mode_tests {
                 mode,
                 TexturingMode::ColorBurn
                     | TexturingMode::Subtract
+                    | TexturingMode::HardMixPhotoshop
                     | TexturingMode::HardMixSofterPhotoshop
             ) {
-                // Krita BURN and non-soft HardMixSofter pre-scale coverage by
+                // Krita BURN and non-soft HardMix(Softer) pre-scale coverage by
                 // strength, and non-soft SUBTRACT adds inv(strength)=1, so
                 // strength 0 yields 0 — NOT identity.
                 assert_eq!(zero, 0.0, "{mode:?} strength 0 should yield 0");
