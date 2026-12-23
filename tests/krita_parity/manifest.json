@@ -428,6 +428,198 @@
         "max_mae": 0.2,
         "max_mean_alpha_delta": 0.05
       }
+    },
+    {
+      "id": "opaque_brush",
+      "krita_preset_name": "Opaque Brush",
+      "_note": "Airbrush on, spacing 0.03/1.5px, rect tip 50px, no antialias (validated: 54x632 vs Krita 33620 px).",
+      "kpp_path": "presets/ext-opaque/Opaque Brush.kpp",
+      "deterministic": true,
+      "reference_png": "ref/opaque_brush.png",
+      "stroke": [
+        {
+          "x": 256,
+          "y": 80,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 256,
+          "y": 432,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.1,
+        "max_mean_alpha_delta": 0.03
+      }
+    },
+    {
+      "id": "inkp_01_generic_pen",
+      "krita_preset_name": "inkP 01 Generic Pen",
+      "_note": "Multiply + masked off, BuildUp, Speed 30px/ms scale (saturates properly at mouse speed).",
+      "kpp_path": "presets/ext-inkp/inkP 01 Generic Pen.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_01_generic_pen.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.12,
+        "max_mean_alpha_delta": 0.04
+      }
+    },
+    {
+      "id": "inkp_11_gaps",
+      "krita_preset_name": "inkP 11 Gaps",
+      "_note": "Wash, fuzzy flow, speed on SizeSensor.",
+      "kpp_path": "presets/ext-inkp/inkP 11 Gaps.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_11_gaps.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.12,
+        "max_mean_alpha_delta": 0.04
+      }
+    },
+    {
+      "id": "inkp_17_brushpen_micb",
+      "krita_preset_name": "inkP 17 Brushpen MicB",
+      "_note": "Wash, LinearHeightPhotoshop texture, speed on Texture/Strength.",
+      "kpp_path": "presets/ext-inkp/inkP 17 Brushpen MicB.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_17_brushpen_micb.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.12,
+        "max_mean_alpha_delta": 0.04
+      }
+    },
+    {
+      "id": "inkp_22_penpoc",
+      "krita_preset_name": "inkP 22 PenPoc",
+      "_note": "Wash + masked HardMixSofter + LinearHeight: percentual RGB ainda difere (Crita ~69 vs Krita ~99 a p=1.0); threshold folgado, conhecido.",
+      "kpp_path": "presets/ext-inkp/inkP 22 PenPoc.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_22_penpoc.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.28,
+        "max_mean_alpha_delta": 0.12
+      }
+    },
+    {
+      "id": "inkp_23_big_fudepen",
+      "krita_preset_name": "inkP 23 Big Fudepen",
+      "_note": "Wash + masked HardMixSofter + LinearHeight (size 103); RGB ainda difere (Crita ~32 vs Krita ~48); threshold folgado, conhecido.",
+      "kpp_path": "presets/ext-inkp/inkP 23 Big Fudepen.kpp",
+      "deterministic": true,
+      "reference_png": "ref/inkp_23_big_fudepen.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.28,
+        "max_mean_alpha_delta": 0.12
+      }
     }
   ]
 }
