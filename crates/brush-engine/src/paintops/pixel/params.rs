@@ -627,13 +627,15 @@ pub struct Airbrush {
 impl Default for Airbrush {
     fn default() -> Self {
         // Krita: a opção Rate nasce desmarcada no presets básicos; strength
-        // no máximo do range (1.0). Rate fixo default = 60 dab/s.
+        // no máximo do range (1.0). Rate fixo default = 60 dab/s. "Override
+        // spacing" (`ignoreSpacing`) nasce **desmarcado** no Krita
+        // (KisAirbrushOptionData: getBool(..., false)).
         let mut option = CurveOption::new("Rate");
         option.is_checked = false;
         Airbrush {
             enabled: false,
             rate: 60.0,
-            override_spacing: true,
+            override_spacing: false,
             option,
         }
     }

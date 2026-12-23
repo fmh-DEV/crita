@@ -1764,6 +1764,23 @@ fn airbrush_option_on_and_off_are_mapped_and_consumed() {
 }
 
 #[test]
+fn airbrush_without_ignore_spacing_defaults_override_spacing_false() {
+    // Opaque Brush: AirbrushOption on, no ignoreSpacing key.
+    let xml = r#"<Preset paintopid="paintbrush" name="OB">
+            <param type="internal" name="AirbrushOption/isAirbrushing">true</param>
+            <param type="internal" name="AirbrushOption/rate">100</param>
+        </Preset>"#;
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(xml, &mut cat, Some("OB")).unwrap();
+    assert!(p.airbrush.enabled);
+    assert!((p.airbrush.rate - 10.0).abs() < 1e-4, "100 ms -> 10 Hz");
+    assert!(
+        !p.airbrush.override_spacing,
+        "ignoreSpacing ausente -> override_spacing false (Krita default)"
+    );
+}
+
+#[test]
 fn paintopsettings_airbrush_family_is_mapped() {
     let xml = r#"<Preset paintopid="paintbrush" name="PS">
             <param type="internal" name="PaintOpSettings/isAirbrushing">true</param>

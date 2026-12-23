@@ -1071,10 +1071,9 @@ pub fn map_preset_xml(
                 );
             }
             // Krita: `ignoreSpacing` ("Override spacing") — turn off the
-            // distance spacing when the airbrush is on.
-            if let Some(ig) = ignore {
-                airbrush.override_spacing = ig;
-            }
+            // distance spacing when the airbrush is on. Absent → false
+            // (KisAirbrushOptionData default).
+            airbrush.override_spacing = ignore.unwrap_or(false);
             p.airbrush = airbrush;
             report.mapped_fields.push("airbrush".to_owned());
         }
