@@ -774,12 +774,14 @@ pub fn map_preset_xml(
                 if !on {
                     target.sensors.clear();
                 }
-            } else if had_data {
-                // No explicit `Pressure<Opt>` flag but the option carried a
-                // curve/sensor → leave the option ON (don't force it off).
             } else {
-                // No data for the option at all → OFF (engine default is OFF).
+                // Krita (`KisKritaSensorPack::read`): a missing `Pressure<Opt>`
+                // means the box is UNCHECKED — even when the preset carried a
+                // curve/sensor blob for the option. Clear the sensors too so the
+                // curve cannot modulate.
+                let _ = had_data;
                 target.is_checked = false;
+                target.sensors.clear();
             }
             // Krita: the Scatter Strength range is 0..5 (500 %); the import must
             // never collapse it back to 1.0.

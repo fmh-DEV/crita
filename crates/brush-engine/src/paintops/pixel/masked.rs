@@ -477,7 +477,35 @@ fn tip_spikes(mb: &MaskedBrush) -> u32 {
 fn secondary_spacing(mb: &MaskedBrush, params: &PixelBrushParams, diameter: f32) -> (f32, f32) {
     let ds = params.device_scale.max(1.0);
     let width_doc = diameter / ds;
-    let (wx_doc, wy_doc) = if tip_spikes(mb) > 2 {
+    // Predefined/Text bitmap tips: mirror the primary
+    // `effective_spacing_px_ratio_rot` (commit 599d1c1) — `characteristicSize`
+    // is the AABB of the tip AFTER rotation, with the native bitmap aspect.
+    let bitmap_aspect: Option<f32> =
+        if matches!(mb.brush_type, BrushType::Predefined | BrushType::Text)
+            && mb.sampled.bitmap.is_valid()
+            && mb.sampled.bitmap.width > 0
+            && mb.sampled.bitmap.height > 0
+        {
+            let (bw, bh) = (mb.sampled.bitmap.width, mb.sampled.bitmap.height);
+            Some(if bw >= bh {
+                bh as f32 / bw as f32
+            } else {
+                bw as f32 / bh as f32
+            })
+        } else {
+            None
+        };
+    let (wx_doc, wy_doc) = if let Some(short_frac) = bitmap_aspect {
+        let ratio = mb.tip.ratio.clamp(0.0, 1.0);
+        let (w0, h0) = if mb.sampled.bitmap.width >= mb.sampled.bitmap.height {
+            (width_doc, width_doc * short_frac * ratio)
+        } else {
+            (width_doc * short_frac, width_doc * ratio)
+        };
+        let c = mb.tip.angle.cos().abs();
+        let s = mb.tip.angle.sin().abs();
+        (w0 * c + h0 * s, w0 * s + h0 * c)
+    } else if tip_spikes(mb) > 2 {
         (width_doc, width_doc)
     } else {
         (width_doc, width_doc * mb.tip.ratio.clamp(0.0, 1.0))
@@ -572,6 +600,43 @@ mod tests {
     use crate::curve::CubicCurve;
     use crate::sensors::{CurveOption, SensorData, SensorId};
     use crate::{PenSample, Rgba};
+
+    #[test]
+    fn secondary_spacing_uses_rotated_aabb_for_predefined_tips() {
+        // Rectangular 100x50 bitmap tip (aspect 0.5), rotated 90 deg: the
+        // primary rule (commit 599d1c1) makes the AABB swap axes, so the X
+        // step must be the LONG-extent-derived one, not the pre-rotation one.
+        let mut mb = MaskedBrush::default();
+        mb.enabled = true;
+        mb.brush_type = BrushType::Predefined;
+        mb.spacing = 0.1;
+        mb.tip.auto_spacing = false;
+        mb.tip.ratio = 1.0;
+        mb.tip.angle = 0.0;
+        let bitmap = crate::tip::GrayTile {
+            width: 100,
+            height: 50,
+            data: std::sync::Arc::from(vec![255u8; 100 * 50]),
+        };
+        mb.sampled.bitmap = bitmap;
+        let params = PixelBrushParams {
+            device_scale: 1.0,
+            ..PixelBrushParams::default()
+        };
+        let (sx0, sy0) = secondary_spacing(&mb, &params, 100.0);
+        // Unrotated: long axis (100) on X, short (50) on Y => 10 / 5.
+        assert!(
+            (sx0 - 10.0).abs() < 1e-3 && (sy0 - 5.0).abs() < 1e-3,
+            "{sx0}/{sy0}"
+        );
+        mb.tip.angle = std::f32::consts::FRAC_PI_2;
+        let (sx1, sy1) = secondary_spacing(&mb, &params, 100.0);
+        // Rotated 90 deg: the AABB swaps => 5 / 10.
+        assert!(
+            (sx1 - 5.0).abs() < 1e-3 && (sy1 - 10.0).abs() < 1e-3,
+            "{sx1}/{sy1}"
+        );
+    }
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3

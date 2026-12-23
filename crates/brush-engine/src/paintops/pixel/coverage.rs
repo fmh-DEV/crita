@@ -13,8 +13,9 @@ use super::dynamics::*;
 use super::params::*;
 
 /// Per-pixel dab coverage AFTER the masked brush and the texture, exactly as
-/// the genperic per-pixel loop applies them: `apply_sharpness` →
-/// `compose_masked` → (`apply_texture` + `CutoffBrush` cut). Kept in ONE place
+/// the generic per-pixel loop applies them: `apply_sharpness` →
+/// (`apply_texture` + `CutoffBrush` cut) → `compose_masked` (Krita: texture in
+/// `KisDabCache` first, masked brush in `updateProjection` after). Kept in ONE place
 /// so the row fast paths (wash_span / buildup_fast) and the generic loop are
 /// bit-for-bit identical. The texture is only sampled when `msk > 0` (the
 /// square bbox corners / outside the tip skip the sampling entirely — same
@@ -53,15 +54,10 @@ pub(super) fn dab_coverage_at(
         sharpness_softness,
     );
     let _ = (px, py);
-    if masked_active {
-        msk = match src_row {
-            Some(sr) => masked_compose_value(masked, sr, msk, mask_opacity),
-            None => {
-                let buf = mask_buffer.unwrap();
-                super::masked::compose_masked(masked, buf, px, py, msk, mask_opacity)
-            }
-        };
-    }
+    // Krita order: `KisDabCache` applies the TEXTURE to the dab's alpha first
+    // (`KisTextureOption`, on the raw dab), and only then
+    // `KisMaskingBrushRenderer::updateProjection` composites the masked brush
+    // over the stroke. So texture -> CutoffBrush, then masked compose.
     if tex_active && msk > 0.0 {
         // Krita: sample the texture at the canvas pixel, adjust it (invert/
         // brightness/contrast/neutral/cutoff), then apply the texturing mode
@@ -80,6 +76,15 @@ pub(super) fn dab_coverage_at(
         if texture.cutoff_policy == CutoffPolicy::CutoffBrush {
             msk = cut(msk, texture.cutoff_lo(), texture.cutoff_hi());
         }
+    }
+    if masked_active {
+        msk = match src_row {
+            Some(sr) => masked_compose_value(masked, sr, msk, mask_opacity),
+            None => {
+                let buf = mask_buffer.unwrap();
+                super::masked::compose_masked(masked, buf, px, py, msk, mask_opacity)
+            }
+        };
     }
     msk
 }
