@@ -1200,9 +1200,9 @@
     {
       "id": "inkt_15_texture_leafs_details",
       "krita_preset_name": "inkT 15 Texture Leafs Details",
-      "_note": "Masked HardMixPhotoshop. known_gap: mae 0.170.",
+      "_note": "Masked HardMixPhotoshop; fuzzy sensors on both primary and secondary tips (non-deterministic).",
       "kpp_path": "presets/ext-strat/inkT 15 Texture Leafs Details.kpp",
-      "deterministic": true,
+      "deterministic": false,
       "reference_png": "ref/inkt_15_texture_leafs_details.png",
       "stroke": [
         {
