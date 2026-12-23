@@ -606,19 +606,20 @@ mod tests {
         // Rectangular 100x50 bitmap tip (aspect 0.5), rotated 90 deg: the
         // primary rule (commit 599d1c1) makes the AABB swap axes, so the X
         // step must be the LONG-extent-derived one, not the pre-rotation one.
-        let mut mb = MaskedBrush::default();
-        mb.enabled = true;
-        mb.brush_type = BrushType::Predefined;
-        mb.spacing = 0.1;
+        let mut mb = MaskedBrush {
+            enabled: true,
+            brush_type: BrushType::Predefined,
+            spacing: 0.1,
+            ..MaskedBrush::default()
+        };
         mb.tip.auto_spacing = false;
         mb.tip.ratio = 1.0;
         mb.tip.angle = 0.0;
-        let bitmap = crate::tip::GrayTile {
+        mb.sampled.bitmap = crate::tip::GrayTile {
             width: 100,
             height: 50,
             data: std::sync::Arc::from(vec![255u8; 100 * 50]),
         };
-        mb.sampled.bitmap = bitmap;
         let params = PixelBrushParams {
             device_scale: 1.0,
             ..PixelBrushParams::default()

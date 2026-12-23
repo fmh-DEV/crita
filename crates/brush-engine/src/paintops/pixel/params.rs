@@ -775,7 +775,8 @@ impl MaskingCompositeOp {
             MaskingCompositeOp::LinearBurn => (d + s - 1.0).max(0.0),
             MaskingCompositeOp::LinearDodge => (d + s).min(1.0),
             MaskingCompositeOp::HardMix => {
-                if d + s >= 1.0 {
+                // Krita `CFHardMixPhotoshop::composeChannel` (STRICT `>`).
+                if d + s > 1.0 {
                     1.0
                 } else {
                     0.0

@@ -157,6 +157,13 @@ impl PixelBrush {
 
     /// Total of dabs this brush has stamped since creation (`StrokeMetrics`
     /// counter). Used by the headless benchmark to report `ms/100dabs`.
+    /// TEST-ONLY: read the per-stroke masked-brush buffer (asserts the Krita
+    /// mask advance reached the segment end).
+    #[cfg(test)]
+    pub(crate) fn mask_buffer_for_test(&self) -> &super::masked::MaskingBuffer {
+        &self.mask_buffer
+    }
+
     pub fn dab_count(&self) -> u32 {
         self.metrics.dab_count()
     }
@@ -494,12 +501,21 @@ impl PixelBrush {
         // opacity/flow 0 in Krita+Multiply the buffer can be empty yet the
         // primary must still be masked to 0).
         let masked_active = masked.is_active() && mask_buffer.is_some();
+        // Wash + Krita masking: the secondary buffer is composited in the
+        // WashBuffer PROJECTION (`updateProjection`), not folded into per-dab
+        // coverage. Coverage then carries only texture/cutoff; the masked
+        // compose happens at projection using the (already advanced) mask.
+        let wash_krita_mask = wash_mode
+            && masked.enabled
+            && masked.behavior == crate::paintops::pixel::params::MaskingBehavior::Krita
+            && mask_buffer.is_some();
+        let masked_in_coverage = masked_active && !wash_krita_mask;
         let mask_opacity = mask_opacity_hint;
         // Neither texture nor masked brush active → the coverage is just
         // `apply_sharpness(mask)`, kept inline in the hot row loops (calling the
         // 17-arg `dab_coverage_at` per pixel measurably regressed big plain
         // dabs). Only the (rarer) textured/masked cases pay the helper call.
-        let plain_cov = !tex_active && !masked_active;
+        let plain_cov = !tex_active && !masked_in_coverage;
         // Row pre-sampling only applies to a bound BITMAP texture (procedural
         // patterns keep the scalar per-pixel `texture_pattern_value_at`).
         let tex_bitmap_row = tex_active && texture.bitmap.as_ref().is_some_and(|b| b.is_valid());
@@ -635,7 +651,7 @@ impl PixelBrush {
                             params.sharpness_softness,
                             masked,
                             mask_buffer,
-                            masked_active,
+                            masked_in_coverage,
                             mask_opacity,
                             masked_row.map(|r| r[k]),
                             tex_row.map(|t| t[k]),
@@ -657,20 +673,39 @@ impl PixelBrush {
                 if !any || eff_opacity <= f32::EPSILON || flow_c <= f32::EPSILON {
                     continue;
                 }
-                w.paint_span_uniform_with_op(
-                    surface,
-                    left + mx0,
-                    left + mx1 - 1,
-                    py,
-                    covs,
-                    uniform,
-                    eff_opacity,
-                    flow_c,
-                    avg_op,
-                    params.opacity,
-                    params.composite_op,
-                    out,
-                );
+                if wash_krita_mask {
+                    w.paint_span_uniform_masked(
+                        surface,
+                        left + mx0,
+                        left + mx1 - 1,
+                        py,
+                        covs,
+                        uniform,
+                        eff_opacity,
+                        flow_c,
+                        avg_op,
+                        params.opacity,
+                        params.composite_op,
+                        masked,
+                        mask_buffer.unwrap(),
+                        out,
+                    );
+                } else {
+                    w.paint_span_uniform_with_op(
+                        surface,
+                        left + mx0,
+                        left + mx1 - 1,
+                        py,
+                        covs,
+                        uniform,
+                        eff_opacity,
+                        flow_c,
+                        avg_op,
+                        params.opacity,
+                        params.composite_op,
+                        out,
+                    );
+                }
             }
             // Upload changed pixels: one row slice at a time when available.
             if !out.is_empty() {
@@ -781,7 +816,7 @@ impl PixelBrush {
                             params.sharpness_softness,
                             masked,
                             mask_buffer,
-                            masked_active,
+                            masked_in_coverage,
                             mask_opacity,
                             masked_row.map(|r| r[k]),
                             tex_row.map(|t| t[k]),
@@ -843,7 +878,7 @@ impl PixelBrush {
                     params.sharpness_softness,
                     masked,
                     mask_buffer,
-                    masked_active,
+                    masked_in_coverage,
                     mask_opacity,
                     None,
                     None,
@@ -955,22 +990,40 @@ impl PixelBrush {
                     } else {
                         (opacity * src.a).clamp(0.0, 1.0)
                     };
-                    let out = w.paint_texel_with_op(
-                        px,
-                        py,
-                        |qx, qy| {
-                            let x = (qx.max(0) as usize).min(iw - 1);
-                            let y = (qy.max(0) as usize).min(ih - 1);
-                            surface.get(x, y)
-                        },
-                        Rgba { r, g, b, a: 1.0 },
-                        msk,
-                        eff_opacity,
-                        flow,
-                        average_opacity,
-                        params.opacity,
-                        params.composite_op,
-                    );
+                    let orig = |qx: i32, qy: i32| {
+                        let x = (qx.max(0) as usize).min(iw - 1);
+                        let y = (qy.max(0) as usize).min(ih - 1);
+                        surface.get(x, y)
+                    };
+                    let out = if wash_krita_mask {
+                        w.paint_texel_masked(
+                            px,
+                            py,
+                            orig,
+                            Rgba { r, g, b, a: 1.0 },
+                            msk,
+                            eff_opacity,
+                            flow,
+                            average_opacity,
+                            params.opacity,
+                            params.composite_op,
+                            masked,
+                            mask_buffer.unwrap(),
+                        )
+                    } else {
+                        w.paint_texel_with_op(
+                            px,
+                            py,
+                            orig,
+                            Rgba { r, g, b, a: 1.0 },
+                            msk,
+                            eff_opacity,
+                            flow,
+                            average_opacity,
+                            params.opacity,
+                            params.composite_op,
+                        )
+                    };
                     // `None` = the composed pixel is byte-identical to what is
                     // already on the canvas (a dab overlapping a saturated area):
                     // skip the store entirely — the exact, cheap fast path for
@@ -1289,6 +1342,30 @@ impl PaintOp for PixelBrush {
         );
         let fan_step = fan_corners_step(&params);
         let mut last_step = (step_x, step_y);
+        // Masked Brush (Krita behavior): advance the secondary tip ONCE per
+        // line_to up to `sample.pos`, mirroring
+        // `KisMaskedFreehandStrokePainter::paintLine(pi1, pi2)` which drives the
+        // mask painter with the stroke SEGMENT (independent of the primary dab
+        // spacing). The masked compose then happens in the WashBuffer projection
+        // (`updateProjection`), so the mask is advanced BEFORE the primary dabs
+        // are projected. Diameter uses the size dynamics at the segment end.
+        if params.masked_brush.enabled
+            && params.masked_brush.behavior
+                == crate::paintops::pixel::params::MaskingBehavior::Krita
+        {
+            let mut peek = metrics.clone();
+            let inp = peek.register_dab(sample);
+            let dyn_end = dynamics(&params, &inp, &mut peek);
+            let primary_diameter = params.size * dyn_end.size;
+            super::masked::rasterize_secondary_segment(
+                &params.masked_brush,
+                &params,
+                mask_buffer,
+                mask_state,
+                sample,
+                primary_diameter,
+            );
+        }
         self.state
             .line_to_aniso_dyn(step_x, step_y, sample.pos.0, sample.pos.1, |dx, dy| {
                 let dab_sample = PenSample {
@@ -1435,18 +1512,19 @@ impl PaintOp for PixelBrush {
                     (0.0, 0.0)
                 };
                 let _ = (seg_v, seg_l);
-                // Masked Brush: advance the secondary tip to this primary dab
-                // position (own spacing/geometry) and accumulate its coverage
-                // into the per-stroke buffer BEFORE composing the primary dab.
-                if params.masked_brush.enabled {
-                    // CSP/Photoshop dual brush acts per primary dab: start each
-                    // dab from a clean secondary buffer (tiles reused from the
-                    // pool → no allocation) so old dabs' coverage doesn't leak in.
-                    if params.masked_brush.behavior
+                // Masked Brush (Krita behavior): the secondary tip is advanced
+                // ONCE per `line_to` to `sample.pos` AFTER the primary dabs are
+                // painted (see below), mirroring KisMaskedFreehandStrokePainter::
+                // paintLine(pi1, pi2), which drives the mask painter with the
+                // stroke segment, not with each primary dab.
+                // CSP/Photoshop dual brush acts per primary dab: start each dab
+                // from a clean secondary buffer so old dabs' coverage doesn't
+                // leak in (behavior unchanged).
+                if params.masked_brush.enabled
+                    && params.masked_brush.behavior
                         == crate::paintops::pixel::params::MaskingBehavior::CspPhotoshop
-                    {
-                        mask_buffer.reset();
-                    }
+                {
+                    mask_buffer.reset();
                     super::masked::rasterize_secondary_segment(
                         &params.masked_brush,
                         &params,

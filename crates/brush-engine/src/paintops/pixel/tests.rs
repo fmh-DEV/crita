@@ -2306,6 +2306,44 @@ mod masked_tests {
     }
 
     #[test]
+    fn krita_masked_advances_mask_to_segment_end_with_two_primary_dabs() {
+        // Krita (`KisMaskedFreehandStrokePainter::paintLine`) advances the mask
+        // painter over the whole stroke segment, independent of the primary dab
+        // spacing. With a long primary spacing there are only 2 primary dabs on
+        // a 100 px segment, but the mask buffer must still cover the end.
+        let mut pb = base();
+        pb.size = 30.0;
+        pb.spacing = 3.0; // very long primary step → ~2 dabs on a 100 px stroke
+        pb.tip.auto_spacing = false;
+        pb.color_dynamics.painting_mode = crate::PaintingMode::Wash;
+        pb.masked_brush = MaskedBrush {
+            enabled: true,
+            behavior: crate::MaskingBehavior::Krita,
+            composite_op: MaskingCompositeOp::Multiply,
+            size: 20.0,
+            use_master_size: false,
+            spacing: 0.1,
+            ..MaskedBrush::default()
+        };
+        let mut img = Image::new(140, 60, Rgba::TRANSPARENT);
+        let mut b = PixelBrush::new(pb);
+        b.reset_stroke();
+        b.line_to(&mut img, &PenSample::mouse(20.0, 30.0));
+        b.line_to(&mut img, &PenSample::mouse(120.0, 30.0));
+        assert!(
+            b.dab_count() <= 3,
+            "poucos dabs primários: {}",
+            b.dab_count()
+        );
+        // The mask buffer must be non-zero at the segment END (x≈120), which
+        // only happens if the secondary advanced over the whole segment.
+        let end = b.mask_buffer_for_test().get(118, 30);
+        assert!(end > 0.01, "mask no fim do segmento = {end} (deveria > 0)");
+        // And the paint is visible there (projected, not just accumulated).
+        assert!(img.get(118, 30).a > 0.01, "sem pixel pintado no fim");
+    }
+
+    #[test]
     fn masked_zero_opacity_leaves_primary_intact() {
         // CSP/Photoshop uses opacity as the mix strength: opacity 0 ⇒ the
         // primary is untouched. (Krita bakes opacity into the mask and forces
@@ -4050,6 +4088,17 @@ mod post_rotation_aabb_tests {
 #[cfg(test)]
 mod masking_op_id_tests {
     use super::super::params::MaskingCompositeOp;
+
+    #[test]
+    fn hard_mix_photoshop_threshold_is_strict_like_krita() {
+        // Krita `CFHardMixPhotoshop::composeChannel`: sum = src + dst;
+        // return sum > unitValue ? 1 : 0 (STRICT `>`).
+        let op = MaskingCompositeOp::HardMix;
+        assert_eq!(op.blended(1.0, 0.0), 0.0, "dst=1 src=0 é exatamente 1 -> 0");
+        assert_eq!(op.blended(0.5, 0.5), 0.0);
+        assert_eq!(op.blended(0.51, 0.5), 1.0);
+    }
+
     #[test]
     fn hard_mix_photoshop_ids_map_to_hardmix() {
         for id in ["hard_mix_photoshop", "HARD_MIX_PHOTOSHOP", "hard_mix"] {

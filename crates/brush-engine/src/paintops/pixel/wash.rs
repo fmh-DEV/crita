@@ -23,6 +23,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::surface::{Rgba, Surface};
 
+use super::params::MaskedBrush;
+
 const TILE: usize = 64;
 const TILE_AREA: usize = TILE * TILE;
 
@@ -180,6 +182,41 @@ impl WashBuffer {
         out
     }
 
+    /// Krita masked-brush projection: accumulates the PRIMARY coverage into the
+    /// stroke channel (no compose), then projects it onto the canvas with the
+    /// masked composite (`stroke.alpha` as src, `mask` value as dst). The mask
+    /// buffer must already be advanced (see `rasterize_secondary_segment`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn paint_texel_masked(
+        &mut self,
+        px: i32,
+        py: i32,
+        mut orig_at: impl FnMut(i32, i32) -> Rgba,
+        color: Rgba,
+        msk: f32,
+        opacity: f32,
+        flow: f32,
+        average_opacity: f32,
+        base_opacity: f32,
+        op: crate::composite::BrushCompositeOp,
+        masked: &MaskedBrush,
+        mask: &super::masked::MaskingBuffer,
+    ) -> Option<Rgba> {
+        if msk <= f32::EPSILON || opacity <= f32::EPSILON || flow <= f32::EPSILON {
+            return None;
+        }
+        let (tx, ty) = tile_coord(px, py);
+        let idx = local_slot(px, py);
+        self.ensure_tiles(tx, ty, &mut orig_at);
+        let base = self.baseline[&(tx, ty)][idx];
+        let stroke = self.stroke.get_mut(&(tx, ty)).expect("ensured");
+        accumulate_texel(&mut stroke[idx], color, msk, opacity, flow, average_opacity)?;
+        self.touched = true;
+        let src = mask.get(px, py);
+        project_texel(base, &stroke[idx], base_opacity, op, Some((masked, src)))
+    }
+
     /// Paints a horizontal span `px0..=px1` on row `py` in one pass, resolving
     /// each 64-px tile's baseline/stroke ONCE per tile instead of per pixel
     /// (`paint_texel_with_op` does 3 hash lookups per pixel; this does 2 per
@@ -291,6 +328,72 @@ impl WashBuffer {
                 ) {
                     self.touched = true;
                     out.push((x as usize, py as usize, res));
+                }
+                x += 1;
+            }
+            px = tile_end + 1;
+        }
+    }
+
+    /// Masked-brush variant of [`paint_span_uniform_with_op`](Self::paint_span_uniform_with_op):
+    /// accumulates each pixel into the stroke channel, then projects it with the
+    /// masked composite. `covs[k]` must already exclude the masked brush (only
+    /// texture/cutoff), as `updateProjection` does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_span_uniform_masked<S: Surface + ?Sized>(
+        &mut self,
+        surface: &S,
+        px0: i32,
+        px1: i32,
+        py: i32,
+        covs: &[f32],
+        color: Rgba,
+        opacity: f32,
+        flow: f32,
+        average_opacity: f32,
+        base_opacity: f32,
+        op: crate::composite::BrushCompositeOp,
+        masked: &MaskedBrush,
+        mask: &super::masked::MaskingBuffer,
+        out: &mut Vec<(usize, usize, Rgba)>,
+    ) {
+        if px1 < px0 {
+            return;
+        }
+        let ty = py >> 6;
+        let mut px = px0;
+        while px <= px1 {
+            let tx = px >> 6;
+            let tile_end = ((tx << 6) + 63).min(px1);
+            self.ensure_tiles_surface(tx, ty, surface);
+            let base_tile = &self.baseline[&(tx, ty)];
+            let stroke_tile = self.stroke.get_mut(&(tx, ty)).expect("ensured");
+            let mut x = px;
+            while x <= tile_end {
+                let idx = local_slot(x, py);
+                let k = (x - px0) as usize;
+                let base = base_tile[idx];
+                if accumulate_texel(
+                    &mut stroke_tile[idx],
+                    color,
+                    covs[k],
+                    opacity,
+                    flow,
+                    average_opacity,
+                )
+                .is_some()
+                {
+                    self.touched = true;
+                    let src = mask.get(x, py);
+                    if let Some(res) = project_texel(
+                        base,
+                        &stroke_tile[idx],
+                        base_opacity,
+                        op,
+                        Some((masked, src)),
+                    ) {
+                        out.push((x as usize, py as usize, res));
+                    }
                 }
                 x += 1;
             }
@@ -411,15 +514,28 @@ fn compose_texel(
     base_opacity: f32,
     op: crate::composite::BrushCompositeOp,
 ) -> Option<Rgba> {
+    accumulate_texel(st, color, msk, opacity, flow, average_opacity)?;
+    project_texel(base, st, base_opacity, op, None)
+}
+
+/// Wash accumulation ONLY (no projection). Mirrors Krita's stroke device: each
+/// dab is painted into the stroke buffer, and the visible canvas is produced by
+/// `project_texel` (Krita's `updateProjection`). Returns whether the stroke
+/// texel actually changed.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accumulate_texel(
+    st: &mut WashTexel,
+    color: Rgba,
+    msk: f32,
+    opacity: f32,
+    flow: f32,
+    average_opacity: f32,
+) -> Option<()> {
     let msk = msk.clamp(0.0, 1.0);
     let opacity = opacity.clamp(0.0, 1.0);
     let flow = flow.clamp(0.0, 1.0);
-    let base_opacity = base_opacity.clamp(0.0, 1.0);
-    if msk <= f32::EPSILON
-        || opacity <= f32::EPSILON
-        || flow <= f32::EPSILON
-        || base_opacity <= f32::EPSILON
-    {
+    if msk <= f32::EPSILON || opacity <= f32::EPSILON || flow <= f32::EPSILON {
         return None;
     }
     let src_alpha = (msk * opacity).clamp(0.0, 1.0);
@@ -466,9 +582,31 @@ fn compose_texel(
     {
         return None;
     }
-    // Krita: o buffer indireto é mesclado no destino com a opacidade base do
-    // preset (`temporaryOpacity`), não com a opacidade por dab.
-    let a = (new_alpha * base_opacity).clamp(0.0, 1.0);
+    Some(())
+}
+
+/// Projects one wash texel onto the canvas (`KisMaskingBrushRenderer::updateProjection`):
+/// - `masked = None`: `baseline` over the stroke at `alpha · base_opacity`
+///   (Krita `temporaryOpacity`) — byte-identical to the previous compose.
+/// - `masked = Some((mb, src))`: the Masked Brush composites the secondary
+///   buffer over the stroke's alpha before the same base-opacity merge.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn project_texel(
+    base: Rgba,
+    st: &WashTexel,
+    base_opacity: f32,
+    op: crate::composite::BrushCompositeOp,
+    masked: Option<(&MaskedBrush, f32)>,
+) -> Option<Rgba> {
+    let base_opacity = base_opacity.clamp(0.0, 1.0);
+    if base_opacity <= f32::EPSILON || st.alpha <= f32::EPSILON {
+        return None;
+    }
+    let a = match masked {
+        Some((mb, src)) => mb.composite_op.blended(st.alpha, src).clamp(0.0, 1.0) * base_opacity,
+        None => (st.alpha * base_opacity).clamp(0.0, 1.0),
+    };
     let stroke = Rgba {
         r: st.color.r,
         g: st.color.g,
