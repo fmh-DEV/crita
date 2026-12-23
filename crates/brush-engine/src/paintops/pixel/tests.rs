@@ -3052,24 +3052,26 @@ mod texture_mode_tests {
                 t.adjust(n, false)
             );
         }
-        // Softer variant cuts at the same place at half weight.
+        // Softer variant: Krita `clamp(3*dst - 2*(1 - src))`.
         let ts = Texture {
             mode: TexturingMode::HardMixSofterPhotoshop,
-            neutral_point: 0.25,
             strength: 1.0,
             ..Texture::default()
         };
-        let a = ts.adjust(0.30, false);
-        let b = ts.adjust(0.20, false);
-        // Softer: msk + (target-msk)*eff*0.5; target=1 so at msk=1 → 1.0.
+        // Non-soft scales dst by strength: dst=1.0*0.5=0.5, src=0.6 -> 1.5 - 0.8 = 0.7.
         assert!(
-            (apply_texture(&ts, 1.0, a, 1.0) - 1.0).abs() < 1e-6,
-            "softer acima → 1"
+            (apply_texture(&ts, 1.0, 0.6, 0.5) - 0.7).abs() < 1e-6,
+            "softer non-soft"
         );
-        // Below neutral: target 0 → msk + (0-1)*1*0.5 = 0.5 at msk=1.
+        // Soft scales src by strength: dst=1.0, src=0.6*0.5=0.3 -> 3.0 - 1.4 = 1.6 -> 1.0.
+        // With dst=0.5, src=0.6*0.5=0.3 -> 1.5 - 1.4 = 0.1.
+        let ts_soft = Texture {
+            soft_texturing: true,
+            ..ts
+        };
         assert!(
-            (apply_texture(&ts, 1.0, b, 1.0) - 0.5).abs() < 1e-6,
-            "softer abaixo → 0.5"
+            (apply_texture(&ts_soft, 0.5, 0.6, 0.5) - 0.1).abs() < 1e-6,
+            "softer soft"
         );
     }
 
@@ -3154,10 +3156,15 @@ mod texture_mode_tests {
                 ..Texture::default()
             };
             let zero = apply_texture(&t, msk, sample, 0.0);
-            if matches!(mode, TexturingMode::ColorBurn | TexturingMode::Subtract) {
-                // Krita BURN pre-scales coverage by strength and non-soft
-                // SUBTRACT adds inv(strength)=1, so strength 0 yields 0 — NOT
-                // identity.
+            if matches!(
+                mode,
+                TexturingMode::ColorBurn
+                    | TexturingMode::Subtract
+                    | TexturingMode::HardMixSofterPhotoshop
+            ) {
+                // Krita BURN and non-soft HardMixSofter pre-scale coverage by
+                // strength, and non-soft SUBTRACT adds inv(strength)=1, so
+                // strength 0 yields 0 — NOT identity.
                 assert_eq!(zero, 0.0, "{mode:?} strength 0 should yield 0");
             } else {
                 assert!(

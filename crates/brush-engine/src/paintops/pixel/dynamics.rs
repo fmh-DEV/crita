@@ -1054,9 +1054,16 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
             msk + (target - msk) * eff
         }
         TexturingMode::HardMixSofterPhotoshop => {
-            // Softer hard mix: the same binary target mixed at half weight.
-            let target = if t >= 0.5 { 1.0 } else { 0.0 };
-            msk + (target - msk) * eff * 0.5
+            // Krita `hardMixSofterPhotoshopAlpha` (KisMaskingBrushCompositeOp.h):
+            // clamp(3*dst - 2*inv(src)). Non-soft scales `dst` by strength; soft
+            // scales `src` by strength.
+            let s = strength.clamp(0.0, 1.0);
+            let (src, dst) = if texture.soft_texturing {
+                (t * s, msk)
+            } else {
+                (t, msk * s)
+            };
+            (3.0 * dst - 2.0 * (1.0 - src)).clamp(0.0, 1.0)
         }
         // Height: the sample caps the mask (a raised ridge keeps coverage only
         // where the texture is high enough).
