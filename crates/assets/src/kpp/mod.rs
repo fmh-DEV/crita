@@ -334,6 +334,28 @@ pub fn import_kpp(
 /// fixtures keep working. The real `<param name="brush_definition">` carries an
 /// escaped inner XML (`<!DOCTYPE Brush><Brush><MaskGenerator …/></Brush>`),
 /// parsed here with a second `roxmltree` pass.
+/// Defaults de importação de um preset Krita (`.kpp`), num único lugar.
+///
+/// Parte de [`PixelBrushParams::default()`] (o default de um pincel NOVO na UI)
+/// e aplica, explicitamente, o default do Krita para as chaves que o XML OMITE:
+/// - `tip.antialias = false` — per-MaskGenerator `antialiasEdges` default false
+///   (o atributo só é escrito quando ligado).
+/// - `tip.auto_spacing = false` / `auto_spacing_coeff = 1.0` — `<Brush>`
+///   `useAutoSpacing` default 0 e `autoSpacingCoeff` default 1.0.
+/// - `airbrush.override_spacing = false` — `KisAirbrushOptionData`
+///   (`ignoreSpacing` default false).
+///
+/// `map_brush_definition` re-aplica os atributos do `<Brush>` quando existem
+/// (`apply_brush_spacing`), então o helper só precisa cobrir a ausência.
+fn krita_import_defaults() -> PixelBrushParams {
+    let mut p = PixelBrushParams::default();
+    p.tip.antialias = false;
+    p.tip.auto_spacing = false;
+    p.tip.auto_spacing_coeff = 1.0;
+    p.airbrush.override_spacing = false;
+    p
+}
+
 pub fn map_preset_xml(
     xml: &str,
     catalog: &mut Catalog,
@@ -345,7 +367,7 @@ pub fn map_preset_xml(
     CONSUMED_KEYS.with(|c| *c.borrow_mut() = Some(HashSet::new()));
     let root = doc.root_element();
     let mut report = KppImportReport::default();
-    let mut p = PixelBrushParams::default();
+    let mut p = krita_import_defaults();
 
     let paintop_id = root
         .attribute("paintopid")
@@ -673,7 +695,7 @@ pub fn map_preset_xml(
     }
     // Secondary tip definition, size/spacing when present.
     if let Some(inner) = param("MaskingBrush/Preset/brush_definition") {
-        let mut scratch = PixelBrushParams::default();
+        let mut scratch = krita_import_defaults();
         map_brush_definition(inner, catalog, &mut scratch, &mut report);
         p.masked_brush.brush_type = scratch.brush_type;
         p.masked_brush.tip = scratch.tip;

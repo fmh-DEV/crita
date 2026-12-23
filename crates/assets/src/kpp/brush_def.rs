@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn map_brush_definition(
+pub(crate) fn map_brush_definition(
     inner: &str,
     catalog: &mut Catalog,
     p: &mut PixelBrushParams,
@@ -221,7 +221,7 @@ pub(super) fn map_brush_application(brush: &roxmltree::Node<'_, '_>) -> BrushApp
 /// `::default().auto_spacing` is TRUE (a sensible app default for a NEW brush),
 /// so we must explicitly set it from the preset (default false) to avoid
 /// inheriting it.
-pub(super) fn apply_brush_spacing(brush: &roxmltree::Node<'_, '_>, p: &mut PixelBrushParams) {
+pub(crate) fn apply_brush_spacing(brush: &roxmltree::Node<'_, '_>, p: &mut PixelBrushParams) {
     let use_auto = brush
         .attribute("useAutoSpacing")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));

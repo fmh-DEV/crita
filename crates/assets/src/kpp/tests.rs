@@ -62,6 +62,31 @@ fn missing_antialias_edges_defaults_off() {
 }
 
 #[test]
+fn empty_preset_falls_back_to_krita_import_defaults() {
+    let mut cat = Catalog::default();
+    let (p, _) = map_preset_xml(
+        r#"<Preset paintopid="paintbrush" name="Empty"></Preset>"#,
+        &mut cat,
+        Some("Empty"),
+    )
+    .unwrap();
+    let d = krita_import_defaults();
+    assert_eq!(
+        (
+            p.tip.antialias,
+            p.tip.auto_spacing,
+            p.tip.auto_spacing_coeff,
+            p.airbrush.override_spacing
+        ),
+        (false, false, 1.0, false),
+        "defaults Krita ausentes no XML"
+    );
+    assert_eq!(p.size, d.size);
+    assert_eq!(p.spacing, d.spacing);
+    assert_eq!(p.color, d.color);
+}
+
+#[test]
 fn brush_angle_is_read_as_radians_not_degrees() {
     // Krita's `<Brush angle>` is in RADIANS: 0.174533 rad = 10°, 1.5708 = 90°.
     // The parser must store it as-is (previously it did `.to_radians()`, a
