@@ -958,6 +958,35 @@ fn color_burn_alpha(src: f32, dst: f32) -> f32 {
     }
 }
 
+/// Krita `Arithmetic::unionShapeOpacity(a, b) = a + b - a*b`.
+#[inline]
+fn union_shape_opacity(a: f32, b: f32) -> f32 {
+    (a + b - a * b).clamp(0.0, 1.0)
+}
+
+/// Krita `CFOverlay` on the alpha channel:
+/// `if dst < 0.5 { 2*dst*src } else { 1 - 2*(1-dst)*(1-src) }`.
+#[inline]
+fn cf_overlay_alpha(src: f32, dst: f32) -> f32 {
+    if dst < 0.5 {
+        2.0 * dst * src
+    } else {
+        1.0 - 2.0 * (1.0 - dst) * (1.0 - src)
+    }
+}
+
+/// Krita `colorDodgeAlpha`: `if dst<=0 -> 0; if src>=1 -> 1; else (dst/(1-src))`.
+#[inline]
+fn color_dodge_alpha(src: f32, dst: f32) -> f32 {
+    if dst <= 0.0 {
+        0.0
+    } else if src >= 1.0 {
+        1.0
+    } else {
+        (dst / (1.0 - src)).clamp(0.0, 1.0)
+    }
+}
+
 /// Applies the texturing mode + `Soft texturing` to a mask sample `msk`
 /// (0..1) with a texture sample `t` (already adjusted by
 /// [`Texture::adjust`]) and `strength` (0..1). Mirrors Krita's
@@ -1002,28 +1031,37 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
                 (msk - (t + inv_s)).max(0.0)
             }
         }
+        // Krita `KisMaskingBrushCompositeOp.h` DARKEN (:106,:118):
+        //   non-soft: min(t, msk*s);  soft: min(union(t,inv_s), msk).
         TexturingMode::Darken => {
-            let d = (eff * (1.0 - t)).clamp(0.0, 1.0);
-            msk.min(1.0 - d)
-        }
-        // The rest interpolate the mask toward a mode-specific target by `eff`,
-        // so `strength == 0` is identity and `strength == 1` is the full mix.
-        // `LIGHTNESS` / `GRADIENT` only recolour the dab (no alpha change), so
-        // they are identity on coverage here.
-        TexturingMode::Lightness | TexturingMode::Gradient => msk,
-        TexturingMode::Overlay => {
-            let blended = if msk < 0.5 {
-                2.0 * msk * t
+            let s = strength.clamp(0.0, 1.0);
+            if texture.soft_texturing {
+                union_shape_opacity(t, 1.0 - s).min(msk)
             } else {
-                1.0 - 2.0 * (1.0 - msk) * (1.0 - t)
-            };
-            msk + (blended - msk) * eff
+                t.min(msk * s)
+            }
         }
-        // Blend-library modes (Krita composites the pattern over the mask).
-        // ColorDodge is still reported, but kept total and finite here.
+        // `LIGHTNESS` / `GRADIENT` only recolour the dab (no alpha change).
+        TexturingMode::Lightness | TexturingMode::Gradient => msk,
+        // Krita OVERLAY (:144,:156):
+        //   non-soft: cf_overlay(t, msk*s); soft: cf_overlay(union(t,inv_s), msk).
+        TexturingMode::Overlay => {
+            let s = strength.clamp(0.0, 1.0);
+            if texture.soft_texturing {
+                cf_overlay_alpha(union_shape_opacity(t, 1.0 - s), msk)
+            } else {
+                cf_overlay_alpha(t, msk * s)
+            }
+        }
+        // Krita COLOR_DODGE (:233-241):
+        //   non-soft: colorDodgeAlpha(t, msk*s); soft: colorDodgeAlpha(t*s, msk).
         TexturingMode::ColorDodge => {
-            let target = (msk / (1.0 - t).max(1e-3)).min(1.0);
-            msk + (target - msk) * eff
+            let s = strength.clamp(0.0, 1.0);
+            if texture.soft_texturing {
+                color_dodge_alpha(t * s, msk)
+            } else {
+                color_dodge_alpha(t, msk * s)
+            }
         }
         // Krita `KisMaskingBrushCompositeOp.h` (BURN): `createForAlphaSrc`
         // passes `maskScaled` as `src` and the dab alpha as `dst`; with
@@ -1037,13 +1075,28 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
                 color_burn_alpha(t, (msk * strength).clamp(0.0, 1.0))
             }
         }
+        // Krita LINEAR_DODGE (:339-359): msk<=1e-6 -> 0;
+        //   non-soft: (t + msk*s).min(1); soft: (t*s + msk).min(1).
         TexturingMode::LinearDodge => {
-            let target = (msk + t).min(1.0);
-            msk + (target - msk) * eff
+            let s = strength.clamp(0.0, 1.0);
+            if msk <= 1e-6 {
+                0.0
+            } else if texture.soft_texturing {
+                (t * s + msk).min(1.0)
+            } else {
+                (t + msk * s).min(1.0)
+            }
         }
+        // Krita LINEAR_BURN (:381,:397):
+        //   non-soft: (t + msk*s - 1).max(0);
+        //   soft: (union(t,inv_s) + msk - 1).max(0).
         TexturingMode::LinearBurn => {
-            let target = (msk + t - 1.0).max(0.0);
-            msk + (target - msk) * eff
+            let s = strength.clamp(0.0, 1.0);
+            if texture.soft_texturing {
+                (union_shape_opacity(t, 1.0 - s) + msk - 1.0).max(0.0)
+            } else {
+                (t + msk * s - 1.0).max(0.0)
+            }
         }
         TexturingMode::HardMixPhotoshop => {
             // Krita `KisMaskingBrushCompositeOp.h` HARD_MIX_PHOTOSHOP

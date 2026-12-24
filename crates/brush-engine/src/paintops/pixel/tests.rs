@@ -3064,12 +3064,44 @@ mod texture_mode_tests {
     }
 
     #[test]
+    fn darken_overlay_dodge_linear_match_krita_literal() {
+        // msk=0.4, t=0.6, strength=0.8, non-soft and soft (Krita literal).
+        let cases = [
+            (TexturingMode::Darken, 0.32, 0.4),
+            (TexturingMode::Overlay, 0.384, 0.544),
+            (TexturingMode::ColorDodge, 0.8, 0.769231),
+            (TexturingMode::LinearDodge, 0.92, 0.88),
+            (TexturingMode::LinearBurn, 0.0, 0.08),
+        ];
+        for (mode, nonsoft, soft) in cases {
+            let t = Texture {
+                mode,
+                ..Texture::default()
+            };
+            let t_soft = Texture {
+                soft_texturing: true,
+                ..t.clone()
+            };
+            assert!(
+                (apply_texture(&t, 0.4, 0.6, 0.8) - nonsoft).abs() < 1e-4,
+                "{mode:?} non-soft: {} vs {nonsoft}",
+                apply_texture(&t, 0.4, 0.6, 0.8)
+            );
+            assert!(
+                (apply_texture(&t_soft, 0.4, 0.6, 0.8) - soft).abs() < 1e-4,
+                "{mode:?} soft: {} vs {soft}",
+                apply_texture(&t_soft, 0.4, 0.6, 0.8)
+            );
+        }
+    }
+
+    #[test]
     fn darken_takes_the_minimum() {
         let t = Texture {
             mode: TexturingMode::Darken,
             ..Texture::default()
         };
-        // 1 - d where d = 1 - t → mask becomes t when t < mask.
+        // DARKEN non-soft (s=1): min(t, msk).
         assert!((apply_texture(&t, 0.8, 0.5, 1.0) - 0.5).abs() < 1e-6);
         assert!((apply_texture(&t, 0.3, 0.9, 1.0) - 0.3).abs() < 1e-6);
     }
@@ -3261,11 +3293,21 @@ mod texture_mode_tests {
                     | TexturingMode::HardMixSofterPhotoshop
                     | TexturingMode::Height
                     | TexturingMode::HeightPhotoshop
+                    | TexturingMode::Darken
+                    | TexturingMode::Overlay
+                    | TexturingMode::ColorDodge
+                    | TexturingMode::LinearBurn
             ) {
-                // Krita BURN and non-soft HardMix(Softer) pre-scale coverage by
-                // strength, and non-soft SUBTRACT adds inv(strength)=1, so
-                // strength 0 yields 0 — NOT identity.
+                // Krita BURN/HEIGHT/HardMix/SUBTRACT pre-scale coverage by
+                // strength; DARKEN/OVERLAY/COLOR_DODGE/LINEAR_BURN use effects
+                // that vanish at strength 0, so 0.0 (NOT identity).
                 assert_eq!(zero, 0.0, "{mode:?} strength 0 should yield 0");
+            } else if mode == TexturingMode::LinearDodge {
+                // LINEAR_DODGE non-soft: (t + msk*0).min(1) = t (msk stays > 1e-6).
+                assert!(
+                    (zero - sample).abs() < 1e-6,
+                    "{mode:?}: strength 0 -> t ({zero} vs {sample})"
+                );
             } else {
                 assert!(
                     (zero - msk).abs() < 1e-6,
