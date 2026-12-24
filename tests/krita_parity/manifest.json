@@ -133,9 +133,9 @@
     {
       "id": "gbr_sk3_11",
       "krita_preset_name": "c) SK3-11 Chisel Point Soft",
-      "_note": "Predefined .gbr tip (wash, textured).",
+      "_note": "Predefined .gbr tip (wash, textured). Non-deterministic: MaskingBrush/Mirror use fuzzy sensors.",
       "kpp_path": "presets/gbr_sk3_11.kpp",
-      "deterministic": true,
+      "deterministic": false,
       "reference_png": "ref/gbr_sk3_11.png",
       "stroke": [
         {
@@ -211,9 +211,9 @@
     {
       "id": "tex_height_sk3_02",
       "krita_preset_name": "c) SK3-02 Bristol Smooth Grain",
-      "_note": "Textured bitmap, Height (mode 12).",
+      "_note": "Textured bitmap, Height (mode 12). Non-deterministic: Rotation uses fuzzy/fuzzystroke and MaskingBrush uses fuzzy.",
       "kpp_path": "presets/tex_height_sk3_02.kpp",
-      "deterministic": true,
+      "deterministic": false,
       "reference_png": "ref/tex_height_sk3_02.png",
       "stroke": [
         {
