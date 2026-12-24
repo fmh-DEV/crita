@@ -16,9 +16,14 @@ import time
 try:  # Krita 6 (PyQt6) first, Krita 5.3 (PyQt5) fallback.
     from PyQt6.QtCore import QPoint
     from PyQt6.QtGui import QColor, QImage
+    from PyQt6.QtWidgets import QApplication
 except Exception:  # pragma: no cover - selected by the running Krita
     from PyQt5.QtCore import QPoint
     from PyQt5.QtGui import QColor, QImage
+    try:
+        from PyQt5.QtWidgets import QApplication
+    except Exception:
+        QApplication = None
 
 try:
     from krita import Krita, InfoObject, ManagedColor
@@ -252,6 +257,8 @@ def render(payload, allowed_roots=None):
             }
         window.addView(doc)
         view = window.activeView()
+        if QApplication is not None:
+            QApplication.processEvents()
 
         root = doc.rootNode()
         kids = root.childNodes()
@@ -267,6 +274,12 @@ def render(payload, allowed_roots=None):
             pass
         _set_foreground(view, fg)
         view.setCurrentBrushPreset(res)
+        if QApplication is not None:
+            QApplication.processEvents()
+        try:
+            brush_size = float(view.brushSize())
+        except Exception:
+            brush_size = None
 
         t0 = time.time()
         stroke_path = _paint_stroke(layer, payload["stroke"])
@@ -279,6 +292,7 @@ def render(payload, allowed_roots=None):
                 "ok": False,
                 "preset_resolved": resolved_name,
                 "elapsed_ms": elapsed_ms,
+                "brush_size": brush_size,
                 "error": "exportImage failed: %s" % out_path,
             }
         return {
@@ -286,6 +300,7 @@ def render(payload, allowed_roots=None):
             "preset_resolved": resolved_name,
             "stroke_path": stroke_path,
             "elapsed_ms": elapsed_ms,
+            "brush_size": brush_size,
             "output_png": out_path,
         }
     except Exception as e:
