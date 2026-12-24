@@ -2404,8 +2404,18 @@ mod masked_tests {
             let mut img = Image::new(200, 100, Rgba::TRANSPARENT);
             let mut b = PixelBrush::new(mk(size_opt_on));
             b.reset_stroke();
-            b.line_to(&mut img, &PenSample::mouse(100.0, 50.0));
-            b.line_to(&mut img, &PenSample::mouse(104.0, 50.0));
+            let s0 = PenSample {
+                pos: (100.0, 50.0),
+                pressure: 0.5,
+                ..PenSample::mouse(100.0, 50.0)
+            };
+            let s1 = PenSample {
+                pos: (104.0, 50.0),
+                pressure: 0.5,
+                ..PenSample::mouse(104.0, 50.0)
+            };
+            b.line_to(&mut img, &s0);
+            b.line_to(&mut img, &s1);
             // Total mask coverage in the buffer = how wide the secondary stamped.
             let mut s = 0.0;
             for y in 0..img.height {
@@ -2428,6 +2438,100 @@ mod masked_tests {
         assert!(
             (with_resp - without).abs() <= without * 0.02,
             "mask não pode encolher com o SizeSensor do primário: {with_resp} vs {without}"
+        );
+    }
+
+    #[test]
+    fn masked_secondary_spacing_uses_size_option_scale() {
+        // The secondary's spacing step must use the same size scale as its
+        // stamped radius (mb.size_option). A size_option halving the dab must
+        // HALVE the step too, so total coverage matches an equivalent fixed
+        // (unchecked) size. Regression for the spacing/radius mismatch.
+        use crate::curve::{CubicCurve, CurvePoint};
+        use crate::sensors::{CurveOption, SensorData, SensorId};
+
+        let make = |size_opt_on: bool, mb_size: f32| {
+            let mut pb = PixelBrushParams {
+                size: 40.0,
+                opacity: 1.0,
+                spacing: 0.1,
+                ..Default::default()
+            };
+            pb.tip.auto_spacing = false;
+            pb.color_dynamics.painting_mode = crate::PaintingMode::Wash;
+            // "size_option on": curve maps every input to 0.5.
+            let half = CubicCurve::from_points(&[
+                CurvePoint {
+                    x: 0.0,
+                    y: 0.5,
+                    is_corner: false,
+                },
+                CurvePoint {
+                    x: 1.0,
+                    y: 0.5,
+                    is_corner: false,
+                },
+            ]);
+            let mut pressure = SensorData::new(SensorId::Pressure);
+            pressure.is_active = true;
+            let mut size_option = CurveOption::new("Size");
+            size_option.is_checked = size_opt_on;
+            size_option.use_curve = true;
+            size_option.use_same_curve = true;
+            size_option.common_curve = half;
+            size_option.strength = 1.0;
+            size_option.strength_max = 1.0;
+            size_option.sensors = vec![pressure];
+            pb.masked_brush = MaskedBrush {
+                enabled: true,
+                behavior: crate::MaskingBehavior::Krita,
+                composite_op: MaskingCompositeOp::Multiply,
+                size: mb_size,
+                use_master_size: false,
+                spacing: 0.5,
+                flow: 0.5,
+                opacity: 1.0,
+                size_option,
+                ..MaskedBrush::default()
+            };
+            pb.masked_brush.tip.auto_spacing = false;
+            pb
+        };
+
+        let run = |size_opt_on: bool, mb_size: f32| -> f32 {
+            let mut img = Image::new(160, 100, Rgba::TRANSPARENT);
+            let mut b = PixelBrush::new(make(size_opt_on, mb_size));
+            b.reset_stroke();
+            for i in 0..=20 {
+                let x = 20.0 + i as f32 * 5.0;
+                let s = PenSample {
+                    pos: (x, 50.0),
+                    pressure: 0.5,
+                    ..PenSample::mouse(x, 50.0)
+                };
+                b.line_to(&mut img, &s);
+            }
+            let mut s = 0.0;
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    s += b.mask_buffer_for_test().get(x as i32, y as i32);
+                }
+            }
+            s
+        };
+
+        // size_option on (scale 0.5) with mb.size=40 → effective 20 px;
+        // size_option off with mb.size=20 → effective 20 px. Same radius AND
+        // (with the fix) same step → same coverage.
+        let scaled = run(true, 40.0);
+        let fixed = run(false, 20.0);
+        assert!(
+            scaled > 1.0 && fixed > 1.0,
+            "máscaras vazias: {scaled} vs {fixed}"
+        );
+        assert!(
+            (scaled - fixed).abs() <= fixed * 0.02,
+            "step deve seguir o size_option: {scaled} vs {fixed}"
         );
     }
 

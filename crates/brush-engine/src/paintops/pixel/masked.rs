@@ -310,7 +310,14 @@ pub(crate) fn rasterize_secondary_segment(
     if diameter <= 0.25 {
         return None;
     }
-    let (step_x, step_y) = secondary_spacing(mb, params, diameter);
+    let sec_size_scale = if mb.size_option.is_checked {
+        let mut peek = state.metrics.clone();
+        let inp = peek.register_dab(sample);
+        mb.size_option.size_like_value(&inp, &peek, true) as f32
+    } else {
+        1.0
+    };
+    let (step_x, step_y) = secondary_spacing(mb, params, (diameter * sec_size_scale).max(0.5));
     let target = sample.pos;
     let mut dirty: Option<(i32, i32, i32, i32)> = None;
     let stamp = |x: f32, y: f32| {
