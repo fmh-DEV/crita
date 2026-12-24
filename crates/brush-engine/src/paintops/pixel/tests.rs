@@ -2344,6 +2344,94 @@ mod masked_tests {
     }
 
     #[test]
+    fn masked_krita_use_master_size_uses_base_size_not_primary_dyn() {
+        // Krita: the masked-brush master size is the preset BASE size
+        // (`paintOpSize()`), independent of the primary's SizeSensor. With a
+        // primary SizeSensor halving the dab at p=0.5, the secondary mask must
+        // NOT shrink with it. Two identical setups differing only in the
+        // primary size_option must produce the SAME secondary mask radius.
+        use crate::curve::{CubicCurve, CurvePoint};
+        use crate::sensors::{CurveOption, SensorData, SensorId};
+
+        let mk = |size_opt_on: bool| {
+            let mut pb = PixelBrushParams {
+                size: 40.0,
+                opacity: 1.0,
+                spacing: 0.1,
+                ..Default::default()
+            };
+            pb.tip.auto_spacing = false;
+            pb.color_dynamics.painting_mode = crate::PaintingMode::Wash;
+            // Primary SizeSensor maps p=0.5 -> 0.5 (halves the dab).
+            let half = CubicCurve::from_points(&[
+                CurvePoint {
+                    x: 0.0,
+                    y: 0.0,
+                    is_corner: false,
+                },
+                CurvePoint {
+                    x: 1.0,
+                    y: 1.0,
+                    is_corner: false,
+                },
+            ]);
+            let mut pressure = SensorData::new(SensorId::Pressure);
+            pressure.is_active = true;
+            let mut size_option = CurveOption::new("Size");
+            size_option.is_checked = size_opt_on;
+            size_option.use_curve = true;
+            size_option.use_same_curve = true;
+            size_option.common_curve = half;
+            size_option.strength = 1.0;
+            size_option.strength_max = 1.0;
+            size_option.sensors = vec![pressure];
+            pb.size_option = size_option;
+            // Masked brush: master size from the BASE preset size × 1.0.
+            pb.masked_brush = MaskedBrush {
+                enabled: true,
+                behavior: crate::MaskingBehavior::Krita,
+                composite_op: MaskingCompositeOp::Multiply,
+                size: 10.0,
+                use_master_size: true,
+                master_size_ratio: 1.0,
+                spacing: 0.1,
+                ..MaskedBrush::default()
+            };
+            pb
+        };
+
+        let run = |size_opt_on: bool| -> f32 {
+            let mut img = Image::new(200, 100, Rgba::TRANSPARENT);
+            let mut b = PixelBrush::new(mk(size_opt_on));
+            b.reset_stroke();
+            b.line_to(&mut img, &PenSample::mouse(100.0, 50.0));
+            b.line_to(&mut img, &PenSample::mouse(104.0, 50.0));
+            // Total mask coverage in the buffer = how wide the secondary stamped.
+            let mut s = 0.0;
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    s += b.mask_buffer_for_test().get(x as i32, y as i32);
+                }
+            }
+            s
+        };
+
+        let with_resp = run(true);
+        let without = run(false);
+        assert!(
+            with_resp > 1.0,
+            "máscara vazia (com SizeSensor: {with_resp})"
+        );
+        // Base-size master ⇒ the mask is identical regardless of the primary
+        // SizeSensor. (The old bug multiplied by dyn.size, making `with_resp`
+        // ~half of `without`.)
+        assert!(
+            (with_resp - without).abs() <= without * 0.02,
+            "mask não pode encolher com o SizeSensor do primário: {with_resp} vs {without}"
+        );
+    }
+
+    #[test]
     fn krita_masked_multisegment_reprojects_earlier_pixels() {
         // Krita composites the mask at projection time. A later segment that
         // grows the secondary mask over a pixel painted by an EARLIER segment

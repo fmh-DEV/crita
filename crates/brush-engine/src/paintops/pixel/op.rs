@@ -1171,18 +1171,21 @@ impl PixelBrush {
             // Masked Brush: advance the secondary tip to the airbrush dab
             // position before painting, so the buffer is in sync with the dab.
             if self.params.masked_brush.enabled {
-                if self.params.masked_brush.behavior
+                let master_size = if self.params.masked_brush.behavior
                     == crate::paintops::pixel::params::MaskingBehavior::CspPhotoshop
                 {
                     self.mask_buffer.reset();
-                }
+                    self.params.size * dyn_.size
+                } else {
+                    self.params.size
+                };
                 super::masked::rasterize_secondary_segment(
                     &self.params.masked_brush,
                     &self.params,
                     &mut self.mask_buffer,
                     &mut self.mask_state,
                     &sample,
-                    self.params.size * dyn_.size,
+                    master_size,
                 );
             }
             let mask_ref = if self.params.masked_brush.enabled {
@@ -1353,17 +1356,13 @@ impl PaintOp for PixelBrush {
             && params.masked_brush.behavior
                 == crate::paintops::pixel::params::MaskingBehavior::Krita
         {
-            let mut peek = metrics.clone();
-            let inp = peek.register_dab(sample);
-            let dyn_end = dynamics(&params, &inp, &mut peek);
-            let primary_diameter = params.size * dyn_end.size;
             if let Some(dirty) = super::masked::rasterize_secondary_segment(
                 &params.masked_brush,
                 &params,
                 mask_buffer,
                 mask_state,
                 sample,
-                primary_diameter,
+                params.size,
             ) {
                 if wash_active {
                     wash.reproject_masked_rect(
