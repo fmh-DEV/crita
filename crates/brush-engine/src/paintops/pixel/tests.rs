@@ -3019,6 +3019,23 @@ mod texture_mode_tests {
     use crate::GrayTile;
 
     #[test]
+    fn multiply_matches_krita_literal() {
+        // Krita MULTIPLY (:68-94): non-soft t*msk*s; soft union(t,1-s)*msk.
+        let t = Texture {
+            mode: TexturingMode::Multiply,
+            ..Texture::default()
+        };
+        // non-soft: 0.6*0.4*0.8 = 0.192
+        assert!((apply_texture(&t, 0.4, 0.6, 0.8) - 0.192).abs() < 1e-5);
+        // soft: union(0.6, 0.2)=0.6+0.2-0.12=0.68; 0.68*0.4=0.272
+        let ts = Texture {
+            soft_texturing: true,
+            ..t
+        };
+        assert!((apply_texture(&ts, 0.4, 0.6, 0.8) - 0.272).abs() < 1e-5);
+    }
+
+    #[test]
     fn multiply_darkens_proportionally_to_sample() {
         let t = Texture {
             mode: TexturingMode::Multiply,
@@ -3028,8 +3045,8 @@ mod texture_mode_tests {
         assert!((apply_texture(&t, 1.0, 0.0, 1.0) - 0.0).abs() < 1e-6);
         let half = apply_texture(&t, 1.0, 0.5, 1.0);
         assert!((half - 0.5).abs() < 1e-6);
-        // Strength 0 is the fast path (mask intact).
-        assert!((apply_texture(&t, 0.7, 0.0, 0.0) - 0.7).abs() < 1e-6);
+        // Krita MULTIPLY non-soft: t*msk*s -> strength 0 gives 0 (NOT identity).
+        assert!((apply_texture(&t, 0.7, 0.5, 0.0) - 0.0).abs() < 1e-6);
     }
 
     #[test]
@@ -3297,6 +3314,7 @@ mod texture_mode_tests {
                     | TexturingMode::Overlay
                     | TexturingMode::ColorDodge
                     | TexturingMode::LinearBurn
+                    | TexturingMode::Multiply
             ) {
                 // Krita BURN/HEIGHT/HardMix/SUBTRACT pre-scale coverage by
                 // strength; DARKEN/OVERLAY/COLOR_DODGE/LINEAR_BURN use effects

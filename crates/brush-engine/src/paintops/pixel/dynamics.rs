@@ -1010,10 +1010,16 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
     }
     .clamp(0.0, 1.0);
     let out = match texture.mode {
-        // The darkening modes shrink the mask by a fraction of `1 - t`.
+        // Krita `KisMaskingBrushCompositeOp.h:68-94` (MULTIPLY):
+        //   <true, false>: mul(src, dst, strength) = t * msk * s
+        //   <true, true>:  mul(unionShapeOpacity(src, inv_s), dst)
         TexturingMode::Multiply => {
-            let d = (eff * (1.0 - t)).clamp(0.0, 1.0);
-            msk * (1.0 - d)
+            let s = strength.clamp(0.0, 1.0);
+            if texture.soft_texturing {
+                union_shape_opacity(t, 1.0 - s) * msk
+            } else {
+                t * msk * s
+            }
         }
         TexturingMode::Subtract => {
             // Krita COMPOSITE_SUBTRACT: the DARK texels preserve the mask and the
