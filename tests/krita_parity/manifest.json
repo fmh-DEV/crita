@@ -1548,6 +1548,102 @@
         "max_mae": 0.003,
         "max_mean_alpha_delta": 0.003
       }
+    },
+    {
+      "id": "sk3_07_h_tone",
+      "krita_preset_name": "c) SK3-07 H Tone",
+      "_note": "SK3 H pencil (Multiply + tilt; bridge runs tilt=0 paintLine).",
+      "kpp_path": "presets/ext-strat/c) SK3-07 H Tone.kpp",
+      "deterministic": true,
+      "reference_png": "ref/sk3_07_h_tone.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.05,
+        "max_mean_alpha_delta": 0.05
+      }
+    },
+    {
+      "id": "sk3_08_b_tone",
+      "krita_preset_name": "c) SK3-08 B Tone",
+      "_note": "SK3 B pencil (Subtract + tilt; bridge runs tilt=0 paintLine).",
+      "kpp_path": "presets/ext-strat/c) SK3-08 B Tone.kpp",
+      "deterministic": false,
+      "reference_png": "ref/sk3_08_b_tone.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.05,
+        "max_mean_alpha_delta": 0.05
+      }
+    },
+    {
+      "id": "sk3_09_2b_tone",
+      "krita_preset_name": "c) SK3-09 2B Tone",
+      "_note": "SK3 2B pencil (Height + tilt; bridge runs tilt=0 paintLine).",
+      "kpp_path": "presets/ext-strat/c) SK3-09 2B Tone.kpp",
+      "deterministic": false,
+      "reference_png": "ref/sk3_09_2b_tone.png",
+      "stroke": [
+        {
+          "x": 80,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 0
+        },
+        {
+          "x": 432,
+          "y": 256,
+          "pressure": 1.0,
+          "xtilt": 0.0,
+          "ytilt": 0.0,
+          "rotation": 0.0,
+          "time_ms": 500
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.05,
+        "max_mean_alpha_delta": 0.05
+      }
     }
   ]
 }
