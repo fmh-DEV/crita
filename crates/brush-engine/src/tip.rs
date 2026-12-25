@@ -327,12 +327,12 @@ impl Default for SampledTip {
 
 impl SampledTip {
     /// Straight RGBA frame `index`, if it exists (frame 0 = `color_bitmap`).
-    pub fn color_frame_at(&self, index: usize) -> Option<&RgbaTile> {
-        if index == 0 {
-            self.color_bitmap.as_ref()
-        } else {
-            self.color_frames.get(index - 1).and_then(|o| o.as_ref())
+    pub fn color_frame_at(&self, index: u32) -> Option<&RgbaTile> {
+        if index == 0 || self.frames.is_empty() {
+            return self.color_bitmap.as_ref();
         }
+        let wrapped = (index as usize - 1) % self.frames.len();
+        self.color_frames.get(wrapped).and_then(|o| o.as_ref())
     }
 
     /// The Brush-mode applications this tip offers (Krita:
@@ -526,10 +526,13 @@ mod tests {
         assert!((c[2] - 0.5).abs() < 1e-4, "b {}", c[2]);
         assert!((c[3] - 1.0).abs() < 1e-4, "a {}", c[3]);
         // Invalid tile returns zero.
-        let bad = RgbaTile::from_u8(1, 1, vec![0, 0, 0, 255]);
-        // (valid actually) — make an invalid one with wrong data by not asserting:
-        // an empty-data tile would fail from_u8's assert; skip.
-        let _ = bad;
+        let bad = RgbaTile {
+            width: 0,
+            height: 0,
+            data: Arc::from(Vec::<u8>::new()),
+        };
+        assert!(!bad.is_valid());
+        assert_eq!(bad.sample_bilinear(0.5, 0.5), [0.0; 4]);
     }
 
     #[test]

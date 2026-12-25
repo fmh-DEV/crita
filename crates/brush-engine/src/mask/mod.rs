@@ -458,6 +458,57 @@ impl AutoBrushMask {
     }
 }
 
+/// Map a mask texel `(mx, my)` of the dab to normalised `(u, v)` in the tip
+/// bitmap for `ColorImage`/`LightnessMap` sampling. Replicates exactly the
+/// coordinate math of [`AutoBrushMask::from_sampled_tile_into`] (native aspect,
+/// `ratio` squeeze, rotation AABB, inverse rotation, subpixel and mirroring),
+/// but only returns the `(u, v)` when it falls inside `[0,1]^2` (else `None`,
+/// so the caller keeps the flat dab colour there).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sampled_tip_uv(
+    bmp_w: u32,
+    bmp_h: u32,
+    radius: f32,
+    geom: &DabGeometry,
+    mask_w: usize,
+    mask_h: usize,
+    subpixel: [f32; 2],
+    mx: usize,
+    my: usize,
+) -> Option<(f32, f32)> {
+    if bmp_w == 0 || bmp_h == 0 || radius <= 0.0 || mask_w == 0 || mask_h == 0 {
+        return None;
+    }
+    let aspect = bmp_w.min(bmp_h) as f32 / bmp_w.max(bmp_h) as f32;
+    let gr = geom.ratio.clamp(0.0, 1.0);
+    let (rx, ry) = if bmp_w >= bmp_h {
+        (radius, radius * aspect * gr)
+    } else {
+        (radius * aspect, radius * gr)
+    };
+    if rx <= 0.0 || ry <= 0.0 {
+        return None;
+    }
+    let (sin, cos) = geom.rotation.sin_cos();
+    let hx = rx * cos.abs() + ry * sin.abs();
+    let hy = rx * sin.abs() + ry * cos.abs();
+    // Inverse mirroring: the mask is mirrored after generation (Krita `mirror`),
+    // so map a mirrored output texel back to the unmirrored tip coordinate.
+    let smx = if geom.mirror_h { mask_w - 1 - mx } else { mx };
+    let smy = if geom.mirror_v { mask_h - 1 - my } else { my };
+    let dx = smx as f32 + 0.5 - hx - subpixel[0];
+    let dy = smy as f32 + 0.5 - hy - subpixel[1];
+    let lx = cos * dx - sin * dy;
+    let ly = sin * dx + cos * dy;
+    let u = lx / (2.0 * rx) + 0.5;
+    let v = ly / (2.0 * ry) + 0.5;
+    if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+        Some((u, v))
+    } else {
+        None
+    }
+}
+
 /// The six mask generators the auto-brush port supports, resolved once.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {

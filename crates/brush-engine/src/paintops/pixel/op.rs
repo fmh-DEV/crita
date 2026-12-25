@@ -517,6 +517,24 @@ impl PixelBrush {
         // dabs). Only the (rarer) textured/masked cases pay the helper call.
         let plain_cov = !tex_active && !masked_in_coverage;
         let tex_lightness = tex_active && texture.mode == TexturingMode::Lightness;
+        let eff_app = if params.brush_type == crate::tip::BrushType::Predefined {
+            params.sampled.effective_application()
+        } else {
+            crate::tip::BrushApplication::AlphaMask
+        };
+        let color_tile = if matches!(
+            eff_app,
+            crate::tip::BrushApplication::ColorImage | crate::tip::BrushApplication::LightnessMap
+        ) {
+            params.sampled.color_frame_at(dyn_.gih_frame)
+        } else {
+            None
+        };
+        let tip_color_image =
+            eff_app == crate::tip::BrushApplication::ColorImage && color_tile.is_some();
+        let tip_lightness_map =
+            eff_app == crate::tip::BrushApplication::LightnessMap && color_tile.is_some();
+        let tip_colored = tip_color_image || tip_lightness_map;
         // Row pre-sampling only applies to a bound BITMAP texture (procedural
         // patterns keep the scalar per-pixel `texture_pattern_value_at`).
         let tex_bitmap_row = tex_active && texture.bitmap.as_ref().is_some_and(|b| b.is_valid());
@@ -554,6 +572,7 @@ impl PixelBrush {
             && !per_pixel_source
             && !blend_colour
             && !tex_lightness
+            && !tip_colored
             && !force_generic_loop();
         if wash_span {
             let uniform = Rgba {
@@ -739,6 +758,7 @@ impl PixelBrush {
             && !per_pixel_source
             && !blend_colour
             && !tex_lightness
+            && !tip_colored
             && !force_generic_loop();
         if buildup_fast && surface.row_mut(my0.max(0) as usize).is_some() {
             let is_normal = params.composite_op == crate::composite::BrushCompositeOp::Normal;
@@ -967,6 +987,59 @@ impl PixelBrush {
                     );
                     continue;
                 }
+                // Colour tips (`ColorImage`/`LightnessMap`): recolour the dab
+                // from the tip's straight-RGBA bitmap at this texel, before the
+                // texture-lightness remap. `msk`/alpha are untouched.
+                let src = if tip_colored && msk > 0.0 {
+                    if let Some(tile) = color_tile {
+                        if let Some((u, v)) = crate::mask::sampled_tip_uv(
+                            tile.width,
+                            tile.height,
+                            radius,
+                            &dyn_.geometry,
+                            mask.width,
+                            mask.height,
+                            subpixel,
+                            mx as usize,
+                            my as usize,
+                        ) {
+                            let [tr, tg, tb, _ta] = tile.sample_bilinear(u, v);
+                            if tip_color_image {
+                                // Tip alpha already folded into `msk`; don't
+                                // multiply `src.a` twice.
+                                Rgba {
+                                    r: tr,
+                                    g: tg,
+                                    b: tb,
+                                    a: src.a,
+                                }
+                            } else {
+                                // LightnessMap: adjust the tip's HSL lightness,
+                                // then remap the active colour via the shared
+                                // primitive (strength 1.0).
+                                let raw_l = crate::color::get_lightness_hsl([tr, tg, tb]);
+                                let adj_l = params.sampled.adjust(raw_l);
+                                let rgb = crate::color::apply_lightness_map(
+                                    [src.r, src.g, src.b],
+                                    adj_l,
+                                    1.0,
+                                );
+                                Rgba {
+                                    r: rgb[0],
+                                    g: rgb[1],
+                                    b: rgb[2],
+                                    a: src.a,
+                                }
+                            }
+                        } else {
+                            src
+                        }
+                    } else {
+                        src
+                    }
+                } else {
+                    src
+                };
                 // Krita TexturingMode::Lightness: remap the dab RGB via the
                 // adjusted texture sample while leaving alpha/msk untouched.
                 let src = if tex_lightness && msk > 0.0 {
