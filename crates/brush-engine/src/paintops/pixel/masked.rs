@@ -474,10 +474,14 @@ pub(crate) fn rasterize_secondary_segment(
         state.row_scratch = row_cov;
         // Reclaim the scratch buffer for the next secondary dab (zero alloc).
         state.mask_scratch = mask.into_data();
+        // Krita `effectiveSpacing()` recomputes the step PER DAB from the dab's
+        // own effective size (size_option applied). FuzzyPerDab can pick a tiny
+        // size; returning the dynamic step avoids locking to the first draw.
+        secondary_spacing(mb, params, (diameter * size).max(0.5))
     };
     state
         .state
-        .line_to_aniso(step_x, step_y, target.0, target.1, stamp);
+        .line_to_aniso_dyn(step_x, step_y, target.0, target.1, stamp);
     dirty
 }
 
