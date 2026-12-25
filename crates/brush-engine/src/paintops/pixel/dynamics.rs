@@ -322,6 +322,8 @@ pub(crate) struct DabDynamics {
     /// Força da textura deste dab (0 = sem textura, fast path). Já combina
     /// `texture.strength` com a `texture_option` quando ligada.
     pub(crate) texture_strength: f32,
+    /// Força efetiva da remapeação de luminosidade deste dab (0..=1).
+    pub(crate) lightness_strength: f32,
     /// Fonte de cor do dab (Krita colorSource). `PlainColor` = usa o
     /// `color`/gradiente resolvido; os demais geram por dab/pixel.
     pub(crate) source_mode: SourceMode,
@@ -442,6 +444,14 @@ pub(crate) fn dynamics(
     } else {
         0.0
     };
+    let lightness_strength = if params.lightness_strength_option.is_checked {
+        params
+            .lightness_strength_option
+            .size_like_value(input, metrics, true)
+            .clamp(0.0, 1.0) as f32
+    } else {
+        params.lightness_strength_option.strength.clamp(0.0, 1.0) as f32
+    };
     // Source: factor for Gradient (source option sensor), plus a per-dab seed
     // for the random/pattern sources (consumed only when those modes are on).
     let source_factor = if params.color_dynamics.source.is_checked {
@@ -487,6 +497,7 @@ pub(crate) fn dynamics(
         sharpness,
         tip_seed,
         texture_strength,
+        lightness_strength,
         source_mode,
         source_factor,
         background: params.background,

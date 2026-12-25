@@ -1061,6 +1061,13 @@ pub struct PixelBrushParams {
     /// KisCurveOption; strength com sensores/curva). Desmarcada → usa
     /// `texture.strength` fixo; marcada → strength dinâmico do sensor.
     pub texture_option: CurveOption,
+    /// Força da remapeação de luminosidade (`LightnessMap`/`GradientMap`),
+    /// Krita `LightnessStrength*` / `PressureLightnessStrength`. Desmarcada =
+    /// usa `strength` fixo (default 1.0); marcada = dinâmica por sensores/curva.
+    pub lightness_strength_option: CurveOption,
+    /// Gradiente opcional para `BrushApplication::GradientMap` e
+    /// `TexturingMode::Gradient` (Krita `CurrentGradient`). `None` = sem efeito.
+    pub gradient: Option<crate::color::ColorGradient>,
     /// Dinâmica de cor por dab (Source/Darken/Mix/HSV). Desligada = fast path.
     pub color_dynamics: ColorDynamics,
     /// Airbrush/Rate (emissão por tempo). Desligado = fast path.
@@ -1166,6 +1173,15 @@ impl Default for PixelBrushParams {
                 o.is_checked = false;
                 o
             },
+            lightness_strength_option: {
+                let mut o = CurveOption::new("LightnessStrength");
+                o.is_checked = false;
+                o.strength = 1.0;
+                o.strength_min = 0.0;
+                o.strength_max = 1.0;
+                o
+            },
+            gradient: None,
             color_dynamics: ColorDynamics::default(),
             airbrush: Airbrush::default(),
             masked_brush: MaskedBrush::default(),

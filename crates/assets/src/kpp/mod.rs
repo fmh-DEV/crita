@@ -839,6 +839,36 @@ pub fn map_preset_xml(
         }
     }
 
+    // LightnessStrength (Krita: LightnessMap/GradientMap remap strength):
+    // the scalar `LightnessStrengthValue` is the base and
+    // `PressureLightnessStrength` is the master switch (absent → OFF so a
+    // residual curve/sensor bundle cannot enable it by accident). Mapped
+    // unconditionally (independent of Texture enabled).
+    let lightness_strength_on = bool_param("PressureLightnessStrength");
+    if map_curve_option_params_into(
+        &mut p.lightness_strength_option,
+        &params,
+        "LightnessStrength",
+        "",
+    ) {
+        p.lightness_strength_option.strength = p.lightness_strength_option.strength.clamp(0.0, 1.0);
+        p.lightness_strength_option.strength_min = 0.0;
+        p.lightness_strength_option.strength_max = 1.0;
+        report
+            .mapped_fields
+            .push("lightness strength dynamics".to_owned());
+    }
+    if let Some(on) = lightness_strength_on {
+        p.lightness_strength_option.is_checked = on;
+        if !on {
+            p.lightness_strength_option.sensors.clear();
+        }
+        report.mapped_fields.push(format!(
+            "lightness strength switch {}",
+            if on { "on" } else { "off" }
+        ));
+    }
+
     // ---- texture (real Texture/Pattern/* params) -------------------------
     let tex_enabled = bool_param("Texture/Pattern/Enabled")
         .or_else(|| {
@@ -1617,7 +1647,6 @@ fn report_unsupported(
     let as_bool = |v: &str| v == "1" || v.eq_ignore_ascii_case("true");
     let switch_on = |name: &str| params.iter().any(|(k, v)| k == name && as_bool(v));
     let rate_on = switch_on("PressureRate");
-    let lightness_on = switch_on("PressureLightnessStrength");
 
     for (k, _) in params {
         if consumed.contains(k) {
@@ -1644,15 +1673,8 @@ fn report_unsupported(
         // Gated families: Rate (airbrush) + LightnessStrength (LightnessMap).
         // On → reported with the CORRECT label; Off → silently recognized.
         let is_rate = k.starts_with("Rate") || k == "PressureRate";
-        let is_lightness = k.starts_with("LightnessStrength") || k == "PressureLightnessStrength";
         let gated_label: Option<&'static str> = if is_rate {
             Some(if rate_on { "Airbrush: Rate" } else { "" })
-        } else if is_lightness {
-            Some(if lightness_on {
-                "Lightness strength"
-            } else {
-                ""
-            })
         } else {
             None
         };

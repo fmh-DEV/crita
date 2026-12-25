@@ -2485,13 +2485,17 @@ fn rate_and_lightness_are_gated_by_their_switches() {
         <param name="LightnessStrengthSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
     </Preset>"#;
     let mut cat = Catalog::default();
-    let (_, rep) = map_preset_xml(off, &mut cat, Some("R")).unwrap();
+    let (p_off, rep) = map_preset_xml(off, &mut cat, Some("R")).unwrap();
     assert!(
         !rep.unsupported_fields
             .iter()
             .any(|f| f.contains("Rate") || f.contains("Lightness")),
         "OFF: no Rate/Lightness unsupported: {:?}",
         rep.unsupported_fields
+    );
+    assert!(
+        !p_off.lightness_strength_option.is_checked,
+        "OFF: LightnessStrength option must stay unchecked (switch false wins over residual sensor)"
     );
     assert!(
         !rep.unmapped_keys.iter().any(|k| k.starts_with("Rate")
@@ -2509,7 +2513,7 @@ fn rate_and_lightness_are_gated_by_their_switches() {
         <param name="PressureLightnessStrength" type="bool">true</param>
         <param name="LightnessStrengthValue" type="float">1</param>
     </Preset>"#;
-    let (_, rep2) = map_preset_xml(on, &mut cat, Some("R")).unwrap();
+    let (p_on, rep2) = map_preset_xml(on, &mut cat, Some("R")).unwrap();
     assert!(
         rep2.unsupported_fields
             .iter()
@@ -2526,10 +2530,15 @@ fn rate_and_lightness_are_gated_by_their_switches() {
         rep2.unsupported_fields
     );
     assert!(
-        rep2.unsupported_fields
+        p_on.lightness_strength_option.is_checked,
+        "Lightness ON → option mapped/checked"
+    );
+    assert!(
+        !rep2
+            .unsupported_fields
             .iter()
             .any(|f| f == "Lightness strength"),
-        "Lightness ON → 'Lightness strength': {:?}",
+        "Lightness strength is now mapped (not unsupported): {:?}",
         rep2.unsupported_fields
     );
 }

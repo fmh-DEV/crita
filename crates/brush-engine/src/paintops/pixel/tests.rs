@@ -3003,6 +3003,120 @@ mod colored_tip_tests {
             "claro deve clarear: {l_light} vs {l_mid}"
         );
     }
+
+    #[test]
+    fn lightness_map_respects_strength_zero_as_identity() {
+        let rgb = |lvl: u8| {
+            let mut t = vec![0u8; 2 * 2 * 4];
+            for i in 0..4 {
+                t[i * 4] = lvl;
+                t[i * 4 + 1] = lvl;
+                t[i * 4 + 2] = lvl;
+                t[i * 4 + 3] = 255;
+            }
+            RgbaTile::from_u8(2, 2, t)
+        };
+        let paint = |strength: f64| -> Rgba {
+            let mut p = PixelBrushParams {
+                size: 40.0,
+                opacity: 1.0,
+                spacing: 0.1,
+                ..Default::default()
+            };
+            p.tip.auto_spacing = false;
+            p.brush_type = BrushType::Predefined;
+            p.color = Rgba {
+                r: 0.7,
+                g: 0.35,
+                b: 0.35,
+                a: 1.0,
+            };
+            p.lightness_strength_option.is_checked = false;
+            p.lightness_strength_option.strength = strength;
+            p.sampled = SampledTip {
+                bitmap: GrayTile::from_fn(2, 2, |_, _| 1.0),
+                color_bitmap: Some(rgb(0)),
+                kind: TipKind::Image,
+                application: crate::tip::BrushApplication::LightnessMap,
+                ..SampledTip::default()
+            };
+            let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+            PixelBrush::new(p).dab(&mut img, 40.0, 40.0, 1.0);
+            img.get(40, 40)
+        };
+        let fg = [0.7f32, 0.35, 0.35];
+        let zero = paint(0.0);
+        // strength 0 → identity: painted colour equals the fg.
+        assert!(
+            (zero.r - fg[0]).abs() < 1e-3
+                && (zero.g - fg[1]).abs() < 1e-3
+                && (zero.b - fg[2]).abs() < 1e-3,
+            "strength 0 deve ser identidade: {zero:?} vs {fg:?}"
+        );
+        let one = paint(1.0);
+        assert!(
+            crate::color::get_lightness_hsl([one.r, one.g, one.b])
+                < crate::color::get_lightness_hsl(fg) - 0.02,
+            "strength 1 + tip escuro deve escurecer"
+        );
+    }
+
+    #[test]
+    fn gradient_map_tip_maps_luminance_to_gradient() {
+        let black_to_green = crate::color::ColorGradient::two_stop(
+            Rgba::rgb(0.0, 0.0, 0.0),
+            Rgba::rgb(0.0, 1.0, 0.0),
+        );
+        let paint = |lvl: u8| -> Rgba {
+            let mut t = vec![0u8; 2 * 2 * 4];
+            for i in 0..4 {
+                t[i * 4] = lvl;
+                t[i * 4 + 1] = lvl;
+                t[i * 4 + 2] = lvl;
+                t[i * 4 + 3] = 255;
+            }
+            let mut p = PixelBrushParams {
+                size: 40.0,
+                opacity: 1.0,
+                spacing: 0.1,
+                ..Default::default()
+            };
+            p.tip.auto_spacing = false;
+            p.brush_type = BrushType::Predefined;
+            p.color = Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 1.0,
+                a: 1.0,
+            }; // blue fg
+            p.gradient = Some(black_to_green.clone());
+            p.sampled = SampledTip {
+                bitmap: GrayTile::from_fn(2, 2, |_, _| 1.0),
+                color_bitmap: Some(RgbaTile::from_u8(2, 2, t)),
+                kind: TipKind::Image,
+                application: crate::tip::BrushApplication::GradientMap,
+                ..SampledTip::default()
+            };
+            let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+            PixelBrush::new(p).dab(&mut img, 40.0, 40.0, 1.0);
+            img.get(40, 40)
+        };
+        let dark = paint(0);
+        let light = paint(255);
+        // Dark tip → near black (gradient start), light → near green (end).
+        assert!(
+            dark.r < 0.1 && dark.g < 0.1 && dark.b < 0.1,
+            "escuro→preto: {dark:?}"
+        );
+        assert!(
+            light.g > 0.9 && light.r < 0.1 && light.b < 0.1,
+            "claro→verde: {light:?}"
+        );
+        assert!(
+            (dark.a - light.a).abs() < 1e-5,
+            "gradient map preserva alpha"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3085,6 +3199,55 @@ mod texture_lightness_tests {
             luma(dp),
             luma(cp)
         );
+    }
+
+    #[test]
+    fn texturing_mode_gradient_recolors_without_changing_alpha() {
+        use crate::color::ColorGradient;
+        let grad = ColorGradient::two_stop(Rgba::rgb(1.0, 0.0, 0.0), Rgba::rgb(0.0, 1.0, 0.0));
+        let paint = |tex_lvl: Option<u8>| -> Image {
+            let mut p = PixelBrushParams {
+                size: 30.0,
+                opacity: 1.0,
+                spacing: 0.1,
+                ..Default::default()
+            };
+            p.tip.auto_spacing = false;
+            p.color = Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 1.0,
+                a: 1.0,
+            }; // blue fg
+            if let Some(lvl) = tex_lvl {
+                let v = f32::from(lvl) / 255.0;
+                p.texture = Texture {
+                    enabled: true,
+                    mode: TexturingMode::Gradient,
+                    strength: 1.0,
+                    bitmap: Some(GrayTile::from_fn(2, 2, move |_, _| v)),
+                    scale: 1.0,
+                    ..Texture::default()
+                };
+                p.gradient = Some(grad.clone());
+            }
+            let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+            PixelBrush::new(p).dab(&mut img, 40.0, 40.0, 1.0);
+            img
+        };
+        let plain = paint(None).get(40, 40);
+        let red = paint(Some(0)).get(40, 40);
+        let green = paint(Some(255)).get(40, 40);
+        // t=0 → red, t=1 → green (fg blue ignored).
+        assert!(
+            red.r > 0.9 && red.g < 0.1 && red.b < 0.1,
+            "t=0→vermelho: {red:?}"
+        );
+        assert!(
+            green.g > 0.9 && green.r < 0.1 && green.b < 0.1,
+            "t=1→verde: {green:?}"
+        );
+        assert!((plain.a - red.a).abs() < 1e-5 && (plain.a - green.a).abs() < 1e-5);
     }
 }
 

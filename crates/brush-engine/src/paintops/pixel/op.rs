@@ -517,6 +517,8 @@ impl PixelBrush {
         // dabs). Only the (rarer) textured/masked cases pay the helper call.
         let plain_cov = !tex_active && !masked_in_coverage;
         let tex_lightness = tex_active && texture.mode == TexturingMode::Lightness;
+        let has_gradient = params.gradient.as_ref().is_some_and(|g| !g.is_empty());
+        let tex_gradient = tex_active && texture.mode == TexturingMode::Gradient && has_gradient;
         let eff_app = if params.brush_type == crate::tip::BrushType::Predefined {
             params.sampled.effective_application()
         } else {
@@ -524,7 +526,9 @@ impl PixelBrush {
         };
         let color_tile = if matches!(
             eff_app,
-            crate::tip::BrushApplication::ColorImage | crate::tip::BrushApplication::LightnessMap
+            crate::tip::BrushApplication::ColorImage
+                | crate::tip::BrushApplication::LightnessMap
+                | crate::tip::BrushApplication::GradientMap
         ) {
             params.sampled.color_frame_at(dyn_.gih_frame)
         } else {
@@ -534,7 +538,11 @@ impl PixelBrush {
             eff_app == crate::tip::BrushApplication::ColorImage && color_tile.is_some();
         let tip_lightness_map =
             eff_app == crate::tip::BrushApplication::LightnessMap && color_tile.is_some();
-        let tip_colored = tip_color_image || tip_lightness_map;
+        let tip_gradient_map = eff_app == crate::tip::BrushApplication::GradientMap
+            && color_tile.is_some()
+            && has_gradient;
+        let tip_colored = tip_color_image || tip_lightness_map || tip_gradient_map;
+        let lightness_strength = dyn_.lightness_strength.clamp(0.0, 1.0);
         // Row pre-sampling only applies to a bound BITMAP texture (procedural
         // patterns keep the scalar per-pixel `texture_pattern_value_at`).
         let tex_bitmap_row = tex_active && texture.bitmap.as_ref().is_some_and(|b| b.is_valid());
@@ -573,6 +581,7 @@ impl PixelBrush {
             && !blend_colour
             && !tex_lightness
             && !tip_colored
+            && !tex_gradient
             && !force_generic_loop();
         if wash_span {
             let uniform = Rgba {
@@ -759,6 +768,7 @@ impl PixelBrush {
             && !blend_colour
             && !tex_lightness
             && !tip_colored
+            && !tex_gradient
             && !force_generic_loop();
         if buildup_fast && surface.row_mut(my0.max(0) as usize).is_some() {
             let is_normal = params.composite_op == crate::composite::BrushCompositeOp::Normal;
@@ -1013,16 +1023,33 @@ impl PixelBrush {
                                     b: tb,
                                     a: src.a,
                                 }
+                            } else if tip_gradient_map {
+                                // GradientMap: adjusted tip lightness indexes
+                                // the gradient; mix toward it by strength×alpha.
+                                let raw_l = crate::color::get_lightness_hsl([tr, tg, tb]);
+                                let adj_l = params.sampled.adjust(raw_l);
+                                if let Some(grad) = params.gradient.as_ref() {
+                                    let gc = grad.sample(adj_l);
+                                    let s = (lightness_strength * gc.a).clamp(0.0, 1.0);
+                                    Rgba {
+                                        r: src.r + (gc.r - src.r) * s,
+                                        g: src.g + (gc.g - src.g) * s,
+                                        b: src.b + (gc.b - src.b) * s,
+                                        a: src.a,
+                                    }
+                                } else {
+                                    src
+                                }
                             } else {
                                 // LightnessMap: adjust the tip's HSL lightness,
                                 // then remap the active colour via the shared
-                                // primitive (strength 1.0).
+                                // primitive (uses the effective lightness strength).
                                 let raw_l = crate::color::get_lightness_hsl([tr, tg, tb]);
                                 let adj_l = params.sampled.adjust(raw_l);
                                 let rgb = crate::color::apply_lightness_map(
                                     [src.r, src.g, src.b],
                                     adj_l,
-                                    1.0,
+                                    lightness_strength,
                                 );
                                 Rgba {
                                     r: rgb[0],
@@ -1059,6 +1086,33 @@ impl PixelBrush {
                         g: rgb[1],
                         b: rgb[2],
                         a: src.a,
+                    }
+                } else {
+                    src
+                };
+                // Krita TexturingMode::Gradient: adjusted texture sample indexes
+                // the gradient; mix toward it by strength×alpha, alpha untouched.
+                let src = if tex_gradient && msk > 0.0 {
+                    if let Some(grad) = params.gradient.as_ref() {
+                        let t = texture.adjust(
+                            texture_pattern_value_at(
+                                texture,
+                                px as f32 + 0.5,
+                                py as f32 + 0.5,
+                                texture_offset,
+                            ),
+                            erase,
+                        );
+                        let gc = grad.sample(t);
+                        let s = (tex_strength * gc.a).clamp(0.0, 1.0);
+                        Rgba {
+                            r: src.r + (gc.r - src.r) * s,
+                            g: src.g + (gc.g - src.g) * s,
+                            b: src.b + (gc.b - src.b) * s,
+                            a: src.a,
+                        }
+                    } else {
+                        src
                     }
                 } else {
                     src

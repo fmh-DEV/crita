@@ -26,7 +26,7 @@ pub mod tip;
 pub use blend::{blend_pixel_with_op, mix, src_over};
 pub use color::pbm::pbm_mix;
 pub use color::spectral::spectral_mix;
-pub use color::{mix_colors, mix_colors_stable, ColorMixMode};
+pub use color::{mix_colors, mix_colors_stable, ColorGradient, ColorMixMode, GradientStop};
 pub use composite::{BlendCategory, BrushCompositeOp};
 pub use curve::{CubicCurve, CurvePoint};
 pub use mask::{

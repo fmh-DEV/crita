@@ -14,10 +14,12 @@
 //! consomem as mesmas funcoes — o resultado tem de ser identico nos dois
 //! caminhos, e o mesmo codigo e o oraculo do futuro kernel WGSL.
 
+pub mod gradient;
 pub mod lightness;
 pub mod pbm;
 pub mod spectral;
 
+pub use gradient::{ColorGradient, GradientStop};
 pub use lightness::{apply_lightness_map, get_lightness_hsl, set_lightness_hsl};
 pub use pbm::pbm_mix;
 pub use spectral::spectral_mix;
