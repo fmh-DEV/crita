@@ -2541,6 +2541,23 @@ fn rate_and_lightness_are_gated_by_their_switches() {
         "Lightness strength is now mapped (not unsupported): {:?}",
         rep2.unsupported_fields
     );
+
+    // ABSENT switch: LightnessStrength keys with a residual sensor but NO
+    // PressureLightnessStrength must resolve to OFF (sensors cleared).
+    let absent = r#"<Preset paintopid="paintbrush" name="R">
+        <param name="LightnessStrengthValue" type="float">1</param>
+        <param name="LightnessStrengthSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"/>]]></param>
+    </Preset>"#;
+    let (p_absent, _rep3) = map_preset_xml(absent, &mut cat, Some("R")).unwrap();
+    assert!(
+        !p_absent.lightness_strength_option.is_checked,
+        "absent PressureLightnessStrength → LightnessStrength OFF"
+    );
+    assert!(
+        p_absent.lightness_strength_option.sensors.is_empty(),
+        "absent switch → residual sensors cleared: {:?}",
+        p_absent.lightness_strength_option.sensors
+    );
 }
 
 #[test]
