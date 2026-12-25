@@ -79,8 +79,9 @@ pub use format::{AssetFormat, DecodedImage, FormatError};
 pub use id::AssetId;
 pub use kind::{AssetKind, AssetOrigin, BrushAssetKind};
 pub use kpp::{
-    import_kpp, is_pixel_paintop, map_preset_xml, paintop_display_name, paintop_matches_engine,
-    read_kpp, read_kpp_bytes, read_kpp_header, thumbnail_from_kpp_bytes, KppError, KppHeader,
+    import_kpp, import_kpp_typed, is_colorsmudge_paintop, is_pixel_paintop, map_preset_xml,
+    map_preset_xml_typed, paintop_display_name, paintop_matches_engine, read_kpp, read_kpp_bytes,
+    read_kpp_header, thumbnail_from_kpp_bytes, ImportedPreset, KppError, KppHeader,
     KppImportReport, KppPreset,
 };
 pub use library::{LibraryId, LibraryInfo, LibraryKind};

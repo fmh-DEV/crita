@@ -98,6 +98,9 @@ impl<'a, 'input> PresetParams<'a, 'input> {
 /// The Pixel-Brush paintop ids Krita uses.
 const PAINTBRUSH_IDS: &[&str] = &["paintbrush", "KisBrushOp", "defaultbrush"];
 
+/// The Color Smudge paintop ids Krita uses.
+const COLORSMUDGE_IDS: &[&str] = &["colorsmudge", "ColorSmudgeOp"];
+
 /// What a `.kpp` exposes from its PNG header (no XML parse) — enough for a scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KppHeader {
@@ -334,6 +337,74 @@ fn find_preset_text(info: &png::Info<'_>) -> Option<String> {
     None
 }
 
+/// Typed result of importing a `.kpp` preset, dispatched by `paintopid`.
+#[derive(Clone, Debug)]
+pub enum ImportedPreset {
+    /// Pixel Engine (`paintbrush`, `KisBrushOp`, `defaultbrush`).
+    Pixel(Box<PixelBrushParams>),
+    /// Color Smudge (`colorsmudge`, `ColorSmudgeOp`). Holds the shared fields
+    /// decoded from the `.kpp` (`base`) alongside the `ColorSmudgeParams` seed
+    /// until the full Krita port lands.
+    ColorSmudge {
+        params: crita_brush_engine::ColorSmudgeParams,
+        base: Box<PixelBrushParams>,
+    },
+    /// Any other `paintopid` not yet ported.
+    Unsupported {
+        paintop_id: String,
+        fallback: Box<PixelBrushParams>,
+    },
+}
+
+impl ImportedPreset {
+    /// Canonical Crita engine id (`"defaultbrush"`, `"colorsmudge"`, or raw `paintopid`).
+    pub fn engine_id(&self) -> &str {
+        match self {
+            Self::Pixel(_) => "defaultbrush",
+            Self::ColorSmudge { .. } => "colorsmudge",
+            Self::Unsupported { paintop_id, .. } => paintop_id.as_str(),
+        }
+    }
+
+    pub fn is_supported(&self) -> bool {
+        !matches!(self, Self::Unsupported { .. })
+    }
+
+    pub fn as_pixel(&self) -> Option<&PixelBrushParams> {
+        match self {
+            Self::Pixel(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn into_pixel(self) -> Option<PixelBrushParams> {
+        match self {
+            Self::Pixel(p) => Some(*p),
+            _ => None,
+        }
+    }
+
+    /// Returns the pixel params (or the shared/fallback mapping for non-pixel
+    /// presets), keeping the legacy `import_kpp`/`map_preset_xml` contract.
+    pub fn into_pixel_or_fallback(self) -> PixelBrushParams {
+        match self {
+            Self::Pixel(p) => *p,
+            Self::ColorSmudge { base, .. } => *base,
+            Self::Unsupported { fallback, .. } => *fallback,
+        }
+    }
+}
+
+/// Maps a `.kpp` on disk into `(ImportedPreset, KppImportReport)`, resolving
+/// referenced tips/textures by name through `catalog`.
+pub fn import_kpp_typed(
+    path: &Path,
+    catalog: &mut Catalog,
+) -> Result<(ImportedPreset, KppImportReport), KppError> {
+    let preset = read_kpp(path)?;
+    map_preset_xml_typed(&preset.xml, catalog, Some(&preset.name))
+}
+
 /// Maps a `.kpp` on disk into `(PixelBrushParams, KppImportReport)`, resolving
 /// referenced tips/textures by name through `catalog`.
 pub fn import_kpp(
@@ -380,6 +451,15 @@ pub fn map_preset_xml(
     catalog: &mut Catalog,
     name_hint: Option<&str>,
 ) -> Result<(PixelBrushParams, KppImportReport), KppError> {
+    map_preset_xml_typed(xml, catalog, name_hint)
+        .map(|(preset, report)| (preset.into_pixel_or_fallback(), report))
+}
+
+pub fn map_preset_xml_typed(
+    xml: &str,
+    catalog: &mut Catalog,
+    name_hint: Option<&str>,
+) -> Result<(ImportedPreset, KppImportReport), KppError> {
     let cleaned = strip_doctype(xml);
     let doc = roxmltree::Document::parse(&cleaned).map_err(|e| KppError::BadXml(e.to_string()))?;
     // Reset the per-import consumption tracker (see `mark_consumed`).
@@ -604,7 +684,26 @@ pub fn map_preset_xml(
             .unsupported_fields
             .push(format!("paintop '{paintop_id}' (non-pixel)"));
     }
-    Ok((p, report))
+    let preset = if is_pixel {
+        ImportedPreset::Pixel(Box::new(p))
+    } else if is_colorsmudge_paintop(&paintop_id) {
+        let params = crita_brush_engine::ColorSmudgeParams {
+            size: p.size,
+            opacity: p.opacity,
+            spacing: p.spacing,
+            ..crita_brush_engine::ColorSmudgeParams::default()
+        };
+        ImportedPreset::ColorSmudge {
+            params,
+            base: Box::new(p),
+        }
+    } else {
+        ImportedPreset::Unsupported {
+            paintop_id,
+            fallback: Box::new(p),
+        }
+    };
+    Ok((preset, report))
 }
 
 /// Maps a Krita `<Stabilizer>` element to the engine `Stabilization`.
@@ -653,6 +752,11 @@ pub fn is_pixel_paintop(id: &str) -> bool {
     PAINTBRUSH_IDS.iter().any(|p| p.eq_ignore_ascii_case(id))
 }
 
+/// Whether `id` is one of the Color Smudge paintop ids Krita uses.
+pub fn is_colorsmudge_paintop(id: &str) -> bool {
+    COLORSMUDGE_IDS.iter().any(|p| p.eq_ignore_ascii_case(id))
+}
+
 /// The Krita paint-op display name for a `paintopid` (falls back to the id
 /// itself for unknown engines).
 pub fn paintop_display_name(id: &str) -> &str {
@@ -687,6 +791,8 @@ pub fn paintop_display_name(id: &str) -> &str {
 pub fn paintop_matches_engine(preset_paintop: Option<&str>, active_engine_id: &str) -> bool {
     if active_engine_id.eq_ignore_ascii_case("defaultbrush") {
         preset_paintop.is_none_or(is_pixel_paintop)
+    } else if is_colorsmudge_paintop(active_engine_id) {
+        preset_paintop.is_some_and(is_colorsmudge_paintop)
     } else {
         preset_paintop.is_some_and(|id| id.eq_ignore_ascii_case(active_engine_id))
     }

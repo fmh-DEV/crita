@@ -3028,3 +3028,62 @@ fn masked_hard_mix_photoshop_op_imports_not_unsupported() {
         );
     }
 }
+
+#[test]
+fn map_preset_xml_typed_dispatches_by_paintop_id() {
+    let make = |id: &str| {
+        format!(
+            r#"<Preset name="T" paintopid="{id}">
+                <param name="brush_definition" type="string"><![CDATA[<Brush type="auto_brush" spacing="0.25"><MaskGenerator type="circle" diameter="60" ratio="1" spikes="2"/></Brush>]]></param>
+                <param name="OpacityValue" type="float">0.5</param>
+            </Preset>"#
+        )
+    };
+    let mut cat = Catalog::default();
+
+    // Pixel
+    let (px, _) = map_preset_xml_typed(&make("paintbrush"), &mut cat, Some("T")).unwrap();
+    let (px_leg, _) = map_preset_xml(&make("paintbrush"), &mut cat, Some("T")).unwrap();
+    assert_eq!(px.engine_id(), "defaultbrush");
+    assert!(px.is_supported());
+    assert!(px.as_pixel().is_some());
+    assert_eq!(px.into_pixel().unwrap().size, px_leg.size);
+
+    // ColorSmudge (both canonical and Krita alias)
+    assert!(is_colorsmudge_paintop("colorsmudge"));
+    assert!(is_colorsmudge_paintop("ColorSmudgeOp"));
+    assert!(paintop_matches_engine(Some("ColorSmudgeOp"), "colorsmudge"));
+    assert!(paintop_matches_engine(Some("colorsmudge"), "ColorSmudgeOp"));
+    assert!(!paintop_matches_engine(Some("paintbrush"), "colorsmudge"));
+    let (cs, _) = map_preset_xml_typed(&make("ColorSmudgeOp"), &mut cat, Some("T")).unwrap();
+    let (cs_leg, _) = map_preset_xml(&make("ColorSmudgeOp"), &mut cat, Some("T")).unwrap();
+    assert_eq!(cs.engine_id(), "colorsmudge");
+    assert!(cs.is_supported());
+    assert!(cs.as_pixel().is_none());
+    match &cs {
+        ImportedPreset::ColorSmudge { params, base } => {
+            assert!((params.size - 60.0).abs() < 1e-4, "size {}", params.size);
+            assert!(
+                (params.opacity - 0.5).abs() < 1e-4,
+                "opacity {}",
+                params.opacity
+            );
+            assert!(
+                (params.spacing - 0.25).abs() < 1e-4,
+                "spacing {}",
+                params.spacing
+            );
+            assert_eq!(base.size, cs_leg.size);
+            assert_eq!(base.opacity, cs_leg.opacity);
+        }
+        other => panic!("esperado ColorSmudge, veio {other:?}"),
+    }
+
+    // Unsupported
+    let (un, _) = map_preset_xml_typed(&make("spraybrush"), &mut cat, Some("T")).unwrap();
+    let (un_leg, _) = map_preset_xml(&make("spraybrush"), &mut cat, Some("T")).unwrap();
+    assert_eq!(un.engine_id(), "spraybrush");
+    assert!(!un.is_supported());
+    assert!(un.as_pixel().is_none());
+    assert_eq!(un.into_pixel_or_fallback().size, un_leg.size);
+}
