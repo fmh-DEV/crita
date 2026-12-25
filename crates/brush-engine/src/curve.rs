@@ -65,7 +65,7 @@ impl CubicCurve {
             return CubicCurve::default();
         }
         let mut points = points.to_vec();
-        points.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+        points.sort_by(|a, b| a.x.total_cmp(&b.x));
         let coeffs = build_spline(&points);
         CubicCurve { points, coeffs }
     }
@@ -283,9 +283,15 @@ fn build_spline(points: &[CurvePoint]) -> Vec<[f64; 4]> {
 fn gauss_solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
     let n = b.len();
     for col in 0..n {
-        let pivot = (col..n)
-            .max_by(|&i, &j| a[i][col].abs().partial_cmp(&a[j][col].abs()).unwrap())
-            .unwrap();
+        let mut pivot = col;
+        let mut max_abs = a[col][col].abs();
+        for (i, row) in a.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > max_abs {
+                max_abs = v;
+                pivot = i;
+            }
+        }
         a.swap(col, pivot);
         b.swap(col, pivot);
         let d = a[col][col];

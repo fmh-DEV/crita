@@ -152,10 +152,14 @@ pub(super) fn paint_wash_span<S: ?Sized + Surface>(
         // Fetch the whole masked-brush source row once (1 tile lookup
         // per 64 px) instead of a HashMap `get` per pixel.
         let masked_row: Option<&[f32]> = if masked_active {
-            masked_row_buf.clear();
-            masked_row_buf.resize(span, 0.0);
-            mask_buffer.unwrap().get_row(left + mx0, py, masked_row_buf);
-            Some(&*masked_row_buf)
+            if let Some(mb) = mask_buffer {
+                masked_row_buf.clear();
+                masked_row_buf.resize(span, 0.0);
+                mb.get_row(left + mx0, py, masked_row_buf);
+                Some(&*masked_row_buf)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -217,7 +221,7 @@ pub(super) fn paint_wash_span<S: ?Sized + Surface>(
         if !any || eff_opacity <= f32::EPSILON || flow_c <= f32::EPSILON {
             continue;
         }
-        if wash_krita_mask {
+        if let Some(mb) = mask_buffer.filter(|_| wash_krita_mask) {
             w.paint_span_uniform_masked(
                 surface,
                 left + mx0,
@@ -231,7 +235,7 @@ pub(super) fn paint_wash_span<S: ?Sized + Surface>(
                 params.opacity,
                 params.composite_op,
                 masked,
-                mask_buffer.unwrap(),
+                mb,
                 out,
             );
         } else {
@@ -329,12 +333,16 @@ pub(super) fn paint_buildup_fast<S: ?Sized + Surface>(
             continue;
         };
         let masked_row: Option<&[f32]> = if masked_active {
-            masked_row_buf.clear();
-            masked_row_buf.resize(span, 0.0);
-            // Borrow ends before `dst_row` (already borrowed mutably
-            // above); `mask_buffer` is a separate shared ref.
-            mask_buffer.unwrap().get_row(left + mx0, py, masked_row_buf);
-            Some(&*masked_row_buf)
+            if let Some(mb) = mask_buffer {
+                masked_row_buf.clear();
+                masked_row_buf.resize(span, 0.0);
+                // Borrow ends before `dst_row` (already borrowed mutably
+                // above); `mask_buffer` is a separate shared ref.
+                mb.get_row(left + mx0, py, masked_row_buf);
+                Some(&*masked_row_buf)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -591,7 +599,7 @@ pub(super) fn paint_generic_loop<S: ?Sized + Surface>(
                     let y = (qy.max(0) as usize).min(ih - 1);
                     surface.get(x, y)
                 };
-                let out = if wash_krita_mask {
+                let out = if let Some(mb) = mask_buffer.filter(|_| wash_krita_mask) {
                     w.paint_texel_masked(
                         px,
                         py,
@@ -604,7 +612,7 @@ pub(super) fn paint_generic_loop<S: ?Sized + Surface>(
                         params.opacity,
                         params.composite_op,
                         masked,
-                        mask_buffer.unwrap(),
+                        mb,
                     )
                 } else {
                     w.paint_texel_with_op(

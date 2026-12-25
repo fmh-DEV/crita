@@ -86,10 +86,10 @@ pub(super) fn dab_coverage_at(
     if masked_active {
         msk = match src_row {
             Some(sr) => masked_compose_value(masked, sr, msk, mask_opacity),
-            None => {
-                let buf = mask_buffer.unwrap();
-                super::masked::compose_masked(masked, buf, px, py, msk, mask_opacity)
-            }
+            None => match mask_buffer {
+                Some(buf) => super::masked::compose_masked(masked, buf, px, py, msk, mask_opacity),
+                None => msk,
+            },
         };
     }
     msk
@@ -128,15 +128,10 @@ pub(super) fn sample_tex_row(
     } else {
         texture.offset.1
     };
-    super::dynamics::sample_texture_bitmap_row(
-        texture.bitmap.as_ref().unwrap(),
-        scale,
-        ox,
-        oy,
-        ty,
-        xs,
-        out,
-    )
+    match texture.bitmap.as_ref() {
+        Some(bmp) => super::dynamics::sample_texture_bitmap_row(bmp, scale, ox, oy, ty, xs, out),
+        None => 0,
+    }
 }
 
 /// Composes the primary coverage `dst` with a masked-brush source value `src`

@@ -64,7 +64,7 @@ pub(crate) fn curve_editor(ui: &mut egui::Ui, curve: &mut CubicCurve, drag: &mut
             .enumerate()
             .map(|(i, q)| (i, to_screen(q.x as f32, q.y as f32).distance(p)))
             .filter(|(_, d)| *d < 9.0)
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     };
 
