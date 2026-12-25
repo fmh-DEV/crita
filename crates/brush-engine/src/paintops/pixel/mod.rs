@@ -35,6 +35,7 @@
 //! brush tips com Lightness mode — item 4 do ADR-0002.
 
 mod coverage;
+mod dab;
 mod dynamics;
 mod masked;
 mod op;
