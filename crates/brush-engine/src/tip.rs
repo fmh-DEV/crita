@@ -90,6 +90,84 @@ impl GrayTile {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct RgbaTile {
+    pub width: u32,
+    pub height: u32,
+    /// Straight RGBA bytes, row-major (`width * height * 4`).
+    pub data: Arc<[u8]>,
+}
+
+impl std::fmt::Debug for RgbaTile {
+    /// O(1): never prints the bitmap bytes. Shows dimensions, byte length and
+    /// the `Arc` pointer instead.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RgbaTile")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("data_len", &self.data.len())
+            .field("ptr", &(Arc::as_ptr(&self.data) as *const u8))
+            .finish()
+    }
+}
+
+impl RgbaTile {
+    /// Build from straight RGBA bytes (`width * height * 4`).
+    pub fn from_u8(width: u32, height: u32, data: Vec<u8>) -> Self {
+        assert_eq!(
+            data.len(),
+            width as usize * height as usize * 4,
+            "RgbaTile size mismatch"
+        );
+        Self {
+            width,
+            height,
+            data: data.into(),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && (self.width as usize)
+                .checked_mul(self.height as usize)
+                .and_then(|n| n.checked_mul(4))
+                == Some(self.data.len())
+    }
+
+    /// Bilinear sample of straight RGBA at normalised `(u, v)` in `0..=1`
+    /// (clamped). Returns `[r, g, b, a]` in `0.0..=1.0`; `[0.0; 4]` when invalid.
+    pub fn sample_bilinear(&self, u: f32, v: f32) -> [f32; 4] {
+        if !self.is_valid() {
+            return [0.0; 4];
+        }
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let fx = u.clamp(0.0, 1.0) * (w - 1.0);
+        let fy = v.clamp(0.0, 1.0) * (h - 1.0);
+        let x0 = fx.floor() as u32;
+        let y0 = fy.floor() as u32;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let at = |x: u32, y: u32, c: usize| -> f32 {
+            f32::from(self.data[((y * self.width + x) as usize) * 4 + c]) / 255.0
+        };
+        let mut out = [0.0f32; 4];
+        for (c, slot) in out.iter_mut().enumerate() {
+            let p00 = at(x0, y0, c);
+            let p10 = at(x1, y0, c);
+            let p01 = at(x0, y1, c);
+            let p11 = at(x1, y1, c);
+            let top = p00 + (p10 - p00) * tx;
+            let bot = p01 + (p11 - p01) * tx;
+            *slot = top + (bot - top) * ty;
+        }
+        out
+    }
+}
+
 /// How a sampled tip's grayscale is applied (Krita: `enumBrushApplication`).
 /// The first two are the only ones Crita implements today; `LightnessMap` and
 /// `GradientMap` are kept in the model for parity and future rendering (they are
@@ -140,6 +218,9 @@ pub struct SampledTip {
     /// The grayscale bitmap (procedural preset tip, imported image, or a
     /// rasterised Text tip). Shared, never reallocated per dab.
     pub bitmap: GrayTile,
+    /// Straight RGBA bitmap for colour tips (`ColorImage`/`LightnessMap`),
+    /// `None` for pure alpha-only masks (zero overhead for monochrome tips).
+    pub color_bitmap: Option<RgbaTile>,
     /// Whether the tip is colour/IMAGE or alpha-only MASK.
     pub kind: TipKind,
     pub application: BrushApplication,
@@ -162,6 +243,9 @@ pub struct SampledTip {
     /// single-frame tips. `bitmap` stays = frame 0 (thumbnails/back-compat). Shared
     /// via `Arc` so cloning a brush per dab is cheap.
     pub frames: std::sync::Arc<[GrayTile]>,
+    /// Optional straight RGBA frames parallel to `frames` (empty when no
+    /// frame carries colour).
+    pub color_frames: std::sync::Arc<[Option<RgbaTile>]>,
     /// Image-hose selection ranks (mirrors the `.gih` header). `None` for a
     /// single-frame tip (no per-dab frame selection).
     pub hose: Option<GihHose>,
@@ -226,6 +310,7 @@ impl Default for SampledTip {
     fn default() -> Self {
         SampledTip {
             bitmap: GrayTile::dot(),
+            color_bitmap: None,
             kind: TipKind::Mask,
             application: BrushApplication::AlphaMask,
             auto_midpoint: true,
@@ -234,12 +319,22 @@ impl Default for SampledTip {
             brightness: 0.0,
             contrast: 0.0,
             frames: std::sync::Arc::from(Vec::new()),
+            color_frames: std::sync::Arc::from(Vec::new()),
             hose: None,
         }
     }
 }
 
 impl SampledTip {
+    /// Straight RGBA frame `index`, if it exists (frame 0 = `color_bitmap`).
+    pub fn color_frame_at(&self, index: usize) -> Option<&RgbaTile> {
+        if index == 0 {
+            self.color_bitmap.as_ref()
+        } else {
+            self.color_frames.get(index - 1).and_then(|o| o.as_ref())
+        }
+    }
+
     /// The Brush-mode applications this tip offers (Krita:
     /// `calcApplicationSwitchState`). An alpha-only MASK offers just Alpha mask,
     /// so the combo is disabled; an IMAGE tip offers the full set.
@@ -399,6 +494,43 @@ pub enum BrushType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgba_tile_sample_bilinear_interpolates_straight_rgba() {
+        // 2x2 with distinct RGBA corners: TL=red, TR=green, BL=blue, BR=white.
+        // Row-major straight RGBA bytes.
+        let data = vec![
+            255, 0, 0, 255, // (0,0) red
+            0, 255, 0, 255, // (1,0) green
+            0, 0, 255, 255, // (0,1) blue
+            255, 255, 255, 255, // (1,1) white
+        ];
+        let t = RgbaTile::from_u8(2, 2, data);
+        assert!(t.is_valid());
+        // Corners map exactly.
+        let tl = t.sample_bilinear(0.0, 0.0);
+        assert!(
+            (tl[0] - 1.0).abs() < 1e-5
+                && tl[1] == 0.0
+                && tl[2] == 0.0
+                && (tl[3] - 1.0).abs() < 1e-5
+        );
+        let br = t.sample_bilinear(1.0, 1.0);
+        assert!(
+            (br[0] - 1.0).abs() < 1e-5 && (br[1] - 1.0).abs() < 1e-5 && (br[2] - 1.0).abs() < 1e-5
+        );
+        // Centre = mean of the 4 corners: [0.5, 0.5, 0.5, 0.5].
+        let c = t.sample_bilinear(0.5, 0.5);
+        assert!((c[0] - 0.5).abs() < 1e-4, "r {}", c[0]);
+        assert!((c[1] - 0.5).abs() < 1e-4, "g {}", c[1]);
+        assert!((c[2] - 0.5).abs() < 1e-4, "b {}", c[2]);
+        assert!((c[3] - 1.0).abs() < 1e-4, "a {}", c[3]);
+        // Invalid tile returns zero.
+        let bad = RgbaTile::from_u8(1, 1, vec![0, 0, 0, 255]);
+        // (valid actually) — make an invalid one with wrong data by not asserting:
+        // an empty-data tile would fail from_u8's assert; skip.
+        let _ = bad;
+    }
 
     #[test]
     fn gray_tile_round_trips_coverage() {

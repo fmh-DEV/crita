@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crita_brush_engine::{BrushApplication, GrayTile, SampledTip, TipKind};
+use crita_brush_engine::{BrushApplication, GrayTile, RgbaTile, SampledTip, TipKind};
 
 use crate::format::{self, DecodedImage};
 use crate::AssetId;
@@ -49,6 +49,9 @@ pub struct PreparedBrushTip {
     pub name: String,
     /// The decoded coverage bitmap (luminance × alpha), shared via `Arc`.
     pub bitmap: GrayTile,
+    /// Straight RGBA bitmap for colour tips (`ColorImage`/`LightnessMap`);
+    /// `None` for monochrome/alpha-only tips.
+    pub color_bitmap: Option<RgbaTile>,
     /// Whether the source carried colour (IMAGE) or was grayscale (MASK).
     pub kind: TipKind,
     /// Mean luminance (0..=1), precomputed so the auto Neutral point is O(1)
@@ -60,6 +63,9 @@ pub struct PreparedBrushTip {
     /// Extra `.gih` frames beyond frame 0 (multi-frame image hose); empty for a
     /// single-frame tip. Shared via `Arc`.
     pub frames: std::sync::Arc<[GrayTile]>,
+    /// Optional straight RGBA frames parallel to `frames` (empty when no frame
+    /// carries colour).
+    pub color_frames: std::sync::Arc<[Option<RgbaTile>]>,
     /// Image-hose selection (mirrors the `.gih` header); `None` if single-frame.
     pub hose: Option<crita_brush_engine::GihHose>,
 }
@@ -79,11 +85,13 @@ impl PreparedBrushTip {
     pub fn to_sampled_tip(&self, application: BrushApplication) -> SampledTip {
         let mut tip = SampledTip {
             bitmap: self.bitmap.clone(),
+            color_bitmap: self.color_bitmap.clone(),
             kind: self.kind,
             application,
             auto_midpoint: true,
             auto_midpoint_value: self.auto_midpoint,
             frames: self.frames.clone(),
+            color_frames: self.color_frames.clone(),
             hose: self.hose,
             ..SampledTip::default()
         };
@@ -126,10 +134,12 @@ fn tip_from_decoded(
     }
     let mean = mean_luma(&img.coverage);
     let bitmap = GrayTile::from_u8(w, h, img.coverage);
+    let color_bitmap = img.rgba.map(|d| RgbaTile::from_u8(w, h, d));
     Ok(PreparedBrushTip {
         id,
         name,
         bitmap,
+        color_bitmap,
         kind: if img.is_color {
             TipKind::Image
         } else {
@@ -138,6 +148,7 @@ fn tip_from_decoded(
         auto_midpoint: mean,
         suggested_spacing: img.spacing,
         frames: std::sync::Arc::from(Vec::new()),
+        color_frames: std::sync::Arc::from(Vec::new()),
         hose: None,
     })
 }
@@ -214,13 +225,17 @@ pub fn prepare_tip_bytes(
         if let Ok(all) = format::decode_gih_all(bytes) {
             if all.frames.len() > 1 {
                 let mut extra: Vec<GrayTile> = Vec::with_capacity(all.frames.len() - 1);
+                let mut extra_color: Vec<Option<RgbaTile>> =
+                    Vec::with_capacity(all.frames.len() - 1);
                 for f in all.frames.into_iter().skip(1) {
                     if f.width == 0 || f.height == 0 {
                         // A malformed cell would break dab sampling; skip it
                         // (the hose still works with the remaining frames).
                         continue;
                     }
-                    extra.push(GrayTile::from_u8(f.width, f.height, f.coverage));
+                    let (fw, fh) = (f.width, f.height);
+                    extra_color.push(f.rgba.map(|d| RgbaTile::from_u8(fw, fh, d)));
+                    extra.push(GrayTile::from_u8(fw, fh, f.coverage));
                 }
                 if !extra.is_empty() {
                     let ranks = &all.header.ranks;
@@ -242,6 +257,9 @@ pub fn prepare_tip_bytes(
                         counter: 0,
                     });
                     tip.frames = std::sync::Arc::from(extra);
+                    if extra_color.iter().any(|o| o.is_some()) {
+                        tip.color_frames = std::sync::Arc::from(extra_color);
+                    }
                 }
             }
         }

@@ -129,6 +129,9 @@ pub struct DecodedImage {
     pub coverage: Vec<u8>,
     /// Whether the source carried colour (IMAGE) or was grayscale (MASK).
     pub is_color: bool,
+    /// Straight RGBA pixels (`width * height * 4`) when the source carries
+    /// real colour (`is_color`), `None` for monochrome/alpha-only assets.
+    pub rgba: Option<Vec<u8>>,
     /// Suggested spacing as a fraction of the diameter (GIMP brush header);
     /// `None` when the format doesn't carry one (PNG/pattern).
     pub spacing: Option<f32>,
@@ -348,11 +351,17 @@ fn decode_gimp_brush(b: &[u8]) -> Result<DecodedImage, FormatError> {
     } else {
         coverage.extend_from_slice(&px[..n]);
     }
+    let rgba = if bpp == 4 && color {
+        Some(px[..n * 4].to_vec())
+    } else {
+        None
+    };
     Ok(DecodedImage {
         width: h.width,
         height: h.height,
         coverage,
         is_color: color,
+        rgba,
         spacing: Some(h.spacing),
     })
 }
@@ -607,6 +616,7 @@ fn decode_jpeg(bytes: &[u8], role: DecodeRole) -> Result<DecodedImage, FormatErr
         height: h,
         coverage,
         is_color: color,
+        rgba: None,
         spacing: None,
     })
 }
@@ -698,6 +708,7 @@ fn decode_svg(bytes: &[u8], role: DecodeRole) -> Result<DecodedImage, FormatErro
         height: h,
         coverage,
         is_color: color && !has_transparency,
+        rgba: None,
         spacing: None,
     })
 }
@@ -786,6 +797,7 @@ fn decode_gpat(b: &[u8]) -> Result<DecodedImage, FormatError> {
         height: h.height,
         coverage,
         is_color: bpp >= 3,
+        rgba: None,
         spacing: None,
     })
 }
@@ -890,11 +902,30 @@ fn decode_png(bytes: &[u8], role: DecodeRole) -> Result<DecodedImage, FormatErro
         };
         coverage.push(cov);
     }
+    let rgba = if is_color {
+        match channels {
+            4 => Some(buf[..n * 4].to_vec()),
+            3 => {
+                let mut out = Vec::with_capacity(n * 4);
+                for i in 0..n {
+                    out.push(buf[i * 3]);
+                    out.push(buf[i * 3 + 1]);
+                    out.push(buf[i * 3 + 2]);
+                    out.push(255);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     Ok(DecodedImage {
         width: w,
         height: h,
         coverage,
         is_color,
+        rgba,
         spacing: None,
     })
 }
@@ -980,6 +1011,7 @@ pub(crate) mod tests {
         assert_eq!(img.coverage, vec![10u8; 16]);
         assert_eq!(img.spacing, Some(0.25));
         assert!(!img.is_color);
+        assert!(img.rgba.is_none(), "monochrome .gbr has no RGBA");
     }
 
     #[test]
@@ -995,6 +1027,7 @@ pub(crate) mod tests {
         let img = decode(Path::new("x.gbr"), &bytes).unwrap();
         assert!(img.is_color);
         assert_eq!(img.coverage, vec![200, 0, 255, 120]);
+        assert!(img.rgba.is_some(), "colour .gbr must carry straight RGBA");
     }
 
     #[test]
