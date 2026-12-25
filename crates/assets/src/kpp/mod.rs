@@ -26,14 +26,74 @@ use crate::Catalog;
 // Cohesive private submodules (mechanical split; items re-imported below).
 mod audit;
 mod brush_def;
+mod dynamics_section;
+mod masked_section;
 mod options;
 mod resolve;
 mod sensors;
+mod texture_section;
 use audit::*;
 use brush_def::*;
 use options::*;
 use resolve::*;
 use sensors::*;
+
+/// Immutable preset view passed to the section helpers: the flattened
+/// `<param>` key/value list and the parsed XML document. Methods mirror the
+/// former local closures of `map_preset_xml` (same `mark_consumed` side effect).
+pub(super) struct PresetParams<'a, 'input> {
+    pub(super) params: &'a [(String, String)],
+    pub(super) doc: &'a roxmltree::Document<'input>,
+}
+
+impl<'a, 'input> PresetParams<'a, 'input> {
+    /// Last value for `name` (later duplicates win); marks it consumed on hit.
+    pub(super) fn get(&self, name: &str) -> Option<&str> {
+        let hit = self
+            .params
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str());
+        if hit.is_some() {
+            mark_consumed(name);
+        }
+        hit
+    }
+
+    pub(super) fn f32(&self, name: &str) -> Option<f32> {
+        self.get(name).and_then(|t| t.parse().ok())
+    }
+
+    pub(super) fn bool(&self, name: &str) -> Option<bool> {
+        self.get(name)
+            .map(|t| t.eq_ignore_ascii_case("true") || t == "1")
+    }
+
+    /// Legacy fallbacks (invented tags), still honoured.
+    pub(super) fn text_of(&self, tag: &str) -> Option<String> {
+        self.doc
+            .descendants()
+            .find(|n| n.tag_name().name() == tag)
+            .and_then(|n| n.text())
+            .map(|s| s.trim().to_owned())
+    }
+
+    pub(super) fn f32_of(&self, tag: &str) -> Option<f32> {
+        self.text_of(tag).and_then(|t| t.parse().ok())
+    }
+
+    pub(super) fn bool_of(&self, tag: &str) -> Option<bool> {
+        self.text_of(tag)
+            .map(|t| t.eq_ignore_ascii_case("true") || t == "1")
+    }
+
+    /// Normalise a 0..255 or 0..1 opacity/flow to 0..1.
+    pub(super) fn norm01(v: f32) -> f32 {
+        let x = if v > 1.0 { v / 255.0 } else { v };
+        x.clamp(0.0, 1.0)
+    }
+}
 
 /// The Pixel-Brush paintop ids Krita uses.
 const PAINTBRUSH_IDS: &[&str] = &["paintbrush", "KisBrushOp", "defaultbrush"];
@@ -349,41 +409,14 @@ pub fn map_preset_xml(
             params.push((k.to_owned(), n.text().unwrap_or("").trim().to_owned()));
         }
     }
-    let param = |name: &str| -> Option<&str> {
-        let hit = params
-            .iter()
-            .rev()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str());
-        if hit.is_some() {
-            mark_consumed(name);
-        }
-        hit
-    };
-    let f32_param = |name: &str| -> Option<f32> { param(name).and_then(|t| t.parse().ok()) };
-    let bool_param = |name: &str| -> Option<bool> {
-        param(name).map(|t| t.eq_ignore_ascii_case("true") || t == "1")
-    };
-    // Legacy fallbacks (invented tags), still honoured.
-    let text_of = |tag: &str| -> Option<String> {
-        doc.descendants()
-            .find(|n| n.tag_name().name() == tag)
-            .and_then(|n| n.text())
-            .map(|s| s.trim().to_owned())
-    };
-    let f32_of = |tag: &str| -> Option<f32> { text_of(tag).and_then(|t| t.parse().ok()) };
-    let bool_of = |tag: &str| -> Option<bool> {
-        text_of(tag).map(|t| t.eq_ignore_ascii_case("true") || t == "1")
-    };
-    // Normalise a 0..255 or 0..1 opacity/flow to 0..1.
-    let norm01 = |v: f32| -> f32 {
-        let x = if v > 1.0 { v / 255.0 } else { v };
-        x.clamp(0.0, 1.0)
+    let px = PresetParams {
+        params: &params,
+        doc: &doc,
     };
 
     // ---- brush definition (tip) ------------------------------------------
     // Real: <param name="brush_definition"> escaped <Brush> XML.
-    if let Some(inner) = param("brush_definition") {
+    if let Some(inner) = px.get("brush_definition") {
         map_brush_definition(inner, catalog, &mut p, &mut report);
     } else if let Some(def) = doc
         .descendants()
@@ -393,7 +426,11 @@ pub fn map_preset_xml(
         let text = def.text().map(|s| s.trim()).unwrap_or("");
         if text.starts_with('<') {
             map_brush_definition(text, catalog, &mut p, &mut report);
-        } else if let Some(brush) = doc.descendants().find(|n| n.tag_name().name() == "Brush") {
+        } else if let Some(brush) = px
+            .doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "Brush")
+        {
             map_brush_definition(&brush_doc_of(brush), catalog, &mut p, &mut report);
         } else {
             map_legacy_inline_tip(def, catalog, &mut p, &mut report);
@@ -401,15 +438,15 @@ pub fn map_preset_xml(
     }
 
     // ---- painting (real param names, legacy tags fallback) ---------------
-    if let Some(v) = f32_param("OpacityValue").or_else(|| f32_of("Opacity")) {
-        p.opacity = norm01(v);
+    if let Some(v) = px.f32("OpacityValue").or_else(|| px.f32_of("Opacity")) {
+        p.opacity = PresetParams::norm01(v);
         report.mapped_fields.push("opacity".to_owned());
     }
-    if let Some(v) = f32_param("FlowValue").or_else(|| f32_of("Flow")) {
-        p.flow_option.strength = f64::from(norm01(v));
+    if let Some(v) = px.f32("FlowValue").or_else(|| px.f32_of("Flow")) {
+        p.flow_option.strength = f64::from(PresetParams::norm01(v));
         report.mapped_fields.push("flow".to_owned());
     }
-    if let Some(v) = param("PaintOpAction") {
+    if let Some(v) = px.get("PaintOpAction") {
         p.color_dynamics.painting_mode = match v.trim() {
             "2" => PaintingMode::Wash,
             _ => PaintingMode::BuildUp,
@@ -417,7 +454,7 @@ pub fn map_preset_xml(
         report
             .mapped_fields
             .push("painting_mode (PaintOpAction)".to_owned());
-    } else if let Some(mode) = text_of("PaintingMode") {
+    } else if let Some(mode) = px.text_of("PaintingMode") {
         p.color_dynamics.painting_mode = match mode.to_ascii_lowercase().as_str() {
             "wash" => PaintingMode::Wash,
             _ => PaintingMode::BuildUp,
@@ -426,8 +463,8 @@ pub fn map_preset_xml(
     }
     // Blending mode (Krita: CompositeOp, e.g. "multiply"). Distinct from the
     // painting mode; a mapped op leaves the fast path only when != Normal.
-    let composite_op = param("CompositeOp").map(str::to_owned).or_else(|| {
-        let v = text_of("CompositeOp");
+    let composite_op = px.get("CompositeOp").map(str::to_owned).or_else(|| {
+        let v = px.text_of("CompositeOp");
         if v.is_some() {
             mark_consumed_if_present(&params, "CompositeOp");
         }
@@ -443,367 +480,30 @@ pub fn map_preset_xml(
             report.unsupported_fields.push(format!("CompositeOp ({v})"));
         }
     }
-    if bool_param("EraserMode")
-        .or_else(|| bool_of("Eraser"))
+    if px
+        .bool("EraserMode")
+        .or_else(|| px.bool_of("Eraser"))
         .unwrap_or(false)
     {
         p.color_dynamics.painting_mode = PaintingMode::Erase;
         report.mapped_fields.push("eraser".to_owned());
     }
     // Legacy standalone Spacing (real spacing lives on <Brush spacing=…>).
-    if let Some(spacing) = f32_of("Spacing") {
+    if let Some(spacing) = px.f32_of("Spacing") {
         p.spacing = (spacing / 100.0).clamp(0.01, 5.0);
         report.mapped_fields.push("spacing".to_owned());
     }
 
-    // ---- curve options (real prefix params) ------------------------------
-    // Each option maps sensors + curve from `<Sensor><Opt>` / `<Opt>UseCurve`…
-    for (opt_name, target) in [
-        ("Size", OptSlot::Size),
-        ("Opacity", OptSlot::Opacity),
-        ("Flow", OptSlot::Flow),
-        ("Spacing", OptSlot::Spacing),
-        ("Ratio", OptSlot::Ratio),
-        ("Softness", OptSlot::Softness),
-        ("Rotation", OptSlot::Rotation),
-        ("Scatter", OptSlot::Scatter),
-        ("Sharpness", OptSlot::Sharpness),
-    ] {
-        // Krita's on/off flag for a curve option is `Pressure<Opt>` (e.g.
-        // `PressureSize`), NOT the sensor blob or the default. `PixelBrushParams`
-        // defaults Size dynamics ON (`with_pressure_default`), so a preset with
-        // `PressureSize=false` must explicitly turn it OFF — otherwise the brush
-        // maps its size as pressure-driven when Krita shows the checkbox clear.
-        let explicit_on = param(&format!("Pressure{opt_name}"))
-            .map(|t| t == "1" || t.eq_ignore_ascii_case("true"));
-        if let Some(on) = explicit_on {
-            let opt = slot_mut(&mut p, target);
-            opt.is_checked = on;
-            if !on {
-                // A disabled option carries no active sensor/curve.
-                opt.sensors.clear();
-            }
-            report.mapped_fields.push(format!(
-                "{opt_name} dynamics {}",
-                if on { "on" } else { "off" }
-            ));
-        }
-        if map_curve_option_params(&params, &mut p, opt_name, target) {
-            report.mapped_fields.push(format!("{opt_name} dynamics"));
-        }
-        // Legacy element form `<Size isChecked=… curve=…>`.
-        if param(&format!("{opt_name}Strength")).is_none() {
-            if let Some(node) = doc.descendants().find(|n| n.tag_name().name() == opt_name) {
-                let opt = slot_mut(&mut p, target);
-                apply_curve_option(node, opt, opt_name);
-                report.mapped_fields.push(format!("{opt_name} dynamics"));
-            }
-        }
-        // `Pressure<Opt>=false` is authoritative: a residual `<Sensor><Opt>`
-        // flag (e.g. `DrawingAngleSize="1"`) must NOT re-enable the option via
-        // `map_curve_option_params`/`apply_curve_option` (which set
-        // `is_checked = true` when they see any active sensor). Krita treats
-        // `Pressure<Opt>` as the master switch, so re-assert OFF last.
-        if explicit_on == Some(false) {
-            let opt = slot_mut(&mut p, target);
-            opt.is_checked = false;
-            opt.sensors.clear();
-        }
-    }
-    // ---- Color dynamics (Krita KisColorfulBrush / KisHSVOption / ...) ------
-    // These engine options (ColorDynamics: darken/mix/hsv/sat/val) are tested
-    // in the brush-engine, so map the real `.kpp` keys instead of only
-    // reporting them. Same authoritativeness rule as the OptSlot loop:
-    // `Pressure<Opt>` is the master switch (false => clear sensors), and the
-    // `<Opt>Sensor` blob / `<Sensor><Opt>` flags fill sensors via the shared
-    // `map_curve_option_params_into`. Krita spells the HSV families with single
-    // letters: `h` (Hue -> hsv), `s` (Saturation -> sat), `v` (Value -> val);
-    // legacy `Hue`/`Saturation`/`Value` are accepted as fallbacks.
-    for (master, aliases, slot) in [
-        ("PressureDarken", &["Darken"][..], ColorDynSlot::Darken),
-        ("PressureMix", &["Mix"][..], ColorDynSlot::Mix),
-        ("Pressureh", &["h", "Hue"][..], ColorDynSlot::Hsv),
-        ("Pressures", &["s", "Saturation"][..], ColorDynSlot::Sat),
-        ("Pressurev", &["v", "Value"][..], ColorDynSlot::Val),
-    ] {
-        let on = bool_param(master);
-        // Try each alias; the first whose keys are present (or the primary)
-        // drives the mapping. `map_curve_option_params_into` is a no-op-safe
-        // function: it returns false when none of the option keys exist.
-        let mut mapped = false;
-        for opt in aliases {
-            let target = color_dyn_slot_mut(&mut p, slot);
-            if map_curve_option_params_into(target, &params, opt, "") {
-                mapped = true;
-                break;
-            }
-        }
-        let target = color_dyn_slot_mut(&mut p, slot);
-        if let Some(on) = on {
-            target.is_checked = on;
-            if !on {
-                // Master switch OFF => no sensor/curve (a residual sensor must
-                // not re-enable it, same as OptSlot).
-                target.sensors.clear();
-            }
-            report.mapped_fields.push(format!(
-                "color dynamics {} {}",
-                slot.label(),
-                if on { "on" } else { "off" }
-            ));
-        } else if mapped {
-            report
-                .mapped_fields
-                .push(format!("color dynamics {}", slot.label()));
-        }
-    }
+    dynamics_section::map_curve_and_color_dynamics(&px, &mut p, &mut report);
 
-    // ---- option invariants (contract) -----------------------------------
-    // Opacity's scalar lives ONLY in `p.opacity` (OpacityValue, norm01); its
-    // curve option must stay a pure 0..1 multiplier (strength pinned to 1.0) so
-    // `PressureOpacity=true` never applies the base a second time. Mirrors
-    // `params.rs` / `engine` / the UI tests.
-    p.opacity_option.strength = 1.0;
-    p.opacity_option.strength_min = 0.0;
-    p.opacity_option.strength_max = 1.0;
-    // Flow's strength IS its base (0..1, already normalized above).
-    p.flow_option.strength = p.flow_option.strength.clamp(0.0, 1.0);
-    // Scatter range is 0..5 (500 %) on BOTH the primary and the masked brush.
-    ensure_scatter_range(&mut p.scatter_option);
-    ensure_scatter_range(&mut p.masked_brush.scatter_option);
-
-    // Mirror (a `MirrorOption`, not a plain CurveOption): its checkbox is
-    // `PressureMirror` (master switch); the horizontal/vertical axes ride along.
-    {
-        let param = |k: &str| -> Option<&str> {
-            let hit = params
-                .iter()
-                .rev()
-                .find(|(kk, _)| kk == k)
-                .map(|(_, v)| v.as_str());
-            if hit.is_some() {
-                mark_consumed(k);
-            }
-            hit
-        };
-        let as_bool = |t: &str| t == "1" || t.eq_ignore_ascii_case("true");
-        // Map the Mirror curve/sensors first (a preset with a Mirror curve but no
-        // explicit `PressureMirror` must import its dynamics), THEN re-impose
-        // `PressureMirror` as the master switch (same rule as the OptSlot loop:
-        // `false` clears sensors and keeps `is_checked=false`).
-        map_curve_option_params_into(&mut p.mirror_option.option, &params, "Mirror", "");
-        if let Some(on) = param("PressureMirror").map(as_bool) {
-            p.mirror_option.option.is_checked = on;
-            if !on {
-                p.mirror_option.option.sensors.clear();
-            }
-        }
-        if let Some(v) = param("HorizontalMirrorEnabled").map(as_bool) {
-            p.mirror_option.enable_horizontal = v;
-        }
-        if let Some(v) = param("VerticalMirrorEnabled").map(as_bool) {
-            p.mirror_option.enable_vertical = v;
-        }
-    }
-    // Scatter axes of the primary brush (defaults are both ON; Krita writes
-    // `Scattering/AxisX` / `Scattering/AxisY` only when the preset changes them).
-    if let Some(v) = bool_param("Scattering/AxisX") {
-        p.scatter_x = v;
-        report.mapped_fields.push("scatter axis X".to_owned());
-    }
-    if let Some(v) = bool_param("Scattering/AxisY") {
-        p.scatter_y = v;
-        report.mapped_fields.push("scatter axis Y".to_owned());
-    }
-    // Spacing anisotropy (Krita `Spacing/Isotropic`): false = anisotropic
-    // ellipse (default), true = same step on both axes.
-    if let Some(v) = bool_param("Spacing/Isotropic") {
-        p.isotropic_spacing = v;
-        report.mapped_fields.push(format!("isotropic spacing {v}"));
-    }
-
-    // ---- Masked Brush (secondary tip) ------------------------------------
-    // Real Krita 5 keys live under `MaskingBrush/*` (`MaskingBrush/Enabled`,
-    // `MaskingBrush/MaskingCompositeOp`, `MaskingBrush/UseMasterSize`,
-    // `MaskingBrush/MasterSizeCoeff`, and the secondary tip's option params
-    // under `MaskingBrush/Preset/*`). Map them faithfully; only options the
-    // preset marks on end up `is_checked`.
-    if let Some(enabled) = bool_param("MaskingBrush/Enabled") {
-        p.masked_brush.enabled = enabled;
-        report.mapped_fields.push(format!(
-            "masked brush {}",
-            if enabled { "on" } else { "off" }
-        ));
-    }
-    if let Some(op) = param("MaskingBrush/MaskingCompositeOp") {
-        match MaskingCompositeOp::from_krita_id(op) {
-            Some(m) => {
-                p.masked_brush.composite_op = m;
-                report.mapped_fields.push("masked composite".to_owned());
-            }
-            None => report
-                .unsupported_fields
-                .push(format!("MaskingBrush/MaskingCompositeOp ({op})")),
-        }
-    }
-    if let Some(v) = bool_param("MaskingBrush/UseMasterSize") {
-        p.masked_brush.use_master_size = v;
-    }
-    if let Some(v) = f32_param("MaskingBrush/MasterSizeCoeff") {
-        p.masked_brush.master_size_ratio = v.clamp(0.0, 8.0);
-    }
-    // Secondary tip definition, size/spacing when present.
-    if let Some(inner) = param("MaskingBrush/Preset/brush_definition") {
-        let mut scratch = krita_import_defaults();
-        map_brush_definition(inner, catalog, &mut scratch, &mut report);
-        p.masked_brush.brush_type = scratch.brush_type;
-        p.masked_brush.tip = scratch.tip;
-        p.masked_brush.sampled = scratch.sampled;
-        // The 2nd tip also carries its own diameter/spacing. Keep them so a
-        // preset that does NOT set `MaskingBrush/Preset/Size` still uses the tip's
-        // real size (when `use_master_size` is off), instead of the 24 default.
-        // `MaskingBrush/Preset/Size`/`Spacing` below still override when present.
-        p.masked_brush.size = scratch.size.max(0.5);
-        p.masked_brush.spacing = scratch.spacing.clamp(0.01, 5.0);
-        report.mapped_fields.push("masked brush tip".to_owned());
-    }
-    if let Some(v) = f32_param("MaskingBrush/Preset/Size") {
-        p.masked_brush.size = v.max(0.5);
-    }
-    if let Some(v) = f32_param("MaskingBrush/Preset/Spacing") {
-        p.masked_brush.spacing = v.clamp(0.01, 5.0);
-    }
-    if let Some(v) = bool_param("MaskingBrush/Preset/Spacing/Isotropic") {
-        p.masked_brush.isotropic_spacing = v;
-    }
-    // The secondary tip's dynamic options (Size/Ratio/Rotation/Mirror/Scatter
-    // and the always-on Opacity/Flow). Keys are under `MaskingBrush/Preset/`;
-    // each is enabled ONLY when the preset's `Pressure<Opt>` flag is true.
-    {
-        let mbp = "MaskingBrush/Preset/";
-        let mparam = |k: &str| -> Option<&str> {
-            let full = format!("{mbp}{k}");
-            let hit = params
-                .iter()
-                .rev()
-                .find(|(kk, _)| *kk == full)
-                .map(|(_, v)| v.as_str());
-            if hit.is_some() {
-                mark_consumed(&full);
-            }
-            hit
-        };
-        let mas_bool = |t: &str| t == "1" || t.eq_ignore_ascii_case("true");
-        // Sub-option on/off from `Pressure<Opt>` (Krita master switch).
-        let sub_on = |opt: &str| mparam(&format!("Pressure{opt}")).map(mas_bool);
-        // Sizes/ratios etc. each mapped into the masked option.
-        type MaskedOpt = (
-            &'static str,
-            fn(&mut crita_brush_engine::MaskedBrush) -> &mut CurveOption,
-        );
-        let masked_opts: [MaskedOpt; 5] = [
-            ("Size", |mb| &mut mb.size_option),
-            ("Ratio", |mb| &mut mb.ratio_option),
-            ("Rotation", |mb| &mut mb.rotation_option),
-            ("Scatter", |mb| &mut mb.scatter_option),
-            ("Opacity", |mb| &mut mb.opacity_option),
-        ];
-        for (opt, get) in masked_opts {
-            // Opacity/Flow are "not checkable": always active. Size/Ratio/
-            // Rotation/Scatter are gated by the preset's `Pressure<Opt>` flag.
-            let is_not_checkable = opt == "Opacity" || opt == "Flow";
-            let on = sub_on(opt);
-            // base opacity slider first (avoids a borrow conflict with `target`).
-            if opt == "Opacity" {
-                if let Some(v) = mparam("OpacityValue").and_then(|t| t.parse::<f32>().ok()) {
-                    p.masked_brush.opacity = norm01(v);
-                }
-            }
-            let had_data =
-                map_curve_option_params_into(get(&mut p.masked_brush), &params, opt, mbp);
-            let target = get(&mut p.masked_brush);
-            if is_not_checkable {
-                target.is_checked = true;
-                target.strength = 1.0;
-                target.strength_min = 0.0;
-                target.strength_max = 1.0;
-            } else if let Some(on) = on {
-                // `Pressure<Opt>` is the master switch.
-                target.is_checked = on;
-                if !on {
-                    target.sensors.clear();
-                }
-            } else {
-                // Krita (`KisKritaSensorPack::read`): a missing `Pressure<Opt>`
-                // means the box is UNCHECKED — even when the preset carried a
-                // curve/sensor blob for the option. Clear the sensors too so the
-                // curve cannot modulate.
-                let _ = had_data;
-                target.is_checked = false;
-                target.sensors.clear();
-            }
-            // Krita: the Scatter Strength range is 0..5 (500 %); the import must
-            // never collapse it back to 1.0.
-            if opt == "Scatter" {
-                ensure_scatter_range(target);
-            }
-        }
-        // Masked Flow master switch (Krita writes `MaskingBrush/Preset/PressureFlow`).
-        // Flow is "not checkable" in the tree, but the switch still gates the
-        // curve modulation in real presets; honour it.
-        let masked_flow_on = sub_on("Flow");
-        // Flow (not checkable in the tree, always active) + its base slider.
-        map_curve_option_params_into(&mut p.masked_brush.flow_option, &params, "Flow", mbp);
-        if let Some(on) = masked_flow_on {
-            p.masked_brush.flow_option.use_curve = on;
-            report.mapped_fields.push(format!(
-                "masked flow dynamics {}",
-                if on { "on" } else { "off" }
-            ));
-        }
-        p.masked_brush.flow_option.is_checked = true;
-        p.masked_brush.flow_option.strength = 1.0;
-        p.masked_brush.flow_option.strength_min = 0.0;
-        p.masked_brush.flow_option.strength_max = 1.0;
-        if let Some(v) = mparam("FlowValue").and_then(|t| t.parse::<f32>().ok()) {
-            p.masked_brush.flow = norm01(v);
-        }
-        // Mirror is a MirrorOption: same flow as the primary brush — map the
-        // curve/sensors first, THEN re-impose `PressureMirror` as the master
-        // switch (false clears the sensors), and read the axis flags.
-        map_curve_option_params_into(
-            &mut p.masked_brush.mirror_option.option,
-            &params,
-            "Mirror",
-            mbp,
-        );
-        if let Some(on) = sub_on("Mirror") {
-            p.masked_brush.mirror_option.option.is_checked = on;
-            if !on {
-                p.masked_brush.mirror_option.option.sensors.clear();
-            }
-        }
-        if let Some(v) = mparam("HorizontalMirrorEnabled").map(mas_bool) {
-            p.masked_brush.mirror_option.enable_horizontal = v;
-        }
-        if let Some(v) = mparam("VerticalMirrorEnabled").map(mas_bool) {
-            p.masked_brush.mirror_option.enable_vertical = v;
-        }
-        // Scatter axes.
-        if let Some(v) = mparam("Scattering/AxisX").map(mas_bool) {
-            p.masked_brush.scatter_x = v;
-        }
-        if let Some(v) = mparam("Scattering/AxisY").map(mas_bool) {
-            p.masked_brush.scatter_y = v;
-        }
-    }
+    masked_section::map_masked_brush(&px, &mut p, catalog, &mut report);
 
     // LightnessStrength (Krita: LightnessMap/GradientMap remap strength):
     // the scalar `LightnessStrengthValue` is the base and
     // `PressureLightnessStrength` is the master switch (absent → OFF so a
     // residual curve/sensor bundle cannot enable it by accident). Mapped
     // unconditionally (independent of Texture enabled).
-    let lightness_strength_on = bool_param("PressureLightnessStrength");
+    let lightness_strength_on = px.bool("PressureLightnessStrength");
     if map_curve_option_params_into(
         &mut p.lightness_strength_option,
         &params,
@@ -829,182 +529,12 @@ pub fn map_preset_xml(
         ));
     }
 
-    // ---- texture (real Texture/Pattern/* params) -------------------------
-    let tex_enabled = bool_param("Texture/Pattern/Enabled")
-        .or_else(|| {
-            doc.descendants()
-                .find(|n| n.tag_name().name() == "Texture")
-                .and_then(|t| t.attribute("isEnabled"))
-                .map(|v| v == "true")
-        })
-        .unwrap_or(false);
-    p.texture.enabled = tex_enabled;
-    if tex_enabled {
-        // `PatternMD5` (base64) / `PatternMD5Sum` (hex) identify the real pattern
-        // by CONTENT even when `PatternFileName`/`Name` are empty (SK2/SK3 store
-        // only the hash). Resolve by name first, then by MD5.
-        let md5_b64 = param("Texture/Pattern/PatternMD5").map(str::to_owned);
-        let md5_hex = param("Texture/Pattern/PatternMD5Sum").map(str::to_owned);
-        let name = param("Texture/Pattern/PatternFileName")
-            .map(str::to_owned)
-            .or_else(|| {
-                doc.descendants()
-                    .find(|n| n.tag_name().name() == "Texture")
-                    .and_then(|t| t.attribute("textureName"))
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
-        p.texture.strength = f32_param("Texture/Pattern/Strength")
-            .or_else(|| f32_of("strength"))
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
-        // Krita 5+: `Texture/Strength/Value`; legacy `<Texture><strength>`.
-        // The scalar slider is the BASE strength; `texture_option.strength` is
-        // pinned to 1.0 so the curve (below) does not multiply it a second time
-        // (`texture_strength = texture.strength * dynamic`).
-        if let Some(v) = f32_param("Texture/Strength/Value") {
-            p.texture.strength = norm01(v);
-        }
-        // Texture Strength curve option (Krita 5 `Texture/Strength/*`): sensors,
-        // curve, useSameCurve, curveMode. The preset's `Texture/Strength/Value`
-        // (above) is the base; the option's own `strength` stays 1.0.
-        // The Texture Strength option's master switch in real Krita 5 presets is
-        // the oddly-spelled `PressureTexture/Strength/` (338/396 bundles). Save
-        // it as the master
-        // switch and re-impose it AFTER `map_curve_option_params_into`, which
-        // sets `is_checked = true` whenever any sensor is present — so an OFF
-        // switch (with a residual sensor) must win (same pattern as OptSlot and
-        // the Masked Brush Flow).
-        let tex_strength_on = bool_param("PressureTexture/Strength/");
-        if map_curve_option_params_into(&mut p.texture_option, &params, "Strength/", "Texture/") {
-            p.texture_option.strength = 1.0;
-            p.texture_option.strength_min = 0.0;
-            p.texture_option.strength_max = 1.0;
-            report
-                .mapped_fields
-                .push("texture strength dynamics".to_owned());
-        }
-        if let Some(on) = tex_strength_on {
-            p.texture_option.is_checked = on;
-            if !on {
-                p.texture_option.sensors.clear();
-            }
-            report.mapped_fields.push(format!(
-                "texture strength switch {}",
-                if on { "on" } else { "off" }
-            ));
-        }
-        // Scale is a multiplier of the texture's native size (1.00 = 1 texel per
-        // canvas px). Krita 5 stores `Texture/Pattern/Scale`, the legacy tag
-        // keeps the old name.
-        p.texture.scale = f32_param("Texture/Pattern/Scale")
-            .or_else(|| f32_of("scale"))
-            .unwrap_or(1.0)
-            .clamp(0.01, 10.0);
-        // Texturing mode (int index or enum name), and the sample adjustments.
-        // Krita 5 numbers these exactly as `KisTextureOptionData::TexturingMode`;
-        // modes the engine does not model are REPORTED, not silently folded into
-        // a wrong mode (the old code misread 2/3 as Darken/Lighten).
-        if let Some(v) = param("Texture/Pattern/TexturingMode") {
-            let mode = TexturingMode::from_str_or_index(v);
-            p.texture.mode = mode;
-            // Report EVERY mode the engine does not model faithfully (not just
-            // Lightness/Gradient). `is_supported()` is the single source of
-            // truth shared with the engine, so the still-unported modes
-            // (ColorDodge, LinearDodge/Burn, the Photoshop hard mixes) are
-            // reported too instead of being silently treated as "mapped".
-            if mode.is_supported() {
-                report.mapped_fields.push("texture mode".to_owned());
-            } else {
-                report
-                    .unsupported_fields
-                    .push(format!("Texture/Pattern/TexturingMode ({})", mode.label()));
-            }
-        }
-        // Krita writes `UseSoftTexturing`; accept the older `SoftTexturing` too.
-        if let Some(v) = bool_param("Texture/Pattern/UseSoftTexturing")
-            .or_else(|| bool_param("Texture/Pattern/SoftTexturing"))
-        {
-            p.texture.soft_texturing = v;
-        }
-        if let Some(v) = f32_param("Texture/Pattern/Brightness") {
-            p.texture.brightness = v.clamp(-1.0, 1.0);
-        }
-        if let Some(v) = f32_param("Texture/Pattern/Contrast") {
-            p.texture.contrast = v.clamp(0.0, 2.0);
-        }
-        if let Some(v) = f32_param("Texture/Pattern/NeutralPoint") {
-            p.texture.neutral_point = norm01(v);
-        }
-        if let Some(v) = param("Texture/Pattern/CutoffPolicy") {
-            p.texture.cutoff_policy = CutoffPolicy::from_str_or_index(v);
-        }
-        if let Some(v) = param("Texture/Pattern/CutoffLeft").and_then(|t| t.parse::<f32>().ok()) {
-            p.texture.cutoff_left = v.clamp(0.0, 255.0) as u8;
-        }
-        if let Some(v) = param("Texture/Pattern/CutoffRight").and_then(|t| t.parse::<f32>().ok()) {
-            p.texture.cutoff_right = v.clamp(0.0, 255.0) as u8;
-        }
-        // Offsets: two DISTINCT fields in Krita. `Texture/Pattern/OffsetX/Y` is
-        // the slider value (fixed offset); `Texture/Pattern/MaximumOffsetX/Y` is
-        // the per-stroke random spread used only when `isRandomOffsetX/Y` is on.
-        // Keep them separate (the old code overwrote the slider with the max).
-        p.texture.offset = (
-            f32_param("Texture/Pattern/OffsetX").unwrap_or(0.0),
-            f32_param("Texture/Pattern/OffsetY").unwrap_or(0.0),
-        );
-        p.texture.max_offset = (
-            f32_param("Texture/Pattern/MaximumOffsetX").unwrap_or(0.0),
-            f32_param("Texture/Pattern/MaximumOffsetY").unwrap_or(0.0),
-        );
-        p.texture.random_offset_x = bool_param("Texture/Pattern/isRandomOffsetX").unwrap_or(false);
-        p.texture.random_offset_y = bool_param("Texture/Pattern/isRandomOffsetY").unwrap_or(false);
-        if let Some(v) = bool_param("Texture/Pattern/Invert") {
-            p.texture.invert = v;
-        }
-        // Krita writes `AutoInvertOnErase`; accept `AutoInvertForEraser` too.
-        if let Some(v) = bool_param("Texture/Pattern/AutoInvertOnErase")
-            .or_else(|| bool_param("Texture/Pattern/AutoInvertForEraser"))
-        {
-            p.texture.auto_invert_for_eraser = v;
-        }
-        let mut resolved = false;
-        if !name.is_empty() {
-            if let Some(bitmap) = resolve_texture(catalog, &name) {
-                p.texture.bitmap = Some(bitmap);
-                report.mapped_fields.push(format!("texture: {name}"));
-                resolved = true;
-            }
-        }
-        if !resolved {
-            if let Some((bitmap, label)) =
-                resolve_texture_by_md5(catalog, md5_b64.as_deref(), md5_hex.as_deref())
-            {
-                p.texture.bitmap = Some(bitmap);
-                report
-                    .mapped_fields
-                    .push(format!("texture by md5: {label}"));
-                resolved = true;
-            }
-        }
-        if !resolved {
-            // Honest: never silently paint with the Checker placeholder — warn
-            // so a missing/empty texture reference is visible (UI banner shows it).
-            let what = match (&md5_b64, &md5_hex, &name) {
-                (Some(m), _, _) if !m.is_empty() => format!("md5 {m}"),
-                (_, Some(h), _) if !h.is_empty() => format!("md5sum {h}"),
-                (_, _, n) if !n.is_empty() => format!("'{n}'"),
-                _ => "empty reference".to_owned(),
-            };
-            p.texture.pattern = TexturePattern::Checker;
-            report
-                .warnings
-                .push(format!("texture not found ({what}); using Checker"));
-        }
-    }
+    texture_section::map_texture(&px, &mut p, catalog, &mut report);
 
     // ---- stabilisation / airbrush ---------------------------------------
-    let smoothing = param("smoothingType").and_then(|t| t.trim().parse::<i32>().ok());
+    let smoothing = px
+        .get("smoothingType")
+        .and_then(|t| t.trim().parse::<i32>().ok());
     if let Some(kind) = smoothing {
         p.stabilization = map_stabilization_params(&params, kind);
         if kind > 0 {
@@ -1014,12 +544,12 @@ pub fn map_preset_xml(
         .descendants()
         .any(|n| n.tag_name().name() == "Stabilizer")
     {
-        p.stabilization = map_stabilization(&doc);
+        p.stabilization = map_stabilization(px.doc);
         report.mapped_fields.push("stabilizer".to_owned());
     }
 
     // Color mix (Crita extension / legacy).
-    if let Some(v) = text_of("ColorMixMode") {
+    if let Some(v) = px.text_of("ColorMixMode") {
         p.color_mix_mode = match v.to_ascii_lowercase().as_str() {
             "spectral" => ColorMixMode::Spectral,
             "pbm" | "pigment" => ColorMixMode::Pbm,
@@ -1028,70 +558,7 @@ pub fn map_preset_xml(
         report.mapped_fields.push(format!("color_mix: {v}"));
     }
 
-    // ---- airbrush --------------------------------------------------------
-    // Real Krita 5 keys: `AirbrushOption/isAirbrushing` + `AirbrushOption/rate`
-    // and `PaintOpSettings/isAirbrushing` + `PaintOpSettings/rate` (the newer
-    // spelling), with legacy `airbrushEnabled`/`airbrushRate` as fallback.
-    //
-    // UNIT CONVERSION (critical): in Krita 5 the `.kpp` `…/rate` is the interval
-    // between dabs in MILLISECONDS (1000 = 1 dab/s = SLOW; 100 = 10 dab/s; the
-    // observed range is ~5..1000 ms). The Crita engine (`emit_airbrush`) treats
-    // `airbrush.rate` as FREQUENCY in Hz (`period = 1/rate`), so we MUST convert
-    // `ms -> Hz`: `rate_hz = 1000.0 / rate_ms`. Copying the ms value straight in
-    // turned a 1000 ms preset into 1000 dabs/s and exploded the hotpath.
-    //
-    // Both Krita families are read WITHOUT short-circuit so a preset carrying
-    // both consumes both (no `unmapped_keys` noise); legacy `airbrushRate`/`Rate`
-    // stay plain Hz for backward compatibility.
-    {
-        let ab_enabled = bool_param("AirbrushOption/isAirbrushing");
-        let ps_enabled = bool_param("PaintOpSettings/isAirbrushing");
-        let legacy_enabled = bool_param("airbrushEnabled");
-        let ab_rate_ms = f32_param("AirbrushOption/rate");
-        let ps_rate_ms = f32_param("PaintOpSettings/rate");
-        let legacy_rate_hz = f32_param("airbrushRate").or_else(|| f32_of("Rate"));
-        let ps_ignore = bool_param("PaintOpSettings/ignoreSpacing");
-        let ab_ignore = bool_param("AirbrushOption/ignoreSpacing");
-
-        let enabled = ab_enabled.or(ps_enabled).or(legacy_enabled);
-        let krita_rate_ms = ab_rate_ms.or(ps_rate_ms);
-        let rate_hz = match krita_rate_ms {
-            // ms -> Hz; guard 0 / NaN / inf so we never divide into inf/NaN.
-            Some(ms) => {
-                if ms > 0.0 && ms.is_finite() {
-                    1000.0 / ms
-                } else {
-                    crita_brush_engine::AIRBRUSH_RATE_MIN
-                }
-            }
-            // Legacy already in Hz.
-            None => legacy_rate_hz.unwrap_or(p.airbrush.rate),
-        };
-        let ignore = ps_ignore.or(ab_ignore);
-
-        if enabled.is_some()
-            || krita_rate_ms.is_some()
-            || legacy_rate_hz.is_some()
-            || ignore.is_some()
-        {
-            let mut airbrush = p.airbrush;
-            if let Some(on) = enabled {
-                airbrush.enabled = on;
-            }
-            if krita_rate_ms.is_some() || legacy_rate_hz.is_some() {
-                airbrush.rate = rate_hz.clamp(
-                    crita_brush_engine::AIRBRUSH_RATE_MIN,
-                    crita_brush_engine::AIRBRUSH_RATE_MAX,
-                );
-            }
-            // Krita: `ignoreSpacing` ("Override spacing") — turn off the
-            // distance spacing when the airbrush is on. Absent → false
-            // (KisAirbrushOptionData default).
-            airbrush.override_spacing = ignore.unwrap_or(false);
-            p.airbrush = airbrush;
-            report.mapped_fields.push("airbrush".to_owned());
-        }
-    }
+    map_airbrush(&px, &mut p, &mut report);
 
     // ---- report unsupported (present but no pixel-engine equivalent) -----
 
@@ -1102,20 +569,20 @@ pub fn map_preset_xml(
         let mut precision = p.precision;
         // Real Krita presets write BOTH the correct and the typo'd
         // `KisPresisionOption` key; read both so neither is left unconsumed.
-        let level_correct = f32_param("KisPrecisionOption/precisionLevel");
-        let level_typo = f32_param("KisPresisionOption/precisionLevel");
+        let level_correct = px.f32("KisPrecisionOption/precisionLevel");
+        let level_typo = px.f32("KisPresisionOption/precisionLevel");
         if let Some(level) = level_correct
             .or(level_typo)
-            .or_else(|| f32_param("BrushPrecision"))
+            .or_else(|| px.f32("BrushPrecision"))
         {
             precision.level = (level.round() as i64).clamp(1, 5) as u8;
         }
-        let auto_correct = bool_param("KisPrecisionOption/AutoPrecisionEnabled");
-        let auto_typo = bool_param("KisPresisionOption/AutoPrecisionEnabled");
+        let auto_correct = px.bool("KisPrecisionOption/AutoPrecisionEnabled");
+        let auto_typo = px.bool("KisPresisionOption/AutoPrecisionEnabled");
         if let Some(auto) = auto_correct
             .or(auto_typo)
-            .or_else(|| bool_param("useAutoPrecision"))
-            .or_else(|| bool_param("KisPrecisionOption/useAutoPrecision"))
+            .or_else(|| px.bool("useAutoPrecision"))
+            .or_else(|| px.bool("KisPrecisionOption/useAutoPrecision"))
         {
             precision.auto = auto;
         }
@@ -1123,7 +590,7 @@ pub fn map_preset_xml(
     }
 
     // Sharpness softness (Krita `Sharpness/softness`, 0..=100).
-    if let Some(v) = f32_param("Sharpness/softness") {
+    if let Some(v) = px.f32("Sharpness/softness") {
         p.sharpness_softness = v.clamp(0.0, 100.0) as u8;
         report.mapped_fields.push("sharpness softness".to_owned());
     }
@@ -1227,3 +694,70 @@ pub fn paintop_matches_engine(preset_paintop: Option<&str>, active_engine_id: &s
 
 #[cfg(test)]
 mod tests;
+
+fn map_airbrush(px: &PresetParams<'_, '_>, p: &mut PixelBrushParams, report: &mut KppImportReport) {
+    // ---- airbrush --------------------------------------------------------
+    // Real Krita 5 keys: `AirbrushOption/isAirbrushing` + `AirbrushOption/rate`
+    // and `PaintOpSettings/isAirbrushing` + `PaintOpSettings/rate` (the newer
+    // spelling), with legacy `airbrushEnabled`/`airbrushRate` as fallback.
+    //
+    // UNIT CONVERSION (critical): in Krita 5 the `.kpp` `…/rate` is the interval
+    // between dabs in MILLISECONDS (1000 = 1 dab/s = SLOW; 100 = 10 dab/s; the
+    // observed range is ~5..1000 ms). The Crita engine (`emit_airbrush`) treats
+    // `airbrush.rate` as FREQUENCY in Hz (`period = 1/rate`), so we MUST convert
+    // `ms -> Hz`: `rate_hz = 1000.0 / rate_ms`. Copying the ms value straight in
+    // turned a 1000 ms preset into 1000 dabs/s and exploded the hotpath.
+    //
+    // Both Krita families are read WITHOUT short-circuit so a preset carrying
+    // both consumes both (no `unmapped_keys` noise); legacy `airbrushRate`/`Rate`
+    // stay plain Hz for backward compatibility.
+    {
+        let ab_enabled = px.bool("AirbrushOption/isAirbrushing");
+        let ps_enabled = px.bool("PaintOpSettings/isAirbrushing");
+        let legacy_enabled = px.bool("airbrushEnabled");
+        let ab_rate_ms = px.f32("AirbrushOption/rate");
+        let ps_rate_ms = px.f32("PaintOpSettings/rate");
+        let legacy_rate_hz = px.f32("airbrushRate").or_else(|| px.f32_of("Rate"));
+        let ps_ignore = px.bool("PaintOpSettings/ignoreSpacing");
+        let ab_ignore = px.bool("AirbrushOption/ignoreSpacing");
+
+        let enabled = ab_enabled.or(ps_enabled).or(legacy_enabled);
+        let krita_rate_ms = ab_rate_ms.or(ps_rate_ms);
+        let rate_hz = match krita_rate_ms {
+            // ms -> Hz; guard 0 / NaN / inf so we never divide into inf/NaN.
+            Some(ms) => {
+                if ms > 0.0 && ms.is_finite() {
+                    1000.0 / ms
+                } else {
+                    crita_brush_engine::AIRBRUSH_RATE_MIN
+                }
+            }
+            // Legacy already in Hz.
+            None => legacy_rate_hz.unwrap_or(p.airbrush.rate),
+        };
+        let ignore = ps_ignore.or(ab_ignore);
+
+        if enabled.is_some()
+            || krita_rate_ms.is_some()
+            || legacy_rate_hz.is_some()
+            || ignore.is_some()
+        {
+            let mut airbrush = p.airbrush.clone();
+            if let Some(on) = enabled {
+                airbrush.enabled = on;
+            }
+            if krita_rate_ms.is_some() || legacy_rate_hz.is_some() {
+                airbrush.rate = rate_hz.clamp(
+                    crita_brush_engine::AIRBRUSH_RATE_MIN,
+                    crita_brush_engine::AIRBRUSH_RATE_MAX,
+                );
+            }
+            // Krita: `ignoreSpacing` ("Override spacing") — turn off the
+            // distance spacing when the airbrush is on. Absent → false
+            // (KisAirbrushOptionData default).
+            airbrush.override_spacing = ignore.unwrap_or(false);
+            p.airbrush = airbrush;
+            report.mapped_fields.push("airbrush".to_owned());
+        }
+    }
+}
