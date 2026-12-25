@@ -516,6 +516,7 @@ impl PixelBrush {
         // 17-arg `dab_coverage_at` per pixel measurably regressed big plain
         // dabs). Only the (rarer) textured/masked cases pay the helper call.
         let plain_cov = !tex_active && !masked_in_coverage;
+        let tex_lightness = tex_active && texture.mode == TexturingMode::Lightness;
         // Row pre-sampling only applies to a bound BITMAP texture (procedural
         // patterns keep the scalar per-pixel `texture_pattern_value_at`).
         let tex_bitmap_row = tex_active && texture.bitmap.as_ref().is_some_and(|b| b.is_valid());
@@ -552,6 +553,7 @@ impl PixelBrush {
             && !dither
             && !per_pixel_source
             && !blend_colour
+            && !tex_lightness
             && !force_generic_loop();
         if wash_span {
             let uniform = Rgba {
@@ -736,6 +738,7 @@ impl PixelBrush {
             && !dither
             && !per_pixel_source
             && !blend_colour
+            && !tex_lightness
             && !force_generic_loop();
         if buildup_fast && surface.row_mut(my0.max(0) as usize).is_some() {
             let is_normal = params.composite_op == crate::composite::BrushCompositeOp::Normal;
@@ -964,6 +967,29 @@ impl PixelBrush {
                     );
                     continue;
                 }
+                // Krita TexturingMode::Lightness: remap the dab RGB via the
+                // adjusted texture sample while leaving alpha/msk untouched.
+                let src = if tex_lightness && msk > 0.0 {
+                    let t = texture.adjust(
+                        texture_pattern_value_at(
+                            texture,
+                            px as f32 + 0.5,
+                            py as f32 + 0.5,
+                            texture_offset,
+                        ),
+                        erase,
+                    );
+                    let rgb =
+                        crate::color::apply_lightness_map([src.r, src.g, src.b], t, tex_strength);
+                    Rgba {
+                        r: rgb[0],
+                        g: rgb[1],
+                        b: rgb[2],
+                        a: src.a,
+                    }
+                } else {
+                    src
+                };
                 // Wash: indirect painting — accumulate the pure stroke colour
                 // (`src`, no `dst` lerp) into the stroke channel and recompose
                 // the visible pixel over the untouched baseline. Mixing with

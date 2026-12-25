@@ -2863,6 +2863,89 @@ mod precision_tests {
 }
 
 #[cfg(test)]
+mod texture_lightness_tests {
+    use super::super::*;
+    use crate::tip::GrayTile;
+    use crate::{Image, Rgba, Surface};
+
+    fn paint(tex: Option<GrayTile>) -> Image {
+        let mut p = PixelBrushParams {
+            size: 30.0,
+            opacity: 1.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
+        p.tip.auto_spacing = false;
+        p.color = Rgba {
+            r: 0.6,
+            g: 0.2,
+            b: 0.2,
+            a: 1.0,
+        };
+        if let Some(bitmap) = tex {
+            p.texture = Texture {
+                enabled: true,
+                mode: TexturingMode::Lightness,
+                strength: 1.0,
+                bitmap: Some(bitmap),
+                scale: 1.0,
+                ..Texture::default()
+            };
+        }
+        let mut img = Image::new(80, 80, Rgba::TRANSPARENT);
+        PixelBrush::new(p).dab(&mut img, 40.0, 40.0, 1.0);
+        img
+    }
+
+    fn luma(px: Rgba) -> f32 {
+        (px.r + px.g + px.b) / 3.0
+    }
+
+    #[test]
+    fn texturing_mode_lightness_recolors_without_changing_alpha() {
+        let clear = GrayTile::from_fn(2, 2, |_, _| 1.0); // texture = all white
+        let dark = GrayTile::from_fn(2, 2, |_, _| 0.0); // texture = all black
+        let plain = paint(None);
+        let with_clear = paint(Some(clear));
+        let with_dark = paint(Some(dark));
+
+        let (c, l, d) = (40usize, 40usize, 0usize); // center pixel
+        let _ = d;
+        let cp = plain.get(c, l);
+        let lp = with_clear.get(c, l);
+        let dp = with_dark.get(c, l);
+
+        // Alpha unchanged by the recolor (Krita: no alpha change).
+        assert!(
+            (cp.a - lp.a).abs() < 1e-5,
+            "alpha claro difere: {} vs {}",
+            cp.a,
+            lp.a
+        );
+        assert!(
+            (cp.a - dp.a).abs() < 1e-5,
+            "alpha escuro difere: {} vs {}",
+            cp.a,
+            dp.a
+        );
+
+        // Light texture -> lighter; dark texture -> darker (than no texture).
+        assert!(
+            luma(lp) > luma(cp) + 1e-3,
+            "textura clara deve clarear: {} vs {}",
+            luma(lp),
+            luma(cp)
+        );
+        assert!(
+            luma(dp) < luma(cp) - 1e-3,
+            "textura escura deve escurecer: {} vs {}",
+            luma(dp),
+            luma(cp)
+        );
+    }
+}
+
+#[cfg(test)]
 mod sampled_tip_dab_tests {
     use super::super::*;
     use crate::tip::{BrushType, GrayTile, SampledTip};
