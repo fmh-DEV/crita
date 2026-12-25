@@ -87,6 +87,8 @@ pub enum BrushCompositeOp {
     Subtract,
     Difference,
     Exclusion,
+    /// Krita's `COMPOSITE_PARALLEL` (`CFParallel`): `2 / (1/dst + 1/src)`.
+    Parallel,
 }
 
 impl BrushCompositeOp {
@@ -114,6 +116,7 @@ impl BrushCompositeOp {
         BrushCompositeOp::Subtract,
         BrushCompositeOp::Difference,
         BrushCompositeOp::Exclusion,
+        BrushCompositeOp::Parallel,
     ];
 
     /// The mode's human label, as Krita shows it.
@@ -141,6 +144,7 @@ impl BrushCompositeOp {
             BrushCompositeOp::Subtract => "Subtract",
             BrushCompositeOp::Difference => "Difference",
             BrushCompositeOp::Exclusion => "Exclusion",
+            BrushCompositeOp::Parallel => "Parallel",
         }
     }
 
@@ -170,6 +174,7 @@ impl BrushCompositeOp {
             BrushCompositeOp::HardLight => BlendCategory::Lighten,
             BrushCompositeOp::Subtract | BrushCompositeOp::Difference => BlendCategory::Negative,
             BrushCompositeOp::Exclusion => BlendCategory::Misc,
+            BrushCompositeOp::Parallel => BlendCategory::Mix,
         }
     }
 
@@ -203,6 +208,7 @@ impl BrushCompositeOp {
             BrushCompositeOp::Subtract => "subtract",
             BrushCompositeOp::Difference => "difference",
             BrushCompositeOp::Exclusion => "exclusion",
+            BrushCompositeOp::Parallel => "parallel",
         }
     }
 
@@ -246,6 +252,7 @@ impl BrushCompositeOp {
             "subtract" => BrushCompositeOp::Subtract,
             "diff" | "difference" => BrushCompositeOp::Difference,
             "exclusion" => BrushCompositeOp::Exclusion,
+            "parallel" => BrushCompositeOp::Parallel,
             _ => return None,
         })
     }
@@ -328,6 +335,11 @@ impl BrushCompositeOp {
             BrushCompositeOp::Saturation => set_lum(set_sat(d, sat(s)), lum(d)),
             BrushCompositeOp::Color => set_lum(s, lum(d)),
             BrushCompositeOp::Luminosity => set_lum(d, lum(s)),
+            BrushCompositeOp::Parallel => [
+                parallel(d[0], s[0]),
+                parallel(d[1], s[1]),
+                parallel(d[2], s[2]),
+            ],
         }
     }
 }
@@ -384,6 +396,17 @@ fn divide(d: f32, s: f32) -> f32 {
         1.0
     } else {
         clamp01(d / s)
+    }
+}
+
+/// Krita `CFParallel` (`KoCompositeOpFunctions.h:614`):
+/// `0` if either channel is unsafe as divisor, else `clamp(2 / (1/dst + 1/src))`.
+#[inline]
+fn parallel(d: f32, s: f32) -> f32 {
+    if d <= f32::EPSILON || s <= f32::EPSILON {
+        0.0
+    } else {
+        clamp01(2.0 / (1.0 / d + 1.0 / s))
     }
 }
 
@@ -634,5 +657,21 @@ mod tests {
         ] {
             assert!(favs.contains(&want), "favorites missing {want}: {favs:?}");
         }
+    }
+
+    #[test]
+    fn parallel_matches_krita_cfparallel() {
+        let op = BrushCompositeOp::Parallel;
+        assert_eq!(BrushCompositeOp::from_krita_id("parallel"), Some(op));
+        assert_eq!(op.krita_id(), "parallel");
+        assert_eq!(op.category(), BlendCategory::Mix);
+        assert_eq!(
+            op.blend_rgb([0.0, 0.5, 1.0], [0.5, 0.0, 0.5]),
+            [0.0, 0.0, 2.0 / 3.0]
+        );
+        let same = op.blend_rgb([0.4, 0.4, 0.4], [0.4, 0.4, 0.4]);
+        assert!((same[0] - 0.4).abs() < 1e-6);
+        let h = op.blend_rgb([0.2, 0.2, 0.2], [0.8, 0.8, 0.8]);
+        assert!((h[0] - 0.32).abs() < 1e-6);
     }
 }
