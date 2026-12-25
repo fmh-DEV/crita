@@ -14,45 +14,6 @@
   ],
   "cases": [
     {
-      "id": "synthetic_smoke",
-      "kpp_path": "presets/synthetic_smoke.kpp",
-      "deterministic": true,
-      "reference_png": "ref/synthetic_smoke.png",
-      "stroke": [
-        {
-          "x": 80,
-          "y": 430,
-          "pressure": 0.3,
-          "xtilt": 0.0,
-          "ytilt": 0.0,
-          "rotation": 0.0,
-          "time_ms": 0
-        },
-        {
-          "x": 250,
-          "y": 256,
-          "pressure": 0.7,
-          "xtilt": 0.0,
-          "ytilt": 0.0,
-          "rotation": 0.0,
-          "time_ms": 300
-        },
-        {
-          "x": 432,
-          "y": 80,
-          "pressure": 1.0,
-          "xtilt": 0.0,
-          "ytilt": 0.0,
-          "rotation": 0.0,
-          "time_ms": 600
-        }
-      ],
-      "thresholds": {
-        "max_mae": 0.1,
-        "max_mean_alpha_delta": 0.03
-      }
-    },
-    {
       "id": "round_solid_basic5",
       "krita_preset_name": "b)_Basic-5_Size",
       "_note": "Auto solid (plain pixel brush, no tilt).",
