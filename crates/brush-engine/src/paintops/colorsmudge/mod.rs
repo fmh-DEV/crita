@@ -265,6 +265,18 @@ mod tests {
         assert!((r.dulling_rate_opacity - 0.8 * 0.6 * 0.5).abs() < 1e-6);
         assert!((r.smear_rate_opacity - 0.6 * 0.5).abs() < 1e-6);
 
+        // NewEngine with smear_alpha=false: the smear pass uses OVER, but the
+        // final blit is always COPY (Krita Base::finalCompositeOp ignores
+        // smearAlpha; only MaskLegacy returns OVER).
+        let p_no_sa = ColorSmudgeParams {
+            use_new_engine: true,
+            smear_alpha: false,
+            ..Default::default()
+        };
+        let r_no_sa = krita::compute_rates(&p_no_sa, 0.5, 0.6, 0.8);
+        assert!(!r_no_sa.smear_copy);
+        assert!(r_no_sa.final_copy);
+
         // Legacy: linear colorRate, final_opacity = sr*op, smear_copy = true.
         p.use_new_engine = false;
         p.max_smudge_rate = 0.3;

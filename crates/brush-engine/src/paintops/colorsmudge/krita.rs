@@ -37,7 +37,10 @@ pub fn compute_rates(
     if params.use_new_engine {
         SmudgeRates {
             smear_copy: params.smear_alpha,
-            final_copy: params.smear_alpha,
+            // Krita `KisColorSmudgeStrategyBase::finalCompositeOp` always
+            // returns COMPOSITE_COPY; only MaskLegacy overrides it with
+            // `smearAlpha ? COPY : OVER`.
+            final_copy: true,
             final_opacity: 1.0,
             smear_rate_opacity: (sr * op).clamp(0.0, 1.0),
             dulling_rate_opacity: (0.8 * sr * op).clamp(0.0, 1.0),

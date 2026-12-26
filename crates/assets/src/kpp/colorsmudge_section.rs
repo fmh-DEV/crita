@@ -59,17 +59,15 @@ pub(super) fn map_colorsmudge(
             .mapped_fields
             .push(format!("smudge rate: {clamped:.3}"));
     }
-    // PressureSmudgeRate switch. Krita `kis_colorsmudgeop.cpp:197` reads
-    // `isChecked() ? computeSizeLikeValue(info) : 1.0` (unchecked → full rate,
-    // and `maxSmudgeRate = strengthValue()` is never gated); CS3c applies the
-    // requested gate (zero the rate and the max strength when unchecked) —
-    // revisit if a preset ships `PressureSmudgeRate=false`.
+    // PressureSmudgeRate switch. Krita `kis_colorsmudgeop.cpp:198-199`:
+    //   `const qreal smudgeRate = m_smudgeRateOption.isChecked() ? ... : 1.0;`
+    //   `const qreal maxSmudgeRate = m_smudgeRateOption.strengthValue();`
+    // So unchecked → full rate (1.0) and the max strength is NOT gated.
     if px.bool("PressureSmudgeRate") == Some(false) {
-        cs.smudge_rate = 0.0;
-        cs.max_smudge_rate = 0.0;
+        cs.smudge_rate = 1.0;
         report
             .mapped_fields
-            .push("smudge rate gated off (PressureSmudgeRate=false)".to_owned());
+            .push("smudge rate unchecked (PressureSmudgeRate=false -> 1.0)".to_owned());
     }
 
     // ColorRateValue (0..=1). Intentionally leaves ColorRateUseCurve /
