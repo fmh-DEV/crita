@@ -3073,6 +3073,10 @@ fn map_preset_xml_typed_dispatches_by_paintop_id() {
                 "spacing {}",
                 params.spacing
             );
+            assert!(
+                params.krita_engine,
+                "preset colorsmudge importado deve usar krita_engine"
+            );
             assert_eq!(base.size, cs_leg.size);
             assert_eq!(base.opacity, cs_leg.opacity);
         }
@@ -3086,4 +3090,102 @@ fn map_preset_xml_typed_dispatches_by_paintop_id() {
     assert!(!un.is_supported());
     assert!(un.as_pixel().is_none());
     assert_eq!(un.into_pixel_or_fallback().size, un_leg.size);
+}
+
+#[test]
+fn colorsmudge_maps_modes_engines_and_radius_versions() {
+    use crita_brush_engine::SmudgeMode;
+
+    let extract = |xml: &str| {
+        let mut cat = Catalog::default();
+        let (preset, report) = map_preset_xml_typed(xml, &mut cat, Some("CS")).unwrap();
+        match preset {
+            ImportedPreset::ColorSmudge { params, .. } => (params, report),
+            other => panic!("esperado ColorSmudge, veio {other:?}"),
+        }
+    };
+
+    // 1. Legacy v1 (no SmudgeRadiusVersion → v1 percentages, radius up to 3.0).
+    let legacy_v1 = r#"<Preset paintopid="colorsmudge" name="CS">
+        <param name="SmudgeRateMode" type="int">1</param>
+        <param name="SmudgeRateUseNewEngine" type="bool">false</param>
+        <param name="SmudgeRateSmearAlpha" type="bool">false</param>
+        <param name="SmudgeRateValue" type="float">0.6</param>
+        <param name="ColorRateValue" type="float">0.35</param>
+        <param name="SmudgeRadiusValue" type="float">250.0</param>
+        <ColorMixMode>pbm</ColorMixMode>
+    </Preset>"#;
+    let (cs, rep) = extract(legacy_v1);
+    assert!(cs.krita_engine);
+    assert_eq!(cs.mode, SmudgeMode::Dulling);
+    assert!(!cs.use_new_engine);
+    assert!(!cs.smear_alpha);
+    assert!(
+        (cs.smudge_rate - 0.6).abs() < 1e-6,
+        "smudge_rate {}",
+        cs.smudge_rate
+    );
+    assert!(
+        (cs.max_smudge_rate - 0.6).abs() < 1e-6,
+        "max_smudge_rate {}",
+        cs.max_smudge_rate
+    );
+    assert!(
+        (cs.color_rate - 0.35).abs() < 1e-6,
+        "color_rate {}",
+        cs.color_rate
+    );
+    assert!(
+        (cs.smudge_radius - 2.5).abs() < 1e-4,
+        "radius {} (v1 divide by 100, legacy allows up to 3.0)",
+        cs.smudge_radius
+    );
+    assert_eq!(cs.color_mix_mode, ColorMixMode::Pbm);
+    for key in [
+        "SmudgeRateMode",
+        "SmudgeRateUseNewEngine",
+        "SmudgeRateSmearAlpha",
+        "SmudgeRateValue",
+        "ColorRateValue",
+        "SmudgeRadiusValue",
+    ] {
+        assert!(
+            !rep.unmapped_keys.iter().any(|k| k == key),
+            "{key} não deve ficar unmapped: {:?}",
+            rep.unmapped_keys
+        );
+    }
+
+    // 2. NewEngine v2 with an out-of-range radius → clamped to 1.0.
+    let new_v2_clamped = r#"<Preset paintopid="colorsmudge" name="CS">
+        <param name="SmudgeRadiusVersion" type="int">2</param>
+        <param name="SmudgeRadiusValue" type="float">1.5</param>
+        <param name="SmudgeRateMode" type="int">0</param>
+        <param name="SmudgeRateUseNewEngine" type="bool">true</param>
+    </Preset>"#;
+    let (cs, _) = extract(new_v2_clamped);
+    assert_eq!(cs.mode, SmudgeMode::Smearing);
+    assert!(cs.use_new_engine);
+    assert!(
+        cs.smear_alpha,
+        "SmudgeRateSmearAlpha ausente → default true"
+    );
+    assert!(
+        (cs.smudge_radius - 1.0).abs() < 1e-6,
+        "radius {} (NewEngine clampa em 1.0)",
+        cs.smudge_radius
+    );
+
+    // 3. NewEngine v2 inside the range → not divided by 100.
+    let new_v2_in_range = r#"<Preset paintopid="colorsmudge" name="CS">
+        <param name="SmudgeRadiusVersion" type="int">2</param>
+        <param name="SmudgeRadiusValue" type="float">0.45</param>
+        <param name="SmudgeRateUseNewEngine" type="bool">true</param>
+    </Preset>"#;
+    let (cs, _) = extract(new_v2_in_range);
+    assert!(
+        (cs.smudge_radius - 0.45).abs() < 1e-6,
+        "radius {} (v2 não divide por 100)",
+        cs.smudge_radius
+    );
 }

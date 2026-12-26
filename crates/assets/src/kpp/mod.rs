@@ -26,6 +26,7 @@ use crate::Catalog;
 // Cohesive private submodules (mechanical split; items re-imported below).
 mod audit;
 mod brush_def;
+mod colorsmudge_section;
 mod dynamics_section;
 mod masked_section;
 mod options;
@@ -675,6 +676,12 @@ pub fn map_preset_xml_typed(
         report.mapped_fields.push("sharpness softness".to_owned());
     }
 
+    let colorsmudge_params = if is_colorsmudge_paintop(&paintop_id) {
+        Some(colorsmudge_section::map_colorsmudge(&px, &p, &mut report))
+    } else {
+        None
+    };
+
     // ---- unmapped-key audit + unsupported -------------------------------
     let consumed = take_consumed_keys();
     report_unsupported(&params, &doc, &mut report, &consumed, is_pixel);
@@ -686,13 +693,7 @@ pub fn map_preset_xml_typed(
     }
     let preset = if is_pixel {
         ImportedPreset::Pixel(Box::new(p))
-    } else if is_colorsmudge_paintop(&paintop_id) {
-        let params = crita_brush_engine::ColorSmudgeParams {
-            size: p.size,
-            opacity: p.opacity,
-            spacing: p.spacing,
-            ..crita_brush_engine::ColorSmudgeParams::default()
-        };
+    } else if let Some(params) = colorsmudge_params {
         ImportedPreset::ColorSmudge {
             params,
             base: Box::new(p),
