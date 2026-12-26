@@ -12,8 +12,8 @@
 //! The pure helpers (manifest parsing, metrics, side-by-side composition) are
 //! covered by normal `cargo test -p crita-assets` unit tests below.
 
-use crita_assets::{import_kpp, Catalog};
-use crita_brush_engine::{Image, PaintOp, PenSample, PixelBrush, Rgba};
+use crita_assets::{import_kpp_typed, Catalog, ImportedPreset};
+use crita_brush_engine::{ColorSmudgeBrush, Image, PaintOp, PenSample, PixelBrush, Rgba, Surface};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -44,6 +44,9 @@ pub struct Case {
     pub reference_png: Option<String>,
     #[serde(default)]
     pub stroke: Vec<StrokeSample>,
+    /// Optional initial ink rectangles painted before the stroke (smudge parity).
+    #[serde(default)]
+    pub init_regions: Vec<InitRegion>,
     #[serde(default)]
     pub thresholds: Thresholds,
 }
@@ -52,6 +55,15 @@ pub struct Case {
 pub struct Thresholds {
     pub max_mae: Option<f64>,
     pub max_mean_alpha_delta: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct InitRegion {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub rgb: [u8; 3],
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -333,6 +345,28 @@ fn catalog_from_env() -> Catalog {
     }
 }
 
+/// Paints the manifest's `init_regions` (opaque initial ink rectangles) into
+/// `img`, clipped to the canvas.
+fn paint_init_regions(img: &mut Image, regions: &[InitRegion]) {
+    let (w, h) = (img.width(), img.height());
+    for reg in regions {
+        let x0 = (reg.x as usize).min(w);
+        let y0 = (reg.y as usize).min(h);
+        let x1 = reg.x.saturating_add(reg.w).min(w as u32) as usize;
+        let y1 = reg.y.saturating_add(reg.h).min(h as u32) as usize;
+        let c = Rgba::rgb(
+            f32::from(reg.rgb[0]) / 255.0,
+            f32::from(reg.rgb[1]) / 255.0,
+            f32::from(reg.rgb[2]) / 255.0,
+        );
+        for py in y0..y1 {
+            for px in x0..x1 {
+                img.set_pixel(px, py, c);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Runner (ignored; needs KRITA_PARITY_DIR + files on disk)
 // ---------------------------------------------------------------------------
@@ -378,7 +412,7 @@ fn krita_parity() {
 
     for case in &manifest.cases {
         let kpp = dir.join(&case.kpp_path);
-        let (params, rep) = match import_kpp(&kpp, &mut catalog) {
+        let (preset, rep) = match import_kpp_typed(&kpp, &mut catalog) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[{}] import error: {e}", case.id);
@@ -414,27 +448,44 @@ fn krita_parity() {
             f32::from(bg[2]) / 255.0,
         );
         let mut img = Image::new(w, h, bg_rgba);
-        let mut params = params;
-        params.color = Rgba::rgb(
+        paint_init_regions(&mut img, &case.init_regions);
+        let fg_rgba = Rgba::rgb(
             f32::from(fg[0]) / 255.0,
             f32::from(fg[1]) / 255.0,
             f32::from(fg[2]) / 255.0,
         );
-        params.background = bg_rgba;
-        let mut brush = PixelBrush::new(params);
         let t0 = Instant::now();
-        for s in &case.stroke {
-            let pen = s.to_pen();
-            brush.line_to(&mut img, &pen);
-            if s.is_hold {
-                // Hold still for 1 s in 16 ms ticks (airbrush).
-                for _ in 0..63 {
-                    brush.airbrush_tick(&mut img, 0.016);
+        let dabs = match preset {
+            ImportedPreset::Pixel(params)
+            | ImportedPreset::Unsupported {
+                fallback: params, ..
+            } => {
+                let mut params = *params;
+                params.color = fg_rgba;
+                params.background = bg_rgba;
+                let mut brush = PixelBrush::new(params);
+                for s in &case.stroke {
+                    let pen = s.to_pen();
+                    brush.line_to(&mut img, &pen);
+                    if s.is_hold {
+                        // Hold still for 1 s in 16 ms ticks (airbrush).
+                        for _ in 0..63 {
+                            brush.airbrush_tick(&mut img, 0.016);
+                        }
+                    }
                 }
+                brush.dab_count()
             }
-        }
+            ImportedPreset::ColorSmudge { mut params, .. } => {
+                params.color = fg_rgba;
+                let mut brush = ColorSmudgeBrush::new(params);
+                for s in &case.stroke {
+                    brush.line_to(&mut img, &s.to_pen());
+                }
+                case.stroke.len() as u32
+            }
+        };
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let dabs = brush.dab_count();
         let crita_px = render_crita(&img);
 
         let crita_path = out_dir.join(format!("{}_crita.png", case.id));
@@ -614,6 +665,40 @@ mod tests {
         assert_eq!(c.stroke[1].xtilt, 0.2);
         assert_eq!(c.stroke[1].time_ms, 40.0);
         assert_eq!(c.thresholds.max_mae, Some(0.05));
+    }
+
+    #[test]
+    fn manifest_parses_optional_init_regions() {
+        // Absent → empty (the 52 existing cases stay unchanged).
+        let m: Manifest = serde_json::from_str(SAMPLE).unwrap();
+        assert!(m.cases[0].init_regions.is_empty());
+
+        // Present → parsed verbatim.
+        let with_regions = r#"{
+            "canvas_width": 64,
+            "canvas_height": 48,
+            "background_rgb": [255, 255, 255],
+            "fg_rgb": [20, 20, 26],
+            "cases": [
+                {
+                    "id": "smudge",
+                    "kpp_path": "presets/smudge.kpp",
+                    "init_regions": [{"x": 0, "y": 0, "w": 256, "h": 512, "rgb": [220, 40, 40]}],
+                    "stroke": [{"x": 8, "y": 8}]
+                }
+            ]
+        }"#;
+        let m2: Manifest = serde_json::from_str(with_regions).unwrap();
+        assert_eq!(
+            m2.cases[0].init_regions,
+            vec![InitRegion {
+                x: 0,
+                y: 0,
+                w: 256,
+                h: 512,
+                rgb: [220, 40, 40],
+            }]
+        );
     }
 
     #[test]

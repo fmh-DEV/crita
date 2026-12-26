@@ -246,6 +246,30 @@ def validate_render_payload(payload):
             }
         )
     out["stroke"] = norm_stroke
+    # Optional initial ink rectangles painted before the stroke (smudge parity).
+    regions = payload.get("init_regions") or []
+    if not isinstance(regions, list):
+        return None, "init_regions must be a list"
+    if len(regions) > 64:
+        return None, "init_regions too many (>64)"
+    norm_regions = []
+    for i, reg in enumerate(regions):
+        if not isinstance(reg, dict):
+            return None, "init_regions[%d] must be an object" % i
+        try:
+            x = int(reg["x"])
+            y = int(reg["y"])
+            rw = int(reg["w"])
+            rh = int(reg["h"])
+            rgb = [int(c) for c in reg["rgb"]]
+        except Exception:
+            return None, "init_regions[%d] needs int x,y,w,h and rgb" % i
+        if x < 0 or y < 0 or rw < 1 or rh < 1:
+            return None, "init_regions[%d] needs x,y >= 0 and w,h >= 1" % i
+        if len(rgb) != 3 or not all(0 <= c <= 255 for c in rgb):
+            return None, "init_regions[%d].rgb must be 3 ints in 0..255" % i
+        norm_regions.append({"x": x, "y": y, "w": rw, "h": rh, "rgb": rgb})
+    out["init_regions"] = norm_regions
     out["output_png"] = payload.get("output_png")
     return out, None
 

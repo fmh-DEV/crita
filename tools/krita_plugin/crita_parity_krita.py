@@ -92,6 +92,19 @@ def _fill_layer_bg(layer, w, h, rgb):
     layer.setPixelData(bytes([r, g, b, 255]) * (w * h), 0, 0, w, h)
 
 
+def _apply_init_regions(layer, w, h, regions):
+    """Paint opaque initial ink rectangles via setPixelData (clipped to canvas)."""
+    for reg in (regions or []):
+        rx = max(0, int(reg["x"]))
+        ry = max(0, int(reg["y"]))
+        rw = min(w, int(reg["x"]) + int(reg["w"])) - rx
+        rh = min(h, int(reg["y"]) + int(reg["h"])) - ry
+        if rw <= 0 or rh <= 0:
+            continue
+        r, g, b = int(reg["rgb"][0]), int(reg["rgb"][1]), int(reg["rgb"][2])
+        layer.setPixelData(bytes([r, g, b, 255]) * (rw * rh), rx, ry, rw, rh)
+
+
 def _set_foreground(view, rgb):
     qc = QColor(int(rgb[0]), int(rgb[1]), int(rgb[2]))
     try:
@@ -268,6 +281,7 @@ def render(payload, allowed_roots=None):
             layer = doc.createNode("paint", "paintlayer")
             root.addChildNode(layer, None)
         _fill_layer_bg(layer, w, h, bg)
+        _apply_init_regions(layer, w, h, payload.get("init_regions"))
         try:
             doc.setBackgroundColor(QColor(bg[0], bg[1], bg[2]))
         except Exception:
@@ -348,6 +362,7 @@ def prepare_manual(payload, parity_dir):
         if not kids:
             root.addChildNode(layer, None)
         _fill_layer_bg(layer, w, h, bg)
+        _apply_init_regions(layer, w, h, payload.get("init_regions"))
         try:
             doc.setBackgroundColor(QColor(bg[0], bg[1], bg[2]))
         except Exception:
@@ -428,6 +443,7 @@ def run_manifest(parity_dir):
             "preset_name": case.get("krita_preset_name"),
             "kpp_path": os.path.join(parity_dir, case["kpp_path"]) if case.get("kpp_path") else None,
             "stroke": case.get("stroke", []),
+            "init_regions": case.get("init_regions", []),
             "output_png": case.get("reference_png") or ("ref/%s.png" % cid),
         }
         # Resolve output_png relative to parity_dir, then validate it is inside.
