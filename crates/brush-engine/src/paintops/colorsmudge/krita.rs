@@ -15,7 +15,7 @@ use crate::sensors::{SensorInput, StrokeMetrics};
 use crate::surface::{Rgba, Surface};
 use crate::tip::BrushType;
 
-use super::params::{ColorSmudgeParams, SmudgeMode};
+use super::params::{ColorSmudgeCurves, ColorSmudgeParams, SmudgeMode};
 
 /// The per-dab composite op / opacity set computed by the Krita strategies.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -256,6 +256,9 @@ pub(super) struct KritaDabCtx<'a> {
     /// sampled `.gbr`/`.gih`/`.png`) plus `ratio`/`rotation`/`softness`/`mirror`/
     /// `scatter`/`size` dynamics. `None` = legacy circular mask.
     pub(super) base: Option<&'a PixelBrushParams>,
+    /// Pressure/sensor curves for `SmudgeRate`/`ColorRate`/`SmudgeRadius`
+    /// (Krita `KisColorSmudgeOp` options). `None` = the scalar params apply.
+    pub(super) curves: Option<&'a ColorSmudgeCurves>,
     /// Sensor input of this dab (built from the `PenSample` by the caller).
     pub(super) input: SensorInput,
     /// Per-stroke sensor accumulators.
@@ -368,7 +371,41 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     let src_left = dst_left + off_x;
     let src_top = dst_top + off_y;
 
-    let rates = compute_rates(params, opacity, params.smudge_rate, params.color_rate);
+    // ---- Krita `kis_colorsmudgeop.cpp:172,197-199` ----------------------
+    // Each option is `isChecked ? params.scalar * sizeLikeValue : fallback`,
+    // where the fallbacks are `1.0` (smudge rate), `0.0` (color rate) and
+    // `0.0` (radius). Without curves the scalars apply verbatim.
+    let (eff_smudge_rate, eff_color_rate, eff_smudge_radius) = match ctx.curves {
+        Some(c) => {
+            let sr = if c.smudge_rate.is_checked {
+                (params.smudge_rate
+                    * c.smudge_rate.size_like_value(&ctx.input, ctx.metrics, true) as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let cr = if c.color_rate.is_checked {
+                (params.color_rate
+                    * c.color_rate.size_like_value(&ctx.input, ctx.metrics, true) as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let max_rad = if params.use_new_engine { 1.0 } else { 3.0 };
+            let rad = if c.smudge_radius.is_checked {
+                (params.smudge_radius
+                    * c.smudge_radius
+                        .size_like_value(&ctx.input, ctx.metrics, true)
+                        as f32)
+                    .clamp(0.0, max_rad)
+            } else {
+                0.0
+            };
+            (sr, cr, rad)
+        }
+        None => (params.smudge_rate, params.color_rate, params.smudge_radius),
+    };
+    let rates = compute_rates(params, opacity, eff_smudge_rate, eff_color_rate);
 
     ctx.blend_buf.clear();
     ctx.blend_buf.resize(mw * mh, Rgba::TRANSPARENT);
@@ -384,7 +421,7 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
             src_left,
             src_top,
             &mask,
-            params.smudge_radius,
+            eff_smudge_radius,
             params.use_new_engine,
         ))
     } else {

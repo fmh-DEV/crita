@@ -2,7 +2,7 @@
 //! Called only for `colorsmudge` / `ColorSmudgeOp` presets so Pixel Engine key
 //! consumption and audit reports stay untouched.
 
-use crita_brush_engine::{ColorSmudgeParams, PixelBrushParams, SmudgeMode};
+use crita_brush_engine::{ColorSmudgeCurves, ColorSmudgeParams, PixelBrushParams, SmudgeMode};
 
 use super::{KppImportReport, PresetParams};
 
@@ -13,7 +13,7 @@ pub(super) fn map_colorsmudge(
     px: &PresetParams<'_, '_>,
     base: &PixelBrushParams,
     report: &mut KppImportReport,
-) -> ColorSmudgeParams {
+) -> (ColorSmudgeParams, ColorSmudgeCurves) {
     let mut cs = ColorSmudgeParams {
         size: base.size,
         opacity: base.opacity,
@@ -113,5 +113,42 @@ pub(super) fn map_colorsmudge(
             .push("smudge radius gated off (PressureSmudgeRadius=false -> 0.0)".to_owned());
     }
 
-    cs
+    // ---- pressure/sensor curves for the three smudge-specific options ------
+    // Krita `kis_colorsmudgeop.cpp:172,197-199`: each option is
+    // `isChecked ? params.scalar * sizeLikeValue : fallback`. The scalars live
+    // in `ColorSmudgeParams`, so the curve's own strength is forced to 1.0 here
+    // (avoids a double multiplication).
+    let mut curves = ColorSmudgeCurves::default();
+    for (opt_name, slot) in [
+        ("SmudgeRate", 0usize),
+        ("ColorRate", 1),
+        ("SmudgeRadius", 2),
+    ] {
+        let explicit_on = px.bool(&format!("Pressure{opt_name}"));
+        let opt = match slot {
+            0 => &mut curves.smudge_rate,
+            1 => &mut curves.color_rate,
+            _ => &mut curves.smudge_radius,
+        };
+        if let Some(on) = explicit_on {
+            opt.is_checked = on;
+            if !on {
+                opt.sensors.clear();
+            }
+        }
+        if super::options::map_curve_option_params_into(opt, px.params, opt_name, "") {
+            report.mapped_fields.push(format!("{opt_name} dynamics"));
+        }
+        // `Pressure<Opt>` is authoritative (same rule as dynamics_section.rs):
+        // a residual `<Sensor><Opt>` flag must not re-enable a disabled option.
+        if explicit_on == Some(false) {
+            opt.is_checked = false;
+            opt.sensors.clear();
+        }
+        // The scalar slider already carries the magnitude; the curve is a pure
+        // 0..=1 multiplier.
+        opt.strength = 1.0;
+    }
+
+    (cs, curves)
 }

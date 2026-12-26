@@ -4,6 +4,28 @@
 use crate::color::ColorMixMode;
 use crate::surface::Rgba;
 
+/// Dynamic pressure/sensor curve options for Krita 6.0.2.1 Color Smudge.
+/// Each option stores `strength = 1.0` so `size_like_value` yields a pure
+/// 0..=1 multiplier applied on top of the scalar `ColorSmudgeParams` slider.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorSmudgeCurves {
+    pub smudge_rate: crate::sensors::CurveOption,
+    pub color_rate: crate::sensors::CurveOption,
+    pub smudge_radius: crate::sensors::CurveOption,
+}
+
+impl Default for ColorSmudgeCurves {
+    fn default() -> Self {
+        // Krita's option ids are the `.kpp` key suffixes; the importer reads
+        // `SmudgeRate*`, `ColorRate*` and `SmudgeRadius*` under these names.
+        ColorSmudgeCurves {
+            smudge_rate: crate::sensors::CurveOption::new("SmudgeRate"),
+            color_rate: crate::sensors::CurveOption::new("ColorRate"),
+            smudge_radius: crate::sensors::CurveOption::new("SmudgeRadius"),
+        }
+    }
+}
+
 /// `SmudgeRateMode` (Krita `KisSmudgeLengthOptionData::Mode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SmudgeMode {

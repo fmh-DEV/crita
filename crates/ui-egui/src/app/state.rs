@@ -887,7 +887,7 @@ impl CritaApp {
         );
 
         // A `.kpp` preset mapped by the panel is installed into the active brush.
-        if let Some((params, colorsmudge, _unsupported, name)) =
+        if let Some((params, colorsmudge, colorsmudge_curves, _unsupported, name)) =
             self.asset_manager.preset_to_apply.take()
         {
             // Preserve the current colour (foreground comes from the picker).
@@ -897,6 +897,7 @@ impl CritaApp {
             // Color Smudge: the preset's smudge-specific params ride alongside
             // the shared brush (size/opacity/spacing/colour/mix/tip/texture).
             self.tools.colorsmudge = colorsmudge;
+            self.tools.colorsmudge_curves = colorsmudge_curves;
             // Keep the editor's mirror in step so the panel never shows stale
             // values from the preset applied before this one.
             if let Some(cs) = colorsmudge {

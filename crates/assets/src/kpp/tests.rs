@@ -2984,13 +2984,29 @@ fn color_rate_silenced_for_pixel_reported_for_smudge() {
         "pixel: não unmapped: {:?}",
         rep.unmapped_keys
     );
-    // colorsmudge → still reported.
+    // colorsmudge → now mapped (CS6a): neither reported nor unmapped.
     let sm = format!("<Preset paintopid=\"colorsmudge\" name=\"S\">{keys}</Preset>");
     let (_, rep2) = map_preset_xml(&sm, &mut cat, Some("S")).unwrap();
     assert!(
-        rep2.unsupported_fields.iter().any(|f| f == "ColorRate"),
-        "smudge: ColorRate reportado: {:?}",
+        !rep2.unsupported_fields.iter().any(|f| f == "ColorRate"),
+        "smudge: ColorRate agora é mapeado: {:?}",
         rep2.unsupported_fields
+    );
+    assert!(
+        !rep2
+            .unmapped_keys
+            .iter()
+            .any(|k| k.starts_with("ColorRate")),
+        "smudge: ColorRate não pode ficar unmapped: {:?}",
+        rep2.unmapped_keys
+    );
+    // Other non-pixel engines (who do not map ColorRate) still report it.
+    let sp = format!("<Preset paintopid=\"spraybrush\" name=\"R\">{keys}</Preset>");
+    let (_, rep3) = map_preset_xml(&sp, &mut cat, Some("R")).unwrap();
+    assert!(
+        rep3.unsupported_fields.iter().any(|f| f == "ColorRate"),
+        "spraybrush: ColorRate ainda reportado: {:?}",
+        rep3.unsupported_fields
     );
 }
 
@@ -3061,7 +3077,7 @@ fn map_preset_xml_typed_dispatches_by_paintop_id() {
     assert!(cs.is_supported());
     assert!(cs.as_pixel().is_none());
     match &cs {
-        ImportedPreset::ColorSmudge { params, base } => {
+        ImportedPreset::ColorSmudge { params, base, .. } => {
             assert!((params.size - 60.0).abs() < 1e-4, "size {}", params.size);
             assert!(
                 (params.opacity - 0.5).abs() < 1e-4,
@@ -3262,4 +3278,56 @@ fn colorsmudge_pressure_switches_gate_rates() {
     assert!((params.smudge_rate - 0.8).abs() < 1e-6);
     assert!((params.color_rate - 0.5).abs() < 1e-6);
     assert!((params.smudge_radius - 0.4).abs() < 1e-6);
+}
+
+#[test]
+fn colorsmudge_maps_pressure_curves_without_double_strength() {
+    use crita_brush_engine::SensorId;
+
+    let xml = r#"<Preset paintopid="colorsmudge" name="CS">
+        <param name="ColorRateValue" type="float">0.8</param>
+        <param name="PressureColorRate" type="bool">true</param>
+        <param name="ColorRateUseCurve" type="bool">true</param>
+        <param name="ColorRateUseSameCurve" type="bool">true</param>
+        <param name="ColorRateValue" type="float">0.8</param>
+        <param name="ColorRateSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"> <curve>0,0;0.5,0;1,1;</curve> </params>]]></param>
+    </Preset>"#;
+    let mut cat = Catalog::default();
+    let (preset, report) = map_preset_xml_typed(xml, &mut cat, Some("CS")).unwrap();
+    let curves = match preset {
+        ImportedPreset::ColorSmudge { curves, .. } => curves,
+        other => panic!("esperado ColorSmudge, veio {other:?}"),
+    };
+    let cr = &curves.color_rate;
+    assert!(
+        cr.is_checked,
+        "PressureColorRate=true deve habilitar a opção"
+    );
+    assert!(
+        (cr.strength - 1.0).abs() < 1e-9,
+        "strength forçado a 1.0 (sem dupla multiplicação): {}",
+        cr.strength
+    );
+    // Curve: 0 at p<=0.5, 1 at p=1.
+    let at = |p: f32| {
+        let mut metrics = crita_brush_engine::StrokeMetrics::new(0);
+        let mut sample = crita_brush_engine::PenSample::mouse(0.0, 0.0);
+        sample.pressure = p;
+        let input = metrics.register_dab(&sample);
+        cr.size_like_value(&input, &metrics, true)
+    };
+    let _ = SensorId::Pressure;
+    assert!(at(0.3) < 1e-6, "p=0.3 → 0.0, veio {}", at(0.3));
+    assert!(
+        (at(1.0) - 1.0).abs() < 1e-6,
+        "p=1.0 → 1.0, veio {}",
+        at(1.0)
+    );
+    for key in ["ColorRateValue", "ColorRateSensor", "ColorRateUseCurve"] {
+        assert!(
+            !report.unmapped_keys.iter().any(|k| k == key),
+            "{key} deve ser consumido: {:?}",
+            report.unmapped_keys
+        );
+    }
 }

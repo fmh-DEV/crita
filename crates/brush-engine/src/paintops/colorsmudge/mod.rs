@@ -5,7 +5,7 @@
 pub mod krita;
 mod params;
 
-pub use params::{ColorSmudgeParams, SmudgeMode};
+pub use params::{ColorSmudgeCurves, ColorSmudgeParams, SmudgeMode};
 
 use crate::blend::mix;
 use crate::mask::AutoBrushMask;
@@ -76,6 +76,10 @@ pub struct ColorSmudgeBrush {
     /// pixel dynamics (Krita `KisBrush` + paint-op options). `None` = the legacy
     /// circular mask from `ColorSmudgeParams.hardness`.
     tip_base: Option<Box<crate::paintops::PixelBrushParams>>,
+    /// Pressure/sensor curves for the smudge-specific options (Krita
+    /// `SmudgeRate*`/`ColorRate*`/`SmudgeRadius*`). `None` = the scalars apply
+    /// verbatim (the manual sliders path).
+    curves: Option<Box<ColorSmudgeCurves>>,
 }
 
 impl ColorSmudgeBrush {
@@ -84,6 +88,7 @@ impl ColorSmudgeBrush {
             params,
             state: ColorSmudgeState::default(),
             tip_base: None,
+            curves: None,
         }
     }
 
@@ -93,6 +98,15 @@ impl ColorSmudgeBrush {
     /// dynamics without duplicating them.
     pub fn with_base(mut self, base: Box<crate::paintops::PixelBrushParams>) -> Self {
         self.tip_base = Some(base);
+        self
+    }
+
+    /// Attaches the smudge-specific pressure curves (`SmudgeRate`,
+    /// `ColorRate`, `SmudgeRadius`). Without them the scalar params apply
+    /// verbatim; with them Krita's `isChecked ? sizeLikeValue : fallback`
+    /// rules decide each rate per dab.
+    pub fn with_curves(mut self, curves: Box<ColorSmudgeCurves>) -> Self {
+        self.curves = Some(curves);
         self
     }
 
@@ -177,6 +191,7 @@ impl ColorSmudgeBrush {
             let input = metrics.register_dab(&sample);
             let mut ctx = krita::KritaDabCtx {
                 base: self.tip_base.as_deref(),
+                curves: self.curves.as_deref(),
                 input,
                 metrics: &mut *metrics,
                 dab_index: &mut *dab_index,
@@ -216,6 +231,18 @@ impl PaintOp for ColorSmudgeBrush {
         let (x, y) = sample.pos;
         if params.krita_engine {
             let base = self.tip_base.as_deref();
+            let curves = self.curves.as_deref();
+            // Krita `KisPaintInformation::mix`: pressure (and tilt) are
+            // interpolated along the segment, so every dab sees its own
+            // pressure. With constant rates this only mattered for size; now
+            // that `SmudgeRate`/`ColorRate`/`SmudgeRadius` curves are live the
+            // segment-end pressure would otherwise be applied to the whole
+            // segment and the first/last ramps would paint wrong.
+            let seg_start = self.state.stroke.last().unwrap_or(sample.pos);
+            let seg_dx = x - seg_start.0;
+            let seg_dy = y - seg_start.1;
+            let seg_len = seg_dx.hypot(seg_dy);
+            let prev_sample = self.state.metrics.last_sample().unwrap_or(*sample);
             let ColorSmudgeState {
                 stroke,
                 last_pos,
@@ -227,13 +254,31 @@ impl PaintOp for ColorSmudgeBrush {
                 ..
             } = &mut self.state;
             stroke.line_to(step, x, y, |dx, dy| {
+                let t = if seg_len > 1e-6 {
+                    ((dx - seg_start.0).hypot(dy - seg_start.1) / seg_len).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let dab_pressure =
+                    prev_sample.pressure + (sample.pressure - prev_sample.pressure) * t;
                 let dab_sample = PenSample {
                     pos: (dx, dy),
+                    pressure: dab_pressure,
+                    tilt: (
+                        prev_sample.tilt.0 + (sample.tilt.0 - prev_sample.tilt.0) * t,
+                        prev_sample.tilt.1 + (sample.tilt.1 - prev_sample.tilt.1) * t,
+                    ),
+                    rotation: prev_sample.rotation + (sample.rotation - prev_sample.rotation) * t,
+                    tangential_pressure: prev_sample.tangential_pressure
+                        + (sample.tangential_pressure - prev_sample.tangential_pressure) * t,
+                    perspective: prev_sample.perspective
+                        + (sample.perspective - prev_sample.perspective) * t,
                     ..*sample
                 };
                 let input = metrics.register_dab(&dab_sample);
                 let mut ctx = krita::KritaDabCtx {
                     base,
+                    curves,
                     input,
                     metrics: &mut *metrics,
                     dab_index: &mut *dab_index,
@@ -241,7 +286,7 @@ impl PaintOp for ColorSmudgeBrush {
                     blend_buf: &mut *blend_buf,
                     tex_offset: &mut *tex_offset,
                 };
-                krita::paint_krita_dab(&params, surface, last_pos, dx, dy, pressure, &mut ctx);
+                krita::paint_krita_dab(&params, surface, last_pos, dx, dy, dab_pressure, &mut ctx);
             });
         } else {
             let ColorSmudgeState {
@@ -747,5 +792,68 @@ mod tests {
                 none.g
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cs_curve_tests {
+    use super::*;
+    use crate::curve::CubicCurve;
+    use crate::sensors::{SensorData, SensorId};
+
+    /// The Color Rate pressure curve must suppress paint at low pressure and
+    /// allow it at full pressure (Krita `kis_colorsmudgeop.cpp:197`).
+    #[test]
+    fn krita_color_rate_curve_suppresses_paint_at_low_pressure() {
+        let mut color_rate = crate::sensors::CurveOption::new("ColorRate");
+        color_rate.is_checked = true;
+        color_rate.use_curve = true;
+        color_rate.use_same_curve = true;
+        color_rate.strength = 1.0;
+        color_rate.common_curve = CubicCurve::from_string("0,0;0.5,0;1,1;");
+        let mut pressure = SensorData::new(SensorId::Pressure);
+        pressure.is_active = true;
+        color_rate.sensors = vec![pressure];
+        let curves = ColorSmudgeCurves {
+            color_rate,
+            ..ColorSmudgeCurves::default()
+        };
+
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            size: 20.0,
+            opacity: 1.0,
+            spacing: 0.02,
+            mode: SmudgeMode::Smearing,
+            use_new_engine: true,
+            smear_alpha: true,
+            smudge_rate: 0.0,
+            max_smudge_rate: 0.0,
+            color_rate: 1.0,
+            color: Rgba::rgb(0.0, 0.0, 1.0),
+            ..Default::default()
+        };
+
+        let render = |pressure: f32| {
+            let mut brush = ColorSmudgeBrush::new(params).with_curves(Box::new(curves.clone()));
+            let mut canvas = crate::surface::Image::new(48, 48, Rgba::rgb(1.0, 0.0, 0.0));
+            brush.reset_stroke();
+            brush.dab(&mut canvas, 24.0, 24.0, pressure);
+            brush.dab(&mut canvas, 25.0, 24.0, pressure);
+            canvas.get(25, 24)
+        };
+
+        // Low pressure: the curve is 0 → no color deposited (stays red).
+        let low = render(0.3);
+        assert!(
+            low.r > 0.95 && low.b < 0.05,
+            "pressão 0.3 (curva 0) não deve pintar: {low:?}"
+        );
+        // Full pressure: the curve is 1 → blue.
+        let high = render(1.0);
+        assert!(
+            high.b > 0.95,
+            "pressão 1.0 (curva 1) deve pintar azul: {high:?}"
+        );
     }
 }

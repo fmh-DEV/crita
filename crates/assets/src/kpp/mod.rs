@@ -348,6 +348,7 @@ pub enum ImportedPreset {
     /// until the full Krita port lands.
     ColorSmudge {
         params: crita_brush_engine::ColorSmudgeParams,
+        curves: Box<crita_brush_engine::ColorSmudgeCurves>,
         base: Box<PixelBrushParams>,
     },
     /// Any other `paintopid` not yet ported.
@@ -693,9 +694,10 @@ pub fn map_preset_xml_typed(
     }
     let preset = if is_pixel {
         ImportedPreset::Pixel(Box::new(p))
-    } else if let Some(params) = colorsmudge_params {
+    } else if let Some((params, curves)) = colorsmudge_params {
         ImportedPreset::ColorSmudge {
             params,
+            curves: Box::new(curves),
             base: Box::new(p),
         }
     } else {

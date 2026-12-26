@@ -108,6 +108,17 @@ impl Category {
     }
 }
 
+/// A `.kpp` preset mapped by the panel, handed to the app to install:
+/// shared brush params, optional Color Smudge params + smudge pressure curves,
+/// the unsupported-field report and the preset name.
+pub(crate) type PendingPreset = (
+    crita_brush_engine::PixelBrushParams,
+    Option<crita_brush_engine::ColorSmudgeParams>,
+    Option<Box<crita_brush_engine::ColorSmudgeCurves>>,
+    Vec<String>,
+    String,
+);
+
 /// Ephemeral Asset Manager UI state (owned by `CritaApp`, persisted catalog in
 /// [`BrushAssets`]).
 pub(crate) struct AssetManagerState {
@@ -134,12 +145,7 @@ pub(crate) struct AssetManagerState {
     /// do not reload from disk every frame.
     thumbs: std::collections::HashMap<(crita_assets::AssetId, u32), egui::TextureHandle>,
     /// A `.kpp` preset mapped this pass, for the app to install into the brush.
-    pub(crate) preset_to_apply: Option<(
-        crita_brush_engine::PixelBrushParams,
-        Option<crita_brush_engine::ColorSmudgeParams>,
-        Vec<String>,
-        String,
-    )>,
+    pub(crate) preset_to_apply: Option<PendingPreset>,
     /// Hide presets whose engine differs from the active engine (ADR-0002).
     /// On by default so the grid only shows applicable presets.
     only_compatible_presets: bool,
@@ -841,6 +847,7 @@ fn apply_asset(
                 state.preset_to_apply = Some((
                     applied.params.clone(),
                     applied.colorsmudge,
+                    applied.colorsmudge_curves.clone(),
                     applied.unsupported_fields.clone(),
                     entry.name.clone(),
                 ));

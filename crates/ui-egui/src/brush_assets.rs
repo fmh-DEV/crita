@@ -75,6 +75,9 @@ pub struct AppliedPreset {
     /// shared fields above ride along in `params`, the real brush tip in
     /// `params.brush_type`/`sampled`).
     pub colorsmudge: Option<crita_brush_engine::ColorSmudgeParams>,
+    /// Pressure/sensor curves for the smudge-specific options (Krita
+    /// `SmudgeRate*`/`ColorRate*`/`SmudgeRadius*`).
+    pub colorsmudge_curves: Option<Box<crita_brush_engine::ColorSmudgeCurves>>,
     pub unsupported_fields: Vec<String>,
     pub warnings: Vec<String>,
     /// `<param>` keys present in the `.kpp` that were neither consumed nor
@@ -556,16 +559,21 @@ impl BrushAssets {
                 }
                 // Typed dispatch (ADR-0002): a Color Smudge preset installs both
                 // its smudge params and the decoded base brush (tip/texture).
-                let (params, colorsmudge) = match preset {
-                    crita_assets::ImportedPreset::Pixel(p) => (*p, None),
-                    crita_assets::ImportedPreset::ColorSmudge { params, base } => {
-                        (*base, Some(params))
+                let (params, colorsmudge, colorsmudge_curves) = match preset {
+                    crita_assets::ImportedPreset::Pixel(p) => (*p, None, None),
+                    crita_assets::ImportedPreset::ColorSmudge {
+                        params,
+                        curves,
+                        base,
+                    } => (*base, Some(params), Some(curves)),
+                    crita_assets::ImportedPreset::Unsupported { fallback, .. } => {
+                        (*fallback, None, None)
                     }
-                    crita_assets::ImportedPreset::Unsupported { fallback, .. } => (*fallback, None),
                 };
                 Some(AppliedPreset {
                     params,
                     colorsmudge,
+                    colorsmudge_curves,
                     unsupported_fields: report.unsupported_fields,
                     warnings: report.warnings,
                     unmapped_keys: report.unmapped_keys,

@@ -476,9 +476,15 @@ fn krita_parity() {
                 }
                 brush.dab_count()
             }
-            ImportedPreset::ColorSmudge { mut params, base } => {
+            ImportedPreset::ColorSmudge {
+                mut params,
+                curves,
+                base,
+            } => {
                 params.color = fg_rgba;
-                let mut brush = ColorSmudgeBrush::new(params).with_base(base);
+                let mut brush = ColorSmudgeBrush::new(params)
+                    .with_base(base)
+                    .with_curves(curves);
                 for s in &case.stroke {
                     brush.line_to(&mut img, &s.to_pen());
                 }

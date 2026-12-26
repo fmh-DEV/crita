@@ -16,8 +16,8 @@ mod tile_patch;
 pub use tile_patch::{PaintRecorder, Rect as UndoRect, UndoTilePatch, TILE as UNDO_TILE};
 
 use crita_brush_engine::{
-    factory_for, ColorSmudgeBrush, ColorSmudgeParams, MaskingBehavior, PaintOp, PaintingMode,
-    PixelBrush, PixelBrushParams, Rgba, SampledTip, Stabilization, StrokeCommand,
+    factory_for, ColorSmudgeBrush, ColorSmudgeCurves, ColorSmudgeParams, MaskingBehavior, PaintOp,
+    PaintingMode, PixelBrush, PixelBrushParams, Rgba, SampledTip, Stabilization, StrokeCommand,
 };
 
 /// Where a texture comes from: a procedural pattern (built-in, no asset) or a
@@ -50,6 +50,9 @@ pub struct ToolState {
     /// `engine_id == "colorsmudge"`. Shared size/opacity/spacing/color/mix/tip/
     /// texture/composite_op continue to come from `physical_brush_params`.
     pub colorsmudge: Option<ColorSmudgeParams>,
+    /// Pressure/sensor curves for `SmudgeRate`/`ColorRate`/`SmudgeRadius` from
+    /// the applied `.kpp`. `None` keeps the scalar sliders authoritative.
+    pub colorsmudge_curves: Option<Box<ColorSmudgeCurves>>,
 }
 
 impl Default for ToolState {
@@ -61,6 +64,7 @@ impl Default for ToolState {
             background: Rgba::rgb(1.0, 1.0, 1.0),
             transparent_erase: false,
             colorsmudge: None,
+            colorsmudge_curves: None,
         }
     }
 }
@@ -206,7 +210,11 @@ impl ToolState {
             cs.spacing = phys.spacing;
             cs.color = phys.color;
             cs.color_mix_mode = phys.color_mix_mode;
-            return Box::new(ColorSmudgeBrush::new(cs).with_base(Box::new(phys)));
+            let mut brush = ColorSmudgeBrush::new(cs).with_base(Box::new(phys));
+            if let Some(curves) = self.colorsmudge_curves.clone() {
+                brush = brush.with_curves(curves);
+            }
+            return Box::new(brush);
         }
         if self.engine_id != "defaultbrush" {
             return factory_for(&self.engine_id)
