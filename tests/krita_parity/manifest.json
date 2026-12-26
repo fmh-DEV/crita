@@ -1605,6 +1605,201 @@
         "max_mae": 0.05,
         "max_mean_alpha_delta": 0.05
       }
+    },
+    {
+      "id": "cs_legacy_smearing",
+      "krita_preset_name": "Digital blender",
+      "_note": "ColorSmudge Legacy/Smearing (init ink left half).",
+      "kpp_path": "presets/colorsmudge/cs_legacy_smearing.kpp",
+      "deterministic": true,
+      "reference_png": "ref/cs_legacy_smearing.png",
+      "init_regions": [
+        {
+          "x": 0,
+          "y": 0,
+          "w": 256,
+          "h": 512,
+          "rgb": [
+            220,
+            40,
+            40
+          ]
+        }
+      ],
+      "stroke": [
+        {
+          "x": 160,
+          "y": 256,
+          "pressure": 1.0,
+          "time_ms": 0
+        },
+        {
+          "x": 360,
+          "y": 256,
+          "pressure": 1.0,
+          "time_ms": 600
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.01,
+        "max_mean_alpha_delta": 0.03
+      }
+    },
+    {
+      "id": "cs_legacy_dulling",
+      "krita_preset_name": "i) Wet Circle",
+      "_note": "ColorSmudge Legacy/Dulling (init ink left half).",
+      "kpp_path": "presets/colorsmudge/cs_legacy_dulling.kpp",
+      "deterministic": true,
+      "reference_png": "ref/cs_legacy_dulling.png",
+      "init_regions": [
+        {
+          "x": 0,
+          "y": 0,
+          "w": 256,
+          "h": 512,
+          "rgb": [
+            220,
+            40,
+            40
+          ]
+        }
+      ],
+      "stroke": [
+        {
+          "x": 160,
+          "y": 256,
+          "pressure": 1.0,
+          "time_ms": 0
+        },
+        {
+          "x": 360,
+          "y": 256,
+          "pressure": 1.0,
+          "time_ms": 600
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.01,
+        "max_mean_alpha_delta": 0.03
+      }
+    },
+    {
+      "id": "cs_new_smearing",
+      "krita_preset_name": "c) SK2-12 Stump 02 Fibers",
+      "_note": "ColorSmudge NewEngine/Smearing (init ink left half).",
+      "kpp_path": "presets/colorsmudge/cs_new_smearing.kpp",
+      "deterministic": true,
+      "reference_png": "ref/cs_new_smearing.png",
+      "init_regions": [
+        {
+          "x": 0,
+          "y": 0,
+          "w": 256,
+          "h": 512,
+          "rgb": [
+            220,
+            40,
+            40
+          ]
+        }
+      ],
+      "stroke": [
+        {
+          "x": 160,
+          "y": 256,
+          "pressure": 1.0,
+          "time_ms": 0
+        },
+        {
+          "x": 360,
+          "y": 256,
+          "pressure": 1.0,
+          "time_ms": 600
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.01,
+        "max_mean_alpha_delta": 0.03
+      }
+    },
+    {
+      "id": "cs_new_dulling",
+      "krita_preset_name": "c) SK3-36 Smudger",
+      "_note": "ColorSmudge NewEngine/Dulling (init ink left half).",
+      "kpp_path": "presets/colorsmudge/cs_new_dulling.kpp",
+      "deterministic": true,
+      "reference_png": "ref/cs_new_dulling.png",
+      "init_regions": [
+        {
+          "x": 0,
+          "y": 0,
+          "w": 256,
+          "h": 512,
+          "rgb": [
+            220,
+            40,
+            40
+          ]
+        }
+      ],
+      "stroke": [
+        {
+          "x": 160,
+          "y": 256,
+          "pressure": 1.0,
+          "time_ms": 0
+        },
+        {
+          "x": 360,
+          "y": 256,
+          "pressure": 1.0,
+          "time_ms": 600
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.02,
+        "max_mean_alpha_delta": 0.03
+      }
+    },
+    {
+      "id": "cs_textured",
+      "krita_preset_name": "j) WaterC Water-Pattern",
+      "_note": "ColorSmudge Legacy/Smearing + Texture (j) WaterC Water-Pattern). WARNING: spacing 3.08 x 200 px = 616 px > 200 px stroke -> Krita and Crita both emit only the anchor dab (no painted pixels); parity is currently degenerate and does NOT validate the texture path yet (needs a longer/diagonal stroke or a textured preset with smaller spacing and a resolvable pattern).",
+      "kpp_path": "presets/colorsmudge/cs_textured.kpp",
+      "deterministic": true,
+      "reference_png": "ref/cs_textured.png",
+      "init_regions": [
+        {
+          "x": 0,
+          "y": 0,
+          "w": 256,
+          "h": 512,
+          "rgb": [
+            220,
+            40,
+            40
+          ]
+        }
+      ],
+      "stroke": [
+        {
+          "x": 160,
+          "y": 256,
+          "pressure": 1.0,
+          "time_ms": 0
+        },
+        {
+          "x": 360,
+          "y": 256,
+          "pressure": 1.0,
+          "time_ms": 600
+        }
+      ],
+      "thresholds": {
+        "max_mae": 0.03,
+        "max_mean_alpha_delta": 0.03
+      }
     }
   ]
 }
