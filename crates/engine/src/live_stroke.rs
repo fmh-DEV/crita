@@ -108,3 +108,131 @@ fn path_bounds(points: &[StrokeSample]) -> Option<Rect> {
     }
     Some(Rect::new(min, max))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ToolState;
+    use crita_brush_engine::{Image, PenSample, Rgba, Stabilization, StrokeSample, Surface};
+    use std::rc::Rc;
+
+    fn ss(x: f32, y: f32, t: f64) -> StrokeSample {
+        StrokeSample::new(PenSample::mouse(x, y), 0.0, t)
+    }
+
+    fn brush(size: f32, color: Rgba) -> PixelBrushParams {
+        let mut st = ToolState::default();
+        st.brush.size = size;
+        st.foreground = color;
+        st.brush.stabilization = Stabilization::off();
+        st.physical_brush_params(1.0)
+    }
+
+    fn is_white(px: Rgba) -> bool {
+        px.r > 0.97 && px.g > 0.97 && px.b > 0.97
+    }
+
+    #[test]
+    fn rerender_changes_color_and_restores_previous_ink() {
+        let mut canvas = Image::new(128, 128, Rgba::rgb(1.0, 1.0, 1.0));
+        let points = vec![
+            ss(60.0, 64.0, 0.0),
+            ss(64.0, 64.0, 16.0),
+            ss(68.0, 64.0, 32.0),
+        ];
+        // Capture the pre-stroke originals (the white canvas under the red stroke).
+        let mut patch = UndoTilePatch::default();
+        patch.capture(&canvas, Rect::new([52, 56], [76, 72]));
+        let mut live = LiveStroke::new(
+            Rc::new(patch),
+            points.clone(),
+            Rect::new([52, 56], [76, 72]),
+        );
+
+        live.rerender(&mut canvas, brush(16.0, Rgba::rgb(1.0, 0.0, 0.0)));
+        let red = canvas.get(64, 64);
+        assert!(
+            red.r > 0.6 && red.b < 0.3,
+            "centro deve ficar vermelho: {red:?}"
+        );
+
+        live.rerender(&mut canvas, brush(16.0, Rgba::rgb(0.0, 0.0, 1.0)));
+        let blue = canvas.get(64, 64);
+        assert!(
+            blue.b > 0.6 && blue.r < 0.3,
+            "centro deve virar azul (não roxo/vermelho residual): {blue:?}"
+        );
+        // Outside the brush reach stays the untouched white background.
+        assert!(
+            is_white(canvas.get(8, 8)),
+            "fora do alcance permanece branco"
+        );
+    }
+
+    #[test]
+    fn rerender_grow_then_shrink_restores_outer_pixels() {
+        // 256x256 = 2x2 tiles of 128. Path near x=140,y=200 sits inside tile
+        // (1,1) for a small brush, but a big brush reaches into tile (0,1).
+        let mut canvas = Image::new(256, 256, Rgba::rgb(1.0, 1.0, 1.0));
+        let points = vec![ss(140.0, 200.0, 0.0), ss(144.0, 200.0, 16.0)];
+        let mut patch = UndoTilePatch::default();
+        // Small-brush reach (size 12 -> 8): rect 132..152 stays in tile (1,1).
+        patch.capture(&canvas, Rect::new([132, 192], [152, 208]));
+        let mut live = LiveStroke::new(
+            Rc::new(patch),
+            points.clone(),
+            Rect::new([132, 192], [152, 208]),
+        );
+
+        // Big brush (size 120 -> reach 62) reaches tile (0,1): (100,200) painted.
+        live.rerender(&mut canvas, brush(120.0, Rgba::rgb(1.0, 0.0, 0.0)));
+        assert!(
+            !is_white(canvas.get(100, 200)),
+            "brush grande pinta o pixel distante (100,200)"
+        );
+
+        // Small brush: the distant pixel returns to white via `extra` restore.
+        live.rerender(&mut canvas, brush(12.0, Rgba::rgb(1.0, 0.0, 0.0)));
+        assert!(
+            is_white(canvas.get(100, 200)),
+            "encolher restaura o pixel externo a branco"
+        );
+        assert!(
+            !is_white(canvas.get(140, 200)),
+            "o centro continua pintado com o brush pequeno"
+        );
+        // dirty_bounds keeps the union (the larger area) from the grow pass.
+        assert!(
+            live.dirty_bounds.min[0] <= 80 && live.dirty_bounds.max[0] >= 200,
+            "dirty_bounds deve conter a área maior (união): {:?}",
+            live.dirty_bounds
+        );
+    }
+
+    #[test]
+    fn rerender_with_empty_points_keeps_dirty_bounds_and_restores_canvas() {
+        // 64x64 = a single 128 tile; capture the clean original white.
+        let mut canvas = Image::new(64, 64, Rgba::rgb(1.0, 1.0, 1.0));
+        let mut patch = UndoTilePatch::default();
+        patch.capture(&canvas, Rect::new([0, 0], [63, 63]));
+        let initial = Rect::new([10, 10], [40, 40]);
+        let mut live = LiveStroke::new(Rc::new(patch), Vec::new(), initial);
+
+        // Dirty a pixel manually (simulating leftover ink) before rerender.
+        canvas.set_pixel(20, 20, Rgba::rgb(0.0, 0.0, 1.0));
+        assert!(
+            !is_white(canvas.get(20, 20)),
+            "pixel sujado antes do rerender"
+        );
+
+        live.rerender(&mut canvas, brush(16.0, Rgba::rgb(1.0, 0.0, 0.0)));
+        assert!(
+            is_white(canvas.get(20, 20)),
+            "pixel sujo restaurado para o branco original"
+        );
+        assert_eq!(
+            live.dirty_bounds, initial,
+            "dirty_bounds inicial preservado (sem pontos)"
+        );
+    }
+}
