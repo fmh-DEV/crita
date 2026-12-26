@@ -82,8 +82,10 @@ fn blend_rgb(mode: ColorMixMode, dst: [f32; 3], src: [f32; 3], t: f32) -> [f32; 
 
 /// `COMPOSITE_COPY` in premultiplied alpha (`KoCompositeOpCopy2`), returned as
 /// straight alpha; avoids dark halos when blending against transparent pixels.
+/// K-M/PBM mixing (`mix_mode`) blends the two opaque colours before the alpha
+/// maths, so `None` stays bit-identical to the plain premultiplied COPY.
 #[inline]
-fn composite_copy(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
+fn composite_copy(dst: Rgba, src: Rgba, opacity: f32, mix_mode: ColorMixMode) -> Rgba {
     let t = opacity.clamp(0.0, 1.0);
     let da = dst.a * (1.0 - t);
     let sa = src.a * t;
@@ -91,11 +93,27 @@ fn composite_copy(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
     if out_a <= f32::EPSILON {
         return Rgba::TRANSPARENT;
     }
-    Rgba {
-        r: (dst.r * da + src.r * sa) / out_a,
-        g: (dst.g * da + src.g * sa) / out_a,
-        b: (dst.b * da + src.b * sa) / out_a,
-        a: out_a,
+    if mix_mode.is_active() && dst.a > f32::EPSILON && src.a > f32::EPSILON {
+        let mix_t = (sa / out_a).clamp(0.0, 1.0);
+        let rgb = blend_rgb(
+            mix_mode,
+            [dst.r, dst.g, dst.b],
+            [src.r, src.g, src.b],
+            mix_t,
+        );
+        Rgba {
+            r: rgb[0],
+            g: rgb[1],
+            b: rgb[2],
+            a: out_a,
+        }
+    } else {
+        Rgba {
+            r: (dst.r * da + src.r * sa) / out_a,
+            g: (dst.g * da + src.g * sa) / out_a,
+            b: (dst.b * da + src.b * sa) / out_a,
+            a: out_a,
+        }
     }
 }
 
@@ -392,14 +410,14 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                         Rgba::TRANSPARENT
                     };
                     if rates.smear_copy {
-                        composite_copy(dst, src, rates.smear_rate_opacity)
+                        composite_copy(dst, src, rates.smear_rate_opacity, params.color_mix_mode)
                     } else {
-                        composite_over(dst, src, rates.smear_rate_opacity, ColorMixMode::None)
+                        composite_over(dst, src, rates.smear_rate_opacity, params.color_mix_mode)
                     }
                 }
                 SmudgeMode::Dulling => {
                     let avg = dulling_avg.unwrap_or(Rgba::TRANSPARENT);
-                    composite_over(dst, avg, rates.dulling_rate_opacity, ColorMixMode::None)
+                    composite_over(dst, avg, rates.dulling_rate_opacity, params.color_mix_mode)
                 }
             };
             ctx.blend_buf[my * mw + mx] = blended;
@@ -470,9 +488,9 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                 }
                 _ => {
                     if rates.final_copy {
-                        composite_copy(cur, blend, eff)
+                        composite_copy(cur, blend, eff, params.color_mix_mode)
                     } else {
-                        composite_over(cur, blend, eff, ColorMixMode::None)
+                        composite_over(cur, blend, eff, params.color_mix_mode)
                     }
                 }
             };

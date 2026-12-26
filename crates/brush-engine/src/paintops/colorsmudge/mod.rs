@@ -687,4 +687,65 @@ mod tests {
         let p = canvas.get(32, 32);
         assert!(p.a < 0.2, "Erase deve reduzir o alpha no centro: {p:?}");
     }
+
+    /// The smear pass must mix yellow canvas ink with blue canvas ink through
+    /// K-M / PBM (`color_mix_mode`), which plain COPY (`None`) cannot do.
+    #[test]
+    fn krita_smearing_mixes_yellow_and_blue_to_green_in_pbm_and_spectral() {
+        use crate::color::ColorMixMode;
+
+        let render = |mode: ColorMixMode| {
+            let mut canvas = crate::surface::Image::new(48, 48, Rgba::TRANSPARENT);
+            for y in 0..48 {
+                for x in 0..48 {
+                    let c = if x < 24 {
+                        Rgba::rgb(1.0, 1.0, 0.0)
+                    } else {
+                        Rgba::rgb(0.0, 0.0, 1.0)
+                    };
+                    canvas.set_pixel(x, y, c);
+                }
+            }
+            let params = ColorSmudgeParams {
+                krita_engine: true,
+                mode: SmudgeMode::Smearing,
+                use_new_engine: true,
+                smear_alpha: true,
+                smudge_rate: 0.5,
+                max_smudge_rate: 0.5,
+                color_rate: 0.0,
+                size: 20.0,
+                hardness: 1.0,
+                opacity: 1.0,
+                color: Rgba::rgb(0.0, 0.0, 1.0),
+                color_mix_mode: mode,
+                ..Default::default()
+            };
+            let mut brush = ColorSmudgeBrush::new(params);
+            brush.reset_stroke();
+            brush.dab(&mut canvas, 16.0, 24.0, 1.0); // anchor on yellow
+            brush.dab(&mut canvas, 32.0, 24.0, 1.0); // smear yellow into blue
+            canvas.get(32, 24)
+        };
+
+        // Plain COPY only lerps the channels: no green dominance, no gain.
+        let none = render(ColorMixMode::None);
+        assert!(
+            !(none.g > none.r && none.g > none.b),
+            "None não deve gerar verde dominante: {none:?}"
+        );
+        for mode in [ColorMixMode::Pbm, ColorMixMode::Spectral] {
+            let px = render(mode);
+            assert!(
+                px.g > px.r && px.g > px.b,
+                "amarelo carregado sobre azul em {mode:?} deve dar verde: {px:?}"
+            );
+            assert!(
+                px.g > none.g + 0.05,
+                "{mode:?} deve misturar mais verde que None ({:.3} vs {:.3}): {px:?}",
+                px.g,
+                none.g
+            );
+        }
+    }
 }
