@@ -12,11 +12,9 @@ use crate::mask::AutoBrushMask;
 use crate::surface::{Rgba, Surface};
 use crate::tip::RgbaTile;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) struct DabContext<'a> {
-    pub(super) params: &'a PixelBrushParams,
-    pub(super) dyn_: &'a DabDynamics,
-    pub(super) mask: &'a AutoBrushMask,
+/// Clipped mask-space bounds and dab placement geometry.
+#[derive(Clone, Copy)]
+pub(super) struct DabBounds {
     pub(super) radius: f32,
     pub(super) subpixel: [f32; 2],
     pub(super) left: i32,
@@ -25,6 +23,58 @@ pub(super) struct DabContext<'a> {
     pub(super) my0: i32,
     pub(super) mx1: i32,
     pub(super) my1: i32,
+}
+
+/// Per-segment continuous colour/hue interpolation inputs.
+#[derive(Clone, Copy)]
+pub(super) struct SegColorBlend {
+    pub(super) enabled: bool,
+    pub(super) color_prev: Rgba,
+    pub(super) h_prev: f32,
+    pub(super) h_cur: f32,
+    pub(super) seg_start: (f32, f32),
+    pub(super) seg_dir: (f32, f32),
+    pub(super) seg_len: f32,
+}
+
+/// Masked-brush (secondary tip) inputs for this dab.
+#[derive(Clone, Copy)]
+pub(super) struct MaskCtx<'a> {
+    pub(super) masked: &'a MaskedBrush,
+    pub(super) mask_buffer: Option<&'a MaskingBuffer>,
+    pub(super) masked_in_coverage: bool,
+    pub(super) mask_opacity: f32,
+    pub(super) wash_krita_mask: bool,
+    pub(super) plain_cov: bool,
+}
+
+/// Texture sampling/recolor inputs for this dab.
+#[derive(Clone, Copy)]
+pub(super) struct TexCtx<'a> {
+    pub(super) texture: &'a Texture,
+    pub(super) active: bool,
+    pub(super) strength: f32,
+    pub(super) bitmap_row: bool,
+    pub(super) lightness: bool,
+    pub(super) gradient: bool,
+    pub(super) offset: (f32, f32),
+}
+
+/// Coloured tip (`ColorImage`/`LightnessMap`/`GradientMap`) inputs.
+#[derive(Clone, Copy)]
+pub(super) struct TipColorCtx<'a> {
+    pub(super) color_tile: Option<&'a RgbaTile>,
+    pub(super) color_image: bool,
+    pub(super) gradient_map: bool,
+    pub(super) colored: bool,
+    pub(super) lightness_strength: f32,
+}
+
+pub(super) struct DabContext<'a> {
+    pub(super) params: &'a PixelBrushParams,
+    pub(super) dyn_: &'a DabDynamics,
+    pub(super) mask: &'a AutoBrushMask,
+    pub(super) bounds: DabBounds,
     pub(super) opacity: f32,
     pub(super) flow: f32,
     pub(super) average_opacity: f32,
@@ -32,32 +82,11 @@ pub(super) struct DabContext<'a> {
     pub(super) erase: bool,
     pub(super) dither: bool,
     pub(super) per_pixel_source: bool,
-    pub(super) blend_colour: bool,
     pub(super) src: Rgba,
-    pub(super) color_prev: Rgba,
-    pub(super) h_prev: f32,
-    pub(super) h_cur: f32,
-    pub(super) seg_start: (f32, f32),
-    pub(super) seg_dir: (f32, f32),
-    pub(super) seg_len: f32,
-    pub(super) masked: &'a MaskedBrush,
-    pub(super) mask_buffer: Option<&'a MaskingBuffer>,
-    pub(super) masked_in_coverage: bool,
-    pub(super) mask_opacity: f32,
-    pub(super) wash_krita_mask: bool,
-    pub(super) plain_cov: bool,
-    pub(super) texture: &'a Texture,
-    pub(super) tex_active: bool,
-    pub(super) tex_strength: f32,
-    pub(super) tex_bitmap_row: bool,
-    pub(super) tex_lightness: bool,
-    pub(super) tex_gradient: bool,
-    pub(super) texture_offset: (f32, f32),
-    pub(super) color_tile: Option<&'a RgbaTile>,
-    pub(super) tip_color_image: bool,
-    pub(super) tip_gradient_map: bool,
-    pub(super) tip_colored: bool,
-    pub(super) lightness_strength: f32,
+    pub(super) seg: SegColorBlend,
+    pub(super) mask_ctx: MaskCtx<'a>,
+    pub(super) tex: TexCtx<'a>,
+    pub(super) tip_color: TipColorCtx<'a>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -74,30 +103,30 @@ pub(super) fn paint_wash_span<S: ?Sized + Surface>(
     let params = ctx.params;
     let dyn_ = ctx.dyn_;
     let mask = ctx.mask;
-    let left = ctx.left;
-    let top = ctx.top;
+    let left = ctx.bounds.left;
+    let top = ctx.bounds.top;
     let opacity = ctx.opacity;
     let flow = ctx.flow;
     let average_opacity = ctx.average_opacity;
     let wash_mode = ctx.wash_mode;
     let erase = ctx.erase;
     let src = ctx.src;
-    let masked = ctx.masked;
-    let mask_buffer = ctx.mask_buffer;
-    let masked_in_coverage = ctx.masked_in_coverage;
-    let mask_opacity = ctx.mask_opacity;
-    let wash_krita_mask = ctx.wash_krita_mask;
-    let plain_cov = ctx.plain_cov;
-    let texture = ctx.texture;
-    let tex_active = ctx.tex_active;
-    let tex_strength = ctx.tex_strength;
-    let tex_bitmap_row = ctx.tex_bitmap_row;
-    let texture_offset = ctx.texture_offset;
-    let mx0 = ctx.mx0;
-    let my0 = ctx.my0;
-    let mx1 = ctx.mx1;
-    let my1 = ctx.my1;
-    let masked_active = ctx.masked.is_active() && ctx.mask_buffer.is_some();
+    let masked = ctx.mask_ctx.masked;
+    let mask_buffer = ctx.mask_ctx.mask_buffer;
+    let masked_in_coverage = ctx.mask_ctx.masked_in_coverage;
+    let mask_opacity = ctx.mask_ctx.mask_opacity;
+    let wash_krita_mask = ctx.mask_ctx.wash_krita_mask;
+    let plain_cov = ctx.mask_ctx.plain_cov;
+    let texture = ctx.tex.texture;
+    let tex_active = ctx.tex.active;
+    let tex_strength = ctx.tex.strength;
+    let tex_bitmap_row = ctx.tex.bitmap_row;
+    let texture_offset = ctx.tex.offset;
+    let mx0 = ctx.bounds.mx0;
+    let my0 = ctx.bounds.my0;
+    let mx1 = ctx.bounds.mx1;
+    let my1 = ctx.bounds.my1;
+    let masked_active = ctx.mask_ctx.masked.is_active() && ctx.mask_ctx.mask_buffer.is_some();
     let uniform = Rgba {
         r: src.r,
         g: src.g,
@@ -279,28 +308,28 @@ pub(super) fn paint_buildup_fast<S: ?Sized + Surface>(
     let params = ctx.params;
     let dyn_ = ctx.dyn_;
     let mask = ctx.mask;
-    let left = ctx.left;
-    let top = ctx.top;
+    let left = ctx.bounds.left;
+    let top = ctx.bounds.top;
     let opacity = ctx.opacity;
     let flow = ctx.flow;
     let average_opacity = ctx.average_opacity;
     let erase = ctx.erase;
     let src = ctx.src;
-    let masked = ctx.masked;
-    let mask_buffer = ctx.mask_buffer;
-    let masked_in_coverage = ctx.masked_in_coverage;
-    let mask_opacity = ctx.mask_opacity;
-    let plain_cov = ctx.plain_cov;
-    let texture = ctx.texture;
-    let tex_active = ctx.tex_active;
-    let tex_strength = ctx.tex_strength;
-    let tex_bitmap_row = ctx.tex_bitmap_row;
-    let texture_offset = ctx.texture_offset;
-    let mx0 = ctx.mx0;
-    let my0 = ctx.my0;
-    let mx1 = ctx.mx1;
-    let my1 = ctx.my1;
-    let masked_active = ctx.masked.is_active() && ctx.mask_buffer.is_some();
+    let masked = ctx.mask_ctx.masked;
+    let mask_buffer = ctx.mask_ctx.mask_buffer;
+    let masked_in_coverage = ctx.mask_ctx.masked_in_coverage;
+    let mask_opacity = ctx.mask_ctx.mask_opacity;
+    let plain_cov = ctx.mask_ctx.plain_cov;
+    let texture = ctx.tex.texture;
+    let tex_active = ctx.tex.active;
+    let tex_strength = ctx.tex.strength;
+    let tex_bitmap_row = ctx.tex.bitmap_row;
+    let texture_offset = ctx.tex.offset;
+    let mx0 = ctx.bounds.mx0;
+    let my0 = ctx.bounds.my0;
+    let mx1 = ctx.bounds.mx1;
+    let my1 = ctx.bounds.my1;
+    let masked_active = ctx.mask_ctx.masked.is_active() && ctx.mask_ctx.mask_buffer.is_some();
     let is_normal = params.composite_op == crate::composite::BrushCompositeOp::Normal;
     let span = (mx1 - mx0) as usize;
     let mut masked_row_local;
@@ -429,8 +458,8 @@ pub(super) fn paint_generic_loop<S: ?Sized + Surface>(
     let params = ctx.params;
     let dyn_ = ctx.dyn_;
     let mask = ctx.mask;
-    let left = ctx.left;
-    let top = ctx.top;
+    let left = ctx.bounds.left;
+    let top = ctx.bounds.top;
     let opacity = ctx.opacity;
     let flow = ctx.flow;
     let average_opacity = ctx.average_opacity;
@@ -438,27 +467,27 @@ pub(super) fn paint_generic_loop<S: ?Sized + Surface>(
     let erase = ctx.erase;
     let dither = ctx.dither;
     let per_pixel_source = ctx.per_pixel_source;
-    let blend_colour = ctx.blend_colour;
+    let blend_colour = ctx.seg.enabled;
     let src = ctx.src;
-    let color_prev = ctx.color_prev;
-    let h_prev = ctx.h_prev;
-    let h_cur = ctx.h_cur;
-    let seg_start = ctx.seg_start;
-    let seg_dir = ctx.seg_dir;
-    let seg_len = ctx.seg_len;
-    let masked = ctx.masked;
-    let mask_buffer = ctx.mask_buffer;
-    let masked_in_coverage = ctx.masked_in_coverage;
-    let mask_opacity = ctx.mask_opacity;
-    let wash_krita_mask = ctx.wash_krita_mask;
-    let texture = ctx.texture;
-    let tex_active = ctx.tex_active;
-    let tex_strength = ctx.tex_strength;
-    let texture_offset = ctx.texture_offset;
-    let mx0 = ctx.mx0;
-    let my0 = ctx.my0;
-    let mx1 = ctx.mx1;
-    let my1 = ctx.my1;
+    let color_prev = ctx.seg.color_prev;
+    let h_prev = ctx.seg.h_prev;
+    let h_cur = ctx.seg.h_cur;
+    let seg_start = ctx.seg.seg_start;
+    let seg_dir = ctx.seg.seg_dir;
+    let seg_len = ctx.seg.seg_len;
+    let masked = ctx.mask_ctx.masked;
+    let mask_buffer = ctx.mask_ctx.mask_buffer;
+    let masked_in_coverage = ctx.mask_ctx.masked_in_coverage;
+    let mask_opacity = ctx.mask_ctx.mask_opacity;
+    let wash_krita_mask = ctx.mask_ctx.wash_krita_mask;
+    let texture = ctx.tex.texture;
+    let tex_active = ctx.tex.active;
+    let tex_strength = ctx.tex.strength;
+    let texture_offset = ctx.tex.offset;
+    let mx0 = ctx.bounds.mx0;
+    let my0 = ctx.bounds.my0;
+    let mx1 = ctx.bounds.mx1;
+    let my1 = ctx.bounds.my1;
     for my in my0..my1 {
         let py = top + my;
         for mx in mx0..mx1 {
@@ -683,13 +712,13 @@ pub(super) fn paint_generic_loop<S: ?Sized + Surface>(
 
 #[inline]
 fn recolor_tip_pixel(ctx: &DabContext<'_>, src: Rgba, msk: f32, mx: usize, my: usize) -> Rgba {
-    let tip_colored = ctx.tip_colored;
-    let tip_color_image = ctx.tip_color_image;
-    let tip_gradient_map = ctx.tip_gradient_map;
-    let color_tile = ctx.color_tile;
-    let radius = ctx.radius;
-    let subpixel = ctx.subpixel;
-    let lightness_strength = ctx.lightness_strength;
+    let tip_colored = ctx.tip_color.colored;
+    let tip_color_image = ctx.tip_color.color_image;
+    let tip_gradient_map = ctx.tip_color.gradient_map;
+    let color_tile = ctx.tip_color.color_tile;
+    let radius = ctx.bounds.radius;
+    let subpixel = ctx.bounds.subpixel;
+    let lightness_strength = ctx.tip_color.lightness_strength;
     let mask = ctx.mask;
     let dyn_ = ctx.dyn_;
     let params = ctx.params;
@@ -765,12 +794,12 @@ fn recolor_tip_pixel(ctx: &DabContext<'_>, src: Rgba, msk: f32, mx: usize, my: u
 
 #[inline]
 fn recolor_texture_pixel(ctx: &DabContext<'_>, src: Rgba, msk: f32, px: i32, py: i32) -> Rgba {
-    let texture = ctx.texture;
-    let texture_offset = ctx.texture_offset;
+    let texture = ctx.tex.texture;
+    let texture_offset = ctx.tex.offset;
     let erase = ctx.erase;
-    let tex_strength = ctx.tex_strength;
-    let tex_lightness = ctx.tex_lightness;
-    let tex_gradient = ctx.tex_gradient;
+    let tex_strength = ctx.tex.strength;
+    let tex_lightness = ctx.tex.lightness;
+    let tex_gradient = ctx.tex.gradient;
     let params = ctx.params;
     let src = if tex_lightness && msk > 0.0 {
         let t = texture.adjust(
