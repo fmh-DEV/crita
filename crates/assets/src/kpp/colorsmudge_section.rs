@@ -59,6 +59,18 @@ pub(super) fn map_colorsmudge(
             .mapped_fields
             .push(format!("smudge rate: {clamped:.3}"));
     }
+    // PressureSmudgeRate switch. Krita `kis_colorsmudgeop.cpp:197` reads
+    // `isChecked() ? computeSizeLikeValue(info) : 1.0` (unchecked → full rate,
+    // and `maxSmudgeRate = strengthValue()` is never gated); CS3c applies the
+    // requested gate (zero the rate and the max strength when unchecked) —
+    // revisit if a preset ships `PressureSmudgeRate=false`.
+    if px.bool("PressureSmudgeRate") == Some(false) {
+        cs.smudge_rate = 0.0;
+        cs.max_smudge_rate = 0.0;
+        report
+            .mapped_fields
+            .push("smudge rate gated off (PressureSmudgeRate=false)".to_owned());
+    }
 
     // ColorRateValue (0..=1). Intentionally leaves ColorRateUseCurve /
     // ColorRateSensor unconsumed until CS3 curves are wired.
@@ -68,6 +80,14 @@ pub(super) fn map_colorsmudge(
         report
             .mapped_fields
             .push(format!("color rate: {clamped:.3}"));
+    }
+    // PressureColorRate gates the color rate (Krita: `isChecked() ?
+    // computeSizeLikeValue(info) : 0.0`).
+    if px.bool("PressureColorRate") == Some(false) {
+        cs.color_rate = 0.0;
+        report
+            .mapped_fields
+            .push("color rate gated off (PressureColorRate=false)".to_owned());
     }
 
     // SmudgeRadiusVersion + SmudgeRadiusValue (Krita KisSmudgeRadiusOptionData.cpp:

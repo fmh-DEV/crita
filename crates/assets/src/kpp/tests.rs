@@ -3189,3 +3189,55 @@ fn colorsmudge_maps_modes_engines_and_radius_versions() {
         cs.smudge_radius
     );
 }
+
+#[test]
+fn colorsmudge_pressure_switches_gate_rates() {
+    let extract = |xml: &str| {
+        let mut cat = Catalog::default();
+        let (preset, report) = map_preset_xml_typed(xml, &mut cat, Some("CS")).unwrap();
+        match preset {
+            ImportedPreset::ColorSmudge { params, .. } => (params, report),
+            other => panic!("esperado ColorSmudge, veio {other:?}"),
+        }
+    };
+
+    // Both switches false → the rates are zeroed and the keys are consumed.
+    let gated = r#"<Preset paintopid="colorsmudge" name="CS">
+        <param name="SmudgeRateValue" type="float">0.8</param>
+        <param name="PressureSmudgeRate" type="bool">false</param>
+        <param name="ColorRateValue" type="float">0.5</param>
+        <param name="PressureColorRate" type="bool">false</param>
+    </Preset>"#;
+    let (params, report) = extract(gated);
+    assert_eq!(params.smudge_rate, 0.0, "smudge_rate gated");
+    assert_eq!(params.max_smudge_rate, 0.0, "max_smudge_rate gated");
+    assert_eq!(params.color_rate, 0.0, "color_rate gated");
+    for key in ["PressureSmudgeRate", "PressureColorRate"] {
+        assert!(
+            !report.unmapped_keys.iter().any(|k| k == key),
+            "{key} não deve ficar unmapped: {:?}",
+            report.unmapped_keys
+        );
+    }
+
+    // Both switches true → preset values preserved.
+    let on = r#"<Preset paintopid="colorsmudge" name="CS">
+        <param name="SmudgeRateValue" type="float">0.8</param>
+        <param name="PressureSmudgeRate" type="bool">true</param>
+        <param name="ColorRateValue" type="float">0.5</param>
+        <param name="PressureColorRate" type="bool">true</param>
+    </Preset>"#;
+    let (params, _) = extract(on);
+    assert!((params.smudge_rate - 0.8).abs() < 1e-6);
+    assert!((params.max_smudge_rate - 0.8).abs() < 1e-6);
+    assert!((params.color_rate - 0.5).abs() < 1e-6);
+
+    // Switches absent → same as true (values preserved).
+    let absent = r#"<Preset paintopid="colorsmudge" name="CS">
+        <param name="SmudgeRateValue" type="float">0.8</param>
+        <param name="ColorRateValue" type="float">0.5</param>
+    </Preset>"#;
+    let (params, _) = extract(absent);
+    assert!((params.smudge_rate - 0.8).abs() < 1e-6);
+    assert!((params.color_rate - 0.5).abs() < 1e-6);
+}

@@ -87,9 +87,9 @@ def resolve_preset(instance, preset_name=None, kpp_path=None):
 # ---------------------------------------------------------------------------
 
 def _fill_layer_bg(layer, w, h, rgb):
-    """Opaque fill via setPixelData (RGBA, profile-independent)."""
+    """Opaque fill via setPixelData (BGRA byte order for KoRgbU8ColorSpace)."""
     r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
-    layer.setPixelData(bytes([r, g, b, 255]) * (w * h), 0, 0, w, h)
+    layer.setPixelData(bytes([b, g, r, 255]) * (w * h), 0, 0, w, h)
 
 
 def _apply_init_regions(layer, w, h, regions):
@@ -102,7 +102,7 @@ def _apply_init_regions(layer, w, h, regions):
         if rw <= 0 or rh <= 0:
             continue
         r, g, b = int(reg["rgb"][0]), int(reg["rgb"][1]), int(reg["rgb"][2])
-        layer.setPixelData(bytes([r, g, b, 255]) * (rw * rh), rx, ry, rw, rh)
+        layer.setPixelData(bytes([b, g, r, 255]) * (rw * rh), rx, ry, rw, rh)
 
 
 def _set_foreground(view, rgb):
