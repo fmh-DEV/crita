@@ -1,0 +1,354 @@
+//! Faithful port of the Krita 6.0.2.1 Color Smudge core
+//! (`KisColorSmudgeStrategyBase.cpp` / `Mask.cpp` / `MaskLegacy.cpp` /
+//! `KisColorSmudgeSampleUtils.h`): Legacy vs NewEngine, Smearing vs Dulling,
+//! `smear_alpha` (COPY/OVER), `SmudgeRadius` blow-rect sampling, and optional
+//! K-M / PBM ink mixing.
+
+use crate::color::{mix_colors_stable, ColorMixMode};
+use crate::mask::AutoBrushMask;
+use crate::surface::{Rgba, Surface};
+
+use super::params::{ColorSmudgeParams, SmudgeMode};
+
+/// The per-dab composite op / opacity set computed by the Krita strategies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmudgeRates {
+    /// `true` = `COMPOSITE_COPY`, `false` = `COMPOSITE_OVER` for the smear pass.
+    pub smear_copy: bool,
+    /// `true` = `COMPOSITE_COPY`, `false` = `COMPOSITE_OVER` for the final blit.
+    pub final_copy: bool,
+    pub final_opacity: f32,
+    pub smear_rate_opacity: f32,
+    pub dulling_rate_opacity: f32,
+    pub color_rate_opacity: f32,
+}
+
+/// `KisColorSmudgeStrategyBase::*RateOpacity` (NewEngine) vs
+/// `KisColorSmudgeStrategyMaskLegacy::*` (Legacy). Inputs are clamped 0..=1.
+pub fn compute_rates(
+    params: &ColorSmudgeParams,
+    opacity: f32,
+    smudge_rate: f32,
+    color_rate: f32,
+) -> SmudgeRates {
+    let op = opacity.clamp(0.0, 1.0);
+    let sr = smudge_rate.clamp(0.0, 1.0);
+    let cr = color_rate.clamp(0.0, 1.0);
+    if params.use_new_engine {
+        SmudgeRates {
+            smear_copy: params.smear_alpha,
+            final_copy: params.smear_alpha,
+            final_opacity: 1.0,
+            smear_rate_opacity: (sr * op).clamp(0.0, 1.0),
+            dulling_rate_opacity: (0.8 * sr * op).clamp(0.0, 1.0),
+            color_rate_opacity: (cr * cr * op).clamp(0.0, 1.0),
+        }
+    } else {
+        let max_color_rate = (1.0 - params.max_smudge_rate.clamp(0.0, 1.0)).max(0.2);
+        SmudgeRates {
+            smear_copy: true,
+            final_copy: params.smear_alpha,
+            final_opacity: (sr * op).clamp(0.0, 1.0),
+            smear_rate_opacity: 1.0,
+            dulling_rate_opacity: 1.0,
+            color_rate_opacity: (max_color_rate * cr * op).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Mix two sRGB colours; `t` is the fraction of `src`. `None` = literal lerp.
+#[inline]
+fn blend_rgb(mode: ColorMixMode, dst: [f32; 3], src: [f32; 3], t: f32) -> [f32; 3] {
+    if mode.is_active() {
+        mix_colors_stable(mode, dst, src, t)
+    } else {
+        [
+            dst[0] + (src[0] - dst[0]) * t,
+            dst[1] + (src[1] - dst[1]) * t,
+            dst[2] + (src[2] - dst[2]) * t,
+        ]
+    }
+}
+
+/// `COMPOSITE_COPY` in straight alpha: lerp every channel (incl. `a`) toward
+/// `src` by `opacity`; at `opacity == 1.0` returns `src` exactly.
+#[inline]
+fn composite_copy(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
+    let t = opacity.clamp(0.0, 1.0);
+    Rgba {
+        r: dst.r + (src.r - dst.r) * t,
+        g: dst.g + (src.g - dst.g) * t,
+        b: dst.b + (src.b - dst.b) * t,
+        a: dst.a + (src.a - dst.a) * t,
+    }
+}
+
+/// `COMPOSITE_OVER` in straight alpha, with optional K-M/PBM colour mixing.
+#[inline]
+fn composite_over(dst: Rgba, src: Rgba, opacity: f32, mix_mode: ColorMixMode) -> Rgba {
+    let sa = (src.a * opacity).clamp(0.0, 1.0);
+    let out_a = sa + dst.a * (1.0 - sa);
+    if out_a <= f32::EPSILON {
+        return Rgba::TRANSPARENT;
+    }
+    if mix_mode.is_active() && dst.a > f32::EPSILON {
+        let t = (sa / out_a).clamp(0.0, 1.0);
+        let rgb = blend_rgb(mix_mode, [dst.r, dst.g, dst.b], [src.r, src.g, src.b], t);
+        Rgba {
+            r: rgb[0],
+            g: rgb[1],
+            b: rgb[2],
+            a: out_a,
+        }
+    } else {
+        let da = dst.a * (1.0 - sa);
+        Rgba {
+            r: (src.r * sa + dst.r * da) / out_a,
+            g: (src.g * sa + dst.g * da) / out_a,
+            b: (src.b * sa + dst.b * da) / out_a,
+            a: out_a,
+        }
+    }
+}
+
+/// Weighted / averaged ink sampling for Dulling. Mirrors
+/// `KisColorSmudgeSampleUtils::sampleColor` blow-rect (`:152-156`) and the
+/// weighted (`WeightedSampleWrapper`) vs averaged (`AveragedSampleWrapper`)
+/// wrappers, including the single restart with a slightly bigger radius.
+pub fn sample_dulling_color<S: ?Sized + Surface>(
+    surface: &S,
+    src_left: i32,
+    src_top: i32,
+    mask: &AutoBrushMask,
+    radius: f32,
+    weighted: bool,
+) -> Rgba {
+    let mw = mask.width as i32;
+    let mh = mask.height as i32;
+    // Center of the source dab (Krita: `srcRect` center = brushed area center).
+    let cx = src_left + mw / 2;
+    let cy = src_top + mh / 2;
+
+    let mut rad = radius.clamp(0.0, 1.0);
+    loop {
+        // Krita `blowRect(srcRect, 0.5 * (radius - 1.0)) | minimalRect`.
+        let (x0, y0, x1, y1) = if rad > 0.0 {
+            let dx = (0.5 * (rad - 1.0) * mw as f32).round() as i32;
+            let dy = (0.5 * (rad - 1.0) * mh as f32).round() as i32;
+            let x0 = src_left - dx;
+            let y0 = src_top - dy;
+            let x1 = src_left + mw + dx;
+            let y1 = src_top + mh + dy;
+            if x1 <= x0 || y1 <= y0 {
+                (cx, cy, cx + 1, cy + 1)
+            } else {
+                (x0, y0, x1, y1)
+            }
+        } else {
+            (cx, cy, cx + 1, cy + 1)
+        };
+
+        // Clamp to the canvas.
+        let sw = surface.width() as i32;
+        let sh = surface.height() as i32;
+        let cx0 = x0.clamp(0, sw);
+        let cy0 = y0.clamp(0, sh);
+        let cx1 = x1.clamp(0, sw);
+        let cy1 = y1.clamp(0, sh);
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return Rgba::TRANSPARENT;
+        }
+
+        let (mut sum_w, mut sum_a, mut sum_ra, mut sum_ga, mut sum_ba) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for sy in cy0..cy1 {
+            for sx in cx0..cx1 {
+                let w = if weighted {
+                    // WeightedSampleWrapper: weight = mask at the corresponding
+                    // texel; 0 outside the mask rect.
+                    let mrel_x = sx - src_left;
+                    let mrel_y = sy - src_top;
+                    if mrel_x >= 0 && mrel_y >= 0 && mrel_x < mw && mrel_y < mh {
+                        mask.at(mrel_x as usize, mrel_y as usize) as f64
+                    } else {
+                        0.0
+                    }
+                } else {
+                    // AveragedSampleWrapper: uniform weight.
+                    1.0
+                };
+                if w <= 0.0 {
+                    continue;
+                }
+                let c = surface.get(sx as usize, sy as usize);
+                let a = c.a as f64;
+                sum_w += w;
+                sum_a += w * a;
+                sum_ra += w * a * c.r as f64;
+                sum_ga += w * a * c.g as f64;
+                sum_ba += w * a * c.b as f64;
+            }
+        }
+
+        if sum_w <= f64::EPSILON {
+            return Rgba::TRANSPARENT;
+        }
+
+        // WeightedSampleWrapper::shouldRestartWithBiggerRadius(): if the total
+        // sampled weight is tiny (most sampled pixels masked out) and the radius
+        // can grow, retry once with radius + 0.05.
+        if weighted && sum_w < 128.0 && rad < 1.0 {
+            rad = (rad + 0.05).min(1.0);
+            continue;
+        }
+
+        let mean_a = sum_a / sum_w;
+        if mean_a <= f64::EPSILON {
+            return Rgba::TRANSPARENT;
+        }
+        return Rgba {
+            r: (sum_ra / sum_a) as f32,
+            g: (sum_ga / sum_a) as f32,
+            b: (sum_ba / sum_a) as f32,
+            a: mean_a as f32,
+        };
+    }
+}
+
+/// One Color Smudge dab, faithful to `KisColorSmudgeOp::paintAt`: the first dab
+/// only anchors (`m_firstRun`), later dabs read the previous dab's region, apply
+/// the smear/dulling pass, then the color-rate pass, then the final masked blit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
+    params: &ColorSmudgeParams,
+    surface: &mut S,
+    last_pos: &mut Option<(f32, f32)>,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    blend_buf: &mut Vec<Rgba>,
+) {
+    // First run: only record the anchor position (Krita: `m_firstRun`).
+    let (lx, ly) = match *last_pos {
+        None => {
+            *last_pos = Some((x, y));
+            return;
+        }
+        Some(p) => p,
+    };
+
+    let radius = (params.size * pressure * 0.5).max(0.5);
+    let mask = AutoBrushMask::new(radius, params.hardness);
+    let mw = mask.width;
+    let mh = mask.height;
+
+    let dst_left = (x - mask.extent_x).floor() as i32;
+    let dst_top = (y - mask.extent_y).floor() as i32;
+    // srcDabRect = dstDabRect translated by (lastPos - newCenter).
+    let off_x = (lx - x).round() as i32;
+    let off_y = (ly - y).round() as i32;
+    let src_left = dst_left + off_x;
+    let src_top = dst_top + off_y;
+
+    let rates = compute_rates(
+        params,
+        params.opacity,
+        params.smudge_rate,
+        params.color_rate,
+    );
+
+    blend_buf.clear();
+    blend_buf.resize(mw * mh, Rgba::TRANSPARENT);
+
+    let sw = surface.width() as i32;
+    let sh = surface.height() as i32;
+
+    // ---- Step 1: smear / dulling background pass into `blend_buf` ----
+    // Dulling samples the average ink once per dab (Krita does it once).
+    let dulling_avg = if params.mode == SmudgeMode::Dulling {
+        Some(sample_dulling_color(
+            surface,
+            src_left,
+            src_top,
+            &mask,
+            params.smudge_radius,
+            params.use_new_engine,
+        ))
+    } else {
+        None
+    };
+
+    for my in 0..mh {
+        for mx in 0..mw {
+            let dpx = dst_left + mx as i32;
+            let dpy = dst_top + my as i32;
+            let dst = if dpx >= 0 && dpy >= 0 && dpx < sw && dpy < sh {
+                surface.get(dpx as usize, dpy as usize)
+            } else {
+                Rgba::TRANSPARENT
+            };
+            let blended = match params.mode {
+                SmudgeMode::Smearing => {
+                    let spx = src_left + mx as i32;
+                    let spy = src_top + my as i32;
+                    let src = if spx >= 0 && spy >= 0 && spx < sw && spy < sh {
+                        surface.get(spx as usize, spy as usize)
+                    } else {
+                        Rgba::TRANSPARENT
+                    };
+                    if rates.smear_copy {
+                        composite_copy(dst, src, rates.smear_rate_opacity)
+                    } else {
+                        composite_over(dst, src, rates.smear_rate_opacity, ColorMixMode::None)
+                    }
+                }
+                SmudgeMode::Dulling => {
+                    let avg = dulling_avg.unwrap_or(Rgba::TRANSPARENT);
+                    composite_over(dst, avg, rates.dulling_rate_opacity, ColorMixMode::None)
+                }
+            };
+            blend_buf[my * mw + mx] = blended;
+        }
+    }
+
+    // ---- Step 2: color-rate pass (blend the brush colour into blend_buf) ----
+    if rates.color_rate_opacity > f32::EPSILON {
+        for px in blend_buf.iter_mut() {
+            *px = composite_over(
+                *px,
+                params.color,
+                rates.color_rate_opacity,
+                params.color_mix_mode,
+            );
+        }
+    }
+
+    // ---- Step 3: final masked blit onto the surface ----
+    for my in 0..mh {
+        for mx in 0..mw {
+            let dpx = dst_left + mx as i32;
+            let dpy = dst_top + my as i32;
+            if dpx < 0 || dpy < 0 || dpx >= sw || dpy >= sh {
+                continue;
+            }
+            let m = mask.at(mx, my);
+            if m <= 0.0 {
+                continue;
+            }
+            let eff = (m * rates.final_opacity).clamp(0.0, 1.0);
+            if eff <= f32::EPSILON {
+                continue;
+            }
+            let cur = surface.get(dpx as usize, dpy as usize);
+            let blend = blend_buf[my * mw + mx];
+            let out = if rates.final_copy {
+                composite_copy(cur, blend, eff)
+            } else {
+                composite_over(cur, blend, eff, ColorMixMode::None)
+            };
+            surface.set_pixel(dpx as usize, dpy as usize, out);
+        }
+    }
+
+    *last_pos = Some((x, y));
+}
