@@ -35,6 +35,9 @@ struct ColorSmudgeState {
     dab_index: u32,
     /// Reusable mask scratch (`AutoBrushMask::into_data` → next dab).
     mask_buf: Vec<f32>,
+    /// Per-stroke texture offset (Krita: `isRandomOffsetX/Y`), drawn once on
+    /// the first dab of the stroke when `base.texture` is active.
+    tex_offset: Option<(f32, f32)>,
 }
 
 impl Default for ColorSmudgeState {
@@ -48,6 +51,7 @@ impl Default for ColorSmudgeState {
             metrics: crate::sensors::StrokeMetrics::new(0),
             dab_index: 0,
             mask_buf: Vec::new(),
+            tex_offset: None,
         }
     }
 }
@@ -61,6 +65,7 @@ impl ColorSmudgeState {
         self.metrics = crate::sensors::StrokeMetrics::new(0);
         self.dab_index = 0;
         self.mask_buf.clear();
+        self.tex_offset = None;
     }
 }
 
@@ -166,6 +171,7 @@ impl ColorSmudgeBrush {
                 metrics,
                 dab_index,
                 mask_buf,
+                tex_offset,
                 ..
             } = &mut self.state;
             let input = metrics.register_dab(&sample);
@@ -176,6 +182,7 @@ impl ColorSmudgeBrush {
                 dab_index: &mut *dab_index,
                 mask_buf: &mut *mask_buf,
                 blend_buf: &mut *blend_buf,
+                tex_offset: &mut *tex_offset,
             };
             krita::paint_krita_dab(&self.params, surface, last_pos, x, y, pressure, &mut ctx);
         } else {
@@ -216,6 +223,7 @@ impl PaintOp for ColorSmudgeBrush {
                 metrics,
                 dab_index,
                 mask_buf,
+                tex_offset,
                 ..
             } = &mut self.state;
             stroke.line_to(step, x, y, |dx, dy| {
@@ -231,6 +239,7 @@ impl PaintOp for ColorSmudgeBrush {
                     dab_index: &mut *dab_index,
                     mask_buf: &mut *mask_buf,
                     blend_buf: &mut *blend_buf,
+                    tex_offset: &mut *tex_offset,
                 };
                 krita::paint_krita_dab(&params, surface, last_pos, dx, dy, pressure, &mut ctx);
             });
@@ -556,5 +565,126 @@ mod tests {
             "metade direita do SampledTip deve ficar intacta: {:?}",
             canvas.get(40, 32)
         );
+    }
+
+    #[test]
+    fn krita_with_base_applies_texture_mask() {
+        use crate::paintops::{PixelBrushParams, Texture, TexturingMode};
+        use crate::tip::GrayTile;
+
+        // 2x2 checker: t == 0 where (x+y) is even, t == 1 where odd.
+        let texture = Texture {
+            enabled: true,
+            strength: 1.0,
+            mode: TexturingMode::Multiply,
+            bitmap: Some(GrayTile::from_fn(2, 2, |x, y| {
+                if (x + y) % 2 == 0 {
+                    0.0
+                } else {
+                    1.0
+                }
+            })),
+            ..Texture::default()
+        };
+        let base = PixelBrushParams {
+            size: 16.0,
+            texture,
+            ..PixelBrushParams::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            size: 16.0,
+            opacity: 1.0,
+            mode: SmudgeMode::Smearing,
+            use_new_engine: true,
+            smear_alpha: true,
+            smudge_rate: 0.0,
+            color_rate: 1.0,
+            color: Rgba::rgb(0.0, 0.0, 1.0),
+            ..Default::default()
+        };
+        let mut brush = ColorSmudgeBrush::new(params).with_base(Box::new(base));
+        let mut canvas = crate::surface::Image::new(64, 64, Rgba::WHITE);
+        brush.reset_stroke();
+        brush.dab(&mut canvas, 32.0, 32.0, 1.0);
+        brush.dab(&mut canvas, 32.5, 32.0, 1.0);
+        let mut blue = 0;
+        let mut white = 0;
+        for y in 28..36 {
+            for x in 28..36 {
+                let p = canvas.get(x, y);
+                if p.b > 0.9 && p.r < 0.1 && p.a > 0.9 {
+                    blue += 1;
+                } else if is_white(p) {
+                    white += 1;
+                }
+            }
+        }
+        assert!(blue > 0, "textura Multiply deve pintar onde t == 1");
+        assert!(white > 0, "textura Multiply deve mascarar onde t == 0");
+    }
+
+    #[test]
+    fn krita_with_base_applies_composite_op_darken_and_erase() {
+        use crate::composite::BrushCompositeOp;
+        use crate::paintops::PixelBrushParams;
+
+        // Darken: gray brush over a half-black / half-white canvas.
+        let base = PixelBrushParams {
+            size: 16.0,
+            composite_op: BrushCompositeOp::Darken,
+            ..PixelBrushParams::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            size: 16.0,
+            opacity: 1.0,
+            mode: SmudgeMode::Smearing,
+            use_new_engine: true,
+            smear_alpha: true,
+            smudge_rate: 0.0,
+            color_rate: 1.0,
+            color: Rgba::rgb(0.5, 0.5, 0.5),
+            ..Default::default()
+        };
+        let mut canvas = crate::surface::Image::new(64, 64, Rgba::WHITE);
+        for y in 0..64 {
+            for x in 0..32 {
+                canvas.set_pixel(x, y, Rgba::rgb(0.0, 0.0, 0.0));
+            }
+        }
+        let mut brush = ColorSmudgeBrush::new(params).with_base(Box::new(base));
+        brush.reset_stroke();
+        brush.dab(&mut canvas, 16.0, 32.0, 1.0); // anchor (black side)
+        brush.dab(&mut canvas, 16.5, 32.0, 1.0); // paint on black
+        brush.dab(&mut canvas, 48.0, 32.0, 1.0); // paint on white
+        assert!(
+            canvas.get(16, 32).r < 0.05,
+            "Darken sobre preto deve permanecer preto: {:?}",
+            canvas.get(16, 32)
+        );
+        assert!(
+            canvas.get(48, 32).r < 0.6,
+            "Darken sobre branco deve escurecer: {:?}",
+            canvas.get(48, 32)
+        );
+
+        // Erase: destination-out over an opaque red canvas.
+        let base = PixelBrushParams {
+            size: 16.0,
+            composite_op: BrushCompositeOp::Erase,
+            ..PixelBrushParams::default()
+        };
+        let params = ColorSmudgeParams {
+            color: Rgba::rgb(1.0, 0.0, 0.0),
+            ..params
+        };
+        let mut canvas = crate::surface::Image::new(64, 64, Rgba::rgb(1.0, 0.0, 0.0));
+        let mut brush = ColorSmudgeBrush::new(params).with_base(Box::new(base));
+        brush.reset_stroke();
+        brush.dab(&mut canvas, 32.0, 32.0, 1.0); // anchor
+        brush.dab(&mut canvas, 32.5, 32.0, 1.0); // paint (erase)
+        let p = canvas.get(32, 32);
+        assert!(p.a < 0.2, "Erase deve reduzir o alpha no centro: {p:?}");
     }
 }

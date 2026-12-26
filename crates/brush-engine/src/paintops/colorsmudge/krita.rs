@@ -5,9 +5,12 @@
 //! K-M / PBM ink mixing.
 
 use crate::color::{mix_colors_stable, ColorMixMode};
+use crate::composite::BrushCompositeOp;
 use crate::mask::AutoBrushMask;
-use crate::paintops::pixel::dynamics::dynamics;
-use crate::paintops::PixelBrushParams;
+use crate::paintops::pixel::dynamics::{
+    apply_texture, dynamics, stroke_texture_offset, texture_pattern_value_at,
+};
+use crate::paintops::{CutoffPolicy, PixelBrushParams, Texture};
 use crate::sensors::{SensorInput, StrokeMetrics};
 use crate::surface::{Rgba, Surface};
 use crate::tip::BrushType;
@@ -245,6 +248,8 @@ pub(super) struct KritaDabCtx<'a> {
     pub(super) mask_buf: &'a mut Vec<f32>,
     /// Scratch buffer for one dab's blended pixels.
     pub(super) blend_buf: &'a mut Vec<Rgba>,
+    /// Per-stroke texture offset (drawn once when `base.texture` is active).
+    pub(super) tex_offset: &'a mut Option<(f32, f32)>,
 }
 
 /// One Color Smudge dab, faithful to `KisColorSmudgeOp::paintAt`: the first dab
@@ -263,6 +268,7 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     // the pixel dynamics are evaluated per dab (Krita: `paintAt` applies the
     // brush shape + paint-op options); without it the CS3d circular mask is
     // kept verbatim.
+    let mut tex: Option<(&Texture, f32, (f32, f32))> = None;
     let (cx, cy, opacity, mask) = if let Some(b) = ctx.base {
         let dyn_ = dynamics(b, &ctx.input, &mut *ctx.metrics);
         let (cx, cy) = (x + dyn_.scatter.0, y + dyn_.scatter.1);
@@ -270,6 +276,15 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
             // First run: only record the anchor position (Krita: `m_firstRun`).
             *last_pos = Some((cx, cy));
             return;
+        }
+        // Texture: active only when enabled AND with non-zero strength (same
+        // fast-path gate as `pixel/op.rs`). The per-stroke random offset is
+        // drawn once on the first painted dab of the stroke.
+        if b.texture.enabled && dyn_.texture_strength > 0.0 {
+            let delta = *ctx
+                .tex_offset
+                .get_or_insert_with(|| stroke_texture_offset(&b.texture, 0));
+            tex = Some((&b.texture, dyn_.texture_strength, delta));
         }
         let radius = (b.size * dyn_.size * 0.5).max(0.5);
         let mask = match b.brush_type {
@@ -404,6 +419,11 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     }
 
     // ---- Step 3: final masked blit onto the surface ----
+    // Per-brush composite op (Krita `CompositeOp`): `Normal` keeps the verbatim
+    // CS4a blit; any other mode blends `cur` with the dab through the shared
+    // `blend_pixel_with_op` (and `Erase` is destination-out, like `pixel/dab.rs`).
+    let comp_op = ctx.base.map(|b| b.composite_op);
+    let erasing = comp_op == Some(BrushCompositeOp::Erase);
     for my in 0..mh {
         for mx in 0..mw {
             let dpx = dst_left + mx as i32;
@@ -411,9 +431,22 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
             if dpx < 0 || dpy < 0 || dpx >= sw || dpy >= sh {
                 continue;
             }
-            let m = mask.at(mx, my);
+            let mut m = mask.at(mx, my);
             if m <= 0.0 {
                 continue;
+            }
+            if let Some((texture, strength, delta)) = tex {
+                let t = texture_pattern_value_at(texture, dpx as f32, dpy as f32, delta);
+                let t = texture.adjust(t, erasing);
+                if texture.cutoff_policy == CutoffPolicy::CutoffBrush
+                    && (t < texture.cutoff_lo() || t > texture.cutoff_hi())
+                {
+                    continue;
+                }
+                m = apply_texture(texture, m, t, strength);
+                if m <= 0.0 {
+                    continue;
+                }
             }
             let eff = (m * rates.final_opacity).clamp(0.0, 1.0);
             if eff <= f32::EPSILON {
@@ -421,10 +454,27 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
             }
             let cur = surface.get(dpx as usize, dpy as usize);
             let blend = ctx.blend_buf[my * mw + mx];
-            let out = if rates.final_copy {
-                composite_copy(cur, blend, eff)
-            } else {
-                composite_over(cur, blend, eff, ColorMixMode::None)
+            let out = match comp_op {
+                Some(op) if op != BrushCompositeOp::Normal => {
+                    if op == BrushCompositeOp::Erase {
+                        // Destination-out: keep the colour, shrink the alpha.
+                        Rgba {
+                            r: cur.r,
+                            g: cur.g,
+                            b: cur.b,
+                            a: (cur.a * (1.0 - eff)).clamp(0.0, 1.0),
+                        }
+                    } else {
+                        crate::blend::blend_pixel_with_op(op, cur, blend, eff)
+                    }
+                }
+                _ => {
+                    if rates.final_copy {
+                        composite_copy(cur, blend, eff)
+                    } else {
+                        composite_over(cur, blend, eff, ColorMixMode::None)
+                    }
+                }
             };
             surface.set_pixel(dpx as usize, dpy as usize, out);
         }
