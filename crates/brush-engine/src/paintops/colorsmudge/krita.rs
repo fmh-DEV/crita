@@ -6,7 +6,11 @@
 
 use crate::color::{mix_colors_stable, ColorMixMode};
 use crate::mask::AutoBrushMask;
+use crate::paintops::pixel::dynamics::dynamics;
+use crate::paintops::PixelBrushParams;
+use crate::sensors::{SensorInput, StrokeMetrics};
 use crate::surface::{Rgba, Surface};
+use crate::tip::BrushType;
 
 use super::params::{ColorSmudgeParams, SmudgeMode};
 
@@ -225,10 +229,27 @@ pub fn sample_dulling_color<S: ?Sized + Surface>(
     }
 }
 
+/// Per-dab inputs and per-stroke scratch for [`paint_krita_dab`].
+pub(super) struct KritaDabCtx<'a> {
+    /// Full decoded preset (`PixelBrushParams`): real brush tip (`Auto` or a
+    /// sampled `.gbr`/`.gih`/`.png`) plus `ratio`/`rotation`/`softness`/`mirror`/
+    /// `scatter`/`size` dynamics. `None` = legacy circular mask.
+    pub(super) base: Option<&'a PixelBrushParams>,
+    /// Sensor input of this dab (built from the `PenSample` by the caller).
+    pub(super) input: SensorInput,
+    /// Per-stroke sensor accumulators.
+    pub(super) metrics: &'a mut StrokeMetrics,
+    /// Painted-dab counter (multi-frame `.gih` frame selection).
+    pub(super) dab_index: &'a mut u32,
+    /// Reusable mask scratch (`AutoBrushMask::into_data` → next dab).
+    pub(super) mask_buf: &'a mut Vec<f32>,
+    /// Scratch buffer for one dab's blended pixels.
+    pub(super) blend_buf: &'a mut Vec<Rgba>,
+}
+
 /// One Color Smudge dab, faithful to `KisColorSmudgeOp::paintAt`: the first dab
 /// only anchors (`m_firstRun`), later dabs read the previous dab's region, apply
 /// the smear/dulling pass, then the color-rate pass, then the final masked blit.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     params: &ColorSmudgeParams,
     surface: &mut S,
@@ -236,39 +257,88 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     x: f32,
     y: f32,
     pressure: f32,
-    blend_buf: &mut Vec<Rgba>,
+    ctx: &mut KritaDabCtx<'_>,
 ) {
-    // First run: only record the anchor position (Krita: `m_firstRun`).
-    let (lx, ly) = match *last_pos {
-        None => {
+    // Resolve this dab's center/opacity/mask. With `base` the real brush tip and
+    // the pixel dynamics are evaluated per dab (Krita: `paintAt` applies the
+    // brush shape + paint-op options); without it the CS3d circular mask is
+    // kept verbatim.
+    let (cx, cy, opacity, mask) = if let Some(b) = ctx.base {
+        let dyn_ = dynamics(b, &ctx.input, &mut *ctx.metrics);
+        let (cx, cy) = (x + dyn_.scatter.0, y + dyn_.scatter.1);
+        if last_pos.is_none() {
+            // First run: only record the anchor position (Krita: `m_firstRun`).
+            *last_pos = Some((cx, cy));
+            return;
+        }
+        let radius = (b.size * dyn_.size * 0.5).max(0.5);
+        let mask = match b.brush_type {
+            BrushType::Auto => AutoBrushMask::with_tip_into(
+                &mut *ctx.mask_buf,
+                radius,
+                &dyn_.geometry,
+                &b.tip,
+                dyn_.tip_seed,
+                [0.0, 0.0],
+            ),
+            BrushType::Predefined | BrushType::Text => {
+                if b.sampled.has_multiple_frames() {
+                    // Frame already selected by the dynamics (`.gih` hose).
+                    let frame = b.sampled.frame_at(dyn_.gih_frame);
+                    AutoBrushMask::from_sampled_tile_into(
+                        &mut *ctx.mask_buf,
+                        radius,
+                        &dyn_.geometry,
+                        &b.sampled,
+                        frame,
+                        [0.0, 0.0],
+                    )
+                } else {
+                    AutoBrushMask::from_sampled_into(
+                        &mut *ctx.mask_buf,
+                        radius,
+                        &dyn_.geometry,
+                        &b.sampled,
+                        [0.0, 0.0],
+                    )
+                }
+            }
+        };
+        (cx, cy, params.opacity * dyn_.opacity, mask)
+    } else {
+        if last_pos.is_none() {
+            // First run: only record the anchor position (Krita: `m_firstRun`).
             *last_pos = Some((x, y));
             return;
         }
-        Some(p) => p,
+        let radius = (params.size * pressure * 0.5).max(0.5);
+        (
+            x,
+            y,
+            params.opacity,
+            AutoBrushMask::new(radius, params.hardness),
+        )
     };
 
-    let radius = (params.size * pressure * 0.5).max(0.5);
-    let mask = AutoBrushMask::new(radius, params.hardness);
+    let (lx, ly) = match *last_pos {
+        Some(p) => p,
+        None => return,
+    };
     let mw = mask.width;
     let mh = mask.height;
 
-    let dst_left = (x - mask.extent_x).floor() as i32;
-    let dst_top = (y - mask.extent_y).floor() as i32;
+    let dst_left = (cx - mask.extent_x).floor() as i32;
+    let dst_top = (cy - mask.extent_y).floor() as i32;
     // srcDabRect = dstDabRect translated by (lastPos - newCenter).
-    let off_x = (lx - x).round() as i32;
-    let off_y = (ly - y).round() as i32;
+    let off_x = (lx - cx).round() as i32;
+    let off_y = (ly - cy).round() as i32;
     let src_left = dst_left + off_x;
     let src_top = dst_top + off_y;
 
-    let rates = compute_rates(
-        params,
-        params.opacity,
-        params.smudge_rate,
-        params.color_rate,
-    );
+    let rates = compute_rates(params, opacity, params.smudge_rate, params.color_rate);
 
-    blend_buf.clear();
-    blend_buf.resize(mw * mh, Rgba::TRANSPARENT);
+    ctx.blend_buf.clear();
+    ctx.blend_buf.resize(mw * mh, Rgba::TRANSPARENT);
 
     let sw = surface.width() as i32;
     let sh = surface.height() as i32;
@@ -317,13 +387,13 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                     composite_over(dst, avg, rates.dulling_rate_opacity, ColorMixMode::None)
                 }
             };
-            blend_buf[my * mw + mx] = blended;
+            ctx.blend_buf[my * mw + mx] = blended;
         }
     }
 
     // ---- Step 2: color-rate pass (blend the brush colour into blend_buf) ----
     if rates.color_rate_opacity > f32::EPSILON {
-        for px in blend_buf.iter_mut() {
+        for px in ctx.blend_buf.iter_mut() {
             *px = composite_over(
                 *px,
                 params.color,
@@ -350,7 +420,7 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                 continue;
             }
             let cur = surface.get(dpx as usize, dpy as usize);
-            let blend = blend_buf[my * mw + mx];
+            let blend = ctx.blend_buf[my * mw + mx];
             let out = if rates.final_copy {
                 composite_copy(cur, blend, eff)
             } else {
@@ -360,5 +430,8 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
         }
     }
 
-    *last_pos = Some((x, y));
+    // Reclaim the mask scratch for the next dab (zero re-allocation).
+    *ctx.mask_buf = mask.into_data();
+    *last_pos = Some((cx, cy));
+    *ctx.dab_index = ctx.dab_index.wrapping_add(1);
 }

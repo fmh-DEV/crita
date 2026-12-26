@@ -22,7 +22,6 @@ pub const FACTORY: PaintOpFactory = PaintOpFactory {
 
 /// Per-stroke state: dab spacing + the currently loaded ink (the "dirty brush"
 /// of the smudge). Internal to the engine.
-#[derive(Default)]
 struct ColorSmudgeState {
     stroke: StrokeState,
     smudge_color: Option<Rgba>,
@@ -30,6 +29,27 @@ struct ColorSmudgeState {
     last_pos: Option<(f32, f32)>,
     /// Scratch buffer for one dab's blended pixels (delta, f32).
     blend_buf: Vec<Rgba>,
+    /// Sensor accumulators for the Krita core (scatter/tip/density dynamics).
+    metrics: crate::sensors::StrokeMetrics,
+    /// Painted-dab counter (multi-frame `.gih` frame selection).
+    dab_index: u32,
+    /// Reusable mask scratch (`AutoBrushMask::into_data` → next dab).
+    mask_buf: Vec<f32>,
+}
+
+impl Default for ColorSmudgeState {
+    fn default() -> Self {
+        ColorSmudgeState {
+            stroke: StrokeState::default(),
+            smudge_color: None,
+            last_pos: None,
+            blend_buf: Vec::new(),
+            // Deterministic per-stroke seed (same convention as `PixelBrush`).
+            metrics: crate::sensors::StrokeMetrics::new(0),
+            dab_index: 0,
+            mask_buf: Vec::new(),
+        }
+    }
 }
 
 impl ColorSmudgeState {
@@ -38,12 +58,19 @@ impl ColorSmudgeState {
         self.smudge_color = None;
         self.last_pos = None;
         self.blend_buf.clear();
+        self.metrics = crate::sensors::StrokeMetrics::new(0);
+        self.dab_index = 0;
+        self.mask_buf.clear();
     }
 }
 
 pub struct ColorSmudgeBrush {
     pub params: ColorSmudgeParams,
     state: ColorSmudgeState,
+    /// Full decoded preset (`PixelBrushParams`) for the real brush tip and the
+    /// pixel dynamics (Krita `KisBrush` + paint-op options). `None` = the legacy
+    /// circular mask from `ColorSmudgeParams.hardness`.
+    tip_base: Option<Box<crate::paintops::PixelBrushParams>>,
 }
 
 impl ColorSmudgeBrush {
@@ -51,7 +78,17 @@ impl ColorSmudgeBrush {
         ColorSmudgeBrush {
             params,
             state: ColorSmudgeState::default(),
+            tip_base: None,
         }
+    }
+
+    /// Attaches the full decoded `PixelBrushParams` so the Krita Color Smudge
+    /// core renders the real brush tip (`Auto` or `.gbr`/`.gih`/`.png`) and
+    /// reuses `ratio`, `rotation`, `softness`, `mirror`, `scatter`, and `size`
+    /// dynamics without duplicating them.
+    pub fn with_base(mut self, base: Box<crate::paintops::PixelBrushParams>) -> Self {
+        self.tip_base = Some(base);
+        self
     }
 
     fn step(params: &ColorSmudgeParams, pressure: f32) -> f32 {
@@ -119,12 +156,28 @@ impl ColorSmudgeBrush {
     /// Stamps one dab at `(x, y)`: legacy deposit or the faithful Krita core.
     pub fn dab<S: ?Sized + Surface>(&mut self, surface: &mut S, x: f32, y: f32, pressure: f32) {
         if self.params.krita_engine {
+            let sample = PenSample {
+                pressure,
+                ..PenSample::mouse(x, y)
+            };
             let ColorSmudgeState {
                 last_pos,
                 blend_buf,
+                metrics,
+                dab_index,
+                mask_buf,
                 ..
             } = &mut self.state;
-            krita::paint_krita_dab(&self.params, surface, last_pos, x, y, pressure, blend_buf);
+            let input = metrics.register_dab(&sample);
+            let mut ctx = krita::KritaDabCtx {
+                base: self.tip_base.as_deref(),
+                input,
+                metrics: &mut *metrics,
+                dab_index: &mut *dab_index,
+                mask_buf: &mut *mask_buf,
+                blend_buf: &mut *blend_buf,
+            };
+            krita::paint_krita_dab(&self.params, surface, last_pos, x, y, pressure, &mut ctx);
         } else {
             Self::dab_inner(
                 &self.params,
@@ -155,14 +208,31 @@ impl PaintOp for ColorSmudgeBrush {
         let step = Self::step(&params, pressure);
         let (x, y) = sample.pos;
         if params.krita_engine {
+            let base = self.tip_base.as_deref();
             let ColorSmudgeState {
                 stroke,
                 last_pos,
                 blend_buf,
+                metrics,
+                dab_index,
+                mask_buf,
                 ..
             } = &mut self.state;
             stroke.line_to(step, x, y, |dx, dy| {
-                krita::paint_krita_dab(&params, surface, last_pos, dx, dy, pressure, blend_buf)
+                let dab_sample = PenSample {
+                    pos: (dx, dy),
+                    ..*sample
+                };
+                let input = metrics.register_dab(&dab_sample);
+                let mut ctx = krita::KritaDabCtx {
+                    base,
+                    input,
+                    metrics: &mut *metrics,
+                    dab_index: &mut *dab_index,
+                    mask_buf: &mut *mask_buf,
+                    blend_buf: &mut *blend_buf,
+                };
+                krita::paint_krita_dab(&params, surface, last_pos, dx, dy, pressure, &mut ctx);
             });
         } else {
             let ColorSmudgeState {
@@ -413,6 +483,78 @@ mod tests {
         assert!(
             avg3.r > avg1.r,
             "radius 3.0 (blowRect) deve expandir sobre o vermelho: {avg3:?} vs {avg1:?}"
+        );
+    }
+
+    #[test]
+    fn krita_with_base_uses_auto_ratio_and_sampled_tip() {
+        use crate::paintops::PixelBrushParams;
+        use crate::tip::{BrushType, GrayTile, SampledTip};
+
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            size: 32.0,
+            opacity: 1.0,
+            mode: SmudgeMode::Smearing,
+            use_new_engine: true,
+            smear_alpha: true,
+            smudge_rate: 0.0,
+            color_rate: 1.0,
+            color: Rgba::rgb(1.0, 0.0, 0.0),
+            ..Default::default()
+        };
+
+        // 1) Auto tip with ratio = 0.25: the dab is a real ellipse (rx = 16,
+        // ry = 4), not a circle.
+        let base = PixelBrushParams {
+            size: 32.0,
+            brush_type: BrushType::Auto,
+            tip: crate::mask::BrushTip {
+                ratio: 0.25,
+                ..Default::default()
+            },
+            ..PixelBrushParams::default()
+        };
+        let mut brush = ColorSmudgeBrush::new(params).with_base(Box::new(base));
+        let mut canvas = crate::surface::Image::new(64, 64, Rgba::WHITE);
+        brush.reset_stroke();
+        brush.dab(&mut canvas, 32.0, 32.0, 1.0);
+        brush.dab(&mut canvas, 32.5, 32.0, 1.0);
+        assert!(
+            is_reddish(canvas.get(32 + 12, 32)),
+            "eixo horizontal deve pintar: {:?}",
+            canvas.get(44, 32)
+        );
+        assert!(
+            is_white(canvas.get(32, 32 + 12)),
+            "eixo vertical fora da elipse (ratio 0.25) deve ficar intacto: {:?}",
+            canvas.get(32, 44)
+        );
+
+        // 2) Predefined tip: an 8x8 GrayTile with only the left half opaque.
+        let base = PixelBrushParams {
+            size: 32.0,
+            brush_type: BrushType::Predefined,
+            sampled: SampledTip {
+                bitmap: GrayTile::from_fn(8, 8, |x, _| if x < 4 { 1.0 } else { 0.0 }),
+                ..Default::default()
+            },
+            ..PixelBrushParams::default()
+        };
+        let mut brush = ColorSmudgeBrush::new(params).with_base(Box::new(base));
+        let mut canvas = crate::surface::Image::new(64, 64, Rgba::WHITE);
+        brush.reset_stroke();
+        brush.dab(&mut canvas, 32.0, 32.0, 1.0);
+        brush.dab(&mut canvas, 32.5, 32.0, 1.0);
+        assert!(
+            is_reddish(canvas.get(32 - 8, 32)),
+            "metade esquerda do SampledTip deve pintar: {:?}",
+            canvas.get(24, 32)
+        );
+        assert!(
+            is_white(canvas.get(32 + 8, 32)),
+            "metade direita do SampledTip deve ficar intacta: {:?}",
+            canvas.get(40, 32)
         );
     }
 }

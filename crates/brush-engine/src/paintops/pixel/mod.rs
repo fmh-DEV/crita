@@ -36,7 +36,7 @@
 
 mod coverage;
 mod dab;
-mod dynamics;
+pub(crate) mod dynamics;
 mod masked;
 mod op;
 mod params;
