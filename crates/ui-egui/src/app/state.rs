@@ -854,7 +854,24 @@ impl CritaApp {
             self.preview_cache = Some((self.brush_editor.opts.clone(), self.brush_color, preview));
         }
         let preview = &self.preview_cache.as_ref().expect("built above").2;
+        // Color Smudge: the editor renders the smudge section only for that
+        // engine, and mirrors `ToolState::colorsmudge` unless it has pending
+        // (dirty) edits of its own.
+        self.brush_editor.is_colorsmudge = self.tools.engine_id == "colorsmudge";
+        if self.brush_editor.is_colorsmudge && !self.brush_editor.colorsmudge_dirty {
+            self.brush_editor.colorsmudge =
+                self.tools
+                    .colorsmudge
+                    .unwrap_or(crita_brush_engine::ColorSmudgeParams {
+                        krita_engine: true,
+                        ..Default::default()
+                    });
+        }
         self.brush_editor.show(ui, preview);
+        if self.brush_editor.colorsmudge_dirty {
+            self.tools.colorsmudge = Some(self.brush_editor.colorsmudge);
+            self.brush_editor.colorsmudge_dirty = false;
+        }
     }
 
     /// The CSP-style Asset Manager panel: browse/filter libraries, apply tips /
@@ -880,6 +897,12 @@ impl CritaApp {
             // Color Smudge: the preset's smudge-specific params ride alongside
             // the shared brush (size/opacity/spacing/colour/mix/tip/texture).
             self.tools.colorsmudge = colorsmudge;
+            // Keep the editor's mirror in step so the panel never shows stale
+            // values from the preset applied before this one.
+            if let Some(cs) = colorsmudge {
+                self.brush_editor.colorsmudge = cs;
+                self.brush_editor.colorsmudge_dirty = false;
+            }
             // A preset's texture is resolved by filename inside the engine; the
             // display name is only known for picker/manager selections, so clear
             // it here to avoid showing a stale name.
@@ -985,14 +1008,11 @@ impl CritaApp {
     }
 
     pub(crate) fn tool_settings_panel(&mut self, ui: &mut egui::Ui) {
-        if self.tools.engine_id == "colorsmudge" {
-            self.colorsmudge_panel(ui);
-            return;
-        }
-        if self.tools.engine_id != "defaultbrush" {
+        if self.tools.engine_id != "defaultbrush" && self.tools.engine_id != "colorsmudge" {
             ui.label(crate::i18n::t("No editable parameters for this engine yet"));
             return;
         }
+        let is_colorsmudge = self.tools.engine_id == "colorsmudge";
         ui.add_space(4.0);
         ui.label(crate::i18n::t("Tool Settings"));
         ui.separator();
@@ -1601,6 +1621,127 @@ impl CritaApp {
                 opt_changed = true;
             }
         }
+        // Color Smudge mirrors: only the rows whose eye is on in Advanced Tool
+        // Settings appear here, so the panel stays clean (by default just Size
+        // and Opacity from the General section).
+        if is_colorsmudge {
+            let exposed: Vec<_> = crate::brush_editor::SmudgeItem::ALL
+                .iter()
+                .copied()
+                .filter(|item| {
+                    self.brush_editor
+                        .exposed
+                        .is_exposed(crate::brush_editor::ToolSettingId::Smudge(*item))
+                })
+                .collect();
+            if exposed.is_empty() {
+                ui.small(crate::i18n::t(
+                    "Toggle Color Smudge options in Advanced Tool Settings",
+                ));
+            } else {
+                use crita_brush_engine::SmudgeMode;
+                let text = ui.visuals().text_color();
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(crate::i18n::t("Color Smudge"))
+                        .color(text)
+                        .strong(),
+                );
+                let mut cs =
+                    self.tools
+                        .colorsmudge
+                        .unwrap_or(crita_brush_engine::ColorSmudgeParams {
+                            krita_engine: true,
+                            ..Default::default()
+                        });
+                let mut changed = false;
+                for item in exposed {
+                    match item {
+                        crate::brush_editor::SmudgeItem::Mode => {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(crate::i18n::t("Mode")).color(text));
+                                let mut mode = cs.mode;
+                                egui::ComboBox::from_id_salt("ts_cs_mode")
+                                    .selected_text(match mode {
+                                        SmudgeMode::Smearing => crate::i18n::t("Smearing"),
+                                        SmudgeMode::Dulling => crate::i18n::t("Dulling"),
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut mode,
+                                            SmudgeMode::Smearing,
+                                            crate::i18n::t("Smearing"),
+                                        );
+                                        ui.selectable_value(
+                                            &mut mode,
+                                            SmudgeMode::Dulling,
+                                            crate::i18n::t("Dulling"),
+                                        );
+                                    });
+                                if mode != cs.mode {
+                                    cs.mode = mode;
+                                    changed = true;
+                                }
+                            });
+                        }
+                        crate::brush_editor::SmudgeItem::Engine => {
+                            changed |= crate::widgets::checkbox_sm(
+                                ui,
+                                &mut cs.use_new_engine,
+                                crate::i18n::t("Use New Engine"),
+                            );
+                        }
+                        crate::brush_editor::SmudgeItem::SmearAlpha => {
+                            changed |= crate::widgets::checkbox_sm(
+                                ui,
+                                &mut cs.smear_alpha,
+                                crate::i18n::t("Smear Alpha"),
+                            );
+                        }
+                        crate::brush_editor::SmudgeItem::Length => {
+                            if crate::widgets::slider_f32(
+                                ui,
+                                &mut cs.smudge_rate,
+                                0.0..=1.0,
+                                crate::i18n::t("Smudge Length"),
+                                false,
+                                true,
+                            ) {
+                                cs.max_smudge_rate = cs.smudge_rate;
+                                changed = true;
+                            }
+                        }
+                        crate::brush_editor::SmudgeItem::ColorRate => {
+                            changed |= crate::widgets::slider_f32(
+                                ui,
+                                &mut cs.color_rate,
+                                0.0..=1.0,
+                                crate::i18n::t("Color Rate"),
+                                false,
+                                true,
+                            );
+                        }
+                        crate::brush_editor::SmudgeItem::Radius => {
+                            let max = if cs.use_new_engine { 1.0 } else { 3.0 };
+                            changed |= crate::widgets::slider_f32(
+                                ui,
+                                &mut cs.smudge_radius,
+                                0.0..=max,
+                                crate::i18n::t("Smudge Radius"),
+                                false,
+                                true,
+                            );
+                        }
+                    }
+                }
+                if changed {
+                    cs.krita_engine = true;
+                    self.tools.colorsmudge = Some(cs);
+                    self.brush_editor.colorsmudge = cs;
+                    self.brush_editor.colorsmudge_dirty = false;
+                }
+            }
+        }
         let _ = opt_changed;
         ui.add_space(6.0);
         ui.label(crate::i18n::t(
@@ -1651,130 +1792,6 @@ impl CritaApp {
                     self.dispatch(AppCommand::SaveDiagnosticDump);
                 }
             });
-    }
-
-    /// Color Smudge compact panel (Krita `KisColorSmudgeOp` options). Edits
-    /// `self.tools.colorsmudge`; size/opacity/spacing/Color Mixing stay in the
-    /// shared draft (`brush_editor.opts`) so the end-of-frame dock commit picks
-    /// them up. The brush tip and texture keep coming from the applied `.kpp`.
-    fn colorsmudge_panel(&mut self, ui: &mut egui::Ui) {
-        use crita_brush_engine::{ColorMixMode, ColorSmudgeParams, SmudgeMode};
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(crate::i18n::t("Color Smudge")).strong());
-        ui.separator();
-        // Shared brush fields: the dock's end-of-frame commit installs them.
-        crate::widgets::slider_f32_unit(
-            ui,
-            &mut self.brush_editor.opts.size,
-            1.0..=300.0,
-            crate::i18n::t("Brush size"),
-            crate::widgets::Unit::Px,
-            2,
-            true,
-            true,
-        );
-        let mut opacity = self.brush_editor.opts.opacity * 100.0;
-        if crate::widgets::slider_f32_unit(
-            ui,
-            &mut opacity,
-            0.0..=100.0,
-            crate::i18n::t("Opacity %"),
-            crate::widgets::Unit::Percent,
-            0,
-            false,
-            true,
-        ) {
-            self.brush_editor.opts.opacity = (opacity / 100.0).clamp(0.0, 1.0);
-        }
-        crate::widgets::slider_f32(
-            ui,
-            &mut self.brush_editor.opts.spacing,
-            0.02..=2.0,
-            crate::i18n::t("Spacing"),
-            false,
-            true,
-        );
-        let mut mix = self.brush_editor.opts.color_mix_mode;
-        ui.horizontal(|ui| {
-            ui.label(crate::i18n::t("Color Mixing"));
-            egui::ComboBox::from_id_salt("cs_color_mix")
-                .selected_text(cs_mix_label(mix))
-                .show_ui(ui, |ui| {
-                    for m in [
-                        ColorMixMode::None,
-                        ColorMixMode::Spectral,
-                        ColorMixMode::Pbm,
-                    ] {
-                        ui.selectable_value(&mut mix, m, cs_mix_label(m));
-                    }
-                });
-        });
-        if mix != self.brush_editor.opts.color_mix_mode {
-            self.brush_editor.opts.color_mix_mode = mix;
-        }
-
-        // Smudge-specific params (Krita `SmudgeRate*` / `ColorRate*`).
-        let mut cs = self.tools.colorsmudge.unwrap_or(ColorSmudgeParams {
-            krita_engine: true,
-            ..ColorSmudgeParams::default()
-        });
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.label(crate::i18n::t("Mode"));
-            let mut mode = cs.mode;
-            egui::ComboBox::from_id_salt("cs_mode")
-                .selected_text(cs_mode_label(mode))
-                .show_ui(ui, |ui| {
-                    for m in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
-                        ui.selectable_value(&mut mode, m, cs_mode_label(m));
-                    }
-                });
-            if mode != cs.mode {
-                cs.mode = mode;
-                changed = true;
-            }
-        });
-        changed |= crate::widgets::checkbox_sm(
-            ui,
-            &mut cs.use_new_engine,
-            crate::i18n::t("Use New Engine"),
-        );
-        changed |=
-            crate::widgets::checkbox_sm(ui, &mut cs.smear_alpha, crate::i18n::t("Smear Alpha"));
-        if crate::widgets::slider_f32(
-            ui,
-            &mut cs.smudge_rate,
-            0.0..=1.0,
-            crate::i18n::t("Smudge Rate"),
-            false,
-            true,
-        ) {
-            // The slider IS the strength max (Krita `strengthValue`).
-            cs.max_smudge_rate = cs.smudge_rate;
-            changed = true;
-        }
-        changed |= crate::widgets::slider_f32(
-            ui,
-            &mut cs.color_rate,
-            0.0..=1.0,
-            crate::i18n::t("Color Rate"),
-            false,
-            true,
-        );
-        let radius_max = if cs.use_new_engine { 1.0 } else { 3.0 };
-        changed |= crate::widgets::slider_f32(
-            ui,
-            &mut cs.smudge_radius,
-            0.0..=radius_max,
-            crate::i18n::t("Smudge Radius"),
-            false,
-            true,
-        );
-        if changed {
-            cs.krita_engine = true;
-            self.tools.colorsmudge = Some(cs);
-        }
-        ui.add_space(6.0);
     }
 
     /// Status bar: latency telemetry and the live tablet readout (the
@@ -1864,21 +1881,4 @@ pub(crate) fn dirty_to_rect(rect: DirtyRect) -> crita_engine::UndoRect {
         [rect.min[0] as i32, rect.min[1] as i32],
         [rect.max[0] as i32, rect.max[1] as i32],
     )
-}
-
-fn cs_mix_label(m: crita_brush_engine::ColorMixMode) -> String {
-    use crita_brush_engine::ColorMixMode;
-    match m {
-        ColorMixMode::None => crate::i18n::t("None"),
-        ColorMixMode::Spectral => crate::i18n::t("Spectral (K-M)"),
-        ColorMixMode::Pbm => crate::i18n::t("Pigment-Based Mixing"),
-    }
-}
-
-fn cs_mode_label(m: crita_brush_engine::SmudgeMode) -> String {
-    use crita_brush_engine::SmudgeMode;
-    match m {
-        SmudgeMode::Smearing => crate::i18n::t("Smearing"),
-        SmudgeMode::Dulling => crate::i18n::t("Dulling"),
-    }
 }

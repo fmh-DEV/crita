@@ -27,7 +27,9 @@ pub(crate) mod tree;
 pub(crate) use curve_widget::spacing_slider;
 #[cfg(test)]
 pub(crate) use curve_widget::{spacing_curve_frac, spacing_from_frac};
-pub use options::{option_of, option_of_mut, ColorItem, ExposedSettings, OptionId, ToolSettingId};
+pub use options::{
+    option_of, option_of_mut, ColorItem, ExposedSettings, OptionId, SmudgeItem, ToolSettingId,
+};
 
 use craft::ui::contract::{Props as _, Show as _};
 use crita_brush_engine::{
@@ -192,6 +194,16 @@ pub struct BrushEditor {
     /// (live preview). When off, edits only change the current brush and the
     /// canvas is left untouched. Read by the app every frame.
     pub live_preview: bool,
+    /// True while the active engine is `colorsmudge`: shows the Color Smudge
+    /// section in Advanced Tool Settings and hides the Pixel-only mix fields.
+    /// Synced from the app each frame (not persisted).
+    pub is_colorsmudge: bool,
+    /// Color Smudge params being edited (mirrors `ToolState::colorsmudge`). The
+    /// app copies it in when not dirty and writes it back when `dirty`.
+    pub colorsmudge: crita_brush_engine::ColorSmudgeParams,
+    /// Set whenever a Color Smudge control was edited this frame; the app then
+    /// copies `colorsmudge` back into `ToolState::colorsmudge`.
+    pub colorsmudge_dirty: bool,
     /// UI edit-state for Precision. Mirrors the Krita model (level 1..=5 +
     /// Auto); kept separate from the preset so edits are stable across frames.
     precision_ui: PrecisionUi,
@@ -345,6 +357,12 @@ impl Default for BrushEditor {
             // is opt-in (it re-executes the whole stroke; the user enables it
             // when they want the preview).
             live_preview: false,
+            is_colorsmudge: false,
+            colorsmudge: crita_brush_engine::ColorSmudgeParams {
+                krita_engine: true,
+                ..Default::default()
+            },
+            colorsmudge_dirty: false,
             precision_ui: PrecisionUi::default(),
             text: TextUi::default(),
             pending_import: None,
@@ -386,6 +404,99 @@ pub(crate) const SENSORS: [(SensorId, &str); 16] = [
 ];
 
 impl BrushEditor {
+    /// The Color Smudge section of Advanced Tool Settings (Krita
+    /// `KisColorSmudgeOp` options). Every row carries its own eye so only the
+    /// chosen options appear in the compact Tool Settings panel.
+    pub(crate) fn color_smudge_ui(&mut self, ui: &mut egui::Ui) {
+        use crita_brush_engine::SmudgeMode;
+        let mut changed = false;
+        for item in SmudgeItem::ALL {
+            ui.horizontal(|ui| {
+                crate::widgets::EyeToggle::setting(
+                    &mut self.exposed,
+                    ToolSettingId::Smudge(item),
+                    item.label(),
+                )
+                .show(ui);
+                match item {
+                    SmudgeItem::Mode => {
+                        let mut mode = self.colorsmudge.mode;
+                        egui::ComboBox::from_id_salt("cs_mode")
+                            .selected_text(smudge_mode_label(mode))
+                            .show_ui(ui, |ui| {
+                                for m in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
+                                    ui.selectable_value(&mut mode, m, smudge_mode_label(m));
+                                }
+                            });
+                        if mode != self.colorsmudge.mode {
+                            self.colorsmudge.mode = mode;
+                            changed = true;
+                        }
+                    }
+                    SmudgeItem::Engine => {
+                        changed |= crate::widgets::checkbox_sm(
+                            ui,
+                            &mut self.colorsmudge.use_new_engine,
+                            t("Use New Engine"),
+                        );
+                    }
+                    SmudgeItem::SmearAlpha => {
+                        changed |= crate::widgets::checkbox_sm(
+                            ui,
+                            &mut self.colorsmudge.smear_alpha,
+                            t("Smear Alpha"),
+                        );
+                    }
+                    SmudgeItem::Length => {
+                        let mut v = self.colorsmudge.smudge_rate;
+                        if crate::widgets::slider_f32(
+                            ui,
+                            &mut v,
+                            0.0..=1.0,
+                            t("Smudge Length"),
+                            false,
+                            true,
+                        ) {
+                            // The slider is the strength max (Krita `strengthValue`).
+                            self.colorsmudge.smudge_rate = v;
+                            self.colorsmudge.max_smudge_rate = v;
+                            changed = true;
+                        }
+                    }
+                    SmudgeItem::ColorRate => {
+                        changed |= crate::widgets::slider_f32(
+                            ui,
+                            &mut self.colorsmudge.color_rate,
+                            0.0..=1.0,
+                            t("Color Rate"),
+                            false,
+                            true,
+                        );
+                    }
+                    SmudgeItem::Radius => {
+                        let max = if self.colorsmudge.use_new_engine {
+                            1.0
+                        } else {
+                            3.0
+                        };
+                        changed |= crate::widgets::slider_f32(
+                            ui,
+                            &mut self.colorsmudge.smudge_radius,
+                            0.0..=max,
+                            t("Smudge Radius"),
+                            false,
+                            true,
+                        );
+                    }
+                }
+            });
+        }
+        if changed {
+            self.colorsmudge.krita_engine = true;
+            self.colorsmudge_dirty = true;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, preview: &PixelBrushParams) {
         // Reset the per-frame gallery thumbnail budget.
         self.gallery_budget = 6;
@@ -422,6 +533,14 @@ impl BrushEditor {
                 .default_open(true)
                 .show(ui, |ui| self.stabilization_ui(ui));
                 ui.add_space(4.0);
+                if self.is_colorsmudge {
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(t("Color Smudge")).color(ui.visuals().text_color()),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| self.color_smudge_ui(ui));
+                    ui.add_space(4.0);
+                }
                 // Krita order in the brush settings tree: General, Color,
                 // Texture, Masked Brush. All four live in one craft
                 // `List::tree(true)` (left) with [eye | check | name] columns;
@@ -758,5 +877,13 @@ pub(crate) fn masked_set_checked(
         tree::TreeNodeKey::Masked => mb.enabled = on,
         tree::TreeNodeKey::MaskedItem(item) => tabs::masked_item_set_checked(mb, item, on),
         _ => {}
+    }
+}
+
+fn smudge_mode_label(m: crita_brush_engine::SmudgeMode) -> String {
+    use crita_brush_engine::SmudgeMode;
+    match m {
+        SmudgeMode::Smearing => t("Smearing"),
+        SmudgeMode::Dulling => t("Dulling"),
     }
 }

@@ -2084,3 +2084,42 @@ mod asset_manager_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+mod smudge_exposed_tests {
+    use crate::brush_editor::{ExposedSettings, OptionId, SmudgeItem, ToolSettingId};
+
+    #[test]
+    fn smudge_items_start_unexposed_and_toggle_cleanly() {
+        let mut exposed = ExposedSettings::default();
+        for item in SmudgeItem::ALL {
+            assert!(
+                !exposed.is_exposed(ToolSettingId::Smudge(item)),
+                "{item:?} começa não-exposto"
+            );
+        }
+        // Defaults stay exactly General(Size) + General(Opacity).
+        assert_eq!(exposed.len(), 2);
+
+        exposed.set_exposed(ToolSettingId::Smudge(SmudgeItem::Length), true);
+        assert!(exposed.is_exposed(ToolSettingId::Smudge(SmudgeItem::Length)));
+        for other in SmudgeItem::ALL {
+            if other != SmudgeItem::Length {
+                assert!(
+                    !exposed.is_exposed(ToolSettingId::Smudge(other)),
+                    "{other:?} não deve ser exposto por Length"
+                );
+            }
+        }
+        assert!(exposed.is_exposed(ToolSettingId::General(OptionId::Size)));
+        assert!(exposed.is_exposed(ToolSettingId::General(OptionId::Opacity)));
+        assert_eq!(exposed.len(), 3);
+
+        exposed.set_exposed(ToolSettingId::Smudge(SmudgeItem::Length), false);
+        assert_eq!(exposed.len(), 2);
+    }
+
+    #[test]
+    fn smudge_length_is_labelled_like_krita() {
+        assert_eq!(SmudgeItem::Length.label(), "Smudge Length");
+    }
+}

@@ -334,6 +334,15 @@ impl BrushEditor {
                     "color-mix-mode",
                 );
                 ui.small(t("None paints as-is; Spectral is accurate 38-band K-M; PBM is fast analytic K-M."));
+                if self.is_colorsmudge {
+                    // Color Smudge mixes canvas ink per dab by design: the
+                    // Pixel-only knobs below do not apply (Krita's Color Smudge
+                    // op has no mix-per-dab / sample-radius options).
+                    ui.small(t(
+                        "In Color Smudge, Color Mixing applies directly to smudging, dulling, and color rate.",
+                    ));
+                    return;
+                }
                 ui.separator();
                 // Mistura por dab: cada dab coleta a cor do canvas sob ele (do
                 // tamanho do dab) e mistura com a cor do pincel — pincel sujo

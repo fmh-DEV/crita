@@ -195,6 +195,44 @@ impl ColorItem {
     }
 }
 
+/// Individual rows inside the `Color Smudge` section of Advanced Tool
+/// Settings; each can be eye-toggled into the compact Tool Settings panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SmudgeItem {
+    Mode,
+    Engine,
+    SmearAlpha,
+    Length,
+    ColorRate,
+    Radius,
+}
+
+impl SmudgeItem {
+    pub const ALL: [SmudgeItem; 6] = [
+        SmudgeItem::Mode,
+        SmudgeItem::Engine,
+        SmudgeItem::SmearAlpha,
+        SmudgeItem::Length,
+        SmudgeItem::ColorRate,
+        SmudgeItem::Radius,
+    ];
+}
+
+impl SmudgeItem {
+    /// Accessible name (also the row label in Advanced Tool Settings).
+    pub fn label(self) -> &'static str {
+        match self {
+            SmudgeItem::Mode => "Mode",
+            SmudgeItem::Engine => "Use New Engine",
+            SmudgeItem::SmearAlpha => "Smear Alpha",
+            // Krita's UI name for `SmudgeRateValue` is "Smudge Length".
+            SmudgeItem::Length => "Smudge Length",
+            SmudgeItem::ColorRate => "Color Rate",
+            SmudgeItem::Radius => "Smudge Radius",
+        }
+    }
+}
+
 /// A single setting whose "show in Tool Settings" state can be toggled. One id
 /// per row across every brush-editor section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -205,6 +243,7 @@ pub enum ToolSettingId {
     Stabilization,
     MaskedEnabled,
     Masked(crate::brush_editor::MaskedItem),
+    Smudge(SmudgeItem),
 }
 
 /// The single registry of which settings are mirrored into the Tool Settings
