@@ -70,16 +70,22 @@ fn blend_rgb(mode: ColorMixMode, dst: [f32; 3], src: [f32; 3], t: f32) -> [f32; 
     }
 }
 
-/// `COMPOSITE_COPY` in straight alpha: lerp every channel (incl. `a`) toward
-/// `src` by `opacity`; at `opacity == 1.0` returns `src` exactly.
+/// `COMPOSITE_COPY` in premultiplied alpha (`KoCompositeOpCopy2`), returned as
+/// straight alpha; avoids dark halos when blending against transparent pixels.
 #[inline]
 fn composite_copy(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
     let t = opacity.clamp(0.0, 1.0);
+    let da = dst.a * (1.0 - t);
+    let sa = src.a * t;
+    let out_a = da + sa;
+    if out_a <= f32::EPSILON {
+        return Rgba::TRANSPARENT;
+    }
     Rgba {
-        r: dst.r + (src.r - dst.r) * t,
-        g: dst.g + (src.g - dst.g) * t,
-        b: dst.b + (src.b - dst.b) * t,
-        a: dst.a + (src.a - dst.a) * t,
+        r: (dst.r * da + src.r * sa) / out_a,
+        g: (dst.g * da + src.g * sa) / out_a,
+        b: (dst.b * da + src.b * sa) / out_a,
+        a: out_a,
     }
 }
 
@@ -129,7 +135,8 @@ pub fn sample_dulling_color<S: ?Sized + Surface>(
     let cx = src_left + mw / 2;
     let cy = src_top + mh / 2;
 
-    let mut rad = radius.clamp(0.0, 1.0);
+    let max_rad = if weighted { 1.0 } else { 3.0 };
+    let mut rad = radius.clamp(0.0, max_rad);
     loop {
         // Krita `blowRect(srcRect, 0.5 * (radius - 1.0)) | minimalRect`.
         let (x0, y0, x1, y1) = if rad > 0.0 {
@@ -197,7 +204,7 @@ pub fn sample_dulling_color<S: ?Sized + Surface>(
         // WeightedSampleWrapper::shouldRestartWithBiggerRadius(): if the total
         // sampled weight is tiny (most sampled pixels masked out) and the radius
         // can grow, retry once with radius + 0.05.
-        if weighted && sum_w < 128.0 && rad < 1.0 {
+        if weighted && sum_w < (128.0 / 255.0) && rad < 1.0 {
             rad = (rad + 0.05).min(1.0);
             continue;
         }

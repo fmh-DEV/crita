@@ -283,59 +283,69 @@ mod tests {
 
     #[test]
     fn krita_smear_alpha_copy_vs_over() {
-        // smear_alpha=true (COPY) overwrites alpha even into a transparent dst.
-        let mut copy_params = ColorSmudgeParams {
+        let base = ColorSmudgeParams {
             krita_engine: true,
             size: 20.0,
             hardness: 1.0,
+            opacity: 1.0,
             mode: SmudgeMode::Smearing,
             use_new_engine: true,
             smear_alpha: true,
             smudge_rate: 1.0,
             color_rate: 0.0,
+            color: Rgba::TRANSPARENT,
             ..Default::default()
         };
-        copy_params.color = Rgba::TRANSPARENT;
-
-        // Source side painted opaque; dst side transparent.
+        // Left half transparent, right half opaque red.
         let make = || {
             let mut c = crate::surface::Image::new(64, 64, Rgba::TRANSPARENT);
-            // Paint an opaque red block on the left half only.
             for y in 0..64 {
-                for x in 0..24 {
+                for x in 24..64 {
                     c.set_pixel(x, y, Rgba::rgb(1.0, 0.0, 0.0));
                 }
             }
             c
         };
 
-        // COPY: dragging from red into transparent area yields alpha > 0.
+        // Drag transparent -> opaque red at identical smudge_rate = 1.0.
         let mut c_copy = make();
-        let mut b_copy = ColorSmudgeBrush::new(copy_params);
+        let mut b_copy = ColorSmudgeBrush::new(base);
         b_copy.reset_stroke();
-        b_copy.line_to(&mut c_copy, &PenSample::mouse(18.0, 32.0));
+        b_copy.line_to(&mut c_copy, &PenSample::mouse(12.0, 32.0));
         b_copy.line_to(&mut c_copy, &PenSample::mouse(30.0, 32.0));
         let copy_px = c_copy.get(30, 32);
-        assert!(copy_px.a > 0.2, "COPY deve copiar o alpha: {copy_px:?}");
 
-        // OVER: into a transparent dst the alpha still grows, but a partial
-        // smear-only over should differ from COPY at the same opacity <1.
-        let mut over_params = copy_params;
+        let mut over_params = base;
         over_params.smear_alpha = false;
-        // Use smudge_rate < 1 so COPY (lerp alpha) and OVER differ numerically.
-        over_params.smudge_rate = 0.5;
         let mut c_over = make();
         let mut b_over = ColorSmudgeBrush::new(over_params);
         b_over.reset_stroke();
-        b_over.line_to(&mut c_over, &PenSample::mouse(18.0, 32.0));
+        b_over.line_to(&mut c_over, &PenSample::mouse(12.0, 32.0));
         b_over.line_to(&mut c_over, &PenSample::mouse(30.0, 32.0));
         let over_px = c_over.get(30, 32);
-        // OVER respects dst alpha (0) via Porter-Duff: out_a = sa + 0*(1-sa) = sa.
-        assert!(over_px.a > 0.0);
-        // The two differ (COPY interpolates full alpha, OVER scales by smear).
+
         assert!(
-            (copy_px.a - over_px.a).abs() > 1e-4 || (copy_px.r - over_px.r).abs() > 1e-4,
-            "COPY e OVER devem diferir: copy={copy_px:?} over={over_px:?}"
+            copy_px.a < 0.1,
+            "COPY com src transparente deve apagar alpha: {copy_px:?}"
+        );
+        assert!(
+            over_px.a > 0.99,
+            "OVER com src transparente deve preservar alpha do dst: {over_px:?}"
+        );
+
+        // Partial COPY of opaque red onto transparent must keep pure red RGB (no dark halo).
+        let mut partial_copy = base;
+        partial_copy.smudge_rate = 0.5;
+        let mut c_rev = make();
+        let mut b_rev = ColorSmudgeBrush::new(partial_copy);
+        b_rev.reset_stroke();
+        b_rev.dab(&mut c_rev, 36.0, 32.0, 1.0); // anchor in opaque red
+        b_rev.dab(&mut c_rev, 12.0, 32.0, 1.0); // paint into transparent
+        let p = c_rev.get(12, 32);
+        assert!(p.a > 0.4 && p.a < 0.6, "alpha parcial esperado ~0.5: {p:?}");
+        assert!(
+            p.r > 0.99,
+            "COPY premultiplicado não deve escurecer RGB: {p:?}"
         );
     }
 
@@ -353,6 +363,7 @@ mod tests {
                 use_new_engine: true,
                 smear_alpha: true,
                 smudge_rate: 0.0,
+                color: Rgba::rgb(0.0, 0.0, 1.0),
                 color_rate: 0.7,
                 color_mix_mode: mode,
                 ..Default::default()
@@ -367,5 +378,29 @@ mod tests {
                 "amarelo+azul em {mode:?} deve dar verde: {px:?}"
             );
         }
+    }
+
+    #[test]
+    fn krita_dulling_legacy_allows_radius_above_one() {
+        use crate::mask::AutoBrushMask;
+        // Center 4x4 blue block on a red canvas.
+        let mut canvas = crate::surface::Image::new(64, 64, Rgba::rgb(1.0, 0.0, 0.0));
+        for y in 30..34 {
+            for x in 30..34 {
+                canvas.set_pixel(x, y, Rgba::rgb(0.0, 0.0, 1.0));
+            }
+        }
+        let mask = AutoBrushMask::new(2.0, 1.0);
+        // Legacy (weighted = false) needs the 3.0 cap to blow past the blue block.
+        let avg1 = krita::sample_dulling_color(&canvas, 30, 30, &mask, 1.0, false);
+        let avg3 = krita::sample_dulling_color(&canvas, 30, 30, &mask, 3.0, false);
+        assert!(
+            avg1.b > avg1.r,
+            "radius 1.0 deve predominar o bloco azul: {avg1:?}"
+        );
+        assert!(
+            avg3.r > avg1.r,
+            "radius 3.0 (blowRect) deve expandir sobre o vermelho: {avg3:?} vs {avg1:?}"
+        );
     }
 }
