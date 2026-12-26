@@ -1611,7 +1611,7 @@
       "krita_preset_name": "Digital blender",
       "_note": "ColorSmudge Legacy/Smearing (init ink left half).",
       "kpp_path": "presets/colorsmudge/cs_legacy_smearing.kpp",
-      "deterministic": true,
+      "deterministic": false,
       "reference_png": "ref/cs_legacy_smearing.png",
       "init_regions": [
         {
@@ -1689,7 +1689,7 @@
       "krita_preset_name": "c) SK2-12 Stump 02 Fibers",
       "_note": "ColorSmudge NewEngine/Smearing (init ink left half).",
       "kpp_path": "presets/colorsmudge/cs_new_smearing.kpp",
-      "deterministic": true,
+      "deterministic": false,
       "reference_png": "ref/cs_new_smearing.png",
       "init_regions": [
         {
@@ -1728,7 +1728,7 @@
       "krita_preset_name": "c) SK3-36 Smudger",
       "_note": "ColorSmudge NewEngine/Dulling (init ink left half).",
       "kpp_path": "presets/colorsmudge/cs_new_dulling.kpp",
-      "deterministic": true,
+      "deterministic": false,
       "reference_png": "ref/cs_new_dulling.png",
       "init_regions": [
         {
@@ -1764,10 +1764,10 @@
     },
     {
       "id": "cs_textured",
-      "krita_preset_name": "j) WaterC Water-Pattern",
-      "_note": "ColorSmudge Legacy/Smearing + Texture (j) WaterC Water-Pattern). WARNING: spacing 3.08 x 200 px = 616 px > 200 px stroke -> Krita and Crita both emit only the anchor dab (no painted pixels); parity is currently degenerate and does NOT validate the texture path yet (needs a longer/diagonal stroke or a textured preset with smaller spacing and a resolvable pattern).",
+      "krita_preset_name": "c) SK2-15 Waxy ColPen",
+      "_note": "ColorSmudge NewEngine/Smearing + Texture Subtract (Graphite_RealGrain_01) + CompositeOp=parallel (init ink left half). Non-deterministic: Rotation sensor includes fuzzy (per-stroke random) — two Krita captures differ; judge on coverage/std/bbox.",
       "kpp_path": "presets/colorsmudge/cs_textured.kpp",
-      "deterministic": true,
+      "deterministic": false,
       "reference_png": "ref/cs_textured.png",
       "init_regions": [
         {

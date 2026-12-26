@@ -104,6 +104,14 @@ pub(super) fn map_colorsmudge(
             cs.smudge_radius
         ));
     }
+    // PressureSmudgeRadius gates the radius (Krita `kis_colorsmudgeop.cpp:172`:
+    // `isChecked() ? computeSizeLikeValue(info) : 0.0`).
+    if px.bool("PressureSmudgeRadius") == Some(false) {
+        cs.smudge_radius = 0.0;
+        report
+            .mapped_fields
+            .push("smudge radius gated off (PressureSmudgeRadius=false -> 0.0)".to_owned());
+    }
 
     cs
 }

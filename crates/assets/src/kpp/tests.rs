@@ -3203,12 +3203,16 @@ fn colorsmudge_pressure_switches_gate_rates() {
 
     // Both switches false: Krita `kis_colorsmudgeop.cpp:198-199` falls back to
     // smudgeRate = 1.0 (and maxSmudgeRate = strengthValue() is never gated),
-    // while colorRate falls back to 0.0. Both keys are consumed.
+    // while colorRate falls back to 0.0; `kis_colorsmudgeop.cpp:172` gates the
+    // smudge radius to 0.0. All three keys are consumed.
     let gated = r#"<Preset paintopid="colorsmudge" name="CS">
         <param name="SmudgeRateValue" type="float">0.8</param>
         <param name="PressureSmudgeRate" type="bool">false</param>
         <param name="ColorRateValue" type="float">0.5</param>
         <param name="PressureColorRate" type="bool">false</param>
+        <param name="SmudgeRadiusValue" type="float">0.4</param>
+        <param name="SmudgeRadiusVersion" type="int">2</param>
+        <param name="PressureSmudgeRadius" type="bool">false</param>
     </Preset>"#;
     let (params, report) = extract(gated);
     assert_eq!(params.smudge_rate, 1.0, "smudge_rate unchecked -> 1.0");
@@ -3218,7 +3222,12 @@ fn colorsmudge_pressure_switches_gate_rates() {
         params.max_smudge_rate
     );
     assert_eq!(params.color_rate, 0.0, "color_rate gated");
-    for key in ["PressureSmudgeRate", "PressureColorRate"] {
+    assert_eq!(params.smudge_radius, 0.0, "smudge_radius gated");
+    for key in [
+        "PressureSmudgeRate",
+        "PressureColorRate",
+        "PressureSmudgeRadius",
+    ] {
         assert!(
             !report.unmapped_keys.iter().any(|k| k == key),
             "{key} não deve ficar unmapped: {:?}",
@@ -3232,18 +3241,25 @@ fn colorsmudge_pressure_switches_gate_rates() {
         <param name="PressureSmudgeRate" type="bool">true</param>
         <param name="ColorRateValue" type="float">0.5</param>
         <param name="PressureColorRate" type="bool">true</param>
+        <param name="SmudgeRadiusValue" type="float">0.4</param>
+        <param name="SmudgeRadiusVersion" type="int">2</param>
+        <param name="PressureSmudgeRadius" type="bool">true</param>
     </Preset>"#;
     let (params, _) = extract(on);
     assert!((params.smudge_rate - 0.8).abs() < 1e-6);
     assert!((params.max_smudge_rate - 0.8).abs() < 1e-6);
     assert!((params.color_rate - 0.5).abs() < 1e-6);
+    assert!((params.smudge_radius - 0.4).abs() < 1e-6);
 
     // Switches absent → same as true (values preserved).
     let absent = r#"<Preset paintopid="colorsmudge" name="CS">
         <param name="SmudgeRateValue" type="float">0.8</param>
         <param name="ColorRateValue" type="float">0.5</param>
+        <param name="SmudgeRadiusValue" type="float">0.4</param>
+        <param name="SmudgeRadiusVersion" type="int">2</param>
     </Preset>"#;
     let (params, _) = extract(absent);
     assert!((params.smudge_rate - 0.8).abs() < 1e-6);
     assert!((params.color_rate - 0.5).abs() < 1e-6);
+    assert!((params.smudge_radius - 0.4).abs() < 1e-6);
 }
