@@ -134,7 +134,12 @@ pub(crate) struct AssetManagerState {
     /// do not reload from disk every frame.
     thumbs: std::collections::HashMap<(crita_assets::AssetId, u32), egui::TextureHandle>,
     /// A `.kpp` preset mapped this pass, for the app to install into the brush.
-    pub(crate) preset_to_apply: Option<(crita_brush_engine::PixelBrushParams, Vec<String>, String)>,
+    pub(crate) preset_to_apply: Option<(
+        crita_brush_engine::PixelBrushParams,
+        Option<crita_brush_engine::ColorSmudgeParams>,
+        Vec<String>,
+        String,
+    )>,
     /// Hide presets whose engine differs from the active engine (ADR-0002).
     /// On by default so the grid only shows applicable presets.
     only_compatible_presets: bool,
@@ -835,6 +840,7 @@ fn apply_asset(
                 // The app reads this from `state` to install the preset.
                 state.preset_to_apply = Some((
                     applied.params.clone(),
+                    applied.colorsmudge,
                     applied.unsupported_fields.clone(),
                     entry.name.clone(),
                 ));

@@ -15,7 +15,7 @@ pub enum SmudgeMode {
 }
 
 /// Color Smudge parameters.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorSmudgeParams {
     // ---- legacy 8 fields (frozen for backward compatibility) ----
     pub size: f32,

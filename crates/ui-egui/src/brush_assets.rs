@@ -71,6 +71,10 @@ impl AssetEntry {
 #[derive(Clone, Debug)]
 pub struct AppliedPreset {
     pub params: PixelBrushParams,
+    /// Color Smudge params when the `.kpp` `paintopid` is `colorsmudge` (the
+    /// shared fields above ride along in `params`, the real brush tip in
+    /// `params.brush_type`/`sampled`).
+    pub colorsmudge: Option<crita_brush_engine::ColorSmudgeParams>,
     pub unsupported_fields: Vec<String>,
     pub warnings: Vec<String>,
     /// `<param>` keys present in the `.kpp` that were neither consumed nor
@@ -544,14 +548,24 @@ impl BrushAssets {
         // The preset's engine (from the header) decides compatibility (ADR-0002).
         let is_compatible =
             crita_assets::paintop_matches_engine(meta.paintop_id.as_deref(), active_engine_id);
-        match crita_assets::import_kpp(&meta.source, &mut self.catalog) {
-            Ok((params, report)) => {
+        match crita_assets::import_kpp_typed(&meta.source, &mut self.catalog) {
+            Ok((preset, report)) => {
                 if is_compatible {
                     self.catalog.mark_used(id, now_unix());
                     self.save_user_meta();
                 }
+                // Typed dispatch (ADR-0002): a Color Smudge preset installs both
+                // its smudge params and the decoded base brush (tip/texture).
+                let (params, colorsmudge) = match preset {
+                    crita_assets::ImportedPreset::Pixel(p) => (*p, None),
+                    crita_assets::ImportedPreset::ColorSmudge { params, base } => {
+                        (*base, Some(params))
+                    }
+                    crita_assets::ImportedPreset::Unsupported { fallback, .. } => (*fallback, None),
+                };
                 Some(AppliedPreset {
                     params,
+                    colorsmudge,
                     unsupported_fields: report.unsupported_fields,
                     warnings: report.warnings,
                     unmapped_keys: report.unmapped_keys,

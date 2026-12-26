@@ -16,8 +16,8 @@ mod tile_patch;
 pub use tile_patch::{PaintRecorder, Rect as UndoRect, UndoTilePatch, TILE as UNDO_TILE};
 
 use crita_brush_engine::{
-    factory_for, MaskingBehavior, PaintOp, PaintingMode, PixelBrush, PixelBrushParams, Rgba,
-    SampledTip, Stabilization, StrokeCommand,
+    factory_for, ColorSmudgeBrush, ColorSmudgeParams, MaskingBehavior, PaintOp, PaintingMode,
+    PixelBrush, PixelBrushParams, Rgba, SampledTip, Stabilization, StrokeCommand,
 };
 
 /// Where a texture comes from: a procedural pattern (built-in, no asset) or a
@@ -46,6 +46,10 @@ pub struct ToolState {
     /// "Transparent color" (CSP): when true the brush erases (destination-out,
     /// `PaintingMode::Erase`) instead of painting. The active colour is ignored.
     pub transparent_erase: bool,
+    /// Optional Krita 6.0.2.1 Color Smudge parameters used when
+    /// `engine_id == "colorsmudge"`. Shared size/opacity/spacing/color/mix/tip/
+    /// texture/composite_op continue to come from `physical_brush_params`.
+    pub colorsmudge: Option<ColorSmudgeParams>,
 }
 
 impl Default for ToolState {
@@ -56,6 +60,7 @@ impl Default for ToolState {
             foreground: Rgba::rgb(0.078, 0.078, 0.102),
             background: Rgba::rgb(1.0, 1.0, 1.0),
             transparent_erase: false,
+            colorsmudge: None,
         }
     }
 }
@@ -186,6 +191,23 @@ impl ToolState {
     /// ADR-0006). Non-`defaultbrush` engines use their factory; the Pixel
     /// engine uses [`physical_brush_params`](Self::physical_brush_params).
     pub fn build_paint_op(&self, dpi_scale: f32) -> Box<dyn PaintOp> {
+        if self.engine_id == "colorsmudge" {
+            // Krita `KisColorSmudgeOp`: the smudge-specific params come from the
+            // preset (`colorsmudge`), while size/opacity/spacing/colour/mix and
+            // the real brush tip (`.kpp` `base`) come from the shared brush.
+            let phys = self.physical_brush_params(dpi_scale);
+            let mut cs = self.colorsmudge.unwrap_or(ColorSmudgeParams {
+                krita_engine: true,
+                ..ColorSmudgeParams::default()
+            });
+            cs.krita_engine = true;
+            cs.size = phys.size;
+            cs.opacity = phys.opacity;
+            cs.spacing = phys.spacing;
+            cs.color = phys.color;
+            cs.color_mix_mode = phys.color_mix_mode;
+            return Box::new(ColorSmudgeBrush::new(cs).with_base(Box::new(phys)));
+        }
         if self.engine_id != "defaultbrush" {
             return factory_for(&self.engine_id)
                 .map(|f| (f.create)())
@@ -617,5 +639,47 @@ mod asset_binding_tests {
         // Reverting to procedural clears the bitmap.
         st.set_texture_bitmap(None);
         assert_eq!(st.texture_source(), TextureSource::Procedural);
+    }
+}
+
+#[cfg(test)]
+mod colorsmudge_engine_tests {
+    use super::*;
+    use crita_brush_engine::{ColorMixMode, Image, PenSample, SmudgeMode, Surface};
+
+    #[test]
+    fn tool_state_builds_colorsmudge_op_with_foreground_and_mix() {
+        let mut st = ToolState {
+            engine_id: "colorsmudge".to_string(),
+            foreground: Rgba::rgb(0.0, 0.0, 1.0),
+            colorsmudge: Some(ColorSmudgeParams {
+                krita_engine: true,
+                mode: SmudgeMode::Dulling,
+                use_new_engine: true,
+                smudge_rate: 0.0,
+                color_rate: 0.8,
+                ..ColorSmudgeParams::default()
+            }),
+            ..ToolState::default()
+        };
+        st.brush.size = 20.0;
+        // Dense spacing so the 1 px move emits exactly one painted dab (the
+        // stroke's first dab only anchors, Krita `m_firstRun`).
+        st.brush.spacing = 0.02;
+        st.brush.color_mix_mode = ColorMixMode::Pbm;
+
+        let mut op = st.build_paint_op(1.0);
+        assert_eq!(op.id(), "colorsmudge");
+
+        // Yellow canvas, blue foreground: PBM mixing turns the dab green.
+        let mut canvas = Image::new(48, 48, Rgba::rgb(1.0, 1.0, 0.0));
+        op.reset_stroke();
+        op.line_to(&mut canvas, &PenSample::mouse(24.0, 24.0));
+        op.line_to(&mut canvas, &PenSample::mouse(25.0, 24.0));
+        let px = canvas.get(25, 24);
+        assert!(
+            px.g > px.r && px.g > px.b,
+            "azul (foreground) + amarelo (canvas) com PBM deve dar verde: {px:?}"
+        );
     }
 }
