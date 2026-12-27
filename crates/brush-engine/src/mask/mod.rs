@@ -317,9 +317,9 @@ impl AutoBrushMask {
     /// Krita: `KisImageMaskGenerator`/`KisGbrBrush`). The bitmap is treated as a
     /// square-ish source scaled to the dab diameter; each grid texel is mapped
     /// back through the dab's rotation/ratio (the inverse of the placement used
-    /// by `with_tip`), sampled bilinearly at the bitmap's centre, then run
-    /// through the brush-mode adjustments. `ratio` shrinks along y, `rotation`
-    /// turns the tip. Non-stamping paths never call this.
+    /// by `with_tip`) and sampled bilinearly as the tip's alpha coverage (brush
+    /// lightness adjustments apply only to RGB luma, never to alpha). `ratio`
+    /// shrinks along y, `rotation` turns the tip. Non-stamping paths never call this.
     pub fn from_sampled(
         radius: f32,
         geom: &DabGeometry,
@@ -351,7 +351,7 @@ impl AutoBrushMask {
         buf: &mut Vec<f32>,
         radius: f32,
         geom: &DabGeometry,
-        tip: &crate::tip::SampledTip,
+        _tip: &crate::tip::SampledTip,
         bmp: &crate::tip::GrayTile,
         subpixel: [f32; 2],
     ) -> AutoBrushMask {
@@ -438,11 +438,12 @@ impl AutoBrushMask {
                 } else {
                     0.0
                 };
-                let mut a = tip.adjust(coverage);
-                if a < 0.0 {
-                    a = 0.0;
-                }
-                data[my * width + mx] = a;
+                // Tip brightness/contrast/midpoint adjustments apply ONLY to RGB
+                // lightness (`pixel/dab.rs` for LightnessMap/GradientMap), never
+                // to the alpha coverage mask (Krita uses unmodified tip alpha
+                // via `copyOpacityU8`; adjusting alpha turns transparent border
+                // pixels into solid boxes when contrast < 0).
+                data[my * width + mx] = coverage.clamp(0.0, 1.0);
             }
         }
         if geom.mirror_h || geom.mirror_v {

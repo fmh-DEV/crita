@@ -1464,54 +1464,42 @@ mod soft_rect_smooth_tests {
     }
 
     #[test]
-    fn sampled_brightness_adjust_lifts_coverage() {
+    fn sampled_lightness_adjustments_do_not_alter_alpha_coverage() {
         use crate::tip::{BrushApplication, GrayTile, SampledTip, TipKind};
         let geom = DabGeometry::default();
-        // Adjustments apply only to the lightness modes (Krita: brightness/
-        // contrast live under Lightness/Gradient map, not Alpha mask).
+        // Tip with transparent outer columns and opaque interior (mirrors
+        // `memileo 09` LightnessMap + negative contrast).
         let base = SampledTip {
-            bitmap: GrayTile::from_fn(16, 16, |_, _| 0.4),
-            kind: TipKind::Image,
-            application: BrushApplication::LightnessMap,
-            ..SampledTip::default()
-        };
-        let mut lifted = base.clone();
-        lifted.brightness = 0.3;
-        let a = AutoBrushMask::from_sampled(8.0, &geom, &base, [0.0, 0.0]);
-        let b = AutoBrushMask::from_sampled(8.0, &geom, &lifted, [0.0, 0.0]);
-        let c = a.width / 2;
-        let d = a.height / 2;
-        assert!(
-            b.at(c, d) > a.at(c, d) + 0.2,
-            "brightness deve clarear a cobertura"
-        );
-    }
-    #[test]
-    fn from_sampled_uses_auto_midpoint_when_enabled() {
-        use crate::tip::{BrushApplication, GrayTile, SampledTip, TipKind};
-        let geom = DabGeometry::default();
-        // A dim tip (mean 0.2). Lightness map with auto-midpoint should remap the
-        // 0.2 mean to 0.5 (brighter at the "neutral" point) vs manual 0.5 no-op.
-        let base = SampledTip {
-            bitmap: GrayTile::from_fn(16, 16, |_, _| 0.2),
+            bitmap: GrayTile::from_fn(16, 16, |x, _| if (4..12).contains(&x) { 1.0 } else { 0.0 }),
             kind: TipKind::Image,
             application: BrushApplication::LightnessMap,
             auto_midpoint: false,
-            midpoint: 128, // ~0.5 → no remap
+            midpoint: 128,
             ..SampledTip::default()
         };
-        let mut auto = base.clone();
-        auto.auto_midpoint = true;
-        auto.refresh_auto_midpoint(); // mean ~0.2
-        let manual_mask = AutoBrushMask::from_sampled(8.0, &geom, &base, [0.0, 0.0]);
-        let auto_mask = AutoBrushMask::from_sampled(8.0, &geom, &auto, [0.0, 0.0]);
-        let c = manual_mask.width / 2;
-        let d = manual_mask.height / 2;
-        // Auto remaps mean 0.2 -> 0.5, so the centre is brighter than manual.
-        assert!(
-            auto_mask.at(c, d) > manual_mask.at(c, d) + 0.1,
-            "auto midpoint deve remapear a média para 0.5"
-        );
+        let mut adjusted = base.clone();
+        adjusted.brightness = 0.3;
+        adjusted.contrast = -0.55;
+        adjusted.auto_midpoint = true;
+        adjusted.refresh_auto_midpoint();
+
+        let raw = AutoBrushMask::from_sampled(8.0, &geom, &base, [0.0, 0.0]);
+        let mod_ = AutoBrushMask::from_sampled(8.0, &geom, &adjusted, [0.0, 0.0]);
+        assert_eq!(raw.width, mod_.width);
+        assert_eq!(raw.height, mod_.height);
+        for y in 0..raw.height {
+            for x in 0..raw.width {
+                assert!(
+                    (raw.at(x, y) - mod_.at(x, y)).abs() < 1e-6,
+                    "alpha coverage must stay unchanged at ({x},{y}): raw={} adj={}",
+                    raw.at(x, y),
+                    mod_.at(x, y)
+                );
+            }
+        }
+        // Transparent border stays 0.0 and opaque core stays 1.0.
+        assert!(mod_.at(0, mod_.height / 2) < 1e-6);
+        assert!((mod_.at(mod_.width / 2, mod_.height / 2) - 1.0).abs() < 1e-6);
     }
 }
 
