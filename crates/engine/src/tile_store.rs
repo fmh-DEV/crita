@@ -1,20 +1,22 @@
 //! Sparse 128×128 inline-tile pixel store with exact write-tracked patches
 //! (ADR-0028 S1).
 //!
-//! `TileStore` owns its tile pixels inline (`Vec<Option<Tile>>`), so the paint
-//! hot path (`get`/`set_pixel`/`blend_pixel` through `Surface`) is direct slice
-//! access with no per-pixel `Arc` refcount traffic. Empty tiles are `None` and
-//! allocate nothing.
+//! `TileStore` holds sparse `Arc<Tile>` tiles (`Vec<Option<Arc<Tile>>>`), with the
+//! hot path (`get`/`set_pixel`/`blend_pixel` through `Surface`) mutating via
+//! `Arc::make_mut` — which clones pixels ONLY on the first write after a tile is
+//! shared with a snapshot (in a capture window that happens once per written
+//! tile). Empty tiles are `None` and allocate nothing.
 //!
 //! During a stroke or live-preview capture window (`begin_capture` /
 //! `end_capture_patch`), `TileStore` itself records **which tiles it actually
 //! writes to** (via a bitset + one pre-write clone on a tile's first write).
 //! Coverage is exact for Scatter of any magnitude, brush expansion and tail
 //! emission — no radius estimation is involved. Undo/redo and `LiveStroke`
-//! patches hold those before/after tile snapshots wrapped in `Arc` for cheap
-//! sharing.
+//! patches hold those before/after tiles as `Arc<Tile>` handles (8-byte pointer
+//! clones, zero pixel copies in undo/redo/clear/LiveStroke).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crita_brush_engine::{Image, Rgba, Surface};
 
@@ -103,7 +105,7 @@ impl Tile {
 struct CaptureBuffer {
     bits: Vec<u64>,
     keys: Vec<usize>,
-    before: Vec<Option<Tile>>,
+    before: Vec<Option<Arc<Tile>>>,
 }
 
 /// Sparse layer pixel store implementing `Surface` for `PaintOp`/`StrokeSession`.
@@ -112,7 +114,7 @@ pub struct TileStore {
     height: usize,
     tw: usize,
     th: usize,
-    grid: Vec<Option<Tile>>,
+    grid: Vec<Option<Arc<Tile>>>,
     capture: Option<CaptureBuffer>,
 }
 
@@ -220,7 +222,7 @@ impl TileStore {
         for (idx, tile) in self.grid.iter().enumerate() {
             if tile.is_some() {
                 keys.push(idx);
-                before.push(tile.clone());
+                before.push(tile.as_ref().map(Arc::clone));
                 bounds = bounds.union(self.tile_bounds_of(idx));
             }
         }
@@ -240,7 +242,7 @@ impl TileStore {
 
     /// Writes each `(grid_key -> tile)` entry of a pristine baseline map
     /// directly into the store (used by `LiveStroke` before re-rendering).
-    pub fn restore_map_to(&mut self, map: &BTreeMap<usize, Option<Tile>>) {
+    pub fn restore_map_to(&mut self, map: &BTreeMap<usize, Option<Arc<Tile>>>) {
         for (&k, val) in map {
             if k < self.grid.len() {
                 self.grid[k] = val.clone();
@@ -251,7 +253,10 @@ impl TileStore {
     /// Builds a new patch keeping a caller-supplied `before` map (pristine
     /// originals for all keys ever touched by a live stroke) and reading
     /// `after` from the store's current tiles.
-    pub fn patch_with_before_map(&self, before_map: &BTreeMap<usize, Option<Tile>>) -> TilePatch {
+    pub fn patch_with_before_map(
+        &self,
+        before_map: &BTreeMap<usize, Option<Arc<Tile>>>,
+    ) -> TilePatch {
         let mut keys = Vec::with_capacity(before_map.len());
         let mut before = Vec::with_capacity(before_map.len());
         let mut after = Vec::with_capacity(before_map.len());
@@ -311,7 +316,11 @@ impl TileStore {
 }
 
 #[inline(always)]
-fn record_first_write_in(capture: Option<&mut CaptureBuffer>, grid: &[Option<Tile>], idx: usize) {
+fn record_first_write_in(
+    capture: Option<&mut CaptureBuffer>,
+    grid: &[Option<Arc<Tile>>],
+    idx: usize,
+) {
     if let Some(cap) = capture {
         let word = idx >> 6;
         let bit = 1u64 << (idx & 63);
@@ -348,12 +357,19 @@ impl Surface for TileStore {
             return;
         }
         let (idx, tx, ty, lx, ly) = self.slot_of(x, y);
-        record_first_write_in(self.capture.as_mut(), &self.grid, idx);
         if self.grid[idx].is_none() {
-            self.grid[idx] = Some(Tile::blank_for(tx, ty, self.width, self.height));
+            // Writing fully transparent onto an empty tile is a no-op (and
+            // must not allocate a 128x128 buffer or dirty a capture slot).
+            if c == Rgba::TRANSPARENT {
+                return;
+            }
+            record_first_write_in(self.capture.as_mut(), &self.grid, idx);
+            self.grid[idx] = Some(Arc::new(Tile::blank_for(tx, ty, self.width, self.height)));
+        } else {
+            record_first_write_in(self.capture.as_mut(), &self.grid, idx);
         }
-        if let Some(tile) = self.grid[idx].as_mut() {
-            tile.set(lx, ly, c);
+        if let Some(arc) = self.grid[idx].as_mut() {
+            Arc::make_mut(arc).set(lx, ly, c);
         }
     }
 
@@ -367,27 +383,28 @@ impl Surface for TileStore {
                 return;
             }
             record_first_write_in(self.capture.as_mut(), &self.grid, idx);
-            self.grid[idx] = Some(Tile::blank_for(tx, ty, self.width, self.height));
+            self.grid[idx] = Some(Arc::new(Tile::blank_for(tx, ty, self.width, self.height)));
         } else {
             record_first_write_in(self.capture.as_mut(), &self.grid, idx);
         }
-        if let Some(tile) = self.grid[idx].as_mut() {
+        if let Some(arc) = self.grid[idx].as_mut() {
+            let tile = Arc::make_mut(arc);
             let dst = tile.get(lx, ly);
             tile.set(lx, ly, crita_brush_engine::src_over(dst, src));
         }
     }
 }
 
-/// Before/after snapshots of a set of written tiles (parallel arrays indexed
-/// by `keys`), shared cheaply via handle. `before` and `after` always
-/// cover the exact same tile key set.
+/// Before/after snapshots of a set of written tiles as `Arc<Tile>` handles
+/// (parallel arrays indexed by `keys`, 8-byte clones, zero pixel copies on
+/// undo/redo/restore). `before` and `after` always cover the exact same key set.
 #[derive(Clone, Debug)]
 pub struct TilePatch {
     tw: usize,
     th: usize,
     keys: Vec<usize>,
-    before: Vec<Option<Tile>>,
-    after: Vec<Option<Tile>>,
+    before: Vec<Option<Arc<Tile>>>,
+    after: Vec<Option<Arc<Tile>>>,
     bounds: Rect,
 }
 
@@ -404,7 +421,7 @@ impl TilePatch {
         self.keys.len()
     }
 
-    fn restore(&self, store: &mut TileStore, vals: &[Option<Tile>]) {
+    fn restore(&self, store: &mut TileStore, vals: &[Option<Arc<Tile>>]) {
         if store.tw != self.tw || store.th != self.th {
             return;
         }
@@ -424,7 +441,7 @@ impl TilePatch {
     }
 
     /// Iterates `(grid_key, pristine_before_tile)` for constructing `LiveStroke`.
-    pub fn before_entries(&self) -> impl Iterator<Item = (usize, &Option<Tile>)> {
+    pub fn before_entries(&self) -> impl Iterator<Item = (usize, &Option<Arc<Tile>>)> {
         self.keys.iter().copied().zip(self.before.iter())
     }
 }
@@ -492,6 +509,43 @@ mod tests {
         store.copy_rect_to(&mut out, Rect::new([0, 0], [20, 20]));
         assert_eq!(out.get(10, 10), Rgba::BLACK);
         assert_eq!(out.get(200, 200), Rgba::rgb(0.5, 0.5, 0.5));
+    }
+
+    #[test]
+    fn patches_and_undo_share_arc_handles_without_pixel_copies() {
+        let mut store = TileStore::new(300, 300);
+        store.begin_capture();
+        store.set_pixel(10, 10, Rgba::rgb(1.0, 0.0, 0.0));
+        store.set_pixel(50, 50, Rgba::rgb(0.0, 1.0, 0.0));
+        let patch = store.end_capture_patch().unwrap();
+
+        // Post-capture `after` handles share the EXACT same Arc allocation as store.
+        for (i, &k) in patch.keys.iter().enumerate() {
+            let a = store.grid[k].as_ref().unwrap();
+            let b = patch.after[i].as_ref().unwrap();
+            assert!(
+                Arc::ptr_eq(a, b),
+                "after handle must share Arc without pixel clone"
+            );
+        }
+
+        // Undo (restore_before) installs the None handles into store directly.
+        patch.restore_before(&mut store);
+        assert_eq!(store.allocated_tile_count(), 0);
+
+        // Redo installs `after` handles; writing again CoW-clones the tile so
+        // the patch's `after` snapshot remains untouched.
+        patch.restore_after(&mut store);
+        assert_eq!(store.get(10, 10), Rgba::rgb(1.0, 0.0, 0.0));
+        store.set_pixel(10, 10, Rgba::rgb(0.2, 0.3, 0.4));
+        assert_eq!(store.get(10, 10), Rgba::rgb(0.2, 0.3, 0.4));
+
+        // Transparent write into an empty tile does not allocate or dirty.
+        let mut empty = TileStore::new(256, 256);
+        empty.begin_capture();
+        empty.set_pixel(5, 5, Rgba::TRANSPARENT);
+        assert!(empty.end_capture_patch().is_none());
+        assert_eq!(empty.allocated_tile_count(), 0);
     }
 
     /// Run explicitly: `cargo test -p crita-engine --release --lib \

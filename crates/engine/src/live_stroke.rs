@@ -9,6 +9,7 @@
 //! estimation is involved.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crita_brush_engine::{
     PaintOp, PixelBrush, PixelBrushParams, Stabilization, StrokeSample, StrokeSession,
@@ -19,7 +20,7 @@ use crate::tile_store::{Tile, TilePatch, TileStore};
 /// The last finished stroke kept editable on the canvas (live preview).
 #[derive(Clone, Debug)]
 pub struct LiveStroke {
-    before_map: BTreeMap<usize, Option<Tile>>,
+    before_map: BTreeMap<usize, Option<Arc<Tile>>>,
     pub points: Vec<StrokeSample>,
     pub history_id: u64,
 }

@@ -52,7 +52,7 @@ reduction over `Image`/`Surface` data.
 
 A layer's pixels live in a `TileStore` (in `crita-engine`), NOT a full `Vec<Rgba>`:
 
-- Tiles are 128×128 px, stored as `Vec<Option<Tile>>` in a flat grid (O(1)
+- Tiles are 128×128 px `Arc<Tile>` handles in a flat `Vec<Option<Arc<Tile>>>` (O(1)
   indexing; empty tiles are `None` and allocate zero pixel memory; `Tile` holds
   cropped straight-alpha `Rgba` f32 pixels). `TileStore` implements `Surface`
   (`get`/`set_pixel`/`blend_pixel` with single-tile lookup), plugging directly
@@ -70,13 +70,18 @@ A layer's pixels live in a `TileStore` (in `crita-engine`), NOT a full `Vec<Rgba
   `before` tiles for all grid slots ever reached by its re-renders (merging new
   pristine slots on expansion) and rebuilds `after` for that exact key set.
 - Measured hot-path note (2026-12-27, `--release`, 200px brush, 202 samples):
-  PixelBrush warm loop `Image` ≈ 148 ms vs `TileStore` ≈ 470 ms (~2.3 ms/sample
-  of 200px brush); ColorSmudge warm loop `Image` ≈ 293 ms vs `TileStore` ≈ 420 ms.
-  Cause measured: Pixel Brush's `dab.rs` has a contiguous row-slice fast path
+  final `Arc<Tile>` handle store measured PixelBrush warm loop `Image` ≈ 154 ms
+  vs `TileStore` ≈ 609 ms (~3 ms/sample of 200px brush) and ColorSmudge warm loop
+  `Image` ≈ 295 ms vs `TileStore` ≈ 506 ms. Two separate causes measured:
+  (1) Pixel Brush's `dab.rs` has a contiguous row-slice fast path
   (`row_mut`/`rows_mut`) that flat `Image` serves and sparse 2D tiles cannot
-  (`row_mut` stays `None`, falling back to per-pixel `get`/`set_pixel`); `Arc`
-  CoW `Arc::make_mut` per pixel was also measured (worse, ~494 ms) and rejected.
-  Keeping `Tile` inline with a bitset flag avoids per-pixel atomic refcounts.
+  (`row_mut` stays `None`, falling back to per-pixel `get`/`set_pixel`); (2)
+  calling `Arc::make_mut` per pixel adds ~25% over inline `Tile` writes (the
+  pixel `Vec` clone itself happens ONLY on a tile's first write per capture
+  window because `before` holds the previous `Arc` — safe mutable access still
+  goes through `make_mut`). Chosen tradeoff: accept the small per-pixel
+  uniqueness-check cost in exchange for **zero pixel copies in every
+  undo/redo/clear/LiveStroke baseline restore and history snapshot**.
   Follow-up benchmark-driven optimization (not guessed in S1): a dab-batched /
   contiguous-row surface adapter or cursor cache to recover slice speed on
   `TileStore` if large-brush Pixel strokes approach latency budget.
