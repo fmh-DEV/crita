@@ -1,6 +1,36 @@
 //! Color Smudge section of `.kpp` import (`KisColorSmudgeOp` / Krita 6.0.2.1).
 //! Called only for `colorsmudge` / `ColorSmudgeOp` presets so Pixel Engine key
 //! consumption and audit reports stay untouched.
+//!
+//! # PaintThickness (Krita 6.0.2.1, proven from source; not mapped yet)
+//!
+//! - Gate: `KisKritaSensorPack::read` (`KisKritaSensorPack.cpp:120`) sets
+//!   `isChecked = !checkable || setting->getBool("Pressure" + id.id())`, so the
+//!   switch is the legacy `PressurePaintThickness`, **not** `PaintThicknessUseCurve`
+//!   (same trap fixed for `SmudgeRadius` in `d2ce71a`). When unchecked,
+//!   `KisPaintThicknessOption::apply` returns `1.0` (identity):
+//!   `apply = isChecked ? computeSizeLikeValue(info) : 1.0` (`KisPaintThicknessOption.cpp:31-35`).
+//! - `PaintThicknessThicknessMode` (`KisPaintThicknessOptionData.cpp:12-22`):
+//!   `0 = RESERVED` (falls back to `OVERLAY`), `1 = OVERWRITE`, `2 = OVERLAY`.
+//!   `memileo 01` uses `2`.
+//! - Only the `KisColorSmudgeStrategyLightness` strategy consumes it, and only
+//!   when `brushApplication == LIGHTNESSMAP` (`kis_colorsmudgeop.cpp:81-90`);
+//!   it is passed as `m_strategy->updateMask(..., paintThickness)`
+//!   (`kis_colorsmudgeop.cpp:181-182`).
+//!   - `KisColorSmudgeStrategyLightness::updateMask` (`...Lightness.cpp:110-135`):
+//!     when `paintThickness < 1.0`, the normalized tip's gray is rescaled around
+//!     127: `gray = 127 + (R - 127) * paintThickness` (per channel), i.e. it
+//!     contrast-scales the **lightness** image (the mask itself still comes from
+//!     `copyOpacityU8`, i.e. the tip alpha).
+//!   - `KisColorSmudgeStrategyLightness::paintDab` (`...Lightness.cpp:170-177`):
+//!     `overlayAdjustment = mode == OVERWRITE ? 1.0 : lerp(smudgeRate - 0.01, 1.0, paintThickness)`,
+//!     `heightmapOpacity = opacity * overlayAdjustment`, used when blitting the
+//!     tip as heightmap (`modulateLightnessByGrayBrush`, `...Lightness.cpp:196`).
+//! - With `PaintThicknessValue = 1` and pressure = 1.0 the curve evaluates to
+//!   `1.0`, so both effects are the identity (value 1.0 = no thickness change).
+//!
+//! The `PaintThickness*` / `PressurePaintThickness` keys are intentionally left
+//! in `unmapped_keys` until the LightnessMap strategy is ported (CS7b/3).
 
 use crita_brush_engine::{ColorSmudgeCurves, ColorSmudgeParams, PixelBrushParams, SmudgeMode};
 

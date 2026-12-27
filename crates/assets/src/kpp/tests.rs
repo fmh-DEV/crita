@@ -3333,3 +3333,32 @@ fn colorsmudge_maps_pressure_curves_without_double_strength() {
         );
     }
 }
+
+#[test]
+fn paint_thickness_keys_are_reported_not_silently_mapped() {
+    // CS7b/2 audit: PaintThickness is *not* mapped yet (it only acts inside the
+    // Krita LightnessMap smudge strategy, which is not ported). This test pins
+    // the current honest state so the mapping helper can't silently claim it:
+    // the keys stay in `unmapped_keys`, but only `PressurePaintThickness` (the
+    // real gate per KisKritaSensorPack.cpp:120) is meaningful; the mode/value
+    // keys are carried for later.
+    let xml = r#"<Preset paintopid="colorsmudge" name="PT">
+        <param name="PaintThicknessValue" type="float">1</param>
+        <param name="PaintThicknessThicknessMode" type="int">2</param>
+        <param name="PressurePaintThickness" type="bool">true</param>
+        <param name="PaintThicknessUseCurve" type="bool">false</param>
+    </Preset>"#;
+    let mut cat = Catalog::default();
+    let (_, rep) = map_preset_xml(xml, &mut cat, Some("PT")).unwrap();
+    for key in [
+        "PaintThicknessValue",
+        "PaintThicknessThicknessMode",
+        "PressurePaintThickness",
+    ] {
+        assert!(
+            rep.unmapped_keys.iter().any(|k| k == key),
+            "{key} ainda não é mapeado (LightnessMap pendente): {:?}",
+            rep.unmapped_keys
+        );
+    }
+}
