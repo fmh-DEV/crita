@@ -234,21 +234,23 @@ impl CritaApp {
         self.airbrush_clock = None;
     }
 
-    /// Re-renders the live (last) stroke in place with the CURRENT brush:
-    /// restores its pre-stroke baseline, replays the recorded path, and marks
-    /// the document dirty. Stateless engine + deterministic replay (the same
-    /// path as `paint.stroke`/undo), so the result is pixel-identical to having
-    /// painted the stroke with the current parameters. No-op when idle/none.
+    /// Re-renders the live (last) stroke in place with the CURRENT tool/engine
+    /// (`ToolState::build_paint_op`): restores its pre-stroke baseline, replays
+    /// the recorded path, and marks the document dirty. The result is
+    /// pixel-identical to having painted the stroke with the current engine
+    /// and parameters (Pixel or ColorSmudge). No-op when idle/none.
     pub(crate) fn rerender_live_stroke(&mut self) {
         self.sync_tools_color();
-        let brush = self.physical_brush_params();
+        let op = self.tools.build_paint_op(1.0);
+        let smoothing = self.physical_smoothing();
+        let brush_size = self.physical_brush_size();
         let Some(live) = self.live_stroke.as_mut() else {
             return;
         };
-        // `rerender` restores only the stroke's original tiles, replays the
-        // points, and returns the union rect that changed — so we re-upload only
-        // that rect instead of the whole document.
-        let dirty = live.rerender(&mut self.canvas, brush);
+        // `rerender_with_op` restores only the stroke's original tiles, replays
+        // the points, and returns the union rect that changed — so we re-upload
+        // only that rect instead of the whole document.
+        let dirty = live.rerender_with_op(&mut self.canvas, op, smoothing, brush_size);
         if !dirty.is_empty() {
             self.canvas_damage.mark(DirtyRect {
                 min: [dirty.min[0].max(0) as usize, dirty.min[1].max(0) as usize],

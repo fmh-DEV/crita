@@ -99,31 +99,23 @@ impl DocPreset {
 pub(crate) enum Tool {
     Brush,
     Eyedropper,
-    Eraser,
-    Fill,
-    Select,
 }
 
 impl Tool {
-    /// Every tool with its `craft` SVG icon id (ADR-0026): the icon the
-    /// responsive toolbar draws. All are in craft's built-in catalog.
-    pub(crate) const ICONS: [(Tool, &'static str); 5] = [
-        (Tool::Brush, "brush"),
-        (Tool::Eyedropper, "eyedropper"),
-        (Tool::Eraser, "eraser"),
-        (Tool::Fill, "paint_bucket"),
-        (Tool::Select, "lasso_select"),
-    ];
+    /// Tools exposed on the left toolbar with their `craft` SVG icon id
+    /// (ADR-0026). Only tools with real canvas behaviour exist in the enum:
+    /// Erase currently works via the colour panel's "no colour" flag; Fill and
+    /// Select have no canvas handler yet. Each returns (variant + icon +
+    /// handler) when implemented, so a pen/touch user never taps a dead target.
+    pub(crate) const ICONS: [(Tool, &'static str); 2] =
+        [(Tool::Brush, "brush"), (Tool::Eyedropper, "eyedropper")];
 
     /// The tool's accessible name and tooltip, as a lookup key for `i18n::t`
-    /// ("Brush", "Eyedropper", "Eraser", "Fill", "Select").
+    /// ("Brush", "Eyedropper").
     pub(crate) fn label(self) -> &'static str {
         match self {
             Tool::Brush => "Brush",
             Tool::Eyedropper => "Eyedropper",
-            Tool::Eraser => "Eraser",
-            Tool::Fill => "Fill",
-            Tool::Select => "Select",
         }
     }
 
@@ -132,9 +124,6 @@ impl Tool {
         match self {
             Tool::Brush => "brush",
             Tool::Eyedropper => "eyedropper",
-            Tool::Eraser => "eraser",
-            Tool::Fill => "fill",
-            Tool::Select => "select",
         }
     }
 

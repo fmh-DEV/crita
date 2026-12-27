@@ -300,6 +300,68 @@ mod airbrush_app_tests {
         );
     }
 
+    /// Regression: live preview after a ColorSmudge stroke must replay through
+    /// ColorSmudge (ToolState::build_paint_op), never a hardcoded PixelBrush.
+    #[test]
+    fn color_smudge_live_preview_replays_with_color_smudge_engine() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 24.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(&mut app.journal, draft, None);
+        app.brush_editor.opts = app.tools.brush.clone();
+        app.tools.engine_id = "colorsmudge".to_owned();
+        app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
+            krita_engine: true,
+            ..crita_brush_engine::ColorSmudgeParams::default()
+        });
+
+        let mut baseline = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
+        baseline.data.clone_from(&app.canvas.data);
+        let ctx = egui::Context::default();
+        let h = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+        app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert!(app.live_stroke.is_some());
+        let before_recolor = app.canvas.data.clone();
+
+        // Recolour the last stroke via live preview.
+        app.brush_color = Srgba::rgb(0.95, 0.15, 0.1);
+        app.rerender_live_stroke();
+        assert_ne!(
+            app.canvas.data, before_recolor,
+            "recolour deve alterar o traço smudge"
+        );
+
+        // Exact expected result: pre-stroke baseline + fresh ColorSmudge op.
+        let points = app.live_stroke.as_ref().unwrap().points.clone();
+        let mut expected = baseline;
+        let cs_op = app.tools.build_paint_op(1.0);
+        let cs_cmd = StrokeCommand {
+            points: points.clone(),
+            brush: app.physical_brush_params(),
+        };
+        cs_cmd.play(cs_op, &mut expected);
+        assert_eq!(
+            app.canvas.data, expected.data,
+            "live preview ColorSmudge deve ser idêntico a repintar com o op ColorSmudge"
+        );
+
+        // Sanity: a Pixel replay differs, so the test discriminates the engine.
+        let mut pixel_ref = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
+        cs_cmd.play_from_brush(&mut pixel_ref);
+        assert_ne!(
+            app.canvas.data, pixel_ref.data,
+            "referência ColorSmudge deve diferir de um replay PixelBrush"
+        );
+    }
+
     /// With the "Live Preview" checkbox OFF, changing the brush must leave the
     /// canvas untouched (edits only change the current brush).
     #[test]
@@ -563,13 +625,7 @@ mod command_tests {
     fn select_tool_sets_the_active_tool() {
         let mut app = make();
         assert_eq!(app.tool, Tool::Brush);
-        for tool in [
-            Tool::Eyedropper,
-            Tool::Eraser,
-            Tool::Fill,
-            Tool::Select,
-            Tool::Brush,
-        ] {
+        for tool in [Tool::Eyedropper, Tool::Brush] {
             app.dispatch(AppCommand::SelectTool(tool));
             assert_eq!(app.tool, tool, "{tool:?} selecionada");
         }
@@ -661,7 +717,8 @@ mod tool_palette_tests {
         h
     }
 
-    const NAMES: [&str; 5] = ["Brush", "Eyedropper", "Eraser", "Fill", "Select"];
+    const NAMES: [&str; 2] = ["Brush", "Eyedropper"];
+    const HIDDEN_UNIMPLEMENTED: [&str; 3] = ["Eraser", "Fill", "Select"];
 
     #[test]
     fn tools_panel_exposes_a_named_control_per_tool() {
@@ -673,6 +730,13 @@ mod tool_palette_tests {
         for name in NAMES {
             let count = h.query_all(By::new().label(name)).count();
             assert!(count >= 1, "{name}: controle acessível presente");
+        }
+        for name in HIDDEN_UNIMPLEMENTED {
+            let count = h.query_all(By::new().label(name)).count();
+            assert_eq!(
+                count, 0,
+                "{name}: ferramenta sem ação no canvas não deve aparecer na barra"
+            );
         }
         // The tile is a radio button (one active tool at a time).
         let brush = h
@@ -693,27 +757,27 @@ mod tool_palette_tests {
         );
         let mut h = harness(Vec2::new(56.0, 600.0), app);
         assert_eq!(h.state().tool, Tool::Brush);
-        // A plain click (press + release) on the "Eraser" tile selects it.
-        h.query_all(By::new().label("Eraser"))
+        // A plain click (press + release) on the "Eyedropper" tile selects it.
+        h.query_all(By::new().label("Eyedropper"))
             .next()
-            .expect("tile Eraser")
+            .expect("tile Eyedropper")
             .click();
         h.run();
         assert_eq!(
             h.state().tool,
-            Tool::Eraser,
+            Tool::Eyedropper,
             "clique seleciona a ferramenta"
         );
         // Clicking the already-active tile is a no-op (no drift).
-        h.query_all(By::new().label("Eraser"))
+        h.query_all(By::new().label("Eyedropper"))
             .next()
-            .expect("tile Eraser")
+            .expect("tile Eyedropper")
             .click();
         h.run();
-        assert_eq!(h.state().tool, Tool::Eraser);
+        assert_eq!(h.state().tool, Tool::Eyedropper);
         // And the command path is the only mutation: dispatch keeps it in sync.
-        h.state_mut().dispatch(AppCommand::SelectTool(Tool::Fill));
-        assert_eq!(h.state().tool, Tool::Fill);
+        h.state_mut().dispatch(AppCommand::SelectTool(Tool::Brush));
+        assert_eq!(h.state().tool, Tool::Brush);
     }
 
     #[test]

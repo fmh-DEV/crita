@@ -38,7 +38,6 @@ impl CanvasTool for BrushTool<'_> {
                 self.app.begin_stroke(pos, pointer.time);
                 ToolAction::Claimed
             }
-            _ => ToolAction::Ignored,
         }
     }
 

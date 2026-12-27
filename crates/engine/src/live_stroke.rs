@@ -12,7 +12,9 @@
 
 use std::rc::Rc;
 
-use crita_brush_engine::{Image, PixelBrushParams, StrokeCommand, StrokeSample};
+use crita_brush_engine::{
+    Image, PaintOp, PixelBrush, PixelBrushParams, Stabilization, StrokeSample, StrokeSession,
+};
 
 use crate::tile_patch::{Rect, UndoTilePatch};
 
@@ -40,15 +42,31 @@ impl LiveStroke {
         }
     }
 
-    /// Re-renders the stroke onto `canvas` with `brush`. Returns the union pixel
-    /// rect that changed (the caller uploads only that).
+    /// Re-renders the stroke onto `canvas` with a fresh Pixel Brush op built
+    /// from `brush`. Pixel-specific convenience wrapper for `rerender_with_op`.
+    pub fn rerender(&mut self, canvas: &mut Image, brush: PixelBrushParams) -> Rect {
+        let op = Box::new(PixelBrush::new(brush.clone()));
+        self.rerender_with_op(canvas, op, brush.stabilization.clone(), brush.size)
+    }
+
+    /// Re-renders the stroke with the caller-supplied fresh `PaintOp` and
+    /// `smoothing` (e.g. `ToolState::build_paint_op` for Pixel or ColorSmudge),
+    /// so live preview replays the SAME engine that painted the stroke instead
+    /// of forcing a Pixel Brush stamp over smudged paint. `brush_size` (document
+    /// px) only sizes the extra-tile capture reach and dirty bounds.
     ///
     /// Order matters: restore the base originals and any extra originals first
     /// (so the canvas is back to the pre-stroke state), capture any *new* tiles
     /// the replay will reach (before painting them), then replay. New tiles are
     /// captured **after** the full restore, so they hold the clean original, not
     /// a previous render's ink.
-    pub fn rerender(&mut self, canvas: &mut Image, brush: PixelBrushParams) -> Rect {
+    pub fn rerender_with_op(
+        &mut self,
+        canvas: &mut Image,
+        op: Box<dyn PaintOp>,
+        smoothing: Stabilization,
+        brush_size: f32,
+    ) -> Rect {
         // 1. Restore the pre-stroke canvas (both the base patch and any tiles a
         //    previous, larger re-render had to capture).
         self.patch.restore_into(canvas);
@@ -56,7 +74,7 @@ impl LiveStroke {
 
         // 2. Capture tiles the replay can reach that we do not back up yet,
         //    NOW (canvas is clean), so they hold the pristine original.
-        let reach = (brush.size.max(1.0) * 0.5 + 2.0).ceil() as i32;
+        let reach = (brush_size.max(1.0) * 0.5 + 2.0).ceil() as i32;
         if let Some(path) = path_bounds(&self.points) {
             let want = Rect::new(
                 [path.min[0] - reach, path.min[1] - reach],
@@ -67,12 +85,12 @@ impl LiveStroke {
             self.extra.absorb(&to_capture);
         }
 
-        // 3. Replay the recorded path with the current brush.
-        let command = StrokeCommand {
-            points: self.points.clone(),
-            brush,
-        };
-        command.play_from_brush(canvas);
+        // 3. Replay the recorded path through the stroke filter into `op`.
+        let mut session = StrokeSession::new(op, smoothing);
+        for &point in &self.points {
+            session.point(canvas, point);
+        }
+        session.finish(canvas);
 
         // 4. The dirty bounds: the path bounds expanded by the brush reach.
         let dirty = match path_bounds(&self.points) {
