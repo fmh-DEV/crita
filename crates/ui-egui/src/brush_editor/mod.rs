@@ -204,6 +204,9 @@ pub struct BrushEditor {
     /// Set whenever a Color Smudge control was edited this frame; the app then
     /// copies `colorsmudge` back into `ToolState::colorsmudge`.
     pub colorsmudge_dirty: bool,
+    /// Which `Length`/`ColorRate`/`Radius` sliders were edited this frame so the
+    /// app can re-check their `.kpp` curve gate (`is_checked`).
+    pub colorsmudge_dirty_flags: ColorSmudgeDirty,
     /// UI edit-state for Precision. Mirrors the Krita model (level 1..=5 +
     /// Auto); kept separate from the preset so edits are stable across frames.
     precision_ui: PrecisionUi,
@@ -363,6 +366,7 @@ impl Default for BrushEditor {
                 ..Default::default()
             },
             colorsmudge_dirty: false,
+            colorsmudge_dirty_flags: ColorSmudgeDirty::default(),
             precision_ui: PrecisionUi::default(),
             text: TextUi::default(),
             pending_import: None,
@@ -402,6 +406,15 @@ pub(crate) const SENSORS: [(SensorId, &str); 16] = [
     (SensorId::Time, "Time"),
     (SensorId::Perspective, "Perspective"),
 ];
+
+/// Tracks which `Color Smudge` scalar sliders were edited in one frame so the
+/// app reactivates the matching `.kpp` `Pressure<Opt>` curve gate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColorSmudgeDirty {
+    pub length: bool,
+    pub color_rate: bool,
+    pub radius: bool,
+}
 
 impl BrushEditor {
     /// The Color Smudge section of Advanced Tool Settings (Krita
@@ -460,18 +473,22 @@ impl BrushEditor {
                             // The slider is the strength max (Krita `strengthValue`).
                             self.colorsmudge.smudge_rate = v;
                             self.colorsmudge.max_smudge_rate = v;
+                            self.colorsmudge_dirty_flags.length = true;
                             changed = true;
                         }
                     }
                     SmudgeItem::ColorRate => {
-                        changed |= crate::widgets::slider_f32(
+                        if crate::widgets::slider_f32(
                             ui,
                             &mut self.colorsmudge.color_rate,
                             0.0..=1.0,
                             t("Color Rate"),
                             false,
                             true,
-                        );
+                        ) {
+                            self.colorsmudge_dirty_flags.color_rate = true;
+                            changed = true;
+                        }
                     }
                     SmudgeItem::Radius => {
                         let max = if self.colorsmudge.use_new_engine {
@@ -479,14 +496,17 @@ impl BrushEditor {
                         } else {
                             3.0
                         };
-                        changed |= crate::widgets::slider_f32(
+                        if crate::widgets::slider_f32(
                             ui,
                             &mut self.colorsmudge.smudge_radius,
                             0.0..=max,
                             t("Smudge Radius"),
                             false,
                             true,
-                        );
+                        ) {
+                            self.colorsmudge_dirty_flags.radius = true;
+                            changed = true;
+                        }
                     }
                 }
             });

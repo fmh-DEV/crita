@@ -125,6 +125,12 @@ pub(super) fn map_colorsmudge(
             .push("smudge rate unchecked (PressureSmudgeRate=false -> 1.0)".to_owned());
     }
 
+    // ColorRateValue (0..=1) scalar (Krita `strengthValue` of the ColorRate
+    // option); ColorRate sensors/curves are mapped below with curve strength
+    // normalized to 1.0 so `krita.rs` applies this scalar exactly once. Live
+    // Krita 6.0.2.1 check (black bg + white fg): `ColorRateValue=0` + non-zero
+    // curve still deposits ~0 ink (`27_inkp_25`, `memileo 07`); `ColorRateValue=1`
+    // + `UseCurve=false` deposits with `cr=1` (`23_i_wet_paint`).
     // ColorRateValue (0..=1) scalar; ColorRate sensors/curves are mapped below.
     if let Some(v) = px.f32("ColorRateValue") {
         let clamped = v.clamp(0.0, 1.0);

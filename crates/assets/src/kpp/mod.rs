@@ -186,34 +186,53 @@ pub fn read_kpp_header(_path: &Path, bytes: &[u8]) -> Result<KppHeader, KppError
 /// Extracts the `paintopid="..."` attribute from the `<Preset ...>` tag of a
 /// preset text chunk, without parsing the whole XML. Returns `None` if the tag
 /// or attribute is absent.
-fn paintop_id_from_preset_text(text: &str) -> Option<String> {
-    // Find the `<Preset` opening tag.
+fn preset_root_attr(text: &str, attr: &str) -> Option<String> {
+    // Find the `<Preset` opening tag and scan its key=value attributes by
+    // token, so `attr="name"` never matches a suffix of another attribute.
     let start = text.find("<Preset")?;
-    let tag = &text[start..];
+    let tag = &text[start + "<Preset".len()..];
     let tag_end = tag.find('>')?;
-    let tag = &tag[..tag_end];
-    let attr = "paintopid";
-    let at = tag.find(attr)?;
-    let rest = &tag[at + attr.len()..];
-    // Expect optional whitespace, `=`, whitespace, then a quoted value.
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix('=')?.trim_start();
-    let quote = rest.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
+    let mut rest = tag[..tag_end].trim_start();
+    while !rest.is_empty() {
+        let key_end = rest.find(|c: char| c.is_whitespace() || c == '=')?;
+        let key = &rest[..key_end];
+        rest = rest[key_end..].trim_start();
+        let after_eq = rest.strip_prefix('=')?.trim_start();
+        let quote = after_eq.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let body = &after_eq[1..];
+        let end = body.find(quote)?;
+        if key == attr {
+            let val = body[..end].trim();
+            return if val.is_empty() {
+                None
+            } else {
+                Some(val.to_owned())
+            };
+        }
+        rest = body[end + quote.len_utf8()..].trim_start();
     }
-    let body = &rest[1..];
-    let end = body.find(quote)?;
-    let id = body[..end].trim();
-    if id.is_empty() {
-        None
-    } else {
-        Some(id.to_owned())
-    }
+    None
+}
+
+fn paintop_id_from_preset_text(text: &str) -> Option<String> {
+    preset_root_attr(text, "paintopid")
 }
 
 /// Reads the `.kpp` from disk and extracts its preset XML + name.
 fn sanitize_xml_1_0(raw: &str) -> std::borrow::Cow<'_, str> {
+    // In a valid Rust `&str`, the only characters illegal in XML 1.0 are ASCII
+    // controls (<0x20 except tab/LF/CR) and U+FFFE/U+FFFF. Scanning bytes avoids
+    // decoding millions of chars when the XML is clean.
+    let has_ascii_ctrl = raw
+        .as_bytes()
+        .iter()
+        .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'));
+    if !has_ascii_ctrl && !raw.contains('\u{FFFE}') && !raw.contains('\u{FFFF}') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
     let legal = |c: char| -> bool {
         let u = c as u32;
         matches!(u, 0x9 | 0xA | 0xD)
@@ -221,11 +240,18 @@ fn sanitize_xml_1_0(raw: &str) -> std::borrow::Cow<'_, str> {
             || (0xE000..=0xFFFD).contains(&u)
             || (0x10000..=0x10FFFF).contains(&u)
     };
-    if raw.chars().all(legal) {
-        std::borrow::Cow::Borrowed(raw)
-    } else {
-        std::borrow::Cow::Owned(raw.chars().filter(|&c| legal(c)).collect())
+    // Copy spans between illegal characters in bulk rather than pushing
+    // tens of millions of characters one by one.
+    let mut out = String::with_capacity(raw.len());
+    let mut last = 0usize;
+    for (idx, c) in raw.char_indices() {
+        if !legal(c) {
+            out.push_str(&raw[last..idx]);
+            last = idx + c.len_utf8();
+        }
     }
+    out.push_str(&raw[last..]);
+    std::borrow::Cow::Owned(out)
 }
 
 pub fn read_kpp(path: &Path) -> Result<KppPreset, KppError> {
@@ -235,16 +261,15 @@ pub fn read_kpp(path: &Path) -> Result<KppPreset, KppError> {
 
 /// Extracts the preset XML from `.kpp` bytes (a PNG carrying a `"preset"` chunk).
 pub fn read_kpp_bytes(bytes: &[u8]) -> Result<KppPreset, KppError> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    // Recover text chunks from zTXt/iTXt on read.
-    decoder.set_transformations(png::Transformations::IDENTITY);
-    let mut reader = decoder
+    // `png::Decoder::read_info()` stops at the first IDAT, so post-IDAT text
+    // chunks require reading past IDAT; calling `next_frame()` to do that also
+    // inflates and allocates the preview image. Strip original IDAT (and other
+    // non-text chunks) so `read_info()` parses all text chunks up to our dummy
+    // 0-length IDAT header without touching a single pixel byte.
+    let stripped = strip_png_to_preset_chunks(bytes)
+        .ok_or_else(|| KppError::NoPreset("invalid or truncated PNG".to_owned()))?;
+    let reader = png::Decoder::new(std::io::Cursor::new(&stripped))
         .read_info()
-        .map_err(|e| KppError::NoPreset(e.to_string()))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    // Read one frame so the text chunks are parsed, then inspect `reader.info()`.
-    reader
-        .next_frame(&mut buf)
         .map_err(|e| KppError::NoPreset(e.to_string()))?;
     let raw_xml = find_preset_text(reader.info())
         .ok_or_else(|| KppError::NoPreset("no 'preset' text chunk".to_owned()))?;
@@ -256,6 +281,57 @@ pub fn read_kpp_bytes(bytes: &[u8]) -> Result<KppPreset, KppError> {
     let xml = sanitize_xml_1_0(&raw_xml).into_owned();
     let name = preset_name_from_xml(&xml).unwrap_or_default();
     Ok(KppPreset { xml, name })
+}
+
+/// Copies PNG signature + `IHDR` + all `tEXt`/`zTXt`/`iTXt` chunks (verbatim
+/// length/type/payload/CRC bytes) and closes with an empty `IDAT` + `IEND`,
+/// skipping every original `IDAT` and non-text chunk. `png::Decoder::read_info()`
+/// stops as soon as it sees an `IDAT` header and errors on `IEND` without one, so
+/// the trailing 0-length `IDAT` satisfies it while never decompressing pixels.
+fn strip_png_to_preset_chunks(bytes: &[u8]) -> Option<Vec<u8>> {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const EMPTY_IDAT: &[u8; 12] = &[0, 0, 0, 0, b'I', b'D', b'A', b'T', 0x35, 0xAF, 0x06, 0x1E];
+    const STD_IEND: &[u8; 12] = &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+    if bytes.get(..8)? != SIG {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(SIG);
+    let mut iend_chunk: Option<&[u8]> = None;
+    let mut pos = 8usize;
+    let mut saw_ihdr = false;
+    while pos < bytes.len() {
+        let len_end = pos.checked_add(4)?;
+        let type_end = len_end.checked_add(4)?;
+        let data_end = type_end.checked_add(
+            usize::try_from(u32::from_be_bytes(
+                bytes.get(pos..len_end)?.try_into().ok()?,
+            ))
+            .ok()?,
+        )?;
+        let chunk_end = data_end.checked_add(4)?;
+        let kind = bytes.get(len_end..type_end)?;
+        let chunk = bytes.get(pos..chunk_end)?;
+        match kind {
+            b"IHDR" => {
+                saw_ihdr = true;
+                out.extend_from_slice(chunk);
+            }
+            b"tEXt" | b"zTXt" | b"iTXt" => out.extend_from_slice(chunk),
+            b"IEND" => iend_chunk = Some(chunk),
+            _ => {}
+        }
+        pos = chunk_end;
+        if iend_chunk.is_some() {
+            break;
+        }
+    }
+    if !saw_ihdr {
+        return None;
+    }
+    out.extend_from_slice(EMPTY_IDAT);
+    out.extend_from_slice(iend_chunk.unwrap_or(STD_IEND));
+    Some(out)
 }
 
 /// Renders a colour RGBA thumbnail from a `.kpp`'s embedded PNG image (the
@@ -789,6 +865,12 @@ fn map_stabilization(doc: &roxmltree::Document<'_>) -> Stabilization {
 
 /// Extracts a preset display name from the XML (for `KppHeader`/`read_kpp`).
 fn preset_name_from_xml(xml: &str) -> Option<String> {
+    // Fast path: read `name` from `<Preset ...>` directly. `.kpp` presets can
+    // carry tens of MB of embedded base64 `<resources>`; running roxmltree on
+    // the whole document just to read one root attribute cost ~300 ms.
+    if let Some(name) = preset_root_attr(xml, "name") {
+        return Some(name);
+    }
     let cleaned = strip_doctype(xml);
     let doc = roxmltree::Document::parse(&cleaned).ok()?;
     doc.root_element().attribute("name").map(str::to_owned)

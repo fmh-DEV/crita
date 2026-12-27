@@ -673,6 +673,125 @@ mod command_tests {
     }
 
     #[test]
+    fn colorsmudge_sliders_reactivate_unchecked_color_rate_gate() {
+        use crate::brush_editor::ColorSmudgeDirty;
+        use crita_brush_engine::{
+            ColorSmudgeCurves, ColorSmudgeParams, Image, PenSample, StrokeSample, StrokeSession,
+        };
+
+        let mut app = make();
+        app.tools.engine_id = "colorsmudge".to_owned();
+        app.tools.foreground = Rgba::rgb(0.0, 0.0, 1.0);
+        let cs = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            smudge_rate: 1.0,
+            color_rate: 0.5,
+            size: 40.0,
+            spacing: 0.1,
+            ..Default::default()
+        };
+        app.tools.colorsmudge = Some(cs);
+        let mut curves = ColorSmudgeCurves::default();
+        curves.color_rate.is_checked = false;
+        app.tools.colorsmudge_curves = Some(Box::new(curves));
+
+        let alpha_px = |app: &CritaApp| -> usize {
+            let mut canvas = Image::new(300, 200, Rgba::TRANSPARENT);
+            let mut session = StrokeSession::new(
+                app.tools.build_paint_op(1.0),
+                app.tools.physical_smoothing(1.0),
+            );
+            session.point(
+                &mut canvas,
+                StrokeSample::new(PenSample::mouse(60.0, 100.0), 0.0, 0.0),
+            );
+            session.point(
+                &mut canvas,
+                StrokeSample::new(PenSample::mouse(240.0, 100.0), 0.0, 200.0),
+            );
+            session.finish(&mut canvas);
+            canvas.data.iter().filter(|p| p.a > 0.01).count()
+        };
+
+        assert_eq!(
+            alpha_px(&app),
+            0,
+            "baseline: unchecked ColorRate curve zeroes deposit even with color_rate=0.5"
+        );
+
+        // 1) Compact Tool Settings slider commit re-checks the gate.
+        let mut edited = cs;
+        edited.color_rate = 1.0;
+        app.commit_tool_colorsmudge(
+            edited,
+            ColorSmudgeDirty {
+                color_rate: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            app.tools
+                .colorsmudge_curves
+                .as_ref()
+                .is_some_and(|c| c.color_rate.is_checked),
+            "Tool Settings ColorRate slider must re-check curves.color_rate.is_checked"
+        );
+        assert!(alpha_px(&app) > 0, "stroke paints blue after gate re-check");
+
+        // 2) Advanced Tool Settings (BrushEditor) slider dirty flags do the same.
+        app.tools
+            .colorsmudge_curves
+            .as_mut()
+            .unwrap()
+            .color_rate
+            .is_checked = false;
+        assert_eq!(
+            alpha_px(&app),
+            0,
+            "manual uncheck zeroes again before editor edit"
+        );
+        app.brush_editor.colorsmudge.color_rate = 1.0;
+        app.brush_editor.colorsmudge_dirty = true;
+        app.brush_editor.colorsmudge_dirty_flags.color_rate = true;
+        app.flush_brush_editor_colorsmudge();
+        assert!(
+            app.tools
+                .colorsmudge_curves
+                .as_ref()
+                .unwrap()
+                .color_rate
+                .is_checked
+        );
+        assert!(!app.brush_editor.colorsmudge_dirty_flags.color_rate);
+        assert!(
+            alpha_px(&app) > 0,
+            "editor slider also paints after gate re-check"
+        );
+
+        // 3) Length and Radius flags re-check only their own curve gates.
+        app.tools
+            .colorsmudge_curves
+            .as_mut()
+            .unwrap()
+            .smudge_rate
+            .is_checked = false;
+        app.tools
+            .colorsmudge_curves
+            .as_mut()
+            .unwrap()
+            .smudge_radius
+            .is_checked = false;
+        app.reactivate_colorsmudge_gates(ColorSmudgeDirty {
+            length: true,
+            radius: true,
+            color_rate: false,
+        });
+        let c = app.tools.colorsmudge_curves.as_ref().unwrap();
+        assert!(c.smudge_rate.is_checked && c.smudge_radius.is_checked);
+    }
+
+    #[test]
     fn select_tool_sets_the_active_tool() {
         let mut app = make();
         assert_eq!(app.tool, Tool::Brush);

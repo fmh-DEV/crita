@@ -833,9 +833,15 @@ impl CritaApp {
                     });
         }
         self.brush_editor.show(ui, preview);
+        self.flush_brush_editor_colorsmudge();
+    }
+
+    pub(crate) fn flush_brush_editor_colorsmudge(&mut self) {
         if self.brush_editor.colorsmudge_dirty {
             self.tools.colorsmudge = Some(self.brush_editor.colorsmudge);
             self.brush_editor.colorsmudge_dirty = false;
+            let gates = std::mem::take(&mut self.brush_editor.colorsmudge_dirty_flags);
+            self.reactivate_colorsmudge_gates(gates);
         }
     }
 
@@ -863,6 +869,8 @@ impl CritaApp {
             // the shared brush (size/opacity/spacing/colour/mix/tip/texture).
             self.tools.colorsmudge = colorsmudge;
             self.tools.colorsmudge_curves = colorsmudge_curves;
+            self.brush_editor.colorsmudge_dirty_flags =
+                crate::brush_editor::ColorSmudgeDirty::default();
             // Keep the editor's mirror in step so the panel never shows stale
             // values from the preset applied before this one.
             if let Some(cs) = colorsmudge {

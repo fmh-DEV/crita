@@ -856,4 +856,130 @@ mod cs_curve_tests {
             "pressão 1.0 (curva 1) deve pintar azul: {high:?}"
         );
     }
+
+    fn eval_color_rate(params: &ColorSmudgeParams, curves: &ColorSmudgeCurves) -> (f32, f32) {
+        use crate::sensors::StrokeMetrics;
+        let mut metrics = StrokeMetrics::new(0);
+        let input = metrics.register_dab(&crate::pen::PenSample::mouse(0.0, 0.0));
+        let cr = if curves.color_rate.is_checked {
+            (params.color_rate * curves.color_rate.size_like_value(&input, &metrics, true) as f32)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rates = krita::compute_rates(params, params.opacity, 0.0, cr);
+        (cr, rates.color_rate_opacity)
+    }
+
+    #[test]
+    fn krita_color_rate_value_zero_with_curve_stays_zero_like_krita() {
+        let mut color_rate = crate::sensors::CurveOption::new("ColorRate");
+        color_rate.is_checked = true;
+        color_rate.use_curve = true;
+        color_rate.use_same_curve = true;
+        color_rate.common_curve =
+            CubicCurve::from_string("0.115208,0;0.357142,0.148077;0.608977,0.768072;0.663594,1;");
+        color_rate.sensors = vec![{
+            let mut s = SensorData::new(SensorId::Pressure);
+            s.is_active = true;
+            s
+        }];
+        let curves = ColorSmudgeCurves {
+            color_rate,
+            ..ColorSmudgeCurves::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            smudge_rate: 0.0,
+            color_rate: 0.0,
+            color: Rgba::rgb(0.0, 0.0, 1.0),
+            ..Default::default()
+        };
+        let (cr, cr_op) = eval_color_rate(&params, &curves);
+        assert_eq!(cr, 0.0, "ColorRateValue=0 zeroes effective cr in Krita too");
+        assert_eq!(cr_op, 0.0);
+
+        let mut brush = ColorSmudgeBrush::new(params).with_curves(Box::new(curves));
+        let mut canvas = crate::surface::Image::new(48, 48, Rgba::TRANSPARENT);
+        brush.reset_stroke();
+        brush.dab(&mut canvas, 24.0, 24.0, 1.0);
+        brush.dab(&mut canvas, 25.0, 24.0, 1.0);
+        assert_eq!(
+            canvas.get(25, 24).a,
+            0.0,
+            "no blue pigment deposited on transparent canvas"
+        );
+    }
+
+    #[test]
+    fn krita_color_rate_scalar_is_applied_once_not_ignored_or_doubled() {
+        // `ColorRateValue = 0.2` + flat curve 1.0 → effective cr = 0.2 (NewEngine
+        // color_rate_opacity = cr²·op = 0.04, not 0 and not 1).
+        let mut color_rate = crate::sensors::CurveOption::new("ColorRate");
+        color_rate.is_checked = true;
+        color_rate.use_curve = true;
+        color_rate.use_same_curve = true;
+        color_rate.common_curve = CubicCurve::from_string("0,1;1,1;");
+        color_rate.sensors = vec![{
+            let mut s = SensorData::new(SensorId::Pressure);
+            s.is_active = true;
+            s
+        }];
+        let mut curves = ColorSmudgeCurves {
+            color_rate,
+            ..ColorSmudgeCurves::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            smudge_rate: 0.0,
+            color_rate: 0.2,
+            ..Default::default()
+        };
+        let (cr, cr_op) = eval_color_rate(&params, &curves);
+        assert!((cr - 0.2).abs() < 1e-6, "eff cr must be 0.2, got {cr}");
+        assert!(
+            (cr_op - 0.04).abs() < 1e-5,
+            "NewEngine crOp=cr²·op=0.04, got {cr_op}"
+        );
+
+        // Real `23_i_wet_paint` shape: `ColorRateValue=1`, `UseCurve=false`,
+        // legacy MaskLegacy (`use_new_engine=false`) with `max_smudge_rate=1`:
+        // cr = 1.0 and legacy max_color_rate = max(1-1, 0.2) = 0.2 → crOp = 0.2
+        // (matches Krita black-bg/white-fg core deposit 195.6/255).
+        curves.color_rate.use_curve = false;
+        let legacy_params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: false,
+            smudge_rate: 1.0,
+            max_smudge_rate: 1.0,
+            color_rate: 1.0,
+            ..Default::default()
+        };
+        let (lcr, lcr_op) = eval_color_rate(&legacy_params, &curves);
+        assert!((lcr - 1.0).abs() < 1e-6);
+        assert!((lcr_op - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn krita_pressure_color_rate_false_still_gates_color_rate_off() {
+        let mut color_rate = crate::sensors::CurveOption::new("ColorRate");
+        color_rate.is_checked = false;
+        color_rate.use_curve = true;
+        color_rate.common_curve = CubicCurve::from_string("0,1;1,1;");
+        let curves = ColorSmudgeCurves {
+            color_rate,
+            ..ColorSmudgeCurves::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            color_rate: 1.0,
+            ..Default::default()
+        };
+        let (cr, cr_op) = eval_color_rate(&params, &curves);
+        assert_eq!(cr, 0.0);
+        assert_eq!(cr_op, 0.0);
+    }
 }

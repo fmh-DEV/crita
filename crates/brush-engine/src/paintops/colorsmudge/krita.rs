@@ -375,6 +375,13 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     // Each option is `isChecked ? params.scalar * sizeLikeValue : fallback`,
     // where the fallbacks are `1.0` (smudge rate), `0.0` (color rate) and
     // `0.0` (radius). Without curves the scalars apply verbatim.
+    // `params.color_rate` carries `.kpp` `ColorRateValue` (KisCurveOption
+    // strength; the importer normalizes `CurveOption.strength` to 1.0 so it
+    // is applied once, here). Verified on live Krita 6.0.2.1 (`/render`,
+    // black bg + white fg, p=1.0): `ColorRateValue=0` with a non-zero curve
+    // (`27_inkp_25`, `memileo 07`) deposits ~0 fg ink (core mean luminance
+    // 1.24/255 and 1.99/255 vs 195.64/255 for `23_i_wet_paint` with
+    // `ColorRateValue=1`, which Crita matches at 196.61/255).
     let (eff_smudge_rate, eff_color_rate, eff_smudge_radius) = match ctx.curves {
         Some(c) => {
             let sr = if c.smudge_rate.is_checked {

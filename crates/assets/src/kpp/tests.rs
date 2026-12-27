@@ -402,6 +402,115 @@ fn reads_preset_xml_and_name() {
     assert!(p.xml.contains("paintbrush"));
 }
 
+fn test_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn raw_png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut body = Vec::with_capacity(4 + data.len());
+    body.extend_from_slice(kind);
+    body.extend_from_slice(data);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&test_crc32(&body).to_be_bytes());
+    out
+}
+
+/// Walks PNG chunks (bounds-checked) and returns `(kind, start, end)` spans.
+fn png_chunk_spans(png: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 8usize;
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind: [u8; 4] = png[pos + 4..pos + 8].try_into().unwrap();
+        let end = pos + 12 + len;
+        if end > png.len() {
+            break;
+        }
+        out.push((kind, pos, end));
+        pos = end;
+        if &kind == b"IEND" {
+            break;
+        }
+    }
+    out
+}
+
+#[test]
+fn read_kpp_reads_text_chunks_after_idat_without_inflating_idat() {
+    // Large-ish image payload so decoding IDAT would be non-trivial; the point
+    // is that post-IDAT text chunks must still be found with IDAT stripped.
+    let side = 256usize;
+    let pixels: Vec<u8> = (0..side * side).map(|i| ((i * 37) % 251) as u8).collect();
+    let mut base = Vec::new();
+    {
+        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut base), side as u32, side as u32);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&pixels).unwrap();
+    }
+    let spans = png_chunk_spans(&base);
+    assert!(spans.iter().any(|(k, _, _)| k == b"IDAT"));
+    let iend_start = spans.iter().find(|(k, _, _)| k == b"IEND").unwrap().1;
+
+    // Case 1: uncompressed iTXt after IDAT.
+    let mut itxt = b"preset".to_vec();
+    itxt.extend_from_slice(&[0, 0, 0, 0, 0]);
+    itxt.extend_from_slice(PRESET.as_bytes());
+    let mut png_itxt = base[..iend_start].to_vec();
+    png_itxt.extend_from_slice(&raw_png_chunk(b"iTXt", &itxt));
+    png_itxt.extend_from_slice(&base[iend_start..]);
+    let p = read_kpp_bytes(&png_itxt).expect("iTXt after IDAT read");
+    assert_eq!(p.name, "Ink Brush");
+    assert_eq!(p.xml, PRESET);
+
+    // Root `name` extraction must not confuse `templateName` or single quotes.
+    let tricky = r#"<Preset templateName="Wrong" paintopid="colorsmudge" name='Right'><param name="name" type="string">not root</param></Preset>"#;
+    let png_tricky = kpp_png(tricky);
+    let pt = read_kpp_bytes(&png_tricky).expect("single-quoted name read");
+    assert_eq!(pt.name, "Right");
+
+    // Case 2: tEXt after IDAT as well.
+    let mut ttxt = b"preset\0".to_vec();
+    ttxt.extend_from_slice(PRESET.as_bytes());
+    let mut png_ttxt = base[..iend_start].to_vec();
+    png_ttxt.extend_from_slice(&raw_png_chunk(b"tEXt", &ttxt));
+    png_ttxt.extend_from_slice(&base[iend_start..]);
+    let p2 = read_kpp_bytes(&png_ttxt).expect("tEXt after IDAT read");
+    assert_eq!(p2.xml, PRESET);
+}
+
+#[test]
+fn read_kpp_truncated_or_huge_chunk_len_fails_cleanly() {
+    assert!(read_kpp_bytes(b"not a png file").is_err());
+    assert!(read_kpp_bytes(b"\x89PNG\r\n\x1a\n").is_err());
+    // Signature + IHDR only (no IEND): IEND is synthesized, but missing preset chunk fails cleanly.
+    let png = kpp_png(PRESET);
+    for cut in [8usize, 20, 33, png.len() / 2, png.len() - 1] {
+        let truncated = &png[..cut];
+        let _ = read_kpp_bytes(truncated); // must never panic
+    }
+    // Forged chunk length u32::MAX right after signature.
+    let mut forged = b"\x89PNG\r\n\x1a\n".to_vec();
+    forged.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    forged.extend_from_slice(b"iTXt");
+    forged.extend_from_slice(&[0u8; 8]);
+    assert!(matches!(
+        read_kpp_bytes(&forged),
+        Err(KppError::NoPreset(_))
+    ));
+}
+
 #[test]
 fn maps_pixel_fields_and_reports_unsupported() {
     let png = kpp_png(PRESET);
@@ -3002,6 +3111,47 @@ fn color_rate_silenced_for_pixel_reported_for_smudge() {
         "smudge: ColorRate não pode ficar unmapped: {:?}",
         rep2.unmapped_keys
     );
+    // ColorRate scalar/curve semantics verified against live Krita 6.0.2.1:
+    // - `ColorRateValue=0` + curve active (memileo 07 shape): `cs.color_rate=0`,
+    //   `curves.color_rate.is_checked=true`, curve evaluates to 1.0 at p=1, and
+    //   `krita.rs` multiplies scalar × curve → eff_cr = 0 (matches Krita).
+    // - `ColorRateValue=1` + `UseCurve=false` (23_i_wet_paint real XML): scalar 1
+    //   is preserved and curve `size_like_value` with use_curve=false is 1.
+    // - `PressureColorRate=false` (blender puro): `cs.color_rate` forced to 0 and
+    //   `is_checked=false`.
+    for (label, cr_val, use_curve, pressure_flag, expected_scalar, expected_checked) in [
+        ("memileo07_shape", "0", "true", "true", 0.0f32, true),
+        ("wet_paint_shape", "1", "false", "true", 1.0, true),
+        ("pure_blender_shape", "1", "true", "false", 0.0, false),
+    ] {
+        let xml = format!(
+            r#"<Preset paintopid="colorsmudge" name="{label}">
+                <param name="SmudgeRateValue" type="string">1</param>
+                <param name="PressureColorRate" type="string">{pressure_flag}</param>
+                <param name="ColorRateValue" type="string">{cr_val}</param>
+                <param name="ColorRateUseCurve" type="string">{use_curve}</param>
+                <param name="ColorRateUseSameCurve" type="string">true</param>
+                <param name="ColorRatecommonCurve" type="string">0,0;1,1;</param>
+                <param name="ColorRateSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"> <curve>0,0.0562249;1,1;</curve> </params> ]]></param>
+            </Preset>"#
+        );
+        let mut cat = Catalog::default();
+        let (imported, _) = map_preset_xml_typed(&xml, &mut cat, Some(label)).unwrap();
+        let ImportedPreset::ColorSmudge { params, curves, .. } = imported else {
+            panic!("{label}: expected ColorSmudge preset");
+        };
+        assert!(
+            (params.color_rate - expected_scalar).abs() < 1e-6,
+            "{label}: color_rate expected {expected_scalar}, got {}",
+            params.color_rate
+        );
+        assert_eq!(
+            curves.color_rate.is_checked, expected_checked,
+            "{label}: is_checked"
+        );
+        assert!((curves.color_rate.strength - 1.0).abs() < 1e-6);
+    }
+
     // Other non-pixel engines (who do not map ColorRate) still report it.
     let sp = format!("<Preset paintopid=\"spraybrush\" name=\"R\">{keys}</Preset>");
     let (_, rep3) = map_preset_xml(&sp, &mut cat, Some("R")).unwrap();

@@ -7,6 +7,35 @@ use eframe::egui;
 use super::{CritaApp, DocPreset};
 
 impl CritaApp {
+    pub(crate) fn reactivate_colorsmudge_gates(
+        &mut self,
+        gates: crate::brush_editor::ColorSmudgeDirty,
+    ) {
+        if let Some(curves) = self.tools.colorsmudge_curves.as_deref_mut() {
+            if gates.length {
+                curves.smudge_rate.is_checked = true;
+            }
+            if gates.color_rate {
+                curves.color_rate.is_checked = true;
+            }
+            if gates.radius {
+                curves.smudge_radius.is_checked = true;
+            }
+        }
+    }
+
+    pub(crate) fn commit_tool_colorsmudge(
+        &mut self,
+        mut cs: crita_brush_engine::ColorSmudgeParams,
+        gates: crate::brush_editor::ColorSmudgeDirty,
+    ) {
+        cs.krita_engine = true;
+        self.tools.colorsmudge = Some(cs);
+        self.brush_editor.colorsmudge = cs;
+        self.brush_editor.colorsmudge_dirty = false;
+        self.reactivate_colorsmudge_gates(gates);
+    }
+
     pub(crate) fn tool_settings_panel(&mut self, ui: &mut egui::Ui) {
         if self.tools.engine_id != "defaultbrush" && self.tools.engine_id != "colorsmudge" {
             ui.label(crate::i18n::t("No editable parameters for this engine yet"));
@@ -655,6 +684,7 @@ impl CritaApp {
                             ..Default::default()
                         });
                 let mut changed = false;
+                let mut gates = crate::brush_editor::ColorSmudgeDirty::default();
                 for item in exposed {
                     match item {
                         crate::brush_editor::SmudgeItem::Mode => {
@@ -708,37 +738,41 @@ impl CritaApp {
                                 true,
                             ) {
                                 cs.max_smudge_rate = cs.smudge_rate;
+                                gates.length = true;
                                 changed = true;
                             }
                         }
                         crate::brush_editor::SmudgeItem::ColorRate => {
-                            changed |= crate::widgets::slider_f32(
+                            if crate::widgets::slider_f32(
                                 ui,
                                 &mut cs.color_rate,
                                 0.0..=1.0,
                                 crate::i18n::t("Color Rate"),
                                 false,
                                 true,
-                            );
+                            ) {
+                                gates.color_rate = true;
+                                changed = true;
+                            }
                         }
                         crate::brush_editor::SmudgeItem::Radius => {
                             let max = if cs.use_new_engine { 1.0 } else { 3.0 };
-                            changed |= crate::widgets::slider_f32(
+                            if crate::widgets::slider_f32(
                                 ui,
                                 &mut cs.smudge_radius,
                                 0.0..=max,
                                 crate::i18n::t("Smudge Radius"),
                                 false,
                                 true,
-                            );
+                            ) {
+                                gates.radius = true;
+                                changed = true;
+                            }
                         }
                     }
                 }
                 if changed {
-                    cs.krita_engine = true;
-                    self.tools.colorsmudge = Some(cs);
-                    self.brush_editor.colorsmudge = cs;
-                    self.brush_editor.colorsmudge_dirty = false;
+                    self.commit_tool_colorsmudge(cs, gates);
                 }
             }
         }
