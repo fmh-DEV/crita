@@ -2,22 +2,24 @@
 //! no formato do `engine-core` do PhotoCraft.
 //!
 //! A UI nunca escreve o brush direto no engine: ela edita um **draft** e
-//! commita um comando [`SetBrush`] (com coalescing por gesto), ou fecha um
-//! traço como [`StrokeCommand`]. O `Journal` guarda a sequência e é o que o
-//! undo/MCP vão ler.
+//! commita `ToolState::set_brush` (com coalescing por gesto) no `History`
+//! unificado (undo + redo). Traços são gravados como `PaintEdit` de handles de
+//! tiles antes/depois — nunca por replay para o redo (ADR-0028).
 //!
 //! Por enquanto o brush é [`PixelBrushParams`] (o preset que o Pixel Brush
 //! consome). `BrushOptions` da UI some; o editor passa a editar um draft deste
 //! tipo e o comando valida/clampa antes de aplicar.
 
+mod history;
+pub use history::{History, DEFAULT_HISTORY_CAP};
 mod live_stroke;
 pub use live_stroke::LiveStroke;
-mod tile_patch;
-pub use tile_patch::{PaintRecorder, Rect as UndoRect, UndoTilePatch, TILE as UNDO_TILE};
+mod tile_store;
+pub use tile_store::{Rect, Rect as UndoRect, Tile, TilePatch, TileStore, TILE};
 
 use crita_brush_engine::{
     factory_for, ColorSmudgeBrush, ColorSmudgeCurves, ColorSmudgeParams, MaskingBehavior, PaintOp,
-    PaintingMode, PixelBrush, PixelBrushParams, Rgba, SampledTip, Stabilization, StrokeCommand,
+    PaintingMode, PixelBrush, PixelBrushParams, Rgba, SampledTip, Stabilization,
 };
 
 /// Where a texture comes from: a procedural pattern (built-in, no asset) or a
@@ -125,21 +127,15 @@ impl ToolState {
         brush
     }
 
-    /// `tools.setBrush`: aplica o draft editado pela UI e registra no journal.
-    /// Um `coalesce` igual ao do último `SetBrush` funde o arrasto num único
-    /// comando (como o PhotoCraft faz por slider).
-    pub fn set_brush(
-        &mut self,
-        journal: &mut Journal,
-        draft: PixelBrushParams,
-        coalesce: Option<&str>,
-    ) {
+    /// `tools.setBrush`: valida e aplica o draft editado pela UI ao preset da
+    /// ferramenta. Edições de pincel são estado da ferramenta, NÃO entradas no
+    /// undo de documento (Ctrl/Cmd+Z no Krita/CSP só desfaz traços e operações
+    /// de camada — ADR-0028 §3).
+    pub fn set_brush(&mut self, draft: PixelBrushParams) {
         let after = Self::validate_brush(draft);
-        if after == self.brush {
-            return;
+        if after != self.brush {
+            self.brush = after;
         }
-        let before = std::mem::replace(&mut self.brush, after.clone());
-        journal.set_brush(before, after, coalesce);
     }
 
     /// Stabilization in physical units. `dpi_scale` scales the smoothing
@@ -254,116 +250,19 @@ impl ToolState {
     }
 }
 
-/// Um `tools.setBrush` concluído.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BrushEdit {
-    pub before: PixelBrushParams,
-    pub after: PixelBrushParams,
-    pub coalesce: Option<String>,
-}
-
-/// O journal de comandos do documento/tool (o que o undo e o MCP leem).
-#[derive(Clone, Debug, Default)]
-pub struct Journal {
-    entries: Vec<Entry>,
-}
-
-#[derive(Clone, Debug)]
-pub enum Entry {
-    SetBrush(Box<BrushEdit>),
-    /// `paint.stroke`: um traço inteiro, replayável. Boxed because a stroke
-    /// carries its full sample list and is much larger than a brush edit;
-    /// journal entries are not hot, but the enum stays small in memory.
-    PaintStroke(Box<StrokeCommand>),
-}
-
-impl Journal {
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn set_brush(
-        &mut self,
-        before: PixelBrushParams,
-        after: PixelBrushParams,
-        coalesce: Option<&str>,
-    ) {
-        // Coalesce a drag: the same key replaces the pending after-state.
-        if let (Some(key), Some(Entry::SetBrush(last))) = (coalesce, self.entries.last_mut()) {
-            if last.coalesce.as_deref() == Some(key) {
-                last.after = after;
-                return;
-            }
-        }
-        self.entries.push(Entry::SetBrush(Box::new(BrushEdit {
-            before,
-            after,
-            coalesce: coalesce.map(str::to_string),
-        })));
-        self.trim();
-    }
-
-    pub fn paint_stroke(&mut self, stroke: StrokeCommand) {
-        self.entries.push(Entry::PaintStroke(Box::new(stroke)));
-        self.trim();
-    }
-
-    fn trim(&mut self) {
-        const MAX: usize = 200;
-        if self.entries.len() > MAX {
-            self.entries.remove(0);
-        }
-    }
-
-    /// O brush que a sessão tinha no começo do journal (undo do primeiro
-    /// SetBrush; ainda não há undo/redo completo).
-    pub fn initial_brush(&self) -> Option<&PixelBrushParams> {
-        match self.entries.first() {
-            Some(Entry::SetBrush(edit)) => Some(&edit.before),
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn set_brush_coalesces_one_drag() {
+    fn set_brush_applies_validated_without_document_history() {
         let mut tool = ToolState::default();
-        let mut journal = Journal::default();
         let mut draft = tool.brush.clone();
-        draft.size = 40.0;
-        tool.set_brush(&mut journal, draft.clone(), Some("size"));
-        draft.size = 50.0;
-        tool.set_brush(&mut journal, draft, Some("size"));
-        assert_eq!(journal.entries().len(), 1, "um arrasto = um comando");
-        let Entry::SetBrush(edit) = &journal.entries()[0] else {
-            panic!()
-        };
-        assert_eq!(edit.after.size, 50.0);
-        assert_eq!(
-            edit.before.size,
-            PixelBrushParams::default().size,
-            "before é o brush inicial"
-        );
-    }
-
-    #[test]
-    fn set_brush_without_coalesce_is_a_new_command() {
-        let mut tool = ToolState::default();
-        let mut journal = Journal::default();
-        let mut draft = tool.brush.clone();
-        draft.size = 40.0;
-        tool.set_brush(&mut journal, draft.clone(), None);
-        draft.size = 50.0;
-        tool.set_brush(&mut journal, draft, None);
-        assert_eq!(journal.entries().len(), 2);
+        draft.size = 5000.0;
+        draft.spacing = 0.001;
+        tool.set_brush(draft);
+        assert_eq!(tool.brush.size, 1000.0, "validated/clamped");
+        assert_eq!(tool.brush.spacing, 0.02);
     }
 
     #[test]
@@ -379,70 +278,52 @@ mod tests {
         assert_eq!(b.spacing, 0.02);
         assert_eq!(b.opacity, 1.0);
     }
-
-    #[test]
-    fn stroke_is_journaled() {
-        let mut journal = Journal::default();
-        let stroke = StrokeCommand {
-            points: Vec::new(),
-            brush: PixelBrushParams::default(),
-        };
-        journal.paint_stroke(stroke);
-        assert!(matches!(journal.entries()[0], Entry::PaintStroke(_)));
-    }
 }
 
 #[cfg(test)]
 mod flow_tests {
     use super::*;
-    use crita_brush_engine::{PenSample, StrokeSample};
+    use crita_brush_engine::{Image, PenSample, StrokeCommand, StrokeSample};
 
-    /// A UI drag edits the draft; the command coalesces it into one entry and
-    /// the stroke then captures that brush, so the journal tells the whole
-    /// story: brush edit, then stroke.
-    #[test]
-    fn ui_drag_then_stroke_leaves_two_entries() {
-        let mut tool = ToolState::default();
-        let mut journal = Journal::default();
-
-        // Three frames of a slider drag, same gesture key.
-        for size in [30.0, 40.0, 52.0] {
-            let mut draft = tool.brush.clone();
-            draft.size = size;
-            tool.set_brush(&mut journal, draft, Some("brush.size"));
+    fn store_vec(store: &TileStore) -> Vec<Rgba> {
+        let mut out = Vec::with_capacity(store.width() * store.height());
+        for y in 0..store.height() {
+            for x in 0..store.width() {
+                out.push(store.get(x, y));
+            }
         }
-        assert_eq!(
-            journal.entries().len(),
-            1,
-            "o arrasto inteiro é um tools.setBrush"
-        );
-        assert_eq!(tool.brush.size, 52.0);
-
-        // The stroke captures the committed brush, not the draft's origin.
-        let mut brush = tool.brush.clone();
-        brush.color = crita_brush_engine::Rgba::BLACK;
-        journal.paint_stroke(StrokeCommand {
-            points: vec![
-                StrokeSample::new(PenSample::mouse(0.0, 0.0), 0.0, 0.0),
-                StrokeSample::new(PenSample::mouse(10.0, 0.0), 0.0, 10.0),
-            ],
-            brush,
-        });
-
-        let entries = journal.entries();
-        assert_eq!(entries.len(), 2);
-        let Entry::SetBrush(edit) = &entries[0] else {
-            panic!("primeiro é tools.setBrush")
-        };
-        assert_eq!(
-            (edit.before.size, edit.after.size),
-            (PixelBrushParams::default().size, 52.0)
-        );
-        let Entry::PaintStroke(stroke) = &entries[1] else {
-            panic!("segundo é paint.stroke")
-        };
-        assert_eq!(stroke.brush.size, 52.0, "o traço carrega o brush commitado");
+        out
     }
+
+    #[test]
+    fn brush_edit_does_not_enter_document_history_but_paint_does() {
+        let mut tool = ToolState::default();
+        let mut hist = History::default();
+        let mut store = TileStore::new(128, 128);
+
+        let mut draft = tool.brush.clone();
+        draft.size = 52.0;
+        tool.set_brush(draft);
+        assert_eq!(tool.brush.size, 52.0);
+        assert!(hist.is_empty(), "SetBrush never enters document History");
+
+        store.begin_capture();
+        let mut op = tool.build_paint_op(1.0);
+        op.line_to(&mut store, &PenSample::mouse(40.0, 64.0));
+        op.line_to(&mut store, &PenSample::mouse(80.0, 64.0));
+        let patch = store.end_capture_patch().unwrap();
+        hist.record_paint(patch);
+
+        assert_eq!(
+            tool.brush.size, 52.0,
+            "undo/redo de pintura não altera brush da ferramenta"
+        );
+        assert!(hist.undo(&mut store).is_some());
+        assert_eq!(store.get(60, 64), Rgba::TRANSPARENT);
+        assert_eq!(tool.brush.size, 52.0);
+        assert!(!hist.can_undo());
+    }
+
     #[test]
     fn transparent_erase_sets_painting_mode_erase_without_mutating_preset() {
         let mut tool = ToolState::default();
@@ -469,7 +350,6 @@ mod flow_tests {
         assert_eq!(p2.size, 60.0, "tamanho escala com dpi");
         assert_eq!(p2.device_scale, 1.0, "device_scale fixo em 1");
         assert_eq!(p2.stabilization.zoom, 2.0, "estabilização escala com dpi");
-        // foreground/background flow into the params
         tool.foreground = Rgba::rgb(0.1, 0.2, 0.3);
         tool.background = Rgba::rgb(0.9, 0.8, 0.7);
         let p3 = tool.physical_brush_params(1.0);
@@ -478,51 +358,29 @@ mod flow_tests {
         assert_eq!(p3.color.a, 1.0);
     }
 
-    /// Captures a stroke's original tiles (as `end_stroke` does) by painting
-    /// the recorded path once into `canvas`, then returning the `LiveStroke`
-    /// over the captured originals. Returns the live stroke and the rendered
-    /// canvas.
     fn stroke_into(
-        canvas: &mut crita_brush_engine::Image,
-        points: &[crita_brush_engine::StrokeSample],
-        params: crita_brush_engine::PixelBrushParams,
+        store: &mut TileStore,
+        points: &[StrokeSample],
+        params: PixelBrushParams,
     ) -> LiveStroke {
-        use crate::tile_patch::{PaintRecorder, Rect};
-        use crita_brush_engine::StrokeCommand;
-        // Capture the whole area the stroke can reach, before painting.
-        let reach = (params.size * 0.5 + 2.0).ceil() as i32;
-        let (mut minx, mut miny, mut maxx, mut maxy) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for s in points {
-            let (x, y) = (s.pen.pos.0, s.pen.pos.1);
-            minx = minx.min(x.floor() as i32);
-            miny = miny.min(y.floor() as i32);
-            maxx = maxx.max(x.ceil() as i32);
-            maxy = maxy.max(y.ceil() as i32);
-        }
-        let rect = Rect::new([minx - reach, miny - reach], [maxx + reach, maxy + reach]);
-        let mut rec = PaintRecorder::new();
-        rec.capture(canvas, rect);
+        store.begin_capture();
         StrokeCommand {
             points: points.to_vec(),
             brush: params.clone(),
         }
-        .play_from_brush(canvas);
-        let patch = rec.finish().expect("stroke captured tiles");
-        let dirty = Rect::new([minx - reach, miny - reach], [maxx + reach, maxy + reach]);
-        LiveStroke::new(patch, points.to_vec(), dirty)
+        .play_from_brush(store);
+        let initial = store.end_capture_patch().unwrap();
+        LiveStroke::new(&initial, points.to_vec())
     }
 
     #[test]
     fn live_stroke_restores_originals_and_rerenders_deterministically() {
-        use crita_brush_engine::{Image, PenSample, Rgba, StrokeSample, Surface};
-        let mut canvas = Image::new(80, 40, Rgba::TRANSPARENT);
-        // Pre-stroke state: a red filled canvas.
+        let mut store = TileStore::new(80, 40);
         for y in 0..40 {
             for x in 0..80 {
-                canvas.set_pixel(x, y, Rgba::rgb(0.9, 0.1, 0.1));
+                store.set_pixel(x, y, Rgba::rgb(0.9, 0.1, 0.1));
             }
         }
-        let original = canvas.data.clone();
         let points: Vec<StrokeSample> = (0..=10)
             .map(|i| {
                 StrokeSample::new(
@@ -538,42 +396,27 @@ mod flow_tests {
         brush.brush.stabilization = Stabilization::off();
         let params = brush.physical_brush_params(1.0);
 
-        // Render the stroke once, capturing its original tiles.
-        let mut live = stroke_into(&mut canvas, &points, params.clone());
-        let first = canvas.data.clone();
-        assert!(
-            canvas.data != original,
-            "o traço foi pintado sobre o canvas"
-        );
+        let mut live = stroke_into(&mut store, &points, params.clone());
+        let first = store_vec(&store);
 
-        // A bigger brush: re-render restores originals then replays larger.
         let mut bigger = params.clone();
         bigger.size = 40.0;
-        live.rerender(&mut canvas, bigger.clone());
-        let big = canvas.data.clone();
-        assert!(big != first, "brush maior re-renderiza diferente");
+        live.rerender(&mut store, bigger);
+        assert_ne!(store_vec(&store), first);
 
-        // Back to the small brush: must match the first render exactly (extra
-        // tiles captured for the big pass are restored to their clean originals,
-        // then the small stroke is replayed).
-        live.rerender(&mut canvas, params.clone());
+        live.rerender(&mut store, params.clone());
         assert_eq!(
-            canvas.data, first,
-            "voltar ao brush pequeno é idêntico ao 1º render"
+            store_vec(&store),
+            first,
+            "voltar ao brush pequeno restaura exato"
         );
-
-        // Re-rendering again from the same originals is deterministic.
-        live.rerender(&mut canvas, params.clone());
-        assert_eq!(canvas.data, first, "replay determinístico");
+        live.rerender(&mut store, params);
+        assert_eq!(store_vec(&store), first, "replay determinístico");
     }
 
     #[test]
     fn live_stroke_size_grow_then_shrink_leaves_no_smearing() {
-        // Paint a stroke, grow the brush (reaches new tiles), shrink back, and
-        // assert the shrunk result equals a fresh small render — no leftover ink
-        // from the big pass.
-        use crita_brush_engine::{Image, PenSample, Rgba, StrokeSample};
-        let mut canvas = Image::new(160, 80, Rgba::TRANSPARENT);
+        let mut store = TileStore::new(160, 80);
         let points: Vec<StrokeSample> = (0..=8)
             .map(|i| {
                 StrokeSample::new(
@@ -590,21 +433,20 @@ mod flow_tests {
         let mut big = small.clone();
         big.size = 48.0;
 
-        // Reference: fresh small render on a clean canvas.
         let mut reference = Image::new(160, 80, Rgba::TRANSPARENT);
-        crita_brush_engine::StrokeCommand {
+        StrokeCommand {
             points: points.clone(),
             brush: small.clone(),
         }
         .play_from_brush(&mut reference);
 
-        // Live: paint small (captures tiles), grow, shrink.
-        let mut live = stroke_into(&mut canvas, &points, small.clone());
-        live.rerender(&mut canvas, big);
-        live.rerender(&mut canvas, small);
+        let mut live = stroke_into(&mut store, &points, small.clone());
+        live.rerender(&mut store, big);
+        live.rerender(&mut store, small);
         assert_eq!(
-            canvas.data, reference.data,
-            "após crescer e encolher, igual a um render pequeno limpo (sem borrão)"
+            store_vec(&store),
+            reference.data,
+            "TileStore matches flat Image render exactly"
         );
     }
 }

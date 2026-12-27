@@ -72,6 +72,25 @@ impl eframe::App for CritaApp {
         if ui.ctx().input(|i| i.key_pressed(egui::Key::F12)) {
             self.dispatch(crate::app::commands::AppCommand::SaveDiagnosticDump);
         }
+        // Undo / Redo keyboard shortcuts (Cmd on macOS, Ctrl elsewhere).
+        let (undo_key, redo_key) = ui.ctx().input_mut(|i| {
+            let redo_z = i.consume_key(
+                egui::Modifiers {
+                    command: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                egui::Key::Z,
+            );
+            let redo_y = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+            let undo_z = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+            (undo_z, redo_z || redo_y)
+        });
+        if undo_key {
+            self.dispatch(crate::app::commands::AppCommand::Undo);
+        } else if redo_key {
+            self.dispatch(crate::app::commands::AppCommand::Redo);
+        }
         // Flush a pending window screenshot: the dump command cannot request it
         // (no `egui::Context` at dispatch time), so `App::ui` does, once.
         self.flush_pending_window_dump(ui.ctx());
@@ -107,8 +126,8 @@ impl eframe::App for CritaApp {
         if let Err(e) = panels::apply(&mut self.dock, actions) {
             eprintln!("dock: {e}");
         }
-        // UI edits the draft; commit it as one `tools.setBrush` command per
-        // gesture (a drag = one command, like PhotoCraft's coalesce).
+        // UI edits the draft and commits `tools.setBrush` (tool state, NOT a
+        // document Ctrl/Cmd+Z entry — Krita/CSP convention, ADR-0028 §3).
         //
         // Idle-frame fast path: if the editor's draft already equals the tool's
         // brush (the common case when nothing was edited), `set_brush` would be
@@ -117,14 +136,8 @@ impl eframe::App for CritaApp {
         // once it differs, which the equality check catches next frame).
         let mut brush_changed = false;
         if self.brush_editor.opts != self.tools.brush {
-            let coalesce = if ui.input(|i| i.pointer.any_down()) {
-                Some("brush")
-            } else {
-                None
-            };
             let brush_before = self.tools.brush.clone();
-            self.tools
-                .set_brush(&mut self.journal, self.brush_editor.opts.clone(), coalesce);
+            self.tools.set_brush(self.brush_editor.opts.clone());
             brush_changed = self.tools.brush != brush_before;
             // Adopt the validated/normalized brush back into the draft.
             self.brush_editor.opts = self.tools.brush.clone();

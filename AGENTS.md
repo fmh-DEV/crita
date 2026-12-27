@@ -120,11 +120,12 @@ current scope. Open questions live in docs/decisions/ (ADRs).
   photo-editor flows or render shortcuts. Rule of thumb: "the artist sees it
   on the pixel?" → Krita/Crita-native; "Rust systems plumbing?" → PhotoCraft.
 - Document/Layers/Undo/Save (ADR-0028): `Document` and layer `TileStore`
-  (128-px sparse tiles, `Arc` CoW implementing `Surface`) live in `crita-engine`.
-  One unified `History` journal (undo + redo) stores before/after tile handles
-  for paint (`PaintEdit`, never replay ColorSmudge for redo) and reversible
-  tree/tool commands. `.crita` v1 is a zip of JSON manifest + non-empty lossless
-  f32 tiles (document pixels/metadata only, not tool drafts). Vertical slices
+  (128-px sparse inline tiles implementing `Surface`, bitset write-capture) live
+  in `crita-engine`. One `History` journal (undo + redo) for DOCUMENT edits only
+  (paint `TilePatch` snapshots and reversible layer tree commands; never replay
+  ColorSmudge for redo, never `SetBrush` sliders). `.crita` v1 is a zip of JSON
+  manifest + non-empty
+  lossless f32 tiles (document pixels/metadata only, not tool drafts). Vertical slices
   S1 (TileStore + unified History) → S2 (Layers + dirty-rect compositor + panel)
   → S3 (Save/Open) → S4 (`apps/crita` binary). Eraser/Fill/Select tiles stay off
   the toolbar until implemented on the canvas.
@@ -148,9 +149,11 @@ current scope. Open questions live in docs/decisions/ (ADRs).
   ADR-0015 for the remaining Soft/Gaussian rectangle masks and the AA checkbox.
 - Tool state is core: `crita-engine::ToolState` owns the brush preset and
   smoothing; the editor edits a draft and the app commits `tools.setBrush`
-  (validated, coalesced per gesture) into `Journal`, and `paint.stroke` is a
-  replayable `StrokeCommand` that captures the committed brush. UI never writes
-  `PixelBrushParams` directly. See ADR-0019.
+  (validated, applied directly — tool state, NOT in document Ctrl+Z, Krita/CSP
+  UX per ADR-0028). Document undo/redo is the single `History` journal of
+  paint patches / layer commands (before/after tile snapshots in `TileStore`,
+  captured from actual writes so Scatter never leaks; redo never replays
+  ColorSmudge). UI never writes `PixelBrushParams` directly. See ADR-0019.
 - Stroke smoothing is core, not UI: `brush-engine::smoothing` ports Krita's
   `KisToolFreehandHelper` (None/Basic/Weighted/Stabilizer/Pixel) and
   `brush-engine::stroke::StrokeSession` runs filter → `PaintOp::line_to`.

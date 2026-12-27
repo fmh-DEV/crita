@@ -17,8 +17,10 @@ use crate::panels;
 /// are mirrored by `ExposedSettings`, not encoded here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppCommand {
-    /// Restore the last undo snapshot.
+    /// Undo the last command (paint or brush edit).
     Undo,
+    /// Redo the next undone command.
+    Redo,
     /// Clear the document to transparent (undoable).
     ClearCanvas,
     /// Select the active tool.
@@ -34,6 +36,7 @@ impl CritaApp {
     pub(crate) fn dispatch(&mut self, cmd: AppCommand) {
         match cmd {
             AppCommand::Undo => self.undo(),
+            AppCommand::Redo => self.redo(),
             AppCommand::ClearCanvas => self.clear_canvas(),
             AppCommand::SelectTool(tool) => self.tool = tool,
             AppCommand::TogglePanel(id) => self.toggle_panel(&id),
@@ -57,36 +60,27 @@ impl CritaApp {
     }
 
     fn undo(&mut self) {
-        match self.undo_stack.pop() {
-            Some(super::state::UndoEntry::Tiles(patch)) => {
-                // Restore only the tiles this stroke backed up, and re-upload
-                // just the union of their rects (not the whole document).
-                patch.restore_into(&mut self.canvas);
-                let b = patch.bounds();
-                if !b.is_empty() {
-                    self.canvas_damage.mark(crate::canvas::DirtyRect {
-                        min: [b.min[0].max(0) as usize, b.min[1].max(0) as usize],
-                        max: [b.max[0].max(0) as usize, b.max[1].max(0) as usize],
-                    });
-                }
-                self.live_stroke = None;
-            }
-            Some(super::state::UndoEntry::Full(snap)) => {
-                // Full-buffer fallback (clear_canvas / document reset).
-                self.canvas.data.clone_from(&snap);
-                self.live_stroke = None;
-                self.canvas_damage.mark_all(self.physical_size());
-            }
-            None => {}
+        self.live_stroke = None;
+        if let Some(bounds) = self.history.undo(&mut self.tiles) {
+            self.present_rect(bounds);
+        }
+    }
+
+    fn redo(&mut self) {
+        self.live_stroke = None;
+        if let Some(bounds) = self.history.redo(&mut self.tiles) {
+            self.present_rect(bounds);
         }
     }
 
     fn clear_canvas(&mut self) {
-        self.snapshot();
-        let (w, h) = self.doc.size();
-        self.canvas = crita_brush_engine::Image::new(w, h, crita_brush_engine::Rgba::TRANSPARENT);
         self.stroke = None;
         self.live_stroke = None;
+        if let Some(patch) = self.tiles.clear_patch() {
+            self.history.record_paint(patch);
+        }
+        self.tiles.clear();
+        self.tiles.sync_full_into(&mut self.canvas);
         self.canvas_damage.mark_all(self.physical_size());
     }
 

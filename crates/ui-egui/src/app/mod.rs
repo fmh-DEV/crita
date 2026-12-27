@@ -11,6 +11,7 @@ mod stroke;
 #[cfg(test)]
 mod tests;
 mod tool;
+mod tool_settings;
 
 pub(crate) use state::Tool;
 pub use state::{CritaApp, DocPreset};

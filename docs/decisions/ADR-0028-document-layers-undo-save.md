@@ -48,57 +48,73 @@ created before its implementation exists (ADR-0004). Core crates never depend on
 egui/craft (Golden rule 1). `crita-render` owns layer compositing and area
 reduction over `Image`/`Surface` data.
 
-### 2. Layer pixel storage: sparse 128×128 `Arc` CoW tiles (`TileStore`)
+### 2. Layer pixel storage: sparse inline 128×128 tiles (`TileStore`) + write-tracked patches
 
-A layer's pixels are stored in a `TileStore` (in `crita-engine`), NOT a full
-`Vec<Rgba>`:
+A layer's pixels live in a `TileStore` (in `crita-engine`), NOT a full `Vec<Rgba>`:
 
-- Tiles are 128×128 px (the existing `UNDO_TILE` size), addressed in a flat
-  `Vec<Option<Arc<Tile>>>` grid of length `ceil(w/128) * ceil(h/128)` — O(1)
-  indexing on the hot path (no `BTreeMap` lookup per pixel). Empty tiles are
-  `None` (transparent `Rgba::TRANSPARENT`).
-- `Tile` holds straight-alpha `Rgba` f32 pixels. `TileStore` implements
-  `crita_brush_engine::Surface`: `get` reads through the `Arc`; `set_pixel`
-  uses `Arc::make_mut` (copy-on-write per tile) so mutating a shared tile for
-  undo never overwrites the snapshot's pixels. `PaintOp`s already work through
-  `Surface::get`/`set_pixel`/`blend_pixel` (`brush-engine` never calls
-  `Surface::row*` — verified), so `TileStore` plugs into `PixelBrush`,
-  `ColorSmudgeBrush` and `StrokeSession` without changing `brush-engine`.
-- Memory: a mostly blank A4 page uses only the tiles actually touched by ink;
-  full-layer allocations of 139–557 MB per layer disappear.
+- Tiles are 128×128 px, stored as `Vec<Option<Tile>>` in a flat grid (O(1)
+  indexing; empty tiles are `None` and allocate zero pixel memory; `Tile` holds
+  cropped straight-alpha `Rgba` f32 pixels). `TileStore` implements `Surface`
+  (`get`/`set_pixel`/`blend_pixel` with single-tile lookup), plugging directly
+  into `PixelBrush`, `ColorSmudgeBrush` and `StrokeSession` without changing
+  `brush-engine` pixel math.
+- **Exact dirty-tile capture by real writes, not geometry estimates:** during a
+  capture window (`TileStore::begin_capture` / `end_capture_patch`), the store
+  itself tracks written grid slots in a `u64` bitset and clones each tile once
+  (its pre-write value) on its **first write** in the window. This makes before
+  and after coverage **provably exact for Scatter of any magnitude, brush-size
+  growth and filter tail emission** — removing every `brush_size * 0.5` reach
+  heuristic from undo and `LiveStroke`. `TilePatch` stores parallel `keys`,
+  `before` and `after` arrays with identical key sets, wrapped in `Arc` inside
+  history entries for cheap sharing. `LiveStroke` keeps a map of pristine
+  `before` tiles for all grid slots ever reached by its re-renders (merging new
+  pristine slots on expansion) and rebuilds `after` for that exact key set.
+- Measured hot-path note (2026-12-27, `--release`, 200px brush, 202 samples):
+  PixelBrush warm loop `Image` ≈ 148 ms vs `TileStore` ≈ 470 ms (~2.3 ms/sample
+  of 200px brush); ColorSmudge warm loop `Image` ≈ 293 ms vs `TileStore` ≈ 420 ms.
+  Cause measured: Pixel Brush's `dab.rs` has a contiguous row-slice fast path
+  (`row_mut`/`rows_mut`) that flat `Image` serves and sparse 2D tiles cannot
+  (`row_mut` stays `None`, falling back to per-pixel `get`/`set_pixel`); `Arc`
+  CoW `Arc::make_mut` per pixel was also measured (worse, ~494 ms) and rejected.
+  Keeping `Tile` inline with a bitset flag avoids per-pixel atomic refcounts.
+  Follow-up benchmark-driven optimization (not guessed in S1): a dab-batched /
+  contiguous-row surface adapter or cursor cache to recover slice speed on
+  `TileStore` if large-brush Pixel strokes approach latency budget.
 
-### 3. One journal for undo AND redo — never replay paint for redo
+### 3. One journal for DOCUMENT undo AND redo — never replay paint for redo
 
-A single bounded undo/redo stack in `crita-engine` (`History` / `Journal` with
-undo and redo cursors, superseding both `CritaApp::undo_stack` and the write-only
-`Journal` Vec) stores typed entries with two-way semantics:
+A single bounded undo/redo stack in `crita-engine` (`History`) stores ONLY
+**document mutations**: paint edits in S1 (`PaintEntry` holding an
+`Arc<TilePatch>` plus cumulative display dirty `bounds`), and layer/tree edits
+in S2. **Tool/brush slider changes (`SetBrush`) NEVER enter document `History`
+or Ctrl/Cmd+Z** — in Krita, CSP, Procreate and Photoshop, undoing a stroke must
+never first undo a brush-size or opacity slider drag. `ToolState::set_brush`
+simply validates/clamps and stores the tool brush (`pub fn set_brush(&mut self,
+draft: PixelBrushParams)`); brush coalescing for undo is unnecessary because
+brush edits are not document-undoable. (Revised from the earlier draft after UX
+review; supersedes ADR-0019's journal coupling for brush drafts.)
 
-- **Paint entries (`PaintEdit`):** `{ layer_id, before_tiles, after_tiles, bounds }`,
-  where `before_tiles` and `after_tiles` map tile coordinates to
-  `Option<Arc<Tile>>` handles. Because writes use CoW, capturing before/after is
-  pointer copying — zero pixel copies per undo step. **Undo installs
-  `before_tiles`; redo installs `after_tiles`.** Never re-run the stroke for
-  undo/redo (correct for ColorSmudge and mid-stack undo alike). Depth cap is 100
-  entries (memory is tile handles, not full frames).
-- **Brush/tool entries (`SetBrush`):** `before`/`after` tool state snapshots,
-  coalesced per slider gesture as today (`ToolState::set_brush` coalescing key),
-  integrated into the SAME history stack so undo is linear across tool changes
-  and strokes. Undoing brush-only edits does not touch pixels, but restores
-  `ToolState` (and invalidates `LiveStroke` so it never re-renders against a
-  brush state that does not match the top paint entry).
+- **Paint entries:** `History::record_paint(patch)` returns `None` (no push)
+  when the patch is empty, otherwise pushes and returns a monotonic `entry_id`.
+  **Undo calls `patch.restore_before` on the `TileStore`; redo calls
+  `patch.restore_after`.** Never replay a stroke for redo (correct for
+  non-commutative ColorSmudge). Depth cap is **100** entries. `History::undo` /
+  `redo` return `Option<Rect>` — the exact dirty display bounds to sync from
+  `TileStore` into the display mirror and mark damaged.
 - **Layer/tree entries (added in S2):** reversible operations (`AddLayer`,
-  `RemoveLayer` carrying the removed `Layer` value so redo re-inserts it with the
-  same ID, `SetLayerVisibility`, `SetLayerOpacity`, `MoveLayer`). Redo re-applies
-  the forward structural operation; nothing is regenerated.
+  `RemoveLayer` carrying the removed `Layer` value with its ID, `SetLayerVisibility`,
+  `SetLayerOpacity`, `MoveLayer`). Redo re-applies the forward structural
+  operation; nothing is regenerated.
 
-**`LiveStroke` ↔ journal cursor rule (prevents double-push and stale baseline):**
-live preview is active only while the history cursor sits at the very top of an
-unconsumed `PaintEdit` belonging to the live stroke. Live re-render mutates the
-canvas and **updates that top entry's `after_tiles` in place** (marking dirty
-rects for display) — it never pushes a new history entry per slider tick.
-Any undo, redo, new stroke, or non-live `SetBrush` commit clears `live_stroke`
-first (preserving the current live `after_tiles` on the top entry, so undo
-returns to the true pre-stroke state).
+**`LiveStroke` ↔ `History` cursor rule:**
+`LiveStroke` stores `history_id` of its `Paint` entry. Live re-render restores
+its pristine baseline tiles onto the `TileStore`, replays through a fresh
+write-capture window, merges any newly reached pristine keys into its `before`
+map, and calls `History::update_paint(history_id, new_patch)` which replaces
+the entry's patch **in place** (accumulating `bounds` for display sync) and
+never pushes a new entry. `update_paint` returns `false` whenever the cursor is
+below the top (`can_redo()`), and any undo, redo, `clear_canvas`, new stroke or
+history clear sets `live_stroke = None` first.
 
 ### 4. Compositing and display path
 
@@ -140,10 +156,28 @@ written atomically (write `path.tmp` then rename) containing:
   error cleanly rather than panicking. Lossless in f32 (no 8-bit banding on
   smudge/coverage) and small for sparse pages.
 
-Load validates `format_version`, dimensions and tile lengths, reconstructs
-`Document` with fresh IDs (preserving saved IDs inside the document scope),
-resets history to empty (clean session, no undo into another file's pixels), and
-marks the whole document dirty once. Saving/loading lives in `crita-engine`
+Load is hardened against malformed/hostile archives (zip bombs, OOM, path
+traversal) BEFORE allocating tile buffers:
+- Read `manifest.json` with `reader.take(MAX_MANIFEST_BYTES + 1)` (cap 16 MiB)
+  and reject if longer. Validate `format_version == 1`, `width` and `height` in
+  `1..=32_768` with `width * height <= 64_000_000` (checked multiplication) and
+  cap declared `layers.len()` (e.g. `<= 1_024`) before allocating anything.
+- Derive grid `tw`/`th` from the validated document size and compute each
+  layer's EXPECTED set of tile entry names from validated `(tx, ty)` in range
+  (`0 <= tx < tw`, `0 <= ty < th`). Never read a ZIP entry by an untrusted raw
+  filename string without whitelisting it against that expected set (reject
+  unknown paths, `..`, absolute paths, and duplicate entries).
+- For each expected tile payload `cols*rows*16` bytes (computed with checked
+  arithmetic for that specific edge tile's `cols`, `rows`), decompress via
+  `entry_reader.take(expected_bytes as u64 + 1)` into a buffer and require
+  `len == expected_bytes` exactly — rejecting both truncated payloads and
+  deflate bombs that expand beyond the declared tile size. Reject duplicate or
+  unreferenced extra tile entries in the archive (or verify entry count equals
+  manifest's expected non-empty total).
+
+On success it reconstructs `Document` (preserving saved IDs inside the
+document scope), resets `History` to empty (clean session, no undo into another
+file's pixels), and marks the whole document dirty once. Saving/loading lives in `crita-engine`
 (`io` module, pure Rust, no GUI); file picker calls use the non-blocking
 `craft::dialogs` pattern already in `app/file_import.rs`, dispatched via
 `AppCommand::{SaveDocument, SaveDocumentAs, OpenDocument, NewDocument}`.
@@ -162,24 +196,29 @@ accordingly so there is one canonical way to launch the app.
 Implement strictly in order; do not create types for a later slice before its
 slice's consumer exists (no orphan scaffolding):
 
-1. **S1 — `TileStore` + unified undo/redo journal (still one active pixel layer):**
-   - Add `TileStore` (`Surface` impl, `Arc` CoW, `get`/`set_pixel`, tile
-     `Arc` extraction/restore for patches) with unit tests including CoW
-     isolation (mutating layer never mutates a saved `before` snapshot).
-   - Migrate `LiveStroke` and tile patches to work over `Surface`/`TileStore`
-     (`LiveStroke` stores before/after tile handles or patches for `TileStore`),
-     keeping `LiveStroke` exactness tests green.
-   - Replace `CritaApp`'s `undo_stack` and write-only `Journal` undo path with
-     one `History` journal (undo + redo, cap 100) of `PaintEdit` (before/after
-     tile handles) and `SetBrush` (coalesced). `clear_canvas` becomes a
-     `PaintEdit` of dirty tiles (no `Vec<Rgba>` full clone).
-   - Display buffer refreshed by dirty rect from `TileStore`; undo/redo mark
-     only `bounds` dirty. Add `AppCommand::Redo` + Ctrl/Cmd+Z / Shift+Z.
-   - Exit tests: undo/redo multiple Pixel and ColorSmudge strokes pixel-exactly
-     (redo equals painting forward without replay, proven on a ColorSmudge
-     stack where replay would diverge); undo of `SetBrush` interleaved with
-     strokes; live preview re-render then undo restores exact pre-stroke pixels
-     and does not double-push entries.
+1. **S1 — `TileStore` + unified document undo/redo journal (one active pixel layer):**
+   - Add `TileStore` (inline `Tile` in a sparse 128-px grid, `Surface` impl) with
+     bitset write-capture windows (`begin_capture`/`end_capture_patch`) and
+     `TilePatch` before/after snapshots of identical tile key sets; unit tests
+     verify exact dirty-tile coverage (including far Scatter writes), symmetric
+     undo/redo restoration, and `clear_patch` round-trip.
+   - Migrate `LiveStroke` over `TileStore` (`before_map` of pristine tiles +
+     write-captured re-render merging new pristine keys), keeping exactness
+     tests green (`rerender_with_op` via `ToolState::build_paint_op`).
+   - Replace `CritaApp`'s `undo_stack` and write-only `Journal` with one `History`
+     journal (undo + redo, cap 100) of `Paint` entries (`Arc<TilePatch>`). Keep
+     `SetBrush` OUT of `History` (tool state only). `clear_canvas` becomes a
+     `TilePatch` (no `Vec<Rgba>` full clone). Add `Redo` command, button and
+     Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z / Ctrl+Y shortcuts.
+   - Keep `CritaApp.canvas` as the flat `Image` display mirror synced from
+     `TileStore` by dirty rect (`present_dirty` / `present_rect`); undo/redo
+     mark only `bounds` dirty.
+   - Exit tests: undo/redo Pixel and ColorSmudge strokes pixel-exactly without
+     replay; brush slider edits never undo via Ctrl+Z; live preview re-render
+     updates history in place and undo restores exact pre-stroke pixels.
+   - Also extract `tool_settings_panel` (~790 lines) out of `state.rs` into
+     `app/tool_settings.rs` so `state.rs` drops from ~1,874 to ~1,080 lines
+     before S2 adds the Layers panel.
 2. **S2 — `Document` layer stack + compositor + Layers panel + tree commands:**
    - `Document { width, height, dpi, layers: Vec<Layer>, active: LayerId }` with
      typed `LayerId(u64)` and `Layer { id, name, visible, opacity, blend_mode,

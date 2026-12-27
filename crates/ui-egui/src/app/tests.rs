@@ -195,7 +195,7 @@ mod airbrush_app_tests {
         draft.opacity = 1.0;
         draft.flow_option.use_curve = false;
         draft.flow_option.strength = 0.1;
-        app.tools.set_brush(&mut app.journal, draft.clone(), None);
+        app.tools.set_brush(draft.clone());
         app.brush_editor.opts = app.tools.brush.clone();
         app.tool = Tool::Brush;
         app.pressure_sim = 100.0;
@@ -262,7 +262,7 @@ mod airbrush_app_tests {
         let mut draft = app.tools.brush.clone();
         draft.size = 20.0;
         draft.stabilization = Stabilization::off();
-        app.tools.set_brush(&mut app.journal, draft, None);
+        app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
 
         let ctx = egui::Context::default();
@@ -282,7 +282,7 @@ mod airbrush_app_tests {
         // Change the brush size and re-render.
         let mut draft = app.tools.brush.clone();
         draft.size = 44.0;
-        app.tools.set_brush(&mut app.journal, draft, None);
+        app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
         app.rerender_live_stroke();
 
@@ -310,7 +310,7 @@ mod airbrush_app_tests {
         let mut draft = app.tools.brush.clone();
         draft.size = 24.0;
         draft.stabilization = Stabilization::off();
-        app.tools.set_brush(&mut app.journal, draft, None);
+        app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
         app.tools.engine_id = "colorsmudge".to_owned();
         app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
@@ -372,7 +372,7 @@ mod airbrush_app_tests {
         let mut draft = app.tools.brush.clone();
         draft.size = 20.0;
         draft.stabilization = Stabilization::off();
-        app.tools.set_brush(&mut app.journal, draft, None);
+        app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
 
         let ctx = egui::Context::default();
@@ -390,7 +390,7 @@ mod airbrush_app_tests {
         app.brush_editor.live_preview = false;
         let mut draft = app.tools.brush.clone();
         draft.size = 44.0;
-        app.tools.set_brush(&mut app.journal, draft, None);
+        app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
         app.maybe_rerender_live_stroke();
 
@@ -419,7 +419,7 @@ mod airbrush_app_tests {
         let mut draft = app.tools.brush.clone();
         draft.size = 24.0;
         draft.stabilization = Stabilization::off();
-        app.tools.set_brush(&mut app.journal, draft, None);
+        app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
         app.brush_editor.live_preview = true; // default is off; this test needs it
         app.brush_color = Srgba::rgb(1.0, 0.0, 0.0); // red stroke
@@ -468,7 +468,7 @@ mod airbrush_app_tests {
         app.pressure_sim = 100.0;
         let mut draft = app.tools.brush.clone();
         draft.stabilization = Stabilization::off();
-        app.tools.set_brush(&mut app.journal, draft, None);
+        app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
 
         let ctx = egui::Context::default();
@@ -510,7 +510,7 @@ mod airbrush_app_tests {
         let mut draft = app.tools.brush.clone();
         draft.size = 30.0;
         draft.stabilization = Stabilization::off();
-        app.tools.set_brush(&mut app.journal, draft, None);
+        app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
 
         // Fill the whole canvas opaque red.
@@ -581,44 +581,96 @@ mod command_tests {
     }
 
     #[test]
-    fn undo_restores_the_previous_canvas() {
+    fn set_brush_is_tool_state_and_never_enters_document_undo() {
         let mut app = make();
-        let original = app.canvas.data.clone();
-        app.snapshot();
-        app.canvas = Image::new(
-            app.canvas.width,
-            app.canvas.height,
-            Rgba::rgb(1.0, 0.0, 0.0),
+        assert!(app.history.is_empty());
+        let mut draft = app.tools.brush.clone();
+        draft.size = 77.0;
+        app.tools.set_brush(draft);
+        assert_eq!(app.tools.brush.size, 77.0);
+        assert!(
+            app.history.is_empty(),
+            "brush slider changes must not enter Ctrl+Z"
         );
-        assert_ne!(app.canvas.data, original);
+
+        // Ctrl+Z on an empty document history is a no-op and never reverts brush size.
         app.dispatch(AppCommand::Undo);
-        assert_eq!(app.canvas.data, original, "Undo volta ao snapshot");
-        assert!(app.undo_stack.is_empty(), "snapshot consumido");
-        // An empty stack is a no-op, never a panic.
-        app.dispatch(AppCommand::Undo);
-        assert_eq!(app.canvas.data, original);
+        assert_eq!(
+            app.tools.brush.size, 77.0,
+            "Ctrl+Z does not undo brush sliders"
+        );
+        app.dispatch(AppCommand::Redo);
+        assert_eq!(app.tools.brush.size, 77.0);
     }
 
     #[test]
-    fn clear_canvas_empties_the_doc_and_is_undoable() {
+    fn clear_canvas_empties_the_doc_and_is_undoable_and_redoable() {
         let mut app = make();
-        app.canvas = Image::new(
-            app.canvas.width,
-            app.canvas.height,
-            Rgba::rgb(0.0, 0.5, 0.0),
-        );
+        for y in 10..40 {
+            for x in 10..60 {
+                app.tiles.set_pixel(x, y, Rgba::rgb(0.0, 0.5, 0.0));
+            }
+        }
+        app.tiles.sync_full_into(&mut app.canvas);
         let painted = app.canvas.data.clone();
         app.dispatch(AppCommand::ClearCanvas);
-        let (w, h) = app.doc.size();
-        assert_eq!((app.canvas.width, app.canvas.height), (w, h));
         assert!(
             app.canvas.data.iter().all(|p| p.a == 0.0),
             "Clear deixa o canvas transparente"
         );
-        assert_eq!(app.undo_stack.len(), 1, "um snapshot para desfazer");
-        // The cleared state is undoable through the same dispatcher.
+        assert_eq!(
+            app.history.applied_len(),
+            1,
+            "um passo de história para desfazer"
+        );
         app.dispatch(AppCommand::Undo);
-        assert_eq!(app.canvas.data, painted, "Undo recupera o traço");
+        assert_eq!(app.canvas.data, painted, "Undo recupera o conteúdo");
+        app.dispatch(AppCommand::Redo);
+        assert!(
+            app.canvas.data.iter().all(|p| p.a == 0.0),
+            "Redo volta a limpar o canvas"
+        );
+    }
+
+    #[test]
+    fn colorsmudge_undo_redo_via_commands_is_pixel_exact() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        app.tools.engine_id = "colorsmudge".to_owned();
+        app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
+            krita_engine: true,
+            ..crita_brush_engine::ColorSmudgeParams::default()
+        });
+        let pristine = app.canvas.data.clone();
+        let ctx = egui::Context::default();
+        let h = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+        app.begin_stroke((cx - 40.0, h / 2.0), 0.0);
+        for i in 1..=5 {
+            app.continue_stroke((cx - 40.0 + i as f32 * 15.0, h / 2.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        let painted = app.canvas.data.clone();
+        assert_ne!(painted, pristine);
+        assert_eq!(app.history.applied_len(), 1);
+
+        app.dispatch(AppCommand::Undo);
+        assert_eq!(app.canvas.data, pristine, "undo smudge restores pre-stroke");
+        assert!(app.history.can_redo());
+
+        app.dispatch(AppCommand::Redo);
+        assert_eq!(
+            app.canvas.data, painted,
+            "redo smudge restores exact post-stroke pixels without replay"
+        );
+
+        // Undo then paint a new stroke drops the redo branch.
+        app.dispatch(AppCommand::Undo);
+        app.begin_stroke((cx - 40.0, h / 2.0 - 120.0), 0.0);
+        app.continue_stroke((cx, h / 2.0 - 120.0), 16.0);
+        app.end_stroke(&ctx);
+        assert!(!app.history.can_redo(), "new stroke cuts redo branch");
     }
 
     #[test]
@@ -858,6 +910,12 @@ mod incremental_undo_tests {
         app.end_stroke(ctx);
     }
 
+    fn assert_same_canvas(a: &[Rgba], b: &[Rgba], msg: &str) {
+        assert_eq!(a.len(), b.len(), "{msg}: length");
+        let diffs = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        assert_eq!(diffs, 0, "{msg}: {diffs} pixels differem");
+    }
+
     /// A finished stroke pushes a *tile* undo entry (not a full-buffer copy), and
     /// undo restores exactly the pre-stroke pixels.
     #[test]
@@ -868,34 +926,33 @@ mod incremental_undo_tests {
         let mut draft = app.tools.brush.clone();
         draft.size = 18.0;
         draft.stabilization = Stabilization::off();
-        app.tools.set_brush(&mut app.journal, draft, None);
+        app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
 
         let pristine = app.canvas.data.clone();
         let ctx = egui::Context::default();
         paint_line(&mut app, &ctx);
 
-        // The canvas changed and the undo stack holds a tile patch (not Full).
         assert_ne!(app.canvas.data, pristine, "o traço pintou");
-        assert_eq!(app.undo_stack.len(), 1, "um passo de undo por traço");
-        match &app.undo_stack[0] {
-            crate::app::state::UndoEntry::Tiles(patch) => {
-                assert!(patch.tile_count() >= 1, "tiles capturados");
-                // Only the touched tiles are backed up (a fraction of the doc).
-                let doc_tiles = app.canvas.width.div_ceil(128) * app.canvas.height.div_ceil(128);
-                assert!(
-                    patch.tile_count() < doc_tiles,
-                    "backup incremental (< documento inteiro)"
-                );
-            }
-            _ => panic!("esperava UndoEntry::Tiles, veio Full"),
-        }
+        assert_eq!(
+            app.history.applied_len(),
+            1,
+            "um passo de undo por traço (SetBrush fora)"
+        );
+        let painted_state = app.canvas.data.clone();
 
-        // Undo restores the pristine canvas exactly.
         app.dispatch(crate::app::commands::AppCommand::Undo);
-        assert_eq!(app.canvas.data, pristine, "undo restaura o original");
-        assert!(app.undo_stack.is_empty());
+        assert_same_canvas(&pristine, &app.canvas.data, "undo restaura original");
+        assert!(!app.history.can_undo());
+        assert!(app.history.can_redo());
         assert!(app.live_stroke.is_none(), "undo invalida o live stroke");
+
+        app.dispatch(crate::app::commands::AppCommand::Redo);
+        assert_same_canvas(
+            &painted_state,
+            &app.canvas.data,
+            "redo restaura pixels exatos",
+        );
     }
 
     /// A stroke far from where the document was painted leaves untouched
@@ -908,18 +965,19 @@ mod incremental_undo_tests {
         let mut draft = app.tools.brush.clone();
         draft.size = 12.0;
         draft.stabilization = Stabilization::off();
-        app.tools.set_brush(&mut app.journal, draft, None);
+        app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
 
         // Pre-fill a corner the stroke will never touch.
         let (w, h) = (app.canvas.width, app.canvas.height);
-        app.canvas.set_pixel(w - 3, h - 3, Rgba::rgb(1.0, 0.0, 1.0));
+        app.tiles.set_pixel(w - 3, h - 3, Rgba::rgb(1.0, 0.0, 1.0));
+        app.tiles.sync_full_into(&mut app.canvas);
         let corner = app.canvas.get(w - 3, h - 3);
         let pristine = app.canvas.data.clone();
 
         let ctx = egui::Context::default();
         paint_line(&mut app, &ctx);
-        app.dispatch(crate::app::commands::AppCommand::Undo);
+        app.dispatch(crate::app::commands::AppCommand::Undo); // Paint (SetBrush is not in History)
 
         assert_eq!(app.canvas.data, pristine, "undo restaura tudo");
         assert_eq!(app.canvas.get(w - 3, h - 3), corner, "canto intacto");

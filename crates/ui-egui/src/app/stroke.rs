@@ -4,19 +4,15 @@
 //! `impl CritaApp` block — Rust allows multiple impls in the same crate/module
 //! tree, and the methods keep the exact same visibility and bodies.
 
-use std::rc::Rc;
 use std::time::Instant;
 
-use crita_brush_engine::{
-    PenSample, Rgba, Stabilization, StrokeCommand, StrokeSample, StrokeSession,
-};
-use crita_engine::{LiveStroke, PaintRecorder};
+use crita_brush_engine::{PenSample, Rgba, Stabilization, StrokeSample, StrokeSession};
+use crita_engine::LiveStroke;
 use eframe::egui;
 
 use crate::canvas::DirtyRect;
 
 use super::diagnostics::{dump_canvas, request_window_dump};
-use super::state::{dirty_to_rect, UndoEntry};
 use super::*;
 
 impl CritaApp {
@@ -67,7 +63,7 @@ impl CritaApp {
         // Start the incremental undo recorder for this stroke (no full-buffer
         // snapshot): the tiles this segment touches are backed up *before* they
         // are painted, in the callbacks below.
-        self.stroke_recorder = Some(PaintRecorder::new());
+        self.tiles.begin_capture();
         // A new stroke takes over the live-preview role. The previous live
         // stroke is already baked into the canvas (and into this snapshot), so
         // it is safe to drop its baseline now; `end_stroke` re-establishes the
@@ -93,7 +89,7 @@ impl CritaApp {
         self.stroke_points.clear();
         self.stroke_points.push(input);
         let radius = self.dirty_radius();
-        let size = [self.canvas.width, self.canvas.height];
+        let size = [self.tiles.width(), self.tiles.height()];
         let mut dirty: Option<DirtyRect> = None;
         let mut last = pos;
         // Take the recorder out of `self` so the capture closure can borrow the
@@ -102,11 +98,7 @@ impl CritaApp {
         // Back up the tiles this segment can paint BEFORE the engine paints.
         // The stabilization filter only emits points on the raw-input segment,
         // so a radius-padded bbox around it is a safe superset.
-        if let Some(rec) = self.stroke_recorder.as_mut() {
-            let seg = DirtyRect::around(pos, pos, radius, size);
-            rec.capture(&self.canvas, dirty_to_rect(seg));
-        }
-        session.point_with(&mut self.canvas, input, |p| {
+        session.point_with(&mut self.tiles, input, |p| {
             let rect = DirtyRect::around(last, p.pos, radius, size);
             dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
             last = p.pos;
@@ -116,7 +108,7 @@ impl CritaApp {
         self.last_input = Some((pos.0, pos.1, time_ms));
         self.last_pos = Some(pos);
         if let Some(rect) = dirty {
-            self.canvas_damage.mark(rect);
+            self.present_dirty(rect);
         }
     }
 
@@ -138,19 +130,15 @@ impl CritaApp {
         let input = self.stroke_input(sample, time_ms);
         self.stroke_points.push(input);
         let radius = self.dirty_radius();
-        let size = [self.canvas.width, self.canvas.height];
+        let size = [self.tiles.width(), self.tiles.height()];
         let last = self.last_pos.unwrap_or(pos);
         let mut dirty: Option<DirtyRect> = None;
         // Back up the tiles the segment [last, pos] can paint BEFORE the engine
         // paints (radius-padded bbox is a safe superset of the filtered points).
-        if let Some(rec) = self.stroke_recorder.as_mut() {
-            let seg = DirtyRect::around(last, pos, radius, size);
-            rec.capture(&self.canvas, dirty_to_rect(seg));
-        }
         let mut painted = last;
         let session = self.stroke.as_mut().expect("checked above");
         let t0 = Instant::now();
-        session.point_with(&mut self.canvas, input, |p| {
+        session.point_with(&mut self.tiles, input, |p| {
             let rect = DirtyRect::around(painted, p.pos, radius, size);
             dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
             painted = p.pos;
@@ -165,61 +153,40 @@ impl CritaApp {
         self.last_input = Some((pos.0, pos.1, time_ms));
         self.last_pos = Some(pos);
         if let Some(rect) = dirty {
-            self.canvas_damage.mark(rect);
+            self.present_dirty(rect);
         }
     }
 
     pub(crate) fn end_stroke(&mut self, ctx: &egui::Context) {
         let radius = self.dirty_radius();
-        let size = [self.canvas.width, self.canvas.height];
+        let size = [self.tiles.width(), self.tiles.height()];
         let mut dirty: Option<DirtyRect> = None;
         let last_pos = self.last_pos.unwrap_or((0.0, 0.0));
         // Back up the tiles the finishing tail can paint BEFORE it paints.
-        if let Some(rec) = self.stroke_recorder.as_mut() {
-            let seg = DirtyRect::around(last_pos, last_pos, radius, size);
-            rec.capture(&self.canvas, dirty_to_rect(seg));
-        }
         if let Some(session) = self.stroke.as_mut() {
             let mut painted = last_pos;
-            session.finish_with(&mut self.canvas, |p| {
+            session.finish_with(&mut self.tiles, |p| {
                 let rect = DirtyRect::around(painted, p.pos, radius, size);
                 dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
                 painted = p.pos;
             });
         }
         if let Some(rect) = dirty {
-            self.canvas_damage.mark(rect);
+            self.present_dirty(rect);
         }
         if !self.stroke_points.is_empty() {
             let points = std::mem::take(&mut self.stroke_points);
-            let brush = self
-                .stroke_brush
-                .take()
-                .unwrap_or_else(|| self.physical_brush_params());
-            self.journal.paint_stroke(StrokeCommand {
-                points: points.clone(),
-                brush,
-            });
-            // Close the recorder into an `Rc<UndoTilePatch>` shared by the undo
-            // stack AND the live stroke (one copy). The patch holds the tiles'
-            // pre-stroke originals, captured before painting.
-            let dirty_bounds = dirty.map(dirty_to_rect).unwrap_or_default();
-            let recorder = self.stroke_recorder.take();
-            match recorder.and_then(PaintRecorder::finish) {
-                Some(patch) => {
-                    self.undo_stack.push(UndoEntry::Tiles(Rc::clone(&patch)));
-                    while self.undo_stack.len() > 8 {
-                        self.undo_stack.remove(0);
-                    }
-                    self.live_stroke = Some(LiveStroke::new(patch, points, dirty_bounds));
+            self.stroke_brush = None;
+            if let Some(patch) = self.tiles.end_capture_patch() {
+                self.present_rect(patch.bounds());
+                let live = LiveStroke::new(&patch, points);
+                match self.history.record_paint(patch) {
+                    Some(id) => self.live_stroke = Some(live.with_history_id(id)),
+                    None => self.live_stroke = None,
                 }
-                None => {
-                    // Nothing was captured (e.g. a zero-area stroke): no undo.
-                    self.live_stroke = None;
-                }
+            } else {
+                self.live_stroke = None;
             }
-            // Remember the colour this stroke was painted with, so a colour
-            // change on the wheel is detected and re-renders it.
             self.live_render_for_color = Some(self.brush_color);
         }
         if std::env::var_os("CRITA_DUMP").is_some() {
@@ -227,7 +194,6 @@ impl CritaApp {
             request_window_dump(ctx);
         }
         self.stroke = None;
-        self.stroke_recorder = None;
         self.last_pos = None;
         self.stroke_sample = None;
         self.last_input = None;
@@ -243,21 +209,22 @@ impl CritaApp {
         self.sync_tools_color();
         let op = self.tools.build_paint_op(1.0);
         let smoothing = self.physical_smoothing();
-        let brush_size = self.physical_brush_size();
-        let Some(live) = self.live_stroke.as_mut() else {
-            return;
+        let (after_patch, bounds) = {
+            let Some(live) = self.live_stroke.as_mut() else {
+                return;
+            };
+            let after = live.rerender_with_op(&mut self.tiles, op, smoothing);
+            let bounds = after.bounds();
+            (after, bounds)
         };
-        // `rerender_with_op` restores only the stroke's original tiles, replays
-        // the points, and returns the union rect that changed — so we re-upload
-        // only that rect instead of the whole document.
-        let dirty = live.rerender_with_op(&mut self.canvas, op, smoothing, brush_size);
-        if !dirty.is_empty() {
-            self.canvas_damage.mark(DirtyRect {
-                min: [dirty.min[0].max(0) as usize, dirty.min[1].max(0) as usize],
-                max: [dirty.max[0].max(0) as usize, dirty.max[1].max(0) as usize],
-            });
+        if !bounds.is_empty() {
+            self.present_rect(bounds);
         }
-        // Remember the colour this render used so the wheel check is stable.
+        if let Some(live) = self.live_stroke.as_ref() {
+            if !self.history.update_paint(live.history_id, after_patch) {
+                self.live_stroke = None;
+            }
+        }
         self.live_render_for_color = Some(self.brush_color);
     }
 
@@ -300,17 +267,13 @@ impl CritaApp {
         // Capture the tiles the airbrush dabs can reach (around the last pointer
         // position, within the brush radius) BEFORE the engine paints them, so
         // undo/live-preview can restore them.
-        let radius = self.dirty_radius();
-        let size = [self.canvas.width, self.canvas.height];
-        if let (Some(rec), Some(last)) = (self.stroke_recorder.as_mut(), self.last_pos) {
-            let rect = DirtyRect::around(last, last, radius, size);
-            rec.capture(&self.canvas, dirty_to_rect(rect));
-        }
+        let _radius = self.dirty_radius();
+        let _size = [self.tiles.width(), self.tiles.height()];
         let Some(session) = self.stroke.as_mut() else {
             return;
         };
-        if let Some((min, max)) = session.tick_airbrush(&mut self.canvas, dt) {
-            self.canvas_damage.mark(DirtyRect { min, max });
+        if let Some((min, max)) = session.tick_airbrush(&mut self.tiles, dt) {
+            self.present_dirty(DirtyRect { min, max });
         }
         // Keep animating while the stroke is alive (the pointer may be still).
         ctx.request_repaint();
