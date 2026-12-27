@@ -80,6 +80,35 @@ fn clamp_spacing(spacing_percent: u32) -> f32 {
     }
 }
 
+/// `true` when the RGBA tip's RGB channels carry real *luminance* detail among
+/// the painted (`a > 0`) texels: the max–min luma spread exceeds one 8-bit step.
+/// Such a tip is a grayscale-in-RGB brush whose shape is in alpha but whose
+/// *lightness* (bristle grooves, impasto texture) lives in RGB — Krita keeps
+/// both (a MASK tip for coverage, an IMAGE tip for LightnessMap/GradientMap).
+/// A constant black/white RGB with only the alpha varying is a pure mask.
+fn has_lightness_detail(px: &[u8]) -> bool {
+    let mut min_luma: Option<u8> = None;
+    let mut max_luma: u8 = 0;
+    for p in px.as_chunks::<4>().0 {
+        if p[3] == 0 {
+            continue;
+        }
+        let lum = ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8;
+        match min_luma {
+            Some(min) if lum < min => min_luma = Some(lum),
+            None => min_luma = Some(lum),
+            _ => {}
+        }
+        if lum > max_luma {
+            max_luma = lum;
+        }
+    }
+    match min_luma {
+        Some(min) => max_luma - min > 1,
+        None => false,
+    }
+}
+
 pub(super) fn decode_gimp_brush(b: &[u8]) -> Result<DecodedImage, FormatError> {
     let h = parse_gimp_brush_header(b)?;
     let n = (h.width as usize) * (h.height as usize);
@@ -102,10 +131,18 @@ pub(super) fn decode_gimp_brush(b: &[u8]) -> Result<DecodedImage, FormatError> {
         // coverage (preserving black ink with A > 0). If alpha is fully opaque,
         // the shape is encoded in luminance (grayscale-in-RGB tip).
         let has_alpha = px.chunks(4).any(|p| p[3] < 255);
-        // Grayscale-in-RGB when opaque (R≈G≈B); a colour tip otherwise.
+        // Colour tip (R≠G≠B somewhere), OR a grayscale-in-RGB tip whose
+        // *luminance* carries real detail independent of the alpha channel
+        // (e.g. the memileo impasto `.gih`: R=G=B, but luma 0.29..1.0 inside
+        // the opaque pixels). A pure mask that is a constant black/white RGB
+        // with the shape only in alpha stays `color == false` (AlphaMask).
+        // With an alpha channel the RGB is independent detail (Krita keeps it
+        // for LightnessMap/GradientMap); without one the RGB *is* the shape,
+        // so it stays a grayscale mask (inverted below) as before.
         color = px
             .chunks(4)
-            .any(|p| p[3] > 0 && (p[0] != p[1] || p[1] != p[2]));
+            .any(|p| p[3] > 0 && (p[0] != p[1] || p[1] != p[2]))
+            || (has_alpha && has_lightness_detail(px));
         for i in 0..n {
             let p = &px[i * 4..i * 4 + 4];
             let lum = ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8;

@@ -236,10 +236,11 @@ pub enum TexturingMode {
     Multiply = 0,
     /// `SUBTRACT` (1): `msk = (msk - strength·(1 - t)).max(0)`.
     Subtract = 1,
-    /// `LIGHTNESS` / Lightness Map (2): Krita applies *lightness only* (no
-    /// alpha change). Not modeled yet — the importer reports it.
+    /// `LIGHTNESS` / Lightness Map (2): recolours via the tip lightness, no
+    /// alpha change (`apply_texture` returns the mask untouched).
     Lightness = 2,
-    /// `GRADIENT` / Gradient Map (3): recolours, no alpha change. Not modeled.
+    /// `GRADIENT` / Gradient Map (3): recolours via the gradient, no alpha
+    /// change (`apply_texture` returns the mask untouched).
     Gradient = 3,
     /// `DARKEN` (4): tonal minimum, `msk = min(msk, 1 - strength·(1 - t))`.
     Darken = 4,
@@ -255,7 +256,7 @@ pub enum TexturingMode {
     LinearBurn = 9,
     /// `HARD_MIX_PHOTOSHOP` (10): binary around the neutral point.
     HardMixPhotoshop = 10,
-    /// `HARD_MIX_SOFTER_PHOTOSHOP` (11): softer hard mix (reported, not modeled).
+    /// `HARD_MIX_SOFTER_PHOTOSHOP` (11): softer hard mix.
     HardMixSofterPhotoshop = 11,
     /// `HEIGHT` (12): the sample caps the mask.
     Height = 12,
@@ -263,7 +264,7 @@ pub enum TexturingMode {
     LinearHeight = 13,
     /// `HEIGHT_PHOTOSHOP` (14): height with AA-friendly combination.
     HeightPhotoshop = 14,
-    /// `LINEAR_HEIGHT_PHOTOSHOP` (15): reported, not modeled.
+    /// `LINEAR_HEIGHT_PHOTOSHOP` (15): Photoshop linear height.
     LinearHeightPhotoshop = 15,
 }
 
@@ -309,10 +310,11 @@ impl TexturingMode {
         TexturingMode::LinearHeightPhotoshop,
     ];
 
-    /// Whether the engine models this mode's alpha effect. `LIGHTNESS`,
-    /// `GRADIENT` (colour only), `COLOR_DODGE` and the unported hard-mix modes
-    /// are not modeled; the importer reports them instead of silently mapping
-    /// them to a wrong mode.
+    /// Whether the engine models this mode's alpha effect. Every mode that
+    /// `apply_texture` implements (plus the two recolour-only modes that leave
+    /// the alpha untouched) counts as supported; only modes with no
+    /// implementation at all stay unsupported so the importer reports them
+    /// instead of silently mapping them to a wrong mode.
     pub fn is_supported(self) -> bool {
         matches!(
             self,
@@ -320,11 +322,18 @@ impl TexturingMode {
                 | TexturingMode::Subtract
                 | TexturingMode::Darken
                 | TexturingMode::Overlay
+                | TexturingMode::ColorDodge
                 | TexturingMode::ColorBurn
+                | TexturingMode::LinearDodge
+                | TexturingMode::LinearBurn
+                | TexturingMode::HardMixPhotoshop
+                | TexturingMode::HardMixSofterPhotoshop
                 | TexturingMode::Height
                 | TexturingMode::LinearHeight
                 | TexturingMode::HeightPhotoshop
                 | TexturingMode::LinearHeightPhotoshop
+                | TexturingMode::Lightness
+                | TexturingMode::Gradient
         )
     }
 

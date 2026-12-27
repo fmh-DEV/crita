@@ -1471,21 +1471,23 @@ fn texturing_mode_unsupported_modes_are_reported() {
         let (p, rep) = map_preset_xml(&xml, &mut cat, Some("M")).unwrap();
         (p.texture.mode, rep)
     };
-    // Unmodeled modes are reported (ColorDodge=6, Lightness=2).
-    for (idx, label) in [(6, "Color Dodge"), (2, "Lightness Map")] {
+    // Every mode `apply_texture` implements is reported as supported (all 16):
+    // ColorDodge=6 and Lightness=2 used to be reported, but their alpha effect
+    // is modeled (`apply_texture` has a real arm for each) and `memileo 01`
+    // needs Hard Mix Softer=11 accepted.
+    for idx in 0..16 {
         let (mode, rep) = one(idx);
-        assert!(!mode.is_supported(), "idx {idx} deve ser não suportado");
+        assert!(mode.is_supported(), "idx {idx} deve ser suportado");
         assert!(
-            rep.unsupported_fields
+            !rep.unsupported_fields
                 .iter()
-                .any(|f| f.contains("TexturingMode") && f.contains(label)),
-            "idx {idx} ({label}) não reportado: {:?}",
+                .any(|f| f.contains("TexturingMode")),
+            "idx {idx} não deveria ser reportado: {:?}",
             rep.unsupported_fields
         );
     }
-    // Modeled modes are NOT reported (Subtract=1, Multiply=0, ColorBurn=7,
-    // LinearHeightPhotoshop=15).
-    for idx in [1, 0, 7, 15] {
+    // A representative subset keeps the explicit-name check readable.
+    for idx in [1, 0, 7, 11, 15] {
         let (mode, rep) = one(idx);
         assert!(mode.is_supported(), "idx {idx} deve ser suportado");
         assert!(

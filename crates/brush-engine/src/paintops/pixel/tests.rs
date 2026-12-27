@@ -189,12 +189,17 @@ mod core_tests {
         }
         // Unknown falls back to Multiply.
         assert_eq!(TexturingMode::from_index(999), TexturingMode::Multiply);
-        // Lightness/Gradient (colour-only) and the unported blend modes are
-        // reported as unsupported (not modeled); SUBTRACT (SK2-06's mode), the
-        // heights, ColorBurn and Linear Height (Photoshop) are modeled.
-        assert!(!TexturingMode::Lightness.is_supported());
-        assert!(!TexturingMode::Gradient.is_supported());
-        assert!(!TexturingMode::ColorDodge.is_supported());
+        // Every mode `apply_texture` implements is supported: SUBTRACT (SK2-06),
+        // the height family, ColorBurn, the two Photoshop hard-mix modes
+        // (`memileo 01` uses Hard Mix Softer), ColorDodge, LinearDodge/Burn and
+        // the two colour-only modes (Lightness/Gradient leave the alpha alone).
+        assert!(TexturingMode::Lightness.is_supported());
+        assert!(TexturingMode::Gradient.is_supported());
+        assert!(TexturingMode::ColorDodge.is_supported());
+        assert!(TexturingMode::LinearDodge.is_supported());
+        assert!(TexturingMode::LinearBurn.is_supported());
+        assert!(TexturingMode::HardMixPhotoshop.is_supported());
+        assert!(TexturingMode::HardMixSofterPhotoshop.is_supported());
         assert!(TexturingMode::Subtract.is_supported());
         assert!(TexturingMode::Height.is_supported());
         assert!(TexturingMode::ColorBurn.is_supported());

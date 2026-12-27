@@ -339,6 +339,48 @@ fn gih_cell_count_and_frame0_decode() {
 }
 
 #[cfg(test)]
+#[test]
+fn gih_rgba_grayscale_luma_with_alpha_detail_keeps_rgba() {
+    // memileo-style tip: R=G=B (grayscale) but the luma varies (80 vs 220)
+    // while the alpha carries the shape (255 / 0). The dibble of bristle
+    // texture lives in RGB, so the decoder must keep `rgba` (an Image tip)
+    // even though no pixel is colour (R==G==B).
+    let mut px = Vec::new();
+    px.extend_from_slice(&[80, 80, 80, 255]);
+    px.extend_from_slice(&[220, 220, 220, 255]);
+    px.extend_from_slice(&[80, 80, 80, 0]);
+    px.extend_from_slice(&[220, 220, 220, 0]);
+    let cell = gbr_bytes(2, 2, 4, 15, &px);
+    let bytes = gih_bytes("membrush", &[cell]);
+    let decoded = decode_gih_all(&bytes).unwrap();
+    let f = &decoded.frames[0];
+    assert!(f.is_color, "luma detail among a>0 texels => Image tip");
+    let rgba = f
+        .rgba
+        .as_ref()
+        .expect("grayscale-luma .gih must preserve RGBA");
+    assert_eq!(&rgba[0..4], &[80, 80, 80, 255]);
+    assert_eq!(&rgba[4..8], &[220, 220, 220, 255]);
+}
+
+#[test]
+fn gih_rgba_constant_black_with_alpha_shape_stays_mask() {
+    // Pure mask `.gih`: RGB constant black, only alpha carries the shape.
+    // Cover comes from alpha (black ink on transparent); no lightness detail,
+    // so `rgba` must stay `None` (AlphaMask).
+    let mut px = Vec::new();
+    for a in [255u8, 128, 64, 0] {
+        px.extend_from_slice(&[0, 0, 0, a]);
+    }
+    let cell = gbr_bytes(2, 2, 4, 15, &px);
+    let bytes = gih_bytes("blackmask", &[cell]);
+    let decoded = decode_gih_all(&bytes).unwrap();
+    let f = &decoded.frames[0];
+    assert!(!f.is_color, "constant black RGB + alpha shape => AlphaMask");
+    assert!(f.rgba.is_none(), "pure mask .gih must not carry RGBA");
+    assert_eq!(f.coverage, vec![255, 128, 64, 0]);
+}
+
 mod gih_multi_tests {
     use super::*;
 
