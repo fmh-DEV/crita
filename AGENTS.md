@@ -119,6 +119,15 @@ current scope. Open questions live in docs/decisions/ (ADRs).
   `KisNode`/`KisImage` C++/Qt hierarchy verbatim, and never copy PhotoCraft's
   photo-editor flows or render shortcuts. Rule of thumb: "the artist sees it
   on the pixel?" → Krita/Crita-native; "Rust systems plumbing?" → PhotoCraft.
+- Document/Layers/Undo/Save (ADR-0028): `Document` and layer `TileStore`
+  (128-px sparse tiles, `Arc` CoW implementing `Surface`) live in `crita-engine`.
+  One unified `History` journal (undo + redo) stores before/after tile handles
+  for paint (`PaintEdit`, never replay ColorSmudge for redo) and reversible
+  tree/tool commands. `.crita` v1 is a zip of JSON manifest + non-empty lossless
+  f32 tiles (document pixels/metadata only, not tool drafts). Vertical slices
+  S1 (TileStore + unified History) → S2 (Layers + dirty-rect compositor + panel)
+  → S3 (Save/Open) → S4 (`apps/crita` binary). Eraser/Fill/Select tiles stay off
+  the toolbar until implemented on the canvas.
 - Graph boundaries (ADR-0025): **in-memory, typed Rust structures** (layer tree,
   compositor, `Journal` undo, layer-dependency DAG) for the paint engine and
   layers; an **embedded graph DB (Grafeo)** only outside the paint loop, for the
