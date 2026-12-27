@@ -184,6 +184,19 @@ pub(super) fn map_texture(
             }
         }
         if !resolved {
+            // Standalone .kpp imported without the resource pack installed:
+            // fall back to the preset's own embedded pattern bytes.
+            if let Some((bitmap, label)) =
+                super::embedded::embedded_texture(px.doc, &name, md5_hex.as_deref())
+            {
+                p.texture.bitmap = Some(bitmap);
+                report
+                    .mapped_fields
+                    .push(format!("texture embedded: {label}"));
+                resolved = true;
+            }
+        }
+        if !resolved {
             // Honest: never silently paint with the Checker placeholder — warn
             // so a missing/empty texture reference is visible (UI banner shows it).
             let what = match (&md5_b64, &md5_hex, &name) {

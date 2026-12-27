@@ -830,55 +830,60 @@ fn apply_asset(
                 ));
                 return;
             }
-            if let Some(applied) = assets.apply_kpp(id, active_engine_id) {
-                // Defensive: the outcome's compatibility is the source of truth
-                // even if the pre-check above somehow passed a stale flag.
-                if !applied.is_compatible {
-                    let preset_engine = crita_assets::paintop_display_name(&applied.paintop_id);
-                    state.set_status(format!(
-                        "Cannot apply '{}': uses {} (active engine is {})",
-                        entry.name,
-                        preset_engine,
-                        crita_assets::paintop_display_name(active_engine_id)
+            match assets.apply_kpp(id, active_engine_id) {
+                Ok(applied) => {
+                    // Defensive: the outcome's compatibility is the source of truth
+                    // even if the pre-check above somehow passed a stale flag.
+                    if !applied.is_compatible {
+                        let preset_engine = crita_assets::paintop_display_name(&applied.paintop_id);
+                        state.set_status(format!(
+                            "Cannot apply '{}': uses {} (active engine is {})",
+                            entry.name,
+                            preset_engine,
+                            crita_assets::paintop_display_name(active_engine_id)
+                        ));
+                        return;
+                    }
+                    // The app reads this from `state` to install the preset.
+                    state.preset_to_apply = Some((
+                        applied.params.clone(),
+                        applied.colorsmudge,
+                        applied.colorsmudge_curves.clone(),
+                        applied.unsupported_fields.clone(),
+                        entry.name.clone(),
                     ));
-                    return;
+                    // Keys the importer neither consumed nor recognized (typos / new
+                    // Krita keys) are shown so real presets surface them in the app.
+                    let unmapped_suffix = if applied.unmapped_keys.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [unmapped: {}]", applied.unmapped_keys.join(", "))
+                    };
+                    // `report.warnings` (missing tip in catalog, decode errors, …)
+                    // were stored but never shown — surface them so a preset whose
+                    // tip failed to load can't apply "successfully" in silence.
+                    let warnings_suffix = if applied.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [warnings: {}]", applied.warnings.join("; "))
+                    };
+                    if !applied.unsupported_fields.is_empty() {
+                        state.set_status(format!(
+                            "Preset applied; unsupported or fallback in {}: {}{}{}",
+                            crita_assets::paintop_display_name(active_engine_id),
+                            applied.unsupported_fields.join(", "),
+                            unmapped_suffix,
+                            warnings_suffix
+                        ));
+                    } else {
+                        state.set_status(format!(
+                            "Preset applied{unmapped_suffix}{warnings_suffix}"
+                        ));
+                    }
                 }
-                // The app reads this from `state` to install the preset.
-                state.preset_to_apply = Some((
-                    applied.params.clone(),
-                    applied.colorsmudge,
-                    applied.colorsmudge_curves.clone(),
-                    applied.unsupported_fields.clone(),
-                    entry.name.clone(),
-                ));
-                // Keys the importer neither consumed nor recognized (typos / new
-                // Krita keys) are shown so real presets surface them in the app.
-                let unmapped_suffix = if applied.unmapped_keys.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [unmapped: {}]", applied.unmapped_keys.join(", "))
-                };
-                // `report.warnings` (missing tip in catalog, decode errors, …)
-                // were stored but never shown — surface them so a preset whose
-                // tip failed to load can't apply "successfully" in silence.
-                let warnings_suffix = if applied.warnings.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [warnings: {}]", applied.warnings.join("; "))
-                };
-                if !applied.unsupported_fields.is_empty() {
-                    state.set_status(format!(
-                        "Preset applied; unsupported or fallback in {}: {}{}{}",
-                        crita_assets::paintop_display_name(active_engine_id),
-                        applied.unsupported_fields.join(", "),
-                        unmapped_suffix,
-                        warnings_suffix
-                    ));
-                } else {
-                    state.set_status(format!("Preset applied{unmapped_suffix}{warnings_suffix}"));
+                Err(e) => {
+                    state.set_status(format!("Could not read preset '{}': {e}", entry.name));
                 }
-            } else {
-                state.set_status("Could not read the preset (.kpp)".to_owned());
             }
         }
         AssetKind::BrushTip => {

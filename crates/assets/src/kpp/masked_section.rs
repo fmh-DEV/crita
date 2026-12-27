@@ -42,7 +42,7 @@ pub(super) fn map_masked_brush(
     // Secondary tip definition, size/spacing when present.
     if let Some(inner) = px.get("MaskingBrush/Preset/brush_definition") {
         let mut scratch = krita_import_defaults();
-        map_brush_definition(inner, catalog, &mut scratch, report, false);
+        map_brush_definition(inner, catalog, &mut scratch, report, false, None);
         p.masked_brush.brush_type = scratch.brush_type;
         p.masked_brush.tip = scratch.tip;
         p.masked_brush.sampled = scratch.sampled;

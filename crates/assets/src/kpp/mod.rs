@@ -28,6 +28,7 @@ mod audit;
 mod brush_def;
 mod colorsmudge_section;
 mod dynamics_section;
+mod embedded;
 mod masked_section;
 mod options;
 mod resolve;
@@ -212,6 +213,21 @@ fn paintop_id_from_preset_text(text: &str) -> Option<String> {
 }
 
 /// Reads the `.kpp` from disk and extracts its preset XML + name.
+fn sanitize_xml_1_0(raw: &str) -> std::borrow::Cow<'_, str> {
+    let legal = |c: char| -> bool {
+        let u = c as u32;
+        matches!(u, 0x9 | 0xA | 0xD)
+            || (0x20..=0xD7FF).contains(&u)
+            || (0xE000..=0xFFFD).contains(&u)
+            || (0x10000..=0x10FFFF).contains(&u)
+    };
+    if raw.chars().all(legal) {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        std::borrow::Cow::Owned(raw.chars().filter(|&c| legal(c)).collect())
+    }
+}
+
 pub fn read_kpp(path: &Path) -> Result<KppPreset, KppError> {
     let bytes = std::fs::read(path).map_err(|e| KppError::Io(e.to_string()))?;
     read_kpp_bytes(&bytes)
@@ -230,8 +246,14 @@ pub fn read_kpp_bytes(bytes: &[u8]) -> Result<KppPreset, KppError> {
     reader
         .next_frame(&mut buf)
         .map_err(|e| KppError::NoPreset(e.to_string()))?;
-    let xml = find_preset_text(reader.info())
+    let raw_xml = find_preset_text(reader.info())
         .ok_or_else(|| KppError::NoPreset("no 'preset' text chunk".to_owned()))?;
+    // Krita writes Texture/Pattern/PatternMD5 as a raw 16-byte binary MD5 inside
+    // CDATA; bytes like 0x1b/0x1d are illegal in XML 1.0 and make strict parsers
+    // (roxmltree) reject an otherwise valid preset. PatternMD5Sum carries the
+    // clean hex hash and base64 strings never contain control chars, so
+    // stripping XML-illegal characters is lossless for every field we read.
+    let xml = sanitize_xml_1_0(&raw_xml).into_owned();
     let name = preset_name_from_xml(&xml).unwrap_or_default();
     Ok(KppPreset { xml, name })
 }
@@ -500,7 +522,14 @@ pub fn map_preset_xml_typed(
     // ---- brush definition (tip) ------------------------------------------
     // Real: <param name="brush_definition"> escaped <Brush> XML.
     if let Some(inner) = px.get("brush_definition") {
-        map_brush_definition(inner, catalog, &mut p, &mut report, is_colorsmudge);
+        map_brush_definition(
+            inner,
+            catalog,
+            &mut p,
+            &mut report,
+            is_colorsmudge,
+            Some(&doc),
+        );
     } else if let Some(def) = doc
         .descendants()
         .find(|n| n.tag_name().name() == "brush_definition")
@@ -508,7 +537,14 @@ pub fn map_preset_xml_typed(
         // Legacy: an element with inline attributes, or escaped text.
         let text = def.text().map(|s| s.trim()).unwrap_or("");
         if text.starts_with('<') {
-            map_brush_definition(text, catalog, &mut p, &mut report, is_colorsmudge);
+            map_brush_definition(
+                text,
+                catalog,
+                &mut p,
+                &mut report,
+                is_colorsmudge,
+                Some(&doc),
+            );
         } else if let Some(brush) = px
             .doc
             .descendants()
@@ -520,6 +556,7 @@ pub fn map_preset_xml_typed(
                 &mut p,
                 &mut report,
                 is_colorsmudge,
+                Some(&doc),
             );
         } else {
             map_legacy_inline_tip(def, catalog, &mut p, &mut report);

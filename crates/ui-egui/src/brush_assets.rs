@@ -544,10 +544,18 @@ impl BrushAssets {
 
     /// Reads a `.kpp` preset and maps it to `PixelBrushParams`, resolving tips /
     /// textures by name; marks the preset used. Returns the applied params + the
-    /// import report (unsupported fields surface as a UI notice). `None` if the
-    /// file is not a valid preset.
-    pub fn apply_kpp(&mut self, id: &AssetId, active_engine_id: &str) -> Option<AppliedPreset> {
-        let meta = self.catalog.get(id)?.clone();
+    /// import report (unsupported fields surface as a UI notice). Returns
+    /// `Err` with the parser reason if the file cannot be read.
+    pub fn apply_kpp(
+        &mut self,
+        id: &AssetId,
+        active_engine_id: &str,
+    ) -> Result<AppliedPreset, String> {
+        let meta = self
+            .catalog
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "preset not found in catalog".to_owned())?;
         // The preset's engine (from the header) decides compatibility (ADR-0002).
         let is_compatible =
             crita_assets::paintop_matches_engine(meta.paintop_id.as_deref(), active_engine_id);
@@ -570,7 +578,7 @@ impl BrushAssets {
                         (*fallback, None, None)
                     }
                 };
-                Some(AppliedPreset {
+                Ok(AppliedPreset {
                     params,
                     colorsmudge,
                     colorsmudge_curves,
@@ -586,7 +594,7 @@ impl BrushAssets {
             }
             Err(e) => {
                 let _: KppError = e;
-                None
+                Err(e.to_string())
             }
         }
     }

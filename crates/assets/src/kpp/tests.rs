@@ -3467,3 +3467,138 @@ fn texture_recolor_modes_supported_for_pixel_but_reported_for_colorsmudge() {
         cs_hm.unsupported_fields
     );
 }
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    super::resolve::base64_decode(s)
+}
+
+fn b64encode(data: &[u8]) -> String {
+    const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPH[((n >> 18) & 63) as usize] as char);
+        out.push(ALPH[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPH[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPH[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn tiny_gbr_4x4() -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&32u32.to_be_bytes());
+    b.extend_from_slice(&2u32.to_be_bytes());
+    b.extend_from_slice(&4u32.to_be_bytes());
+    b.extend_from_slice(&4u32.to_be_bytes());
+    b.extend_from_slice(&1u32.to_be_bytes());
+    b.extend_from_slice(b"GIMP");
+    b.extend_from_slice(&15u32.to_be_bytes());
+    b.extend_from_slice(b"tip\0");
+    b.extend_from_slice(&[
+        200u8, 220, 240, 255, 200, 220, 240, 255, 200, 220, 240, 255, 200, 220, 240, 255,
+    ]);
+    b
+}
+
+fn tiny_tex_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 4, 4);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[90u8; 16]).unwrap();
+    }
+    out
+}
+
+#[test]
+fn kpp_with_raw_binary_md5_cdata_imports_cleanly() {
+    // Real Krita bug: PatternMD5 stores raw 16-byte MD5 inside CDATA and some
+    // hashes contain XML-illegal bytes (0x1b, 0x1d). Must not fail whole XML.
+    let xml = "<Preset name=\"MD5 Ctrl\" paintopid=\"colorsmudge\">\
+        <param name=\"Texture/Pattern/Enabled\" type=\"bool\">true</param>\
+        <param name=\"Texture/Pattern/PatternFileName\" type=\"string\">missing.png</param>\
+        <param name=\"Texture/Pattern/PatternMD5\" type=\"string\"><![CDATA[\u{1b}\u{1d}G<Cb]]></param>\
+        <param name=\"Texture/Pattern/PatternMD5Sum\" type=\"string\">e2a3f5bb47dc1d3c4362135c6b856f40</param>\
+        </Preset>";
+    let png_bytes = kpp_png(xml);
+    let preset = read_kpp_bytes(&png_bytes).expect("preset chunk read");
+    assert!(
+        preset.xml.contains("PatternMD5Sum"),
+        "clean params preserved"
+    );
+    assert!(preset.xml.contains("<Preset"), "xml intact");
+    assert!(!preset.xml.contains('\u{1b}') && !preset.xml.contains('\u{1d}'));
+    let mut cat = Catalog::default();
+    let (_preset, rep) = map_preset_xml_typed(&preset.xml, &mut cat, Some("MD5 Ctrl"))
+        .expect("roxmltree must accept sanitized Krita preset");
+    assert_eq!(rep.paintop_id, "colorsmudge");
+
+    // Clean base64 PatternMD5 without control chars stays byte-identical.
+    let clean_b64 = b64encode(&[0x11u8; 16]);
+    assert_eq!(b64encode(&base64_decode(&clean_b64).unwrap()), clean_b64);
+}
+
+#[test]
+fn standalone_kpp_uses_embedded_tip_and_texture_when_catalog_empty() {
+    let gbr = tiny_gbr_4x4();
+    let tex = tiny_tex_png();
+    let tip_b64 = b64encode(&gbr);
+    let tex_b64 = b64encode(&tex);
+    let brush_xml = "<Brush type=\"gbr_brush\" filename=\"standalone-tip.gbr\" md5sum=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" scale=\"2.0\" brushApplication=\"0\" spacing=\"0.25\" useAutoSpacing=\"0\"/>";
+    let brush_esc = brush_xml.replace('<', "&lt;").replace('>', "&gt;");
+    let xml = format!(
+        "<Preset name=\"Standalone\" paintopid=\"colorsmudge\">\
+            <resources>\
+              <resource name=\"standalone-tip\" md5sum=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" filename=\"standalone-tip.gbr\" type=\"brushes\">{tip_b64}</resource>\
+              <resource name=\"tex\" md5sum=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" filename=\"standalone-tex.png\" type=\"patterns\">{tex_b64}</resource>\
+            </resources>\
+            <param name=\"brush_definition\" type=\"string\"><![CDATA[{brush_xml}]]></param>\
+            <param name=\"brush_definition_unesc\" type=\"string\">{brush_esc}</param>\
+            <param name=\"Texture/Pattern/Enabled\" type=\"bool\">true</param>\
+            <param name=\"Texture/Pattern/PatternFileName\" type=\"string\">standalone-tex.png</param>\
+            <param name=\"Texture/Pattern/PatternMD5\" type=\"string\"><![CDATA[\u{1b}bad]]></param>\
+            <param name=\"Texture/Pattern/PatternMD5Sum\" type=\"string\">bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</param>\
+            <param name=\"SmudgeRateValue\" type=\"float\">0.33</param>\
+        </Preset>"
+    );
+    let png_bytes = kpp_png(&xml);
+    let mut cat = Catalog::default();
+    let kp = read_kpp_bytes(&png_bytes).expect("read kpp bytes");
+    let (preset, rep) = map_preset_xml_typed(&kp.xml, &mut cat, Some("Standalone"))
+        .expect("standalone kpp imports");
+    match preset {
+        ImportedPreset::ColorSmudge { params, base, .. } => {
+            assert_eq!(base.brush_type, crita_brush_engine::BrushType::Predefined);
+            assert_eq!(base.sampled.bitmap.width, 4, "embedded tip decoded (4x4)");
+            assert!(
+                (base.size - 8.0).abs() < 1e-4,
+                "size from embedded tip * scale: {}",
+                base.size
+            );
+            assert!(base.texture.bitmap.is_some(), "embedded texture decoded");
+            assert!((params.smudge_rate - 0.33).abs() < 1e-4);
+            assert!(
+                !rep.warnings
+                    .iter()
+                    .any(|w| w.contains("not found in catalog")),
+                "embedded resources avoid catalog-miss warnings: {:?}",
+                rep.warnings
+            );
+        }
+        other => panic!("expected ColorSmudge, got {other:?}"),
+    }
+}

@@ -6,6 +6,7 @@ pub(crate) fn map_brush_definition(
     p: &mut PixelBrushParams,
     report: &mut KppImportReport,
     colorsmudge_main_tip: bool,
+    preset_doc: Option<&roxmltree::Document<'_>>,
 ) {
     // Krita prefixes the brush XML with a `<!DOCTYPE Brush>` — roxmltree
     // refuses documents with a DTD, so strip the prolog before parsing.
@@ -73,7 +74,15 @@ pub(crate) fn map_brush_definition(
         // Track whether the tip really resolved so a missing tip falls back to
         // the old default instead of scaling a leftover 1x1 dot.
         let mut resolved = false;
-        match resolve_tip_with_app(catalog, filename, application) {
+        let resolved_tip = resolve_tip_with_app(catalog, filename, application).or_else(|err| {
+            if let Some(doc) = preset_doc {
+                super::embedded::embedded_tip(doc, filename, brush.attribute("md5sum"), application)
+                    .ok_or(err)
+            } else {
+                Err(err)
+            }
+        });
+        match resolved_tip {
             Ok((sampled, name)) => {
                 p.sampled = sampled;
                 p.brush_type = BrushType::Predefined;
