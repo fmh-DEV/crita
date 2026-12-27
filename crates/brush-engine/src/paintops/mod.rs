@@ -12,7 +12,8 @@
 //!
 //! Roadmap de ports (um por vez, cada um com golden test próprio):
 //!   - `pixel`       — defaultpaintops (KisBrushOp)          [portado]
-//!   - `colorsmudge` — colorsmudge (KisColorSmudgeOp)        [stub WIP]
+//!   - `colorsmudge` — colorsmudge (KisColorSmudgeOp): v0.1 Mask/MaskLegacy portado;
+//!     StrategyLightness/StrategyStamp pendentes (ADR-0027)
 //!   - mypaint, sketch, spray...                              [a portar]
 
 pub mod colorsmudge;

@@ -81,16 +81,18 @@ fn clamp_spacing(spacing_percent: u32) -> f32 {
 }
 
 /// `true` when the RGBA tip's RGB channels carry real *luminance* detail among
-/// the painted (`a > 0`) texels: the max–min luma spread exceeds one 8-bit step.
-/// Such a tip is a grayscale-in-RGB brush whose shape is in alpha but whose
-/// *lightness* (bristle grooves, impasto texture) lives in RGB — Krita keeps
-/// both (a MASK tip for coverage, an IMAGE tip for LightnessMap/GradientMap).
+/// the substantially opaque (`a >= 128`) texels: the max–min luma spread exceeds
+/// one 8-bit step. Such a tip is a grayscale-in-RGB brush whose shape is in alpha
+/// but whose *lightness* (bristle grooves, impasto texture) lives in RGB — Krita
+/// keeps both (a MASK tip for coverage, an IMAGE tip for LightnessMap/GradientMap).
 /// A constant black/white RGB with only the alpha varying is a pure mask.
+/// Fringe texels with tiny alpha (`a < 128`) are ignored because their unassociated
+/// RGB often carries residual/background colour noise.
 fn has_lightness_detail(px: &[u8]) -> bool {
     let mut min_luma: Option<u8> = None;
     let mut max_luma: u8 = 0;
     for p in px.as_chunks::<4>().0 {
-        if p[3] == 0 {
+        if p[3] < 128 {
             continue;
         }
         let lum = ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8;

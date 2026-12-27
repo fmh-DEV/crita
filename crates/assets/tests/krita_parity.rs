@@ -341,7 +341,14 @@ fn catalog_from_env() -> Catalog {
             let (cat, _) = Catalog::scan(Path::new(&dir));
             cat
         }
-        _ => Catalog::default(),
+        _ => {
+            eprintln!(
+                "WARNING: KRITA_ASSETS_DIR is unset — presets needing external tips/textures \
+                 will fall back and fail the strict check (set KRITA_ASSETS_DIR to Krita's \
+                 resource directory)."
+            );
+            Catalog::default()
+        }
     }
 }
 
@@ -620,6 +627,32 @@ fn krita_parity() {
         );
     }
     println!("report: {}", out_dir.join("report.json").display());
+
+    if std::env::var("KRITA_PARITY_ALLOW_FAIL").ok().as_deref() != Some("1") {
+        let failed: Vec<String> = reports
+            .iter()
+            .filter(|r| r.status != "pass")
+            .map(|r| format!("{} ({})", r.id, r.status))
+            .collect();
+        let missing_tips: Vec<&str> = reports
+            .iter()
+            .filter(|r| {
+                r.warnings
+                    .iter()
+                    .any(|w| w.contains("not found in catalog"))
+            })
+            .map(|r| r.id.as_str())
+            .collect();
+        assert!(
+            failed.is_empty() && missing_tips.is_empty(),
+            "Krita parity gate failed: {} non-pass cases [{}]; {} cases with missing catalog tips [{}]. \
+             Set KRITA_ASSETS_DIR to Krita's resource dir; for exploratory runs use KRITA_PARITY_ALLOW_FAIL=1.",
+            failed.len(),
+            failed.join(", "),
+            missing_tips.len(),
+            missing_tips.join(", ")
+        );
+    }
 }
 
 fn save_json<T: serde::Serialize>(path: &Path, v: &T) -> std::io::Result<()> {

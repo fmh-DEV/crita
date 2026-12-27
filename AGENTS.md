@@ -21,15 +21,17 @@ Paint-style production workflow). Rust, GPL-3.0-or-later. Name: Crita
    comments. Everything stays GPL-3.0-or-later.
 6. One task per request. Small diffs, reviewed by the human before applying.
 
-## Status: Pixel Engine parity validation
+## Status: Pixel Engine and ColorSmudge (v0.1) parity validation
 
 Six active crates: `brush-engine` (zero-dependency painting core), `assets`
 (Krita resource/catalog/import), `engine`, `input`, `render` and `ui-egui`.
-The Pixel Engine (paintopid `paintbrush` / `KisBrushOp` / `defaultbrush`) is
-being validated for visual parity against Krita 6: a deterministic golden test
-and a `krita_parity` side-by-side bridge (tools/krita_plugin) drive the
-comparison. Other paint engines (colorsmudge, mypaint, sketch, spray, …) are
-out of the current scope. Open questions live in docs/decisions/ (ADRs).
+The Pixel Engine (paintopid `paintbrush` / `KisBrushOp` / `defaultbrush`) and
+ColorSmudge v0.1 (Mask / MaskLegacy strategies) are validated for visual parity
+against Krita 6: golden tests and the `krita_parity` side-by-side bridge
+(tools/krita_plugin) drive the comparison. ColorSmudge StrategyLightness and
+StrategyStamp are NOT ported (presets fall back with explicit import warnings;
+see ADR-0027). Other paint engines (mypaint, sketch, spray, …) are out of the
+current scope. Open questions live in docs/decisions/ (ADRs).
 
 ## Environment (dev machine)
 
@@ -63,7 +65,9 @@ out of the current scope. Open questions live in docs/decisions/ (ADRs).
   (no import step).
 - Brush engines: one faithful port per Krita paint op, never merged;
   identified by the same paintopid as .kpp (see ADR-0002). Pixel engine
-  ported (core), colorsmudge is a WIP stub.
+  ported (core); colorsmudge v0.1 covers the Mask/MaskLegacy strategies only
+  (StrategyLightness/StrategyStamp and their PaintThickness option are deferred
+  — see ADR-0027).
 - Pluggable engines: static factory registry (no dynamic plugins — Rust has
   no stable ABI). Engines from other ecosystems (PhotoCraft/Photoshop .abr,
   eventual CSP) enter as adapter crates reading their native preset format.

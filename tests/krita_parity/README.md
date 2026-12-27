@@ -1,6 +1,7 @@
 # Krita parity harness (side-by-side)
 
-Automated comparison of Crita's `PixelBrush` against Krita 5, driven by a single
+Automated comparison of Crita's `PixelBrush` and `ColorSmudgeBrush` against
+Krita 6 (Krita 5 supported by the Scripter capture fallback), driven by a single
 `manifest.json` (the source of truth for canvas size, colours and stroke
 coordinates — the capture script reuses it, no duplicated coordinates).
 
@@ -148,18 +149,27 @@ save_current_as(REPO_ROOT + "/tests/krita_parity", "sk2_06_tilt_ramp")
 The bridge also reports which stroke APIs exist:
 `curl -s http://127.0.0.1:8765/capabilities`.
 
-## 2. Run the comparison
+## 2. Run the comparison (strict gate)
 
 ```bash
+KRITA_ASSETS_DIR="$HOME/Library/Application Support/Krita" \
 KRITA_PARITY_DIR="$PWD/tests/krita_parity" \
   cargo test -p crita-assets --release --test krita_parity -- --ignored --nocapture
 ```
 
-> Use an ABSOLUTE path: `cargo test` runs from the crate directory, not the
-> workspace root.
+> Use an ABSOLUTE path for `KRITA_PARITY_DIR`: `cargo test` runs from the crate
+> directory, not the workspace root.
 
-Optional: set `KRITA_ASSETS_DIR=/path/to/krita/resources` so imported tips and
-textures referenced by name resolve from a real catalog.
+`KRITA_ASSETS_DIR` must point at Krita's resource directory (on macOS
+`$HOME/Library/Application Support/Krita`; it includes Crita's extracted bundle
+cache in `.crita-bundles/`) so imported tips and textures referenced by name
+resolve. Without it, most real presets fall back to tiny default tips and
+diverge (measured: 28 pass / 29 fail on the official manifest).
+
+The test **fails (`panic!`)** unless every case has `status == "pass"` and no
+case warns `"not found in catalog"`, in addition to always writing
+`out/report.json` first. For exploratory runs on new/in-progress presets, set
+`KRITA_PARITY_ALLOW_FAIL=1` to keep the historical report-only behaviour.
 
 Outputs in `tests/krita_parity/out/`:
 

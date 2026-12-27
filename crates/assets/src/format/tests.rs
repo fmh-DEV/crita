@@ -381,6 +381,28 @@ fn gih_rgba_constant_black_with_alpha_shape_stays_mask() {
     assert_eq!(f.coverage, vec![255, 128, 64, 0]);
 }
 
+#[test]
+fn gih_luma_noise_in_low_alpha_fringe_does_not_promote_to_rgba() {
+    // Two opaque mask texels have near-identical luma (100 vs 101); two nearly
+    // transparent fringe texels carry wildly different RGB luma. Ignoring
+    // a < 128 texels keeps this a pure alpha mask instead of an Image tip.
+    let mut px = Vec::new();
+    px.extend_from_slice(&[100, 100, 100, 255]);
+    px.extend_from_slice(&[101, 101, 101, 255]);
+    px.extend_from_slice(&[0, 0, 0, 3]);
+    px.extend_from_slice(&[250, 250, 250, 20]);
+    let cell = gbr_bytes(2, 2, 4, 15, &px);
+    let bytes = gih_bytes("fringe", &[cell]);
+    let decoded = decode_gih_all(&bytes).unwrap();
+    let f = &decoded.frames[0];
+    assert!(
+        !f.is_color,
+        "fringe RGB noise must not promote to colour tip"
+    );
+    assert!(f.rgba.is_none());
+    assert_eq!(f.coverage, vec![255, 255, 3, 20]);
+}
+
 mod gih_multi_tests {
     use super::*;
 
