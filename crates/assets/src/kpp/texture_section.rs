@@ -8,6 +8,7 @@ pub(super) fn map_texture(
     p: &mut PixelBrushParams,
     catalog: &mut Catalog,
     report: &mut KppImportReport,
+    supports_color_recolor: bool,
 ) {
     // ---- texture (real Texture/Pattern/* params) -------------------------
     let tex_enabled = px
@@ -94,12 +95,13 @@ pub(super) fn map_texture(
         if let Some(v) = px.get("Texture/Pattern/TexturingMode") {
             let mode = TexturingMode::from_str_or_index(v);
             p.texture.mode = mode;
-            // Report EVERY mode the engine does not model faithfully (not just
-            // Lightness/Gradient). `is_supported()` is the single source of
-            // truth shared with the engine, so the still-unported modes
-            // (ColorDodge, LinearDodge/Burn, the Photoshop hard mixes) are
-            // reported too instead of being silently treated as "mapped".
-            if mode.is_supported() {
+            // Report modes the target engine does not model faithfully:
+            // `mode.is_supported()` covers the alpha effect (`apply_texture`),
+            // while Lightness/Gradient colour recolouring is only modeled by
+            // Pixel Brush (`pixel/dab.rs`). ColorSmudge uses `apply_texture`
+            // only and therefore reports those two as unsupported.
+            let recolor_ok = supports_color_recolor || !mode.is_color_recolor_only();
+            if mode.is_supported() && recolor_ok {
                 report.mapped_fields.push("texture mode".to_owned());
             } else {
                 report

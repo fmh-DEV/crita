@@ -2,35 +2,60 @@
 //! Called only for `colorsmudge` / `ColorSmudgeOp` presets so Pixel Engine key
 //! consumption and audit reports stay untouched.
 //!
-//! # PaintThickness (Krita 6.0.2.1, proven from source; not mapped yet)
+//! # ColorSmudge strategies in Krita 6.0.2.1 (scope of v0.1)
 //!
-//! - Gate: `KisKritaSensorPack::read` (`KisKritaSensorPack.cpp:120`) sets
-//!   `isChecked = !checkable || setting->getBool("Pressure" + id.id())`, so the
-//!   switch is the legacy `PressurePaintThickness`, **not** `PaintThicknessUseCurve`
-//!   (same trap fixed for `SmudgeRadius` in `d2ce71a`). When unchecked,
-//!   `KisPaintThicknessOption::apply` returns `1.0` (identity):
-//!   `apply = isChecked ? computeSizeLikeValue(info) : 1.0` (`KisPaintThicknessOption.cpp:31-35`).
-//! - `PaintThicknessThicknessMode` (`KisPaintThicknessOptionData.cpp:12-22`):
+//! `KisColorSmudgeOp`'s constructor (`plugins/paintops/colorsmudge/kis_colorsmudgeop.cpp:81-110`)
+//! picks one of four strategies from `brushApplication` and `useNewEngine`:
+//!
+//! - `LIGHTNESSMAP` → `KisColorSmudgeStrategyLightness` (heightmap-based; **not ported**).
+//! - `useNewEngine && ALPHAMASK` → `KisColorSmudgeStrategyMask` (ported in `krita.rs`).
+//! - `IMAGESTAMP` (ColorImage) or `GRADIENTMAP` → `KisColorSmudgeStrategyStamp`
+//!   (**not ported**).
+//! - otherwise (`ALPHAMASK` with `useNewEngine=false`) →
+//!   `KisColorSmudgeStrategyMaskLegacy` (ported in `krita.rs` via `use_new_engine`).
+//!
+//! Presets with an unported strategy fall back to the Mask/MaskLegacy path and
+//! are reported explicitly in `KppImportReport::unsupported_fields`.
+//!
+//! # PaintThickness (Krita 6.0.2.1, proven from source; not mapped)
+//!
+//! Paths under `plugins/paintops/` (`libpaintop` and `colorsmudge` subdirs):
+//!
+//! - Checkbox gate: `KisKritaSensorPack::read` (`libpaintop/KisKritaSensorPack.cpp:120`)
+//!   sets `isChecked = !isCheckable || getBool("Pressure" + id.id(), false)`, so
+//!   `PressurePaintThickness` is the checkbox switch (`isChecked()`), **not**
+//!   `PaintThicknessUseCurve` (same trap fixed for `SmudgeRadius` in `d2ce71a`).
+//! - Curve-evaluation gate is a SEPARATE flag: `data.useCurve` reads
+//!   `PaintThicknessUseCurve` (`libpaintop/KisKritaSensorPack.cpp:231`), stored as
+//!   `m_useCurve` (`libpaintop/KisCurveOption.cpp:93`). `computeValueComponents`
+//!   only evaluates sensors when `m_useCurve` is true (`KisCurveOption.cpp:106`).
+//! - `KisPaintThicknessOption::apply` (`colorsmudge/KisPaintThicknessOption.cpp:23-27`):
+//!   `if (!isChecked()) return 1.0; return computeSizeLikeValue(info);`
+//!   (`sizeLikeValue` is `constant * offset * scaling * additive` bounded by
+//!   min/max, `libpaintop/KisCurveOption.cpp:78-88`).
+//! - `PaintThicknessThicknessMode` (`colorsmudge/KisPaintThicknessOptionData.cpp:13-17`):
 //!   `0 = RESERVED` (falls back to `OVERLAY`), `1 = OVERWRITE`, `2 = OVERLAY`.
-//!   `memileo 01` uses `2`.
-//! - Only the `KisColorSmudgeStrategyLightness` strategy consumes it, and only
-//!   when `brushApplication == LIGHTNESSMAP` (`kis_colorsmudgeop.cpp:81-90`);
-//!   it is passed as `m_strategy->updateMask(..., paintThickness)`
-//!   (`kis_colorsmudgeop.cpp:181-182`).
-//!   - `KisColorSmudgeStrategyLightness::updateMask` (`...Lightness.cpp:110-135`):
-//!     when `paintThickness < 1.0`, the normalized tip's gray is rescaled around
-//!     127: `gray = 127 + (R - 127) * paintThickness` (per channel), i.e. it
-//!     contrast-scales the **lightness** image (the mask itself still comes from
-//!     `copyOpacityU8`, i.e. the tip alpha).
-//!   - `KisColorSmudgeStrategyLightness::paintDab` (`...Lightness.cpp:170-177`):
-//!     `overlayAdjustment = mode == OVERWRITE ? 1.0 : lerp(smudgeRate - 0.01, 1.0, paintThickness)`,
-//!     `heightmapOpacity = opacity * overlayAdjustment`, used when blitting the
-//!     tip as heightmap (`modulateLightnessByGrayBrush`, `...Lightness.cpp:196`).
-//! - With `PaintThicknessValue = 1` and pressure = 1.0 the curve evaluates to
-//!   `1.0`, so both effects are the identity (value 1.0 = no thickness change).
+//! - Only `KisColorSmudgeStrategyLightness` consumes `paintThickness`
+//!   (`kis_colorsmudgeop.cpp:81-90,181-182`):
+//!   - `KisColorSmudgeStrategyLightness::updateMask` (`KisColorSmudgeStrategyLightness.cpp:105-135`):
+//!     only when `paintThickness < 1.0`, the normalized tip's gray is rescaled
+//!     around 127 (u8 multiply per channel); coverage mask still comes from
+//!     `copyOpacityU8` (tip alpha) at line 134.
+//!   - `KisColorSmudgeStrategyLightness::paintDab` (`KisColorSmudgeStrategyLightness.cpp:165-194`):
+//!     `overlayAdjustment = mode == OVERWRITE ? 1.0 : lerp(smudgeRate - 0.01, 1.0, paintThickness)` (:165-168),
+//!     `brushHeightmapOpacity = opacity * overlayAdjustment` (:169), blitted into
+//!     `m_heightmapDevice` (:170-172) and applied via `modulateLightnessByGrayBrush` (:190-194).
+//! - In `memileo 01` `paintThickness` evaluates to identity `1.0`, but **not**
+//!   because of pressure = 1.0: `isChecked` is true (`PressurePaintThickness=true`)
+//!   while `m_useCurve` is false (`PaintThicknessUseCurve=false`), so sensors
+//!   (including `fuzzy`/`fuzzystroke`) are skipped and `constant = strengthValue`
+//!   (`PaintThicknessValue = 1`). Even so, the Lightness strategy's heightmap blit
+//!   and `modulateLightnessByGrayBrush` still run — porting `PaintThickness` alone
+//!   would not change a single pixel on this preset.
 //!
-//! The `PaintThickness*` / `PressurePaintThickness` keys are intentionally left
-//! in `unmapped_keys` until the LightnessMap strategy is ported (CS7b/3).
+//! `PaintThickness*` / `PressurePaintThickness` keys stay in `unmapped_keys`
+//! because their only consumer (`StrategyLightness`) is not ported in v0.1
+//! (see `docs/decisions/ADR-0027-colorsmudge-v0-1-scope.md`).
 
 use crita_brush_engine::{ColorSmudgeCurves, ColorSmudgeParams, PixelBrushParams, SmudgeMode};
 
@@ -100,8 +125,7 @@ pub(super) fn map_colorsmudge(
             .push("smudge rate unchecked (PressureSmudgeRate=false -> 1.0)".to_owned());
     }
 
-    // ColorRateValue (0..=1). Intentionally leaves ColorRateUseCurve /
-    // ColorRateSensor unconsumed until CS3 curves are wired.
+    // ColorRateValue (0..=1) scalar; ColorRate sensors/curves are mapped below.
     if let Some(v) = px.f32("ColorRateValue") {
         let clamped = v.clamp(0.0, 1.0);
         cs.color_rate = clamped;

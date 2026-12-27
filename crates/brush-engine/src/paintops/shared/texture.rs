@@ -236,11 +236,11 @@ pub enum TexturingMode {
     Multiply = 0,
     /// `SUBTRACT` (1): `msk = (msk - strength·(1 - t)).max(0)`.
     Subtract = 1,
-    /// `LIGHTNESS` / Lightness Map (2): recolours via the tip lightness, no
-    /// alpha change (`apply_texture` returns the mask untouched).
+    /// `LIGHTNESS` / Lightness Map (2): recolours via the tip lightness (Pixel
+    /// Brush only); `apply_texture` leaves alpha untouched.
     Lightness = 2,
-    /// `GRADIENT` / Gradient Map (3): recolours via the gradient, no alpha
-    /// change (`apply_texture` returns the mask untouched).
+    /// `GRADIENT` / Gradient Map (3): recolours via the gradient (Pixel Brush
+    /// only); `apply_texture` leaves alpha untouched.
     Gradient = 3,
     /// `DARKEN` (4): tonal minimum, `msk = min(msk, 1 - strength·(1 - t))`.
     Darken = 4,
@@ -310,11 +310,11 @@ impl TexturingMode {
         TexturingMode::LinearHeightPhotoshop,
     ];
 
-    /// Whether the engine models this mode's alpha effect. Every mode that
-    /// `apply_texture` implements (plus the two recolour-only modes that leave
-    /// the alpha untouched) counts as supported; only modes with no
-    /// implementation at all stay unsupported so the importer reports them
-    /// instead of silently mapping them to a wrong mode.
+    /// Whether the alpha effect of this mode is modeled by `apply_texture`
+    /// (which every Crita engine's texture mask pass calls). `Lightness` and
+    /// `Gradient` leave alpha untouched there; their colour recolouring is only
+    /// modeled by Pixel Brush — importers check [`Self::is_color_recolor_only`]
+    /// so engines without that recolour path report them as unsupported.
     pub fn is_supported(self) -> bool {
         matches!(
             self,
@@ -335,6 +335,12 @@ impl TexturingMode {
                 | TexturingMode::Lightness
                 | TexturingMode::Gradient
         )
+    }
+
+    /// True for the texture modes that recolour rather than modulate alpha
+    /// (`Lightness`, `Gradient`). Only Pixel Brush applies their colour remap.
+    pub fn is_color_recolor_only(self) -> bool {
+        matches!(self, TexturingMode::Lightness | TexturingMode::Gradient)
     }
 
     /// From the Krita `.kpp` integer (unknown values fall back to MULTIPLY).

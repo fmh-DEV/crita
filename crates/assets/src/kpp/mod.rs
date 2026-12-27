@@ -483,6 +483,7 @@ pub fn map_preset_xml_typed(
     let is_pixel = PAINTBRUSH_IDS
         .iter()
         .any(|id| id.eq_ignore_ascii_case(&paintop_id));
+    let is_colorsmudge = is_colorsmudge_paintop(&paintop_id);
 
     // All `<param name=…>` values (real Krita). Later duplicates win.
     let mut params: Vec<(String, String)> = Vec::new();
@@ -499,7 +500,7 @@ pub fn map_preset_xml_typed(
     // ---- brush definition (tip) ------------------------------------------
     // Real: <param name="brush_definition"> escaped <Brush> XML.
     if let Some(inner) = px.get("brush_definition") {
-        map_brush_definition(inner, catalog, &mut p, &mut report);
+        map_brush_definition(inner, catalog, &mut p, &mut report, is_colorsmudge);
     } else if let Some(def) = doc
         .descendants()
         .find(|n| n.tag_name().name() == "brush_definition")
@@ -507,13 +508,19 @@ pub fn map_preset_xml_typed(
         // Legacy: an element with inline attributes, or escaped text.
         let text = def.text().map(|s| s.trim()).unwrap_or("");
         if text.starts_with('<') {
-            map_brush_definition(text, catalog, &mut p, &mut report);
+            map_brush_definition(text, catalog, &mut p, &mut report, is_colorsmudge);
         } else if let Some(brush) = px
             .doc
             .descendants()
             .find(|n| n.tag_name().name() == "Brush")
         {
-            map_brush_definition(&brush_doc_of(brush), catalog, &mut p, &mut report);
+            map_brush_definition(
+                &brush_doc_of(brush),
+                catalog,
+                &mut p,
+                &mut report,
+                is_colorsmudge,
+            );
         } else {
             map_legacy_inline_tip(def, catalog, &mut p, &mut report);
         }
@@ -611,7 +618,7 @@ pub fn map_preset_xml_typed(
         ));
     }
 
-    texture_section::map_texture(&px, &mut p, catalog, &mut report);
+    texture_section::map_texture(&px, &mut p, catalog, &mut report, is_pixel);
 
     // ---- stabilisation / airbrush ---------------------------------------
     let smoothing = px
@@ -687,7 +694,7 @@ pub fn map_preset_xml_typed(
     let consumed = take_consumed_keys();
     report_unsupported(&params, &doc, &mut report, &consumed, is_pixel);
     finish_key_audit(&params, &mut report, consumed);
-    if !is_pixel {
+    if !is_pixel && colorsmudge_params.is_none() {
         report
             .unsupported_fields
             .push(format!("paintop '{paintop_id}' (non-pixel)"));

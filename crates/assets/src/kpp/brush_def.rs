@@ -5,6 +5,7 @@ pub(crate) fn map_brush_definition(
     catalog: &mut Catalog,
     p: &mut PixelBrushParams,
     report: &mut KppImportReport,
+    colorsmudge_main_tip: bool,
 ) {
     // Krita prefixes the brush XML with a `<!DOCTYPE Brush>` — roxmltree
     // refuses documents with a DTD, so strip the prolog before parsing.
@@ -37,8 +38,36 @@ pub(crate) fn map_brush_definition(
         || is_gih
         || is_png;
 
+    let application = map_brush_application(&brush);
+    // Krita `KisColorSmudgeOp` picks one of four strategies from
+    // `m_brush->brushApplication()` (`kis_colorsmudgeop.cpp:81-110`, v6.0.2.1).
+    // Crita v0.1 only models Mask (`use_new_engine=true`) and MaskLegacy
+    // (`use_new_engine=false`); LightnessMap and ImageStamp/GradientMap need
+    // strategies with their own math and fall back to our Mask path. Report the
+    // fallback explicitly so the brush never applies silently with different
+    // physics. Read the XML attribute before `SampledTip::effective_application`
+    // coercion, like Krita's `brush->brushApplication()`.
+    if colorsmudge_main_tip {
+        let fallback_msg = match application {
+            BrushApplication::LightnessMap => Some(
+                "colorsmudge strategy LightnessMap (KisColorSmudgeStrategyLightness) not ported; using Mask/MaskLegacy fallback",
+            ),
+            BrushApplication::ColorImage => Some(
+                "colorsmudge strategy ColorImage/IMAGESTAMP (KisColorSmudgeStrategyStamp) not ported; using Mask/MaskLegacy fallback",
+            ),
+            BrushApplication::GradientMap => Some(
+                "colorsmudge strategy GradientMap (KisColorSmudgeStrategyStamp) not ported; using Mask/MaskLegacy fallback",
+            ),
+            BrushApplication::AlphaMask => None,
+        };
+        if let Some(msg) = fallback_msg {
+            if !report.unsupported_fields.iter().any(|f| f == msg) {
+                report.unsupported_fields.push(msg.to_owned());
+            }
+        }
+    }
+
     if predefined {
-        let application = map_brush_application(&brush);
         // Krita's predefined size = `scale` × the tip's NATURAL diameter (max of
         // width/height of the decoded bitmap), NOT the default brush size (24).
         // Track whether the tip really resolved so a missing tip falls back to

@@ -868,7 +868,8 @@ fn apply_asset(
                 };
                 if !applied.unsupported_fields.is_empty() {
                     state.set_status(format!(
-                        "Preset applied; not yet supported in the pixel engine: {}{}{}",
+                        "Preset applied; unsupported or fallback in {}: {}{}{}",
+                        crita_assets::paintop_display_name(active_engine_id),
                         applied.unsupported_fields.join(", "),
                         unmapped_suffix,
                         warnings_suffix

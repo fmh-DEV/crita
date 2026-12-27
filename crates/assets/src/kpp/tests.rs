@@ -3336,12 +3336,9 @@ fn colorsmudge_maps_pressure_curves_without_double_strength() {
 
 #[test]
 fn paint_thickness_keys_are_reported_not_silently_mapped() {
-    // CS7b/2 audit: PaintThickness is *not* mapped yet (it only acts inside the
-    // Krita LightnessMap smudge strategy, which is not ported). This test pins
-    // the current honest state so the mapping helper can't silently claim it:
-    // the keys stay in `unmapped_keys`, but only `PressurePaintThickness` (the
-    // real gate per KisKritaSensorPack.cpp:120) is meaningful; the mode/value
-    // keys are carried for later.
+    // PaintThickness is not mapped (its only consumer in Krita 6.0.2.1 is
+    // KisColorSmudgeStrategyLightness, which Crita v0.1 does not port). Pin all
+    // the keys a real preset writes so none are silently dropped from the audit.
     let xml = r#"<Preset paintopid="colorsmudge" name="PT">
         <param name="PaintThicknessValue" type="float">1</param>
         <param name="PaintThicknessThicknessMode" type="int">2</param>
@@ -3354,11 +3351,119 @@ fn paint_thickness_keys_are_reported_not_silently_mapped() {
         "PaintThicknessValue",
         "PaintThicknessThicknessMode",
         "PressurePaintThickness",
+        "PaintThicknessUseCurve",
     ] {
         assert!(
             rep.unmapped_keys.iter().any(|k| k == key),
-            "{key} ainda não é mapeado (LightnessMap pendente): {:?}",
+            "{key} must stay unmapped (Lightness strategy not ported): {:?}",
             rep.unmapped_keys
         );
     }
+}
+
+#[test]
+fn colorsmudge_strategy_fallback_is_explicit_and_non_pixel_warning_removed() {
+    let make = |paintop: &str, app: &str| {
+        format!(
+            r#"<Preset paintopid="{paintop}" name="S">
+                <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="missing_tip.gbr" scale="0.5" brushApplication="{app}"/>]]></param>
+            </Preset>"#
+        )
+    };
+    let mut cat = Catalog::default();
+
+    for (app, needle) in [
+        ("2", "KisColorSmudgeStrategyLightness"),
+        ("1", "KisColorSmudgeStrategyStamp"),
+        ("3", "KisColorSmudgeStrategyStamp"),
+    ] {
+        let xml = make("colorsmudge", app);
+        let (preset, rep) = map_preset_xml_typed(&xml, &mut cat, Some("S")).unwrap();
+        assert_eq!(preset.engine_id(), "colorsmudge");
+        assert!(
+            rep.unsupported_fields.iter().any(|f| f.contains(needle)),
+            "brushApplication={app} must report unported strategy: {:?}",
+            rep.unsupported_fields
+        );
+        assert!(
+            !rep.unsupported_fields
+                .iter()
+                .any(|f| f.contains("non-pixel")),
+            "colorsmudge preset must not get a generic non-pixel warning: {:?}",
+            rep.unsupported_fields
+        );
+    }
+
+    // ALPHAMASK (0) is ported by Mask/MaskLegacy: no strategy warning, no non-pixel.
+    let (_, ok_rep) = map_preset_xml_typed(&make("colorsmudge", "0"), &mut cat, Some("S")).unwrap();
+    assert!(
+        !ok_rep
+            .unsupported_fields
+            .iter()
+            .any(|f| f.contains("strategy") || f.contains("non-pixel")),
+        "ALPHAMASK colorsmudge must not warn about strategy/non-pixel: {:?}",
+        ok_rep.unsupported_fields
+    );
+
+    // Pixel supports LightnessMap itself; unrelated engines still get non-pixel.
+    let (_, px_rep) = map_preset_xml_typed(&make("paintbrush", "2"), &mut cat, Some("P")).unwrap();
+    assert!(
+        !px_rep
+            .unsupported_fields
+            .iter()
+            .any(|f| f.contains("KisColorSmudge")),
+        "Pixel brushApplication=LightnessMap must not warn about smudge strategies"
+    );
+    let (_, spray_rep) =
+        map_preset_xml_typed(&make("spraybrush", "0"), &mut cat, Some("X")).unwrap();
+    assert!(spray_rep
+        .unsupported_fields
+        .iter()
+        .any(|f| f == "paintop 'spraybrush' (non-pixel)"));
+}
+
+#[test]
+fn texture_recolor_modes_supported_for_pixel_but_reported_for_colorsmudge() {
+    let make = |paintop: &str, idx: i32| {
+        format!(
+            r#"<Preset paintopid="{paintop}" name="T">
+                <param name="Texture/Pattern/Enabled" type="bool">true</param>
+                <param name="Texture/Pattern/PatternFileName" type="string">p.png</param>
+                <param name="Texture/Pattern/TexturingMode" type="int">{idx}</param>
+            </Preset>"#
+        )
+    };
+    let mut cat = Catalog::default();
+    for idx in [2, 3] {
+        let (_, px_rep) = map_preset_xml(&make("paintbrush", idx), &mut cat, Some("T")).unwrap();
+        assert!(
+            !px_rep
+                .unsupported_fields
+                .iter()
+                .any(|f| f.contains("TexturingMode")),
+            "Pixel models Lightness/Gradient texture recolor: {:?}",
+            px_rep.unsupported_fields
+        );
+
+        let (_, cs_rep) = map_preset_xml(&make("colorsmudge", idx), &mut cat, Some("T")).unwrap();
+        assert!(
+            cs_rep
+                .unsupported_fields
+                .iter()
+                .any(|f| f.contains("TexturingMode")),
+            "ColorSmudge lacks texture recolor for idx {idx}: {:?}",
+            cs_rep.unsupported_fields
+        );
+    }
+
+    // Hard Mix Softer (11) IS modeled by apply_texture in ColorSmudge too.
+    let (_, cs_hm) = map_preset_xml(&make("colorsmudge", 11), &mut cat, Some("T")).unwrap();
+    assert!(
+        !cs_hm
+            .unsupported_fields
+            .iter()
+            .any(|f| f.contains("TexturingMode")),
+        "ColorSmudge models HardMixSofter alpha via apply_texture: {:?}",
+        cs_hm.unsupported_fields
+    );
 }
