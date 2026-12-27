@@ -869,13 +869,13 @@ impl CritaApp {
             // the shared brush (size/opacity/spacing/colour/mix/tip/texture).
             self.tools.colorsmudge = colorsmudge;
             self.tools.colorsmudge_curves = colorsmudge_curves;
+            self.brush_editor.colorsmudge_dirty = false;
             self.brush_editor.colorsmudge_dirty_flags =
                 crate::brush_editor::ColorSmudgeDirty::default();
             // Keep the editor's mirror in step so the panel never shows stale
             // values from the preset applied before this one.
             if let Some(cs) = colorsmudge {
                 self.brush_editor.colorsmudge = cs;
-                self.brush_editor.colorsmudge_dirty = false;
             }
             // A preset's texture is resolved by filename inside the engine; the
             // display name is only known for picker/manager selections, so clear

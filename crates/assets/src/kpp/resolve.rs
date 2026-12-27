@@ -1,13 +1,96 @@
 //! Tip/texture resolution by name and content hash (MD5 cache). Extracted
 //! from `mod.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use super::*;
 use crita_brush_engine::BrushApplication;
+
+type FileCacheKey = (PathBuf, u64, u64);
+
+/// Cache key shared by MD5 and prepared-tip caches: `(path, len, mtime_secs)`.
+fn file_cache_key(path: &Path) -> Option<FileCacheKey> {
+    let md = std::fs::metadata(path).ok()?;
+    let len = md.len();
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t: SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((path.to_path_buf(), len, mtime))
+}
+
+/// Small bounded LRU for prepared tips: a multi-frame `.gih` can weigh tens of
+/// MB in RAM, so unbounded caching would blow memory across large libraries.
+const MAX_CACHED_TIPS: usize = 8;
+
+#[derive(Default)]
+struct TipCache {
+    map: HashMap<FileCacheKey, crate::PreparedBrushTip>,
+    lru: VecDeque<FileCacheKey>,
+}
+
+impl TipCache {
+    fn get(&mut self, key: &FileCacheKey) -> Option<crate::PreparedBrushTip> {
+        let hit = self.map.get(key).cloned();
+        if hit.is_some() {
+            self.lru.retain(|k| k != key);
+            self.lru.push_back(key.clone());
+        }
+        hit
+    }
+
+    fn insert(&mut self, key: FileCacheKey, tip: crate::PreparedBrushTip) {
+        self.lru.retain(|k| k != &key);
+        self.map.insert(key.clone(), tip);
+        self.lru.push_back(key);
+        while self.map.len() > MAX_CACHED_TIPS {
+            match self.lru.pop_front() {
+                Some(oldest) => {
+                    self.map.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+fn tip_cache() -> &'static Mutex<TipCache> {
+    static CACHE: OnceLock<Mutex<TipCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TipCache::default()))
+}
+
+/// `prepare_tip` with a process-wide `(path, len, mtime)` LRU cache. Decode
+/// errors are never cached. Cache hits return fresh `id`/`name` on the clone
+/// (bitmaps are `Arc`-shared) so callers never see another preset's metadata.
+pub(super) fn cached_prepare_tip(
+    id: &crate::AssetId,
+    name: &str,
+    path: &Path,
+) -> Result<crate::PreparedBrushTip, crate::PrepareError> {
+    let key = file_cache_key(path);
+    if let Some(key) = &key {
+        if let Ok(mut cache) = tip_cache().lock() {
+            if let Some(hit) = cache.get(key) {
+                let mut out = hit;
+                out.id = id.clone();
+                out.name = name.to_owned();
+                return Ok(out);
+            }
+        }
+    }
+    let prepared = crate::prepare_tip(id.clone(), name.to_owned(), path)?;
+    if let Some(key) = key {
+        if let Ok(mut cache) = tip_cache().lock() {
+            cache.insert(key, prepared.clone());
+        }
+    }
+    Ok(prepared)
+}
 
 /// Like [`resolve_tip`] but with an explicit `BrushApplication`.
 /// Resolves a tip by name. `Ok((sampled, name))` on success; `Err(msg)` where
@@ -21,11 +104,9 @@ pub(super) fn resolve_tip_with_app(
     let meta = find_asset_by_name(catalog, filename, |k| k.is_tip())
         .ok_or_else(|| "not found in catalog".to_owned())?;
     let name = meta.name.clone();
-    let prepared = crate::prepare_tip(meta.id.clone(), meta.name.clone(), &meta.source)
+    let prepared = cached_prepare_tip(&meta.id, &meta.name, &meta.source)
         .map_err(|e| format!("found but failed to decode: {e:?}"))?;
-    Some(prepared.to_sampled_tip(application))
-        .map(|s| (s, name))
-        .ok_or_else(|| "found but failed to prepare".to_owned())
+    Ok((prepared.to_sampled_tip(application), name))
 }
 
 /// Resolves a catalogued texture by CONTENT hash: `md5_b64` (Krita
@@ -44,15 +125,7 @@ pub(super) fn md5_cache() -> &'static Md5Cache {
 
 /// Hex MD5 of `path`, cached by `(path, len, mtime_secs)`.
 pub(super) fn cached_file_md5(path: &Path) -> Option<String> {
-    let md = std::fs::metadata(path).ok()?;
-    let len = md.len();
-    let mtime = md
-        .modified()
-        .ok()
-        .and_then(|t: SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let key = (path.to_path_buf(), len, mtime);
+    let key = file_cache_key(path)?;
     if let Ok(cache) = md5_cache().lock() {
         if let Some(hit) = cache.get(&key) {
             return Some(hit.clone());
@@ -219,4 +292,130 @@ pub(super) fn find_asset_by_name(
         }
     }
     candidates.into_iter().find(|m| name_matches(m)).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TMP: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "crita_resolve_cache_{}_{}_{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_gbr(path: &Path, w: u32, h: u32, fill: u8) {
+        let pixels = vec![fill; (w * h) as usize];
+        let bytes = crate::format::tests::gbr_bytes(w, h, 1, 25, &pixels);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn cached_prepare_tip_hit_reuses_bitmap_and_fresh_metadata() {
+        let dir = tmp_dir("hit");
+        let p = dir.join("tip.gbr");
+        write_gbr(&p, 4, 4, 120);
+        let t1 = cached_prepare_tip(&crate::AssetId::from_raw("id_a"), "A", &p).unwrap();
+        // Different id/name for the same underlying file must still hit the
+        // cached pixels without leaking id/name.
+        let t2 = cached_prepare_tip(&crate::AssetId::from_raw("id_b"), "B", &p).unwrap();
+        assert_eq!(
+            std::sync::Arc::as_ptr(&t1.bitmap.data),
+            std::sync::Arc::as_ptr(&t2.bitmap.data),
+            "second call must reuse cached Arc bitmap without re-decoding"
+        );
+        assert_eq!(t2.id, crate::AssetId::from_raw("id_b"));
+        assert_eq!(t2.name, "B");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_prepare_tip_invalidates_on_file_change_and_never_caches_errors() {
+        let dir = tmp_dir("inv");
+        let p = dir.join("changing.gbr");
+        write_gbr(&p, 2, 2, 10);
+        let t1 = cached_prepare_tip(&crate::AssetId::from_raw("i"), "i", &p).unwrap();
+        // Different byte length guarantees key change regardless of 1s mtime granularity.
+        write_gbr(&p, 4, 4, 200);
+        let t2 = cached_prepare_tip(&crate::AssetId::from_raw("i"), "i", &p).unwrap();
+        assert_eq!(t2.bitmap.width, 4);
+        assert!(t2.bitmap.get(0, 0) > 0.7);
+        assert_ne!(t1.bitmap.width, t2.bitmap.width);
+
+        // Error paths are not cached.
+        let bad = dir.join("broken.gih");
+        std::fs::write(&bad, b"not a gih").unwrap();
+        assert!(cached_prepare_tip(&crate::AssetId::from_raw("bad"), "bad", &bad).is_err());
+        if let Some(key) = file_cache_key(&bad) {
+            let cache = tip_cache().lock().unwrap();
+            assert!(!cache.map.contains_key(&key));
+        }
+        let missing = dir.join("missing.gbr");
+        assert!(cached_prepare_tip(&crate::AssetId::from_raw("m"), "m", &missing).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tip_cache_respects_max_cached_tips_bound_and_lru_order() {
+        let dir = tmp_dir("bound");
+        let mut local = TipCache::default();
+        let mut keys = Vec::new();
+        for i in 0..(MAX_CACHED_TIPS + 3) {
+            let p = dir.join(format!("tip_{i:02}.gbr"));
+            write_gbr(&p, 2, 2, (i * 10) as u8);
+            let tip = prepare_tip_local(&p, i);
+            let key = file_cache_key(&p).unwrap();
+            local.insert(key.clone(), tip);
+            keys.push(key);
+        }
+        assert_eq!(local.map.len(), local.lru.len());
+        assert_eq!(local.map.len(), MAX_CACHED_TIPS);
+        assert_eq!(local.lru.len(), MAX_CACHED_TIPS);
+        for k in keys.iter().skip(keys.len() - MAX_CACHED_TIPS) {
+            assert!(
+                local.map.contains_key(k),
+                "recently inserted tip stays cached"
+            );
+        }
+        for k in keys.iter().take(3) {
+            assert!(
+                !local.map.contains_key(k),
+                "oldest entries evicted beyond bound"
+            );
+        }
+
+        // Touching an older surviving key moves it to the MRU end (LRU semantics).
+        let oldest_kept = keys[3].clone();
+        let _ = local.get(&oldest_kept);
+        assert_eq!(local.lru.back(), Some(&oldest_kept));
+        let extra_key = keys[0].clone(); // already evicted key shape is fine as a fresh key
+        let tip = prepare_tip_local(&dir.join("tip_00.gbr"), 0);
+        local.insert(extra_key, tip);
+        assert_eq!(local.map.len(), MAX_CACHED_TIPS);
+        assert!(
+            local.map.contains_key(&oldest_kept),
+            "touched key survived eviction"
+        );
+
+        // Global process-wide cache also never exceeds the bound.
+        let global = tip_cache().lock().unwrap();
+        assert_eq!(global.map.len(), global.lru.len());
+        assert!(global.map.len() <= MAX_CACHED_TIPS);
+        drop(global);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn prepare_tip_local(p: &Path, seed: usize) -> crate::PreparedBrushTip {
+        crate::prepare_tip(crate::AssetId::from_raw("x"), format!("tip{seed}"), p).unwrap()
+    }
 }

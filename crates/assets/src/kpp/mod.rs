@@ -187,9 +187,22 @@ pub fn read_kpp_header(_path: &Path, bytes: &[u8]) -> Result<KppHeader, KppError
 /// preset text chunk, without parsing the whole XML. Returns `None` if the tag
 /// or attribute is absent.
 fn preset_root_attr(text: &str, attr: &str) -> Option<String> {
-    // Find the `<Preset` opening tag and scan its key=value attributes by
-    // token, so `attr="name"` never matches a suffix of another attribute.
-    let start = text.find("<Preset")?;
+    // Find a real `<Preset` opening tag (not `<PresetInfo` etc.) and scan its
+    // key=value attributes by token so `name` never matches another key.
+    let mut from = 0usize;
+    let start = loop {
+        let rel = text.get(from..)?.find("<Preset")?;
+        let abs = from + rel;
+        let after = abs + "<Preset".len();
+        let ok = text
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+        if ok {
+            break abs;
+        }
+        from = after;
+    };
     let tag = &text[start + "<Preset".len()..];
     let tag_end = tag.find('>')?;
     let mut rest = tag[..tag_end].trim_start();
@@ -206,6 +219,10 @@ fn preset_root_attr(text: &str, attr: &str) -> Option<String> {
         let end = body.find(quote)?;
         if key == attr {
             let val = body[..end].trim();
+            // Entities (`&amp;`, `&quot;`) need the XML parser to decode them.
+            if val.contains('&') {
+                return None;
+            }
             return if val.is_empty() {
                 None
             } else {

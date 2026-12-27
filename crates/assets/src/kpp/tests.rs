@@ -480,6 +480,25 @@ fn read_kpp_reads_text_chunks_after_idat_without_inflating_idat() {
     let pt = read_kpp_bytes(&png_tricky).expect("single-quoted name read");
     assert_eq!(pt.name, "Right");
 
+    // `<PresetInfo` prefix must never match `<Preset`, and entities fall back
+    // to roxmltree decoding (`&amp;` -> `&`).
+    assert_eq!(
+        preset_root_attr(
+            "<PresetInfo name=\"errado\"/><Preset name=\"certo\"/>",
+            "name"
+        ),
+        Some("certo".to_owned())
+    );
+    assert_eq!(preset_root_attr("<Preset/>", "name"), None);
+    let entity_xml = r#"<Preset name="Pen &amp; Ink"/>"#;
+    assert_eq!(preset_root_attr(entity_xml, "name"), None);
+    assert_eq!(
+        preset_name_from_xml(entity_xml).as_deref(),
+        Some("Pen & Ink")
+    );
+    let p_ent = read_kpp_bytes(&kpp_png(entity_xml)).unwrap();
+    assert_eq!(p_ent.name, "Pen & Ink");
+
     // Case 2: tEXt after IDAT as well.
     let mut ttxt = b"preset\0".to_vec();
     ttxt.extend_from_slice(PRESET.as_bytes());

@@ -212,39 +212,34 @@ pub fn prepare_tip_bytes(
     path: &Path,
     bytes: &[u8],
 ) -> Result<PreparedBrushTip, PrepareError> {
-    let img = format::decode_for_tip(path, bytes)?;
-    let mut tip = tip_from_decoded(id, name, img)?;
-    // Multi-frame `.gih`: decode every cell and the selection ranks so the
-    // engine can pick a frame per dab. Frame 0 stays in `bitmap`.
-    if path
+    let is_gih = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("gih"))
-        .unwrap_or(false)
-    {
+        .is_some_and(|e| e.eq_ignore_ascii_case("gih"));
+    if is_gih {
+        // Single-pass decode: `decode_gih_all` already decodes cell 0 with the
+        // same `decode_gimp_brush` path as `decode_for_tip`, so decoding via
+        // `decode_for_tip` first decoded every byte twice.
         if let Ok(all) = format::decode_gih_all(bytes) {
-            if all.frames.len() > 1 {
-                let mut extra: Vec<GrayTile> = Vec::with_capacity(all.frames.len() - 1);
-                let mut extra_color: Vec<Option<RgbaTile>> =
-                    Vec::with_capacity(all.frames.len() - 1);
-                for f in all.frames.into_iter().skip(1) {
-                    if f.width == 0 || f.height == 0 {
-                        // A malformed cell would break dab sampling; skip it
-                        // (the hose still works with the remaining frames).
-                        continue;
-                    }
+            let format::DecodedGih { header, frames } = all;
+            let mut valid = frames.into_iter().filter(|f| f.width > 0 && f.height > 0);
+            if let Some(first) = valid.next() {
+                let mut tip = tip_from_decoded(id, name, first)?;
+                let mut extra: Vec<GrayTile> = Vec::new();
+                let mut extra_color: Vec<Option<RgbaTile>> = Vec::new();
+                for f in valid {
                     let (fw, fh) = (f.width, f.height);
                     extra_color.push(f.rgba.map(|d| RgbaTile::from_u8(fw, fh, d)));
                     extra.push(GrayTile::from_u8(fw, fh, f.coverage));
                 }
                 if !extra.is_empty() {
-                    let ranks = &all.header.ranks;
+                    let ranks = &header.ranks;
                     // Per-rank modes (rank 0 = outermost dimension).
                     let mut modes = [crita_brush_engine::GihMode::Constant; 3];
                     let mut arr = [1u32, 1, 1];
                     if ranks.is_empty() {
                         modes[0] = crita_brush_engine::GihMode::Incremental;
-                        arr[0] = all.header.ncells.max(1);
+                        arr[0] = header.ncells.max(1);
                     }
                     for (i, r) in ranks.iter().take(3).enumerate() {
                         modes[i] = map_gih_mode(r.mode);
@@ -253,7 +248,7 @@ pub fn prepare_tip_bytes(
                     tip.hose = Some(crita_brush_engine::GihHose {
                         modes,
                         ranks: arr,
-                        dim: all.header.dim,
+                        dim: header.dim,
                         counter: 0,
                     });
                     tip.frames = std::sync::Arc::from(extra);
@@ -261,10 +256,16 @@ pub fn prepare_tip_bytes(
                         tip.color_frames = std::sync::Arc::from(extra_color);
                     }
                 }
+                return Ok(tip);
             }
         }
+        // Fallback preserves the old error/single-frame behaviour when the
+        // full hose fails to parse (e.g. a truncated later cell).
+        let img = format::decode_for_tip(path, bytes)?;
+        return tip_from_decoded(id, name, img);
     }
-    Ok(tip)
+    let img = format::decode_for_tip(path, bytes)?;
+    tip_from_decoded(id, name, img)
 }
 
 /// Decodes a texture/pattern file into a `PreparedTexture`.
@@ -375,6 +376,59 @@ mod tests {
         .unwrap();
         assert_eq!((tex.width(), tex.height()), (2, 2));
         assert!((tex.bitmap.get(0, 1) * 255.0).round() as u8 == 3); // (0,1) → second row, first col = 3
+    }
+
+    #[test]
+    fn gih_single_pass_matches_all_frames_and_falls_back_on_truncated_tail() {
+        let f0 = crate::format::tests::gbr_bytes(2, 2, 1, 40, &[11, 12, 13, 14]);
+        let f1 = crate::format::tests::gbr_bytes(2, 2, 1, 40, &[51, 52, 53, 54]);
+        let f2 = crate::format::tests::gbr_bytes(2, 2, 1, 40, &[201, 202, 203, 204]);
+        let gih = crate::format::tests::gih_bytes("hose", &[f0.clone(), f1, f2]);
+        let tip = prepare_tip_bytes(
+            AssetId::from_raw("h"),
+            "hose".into(),
+            Path::new("hose.gih"),
+            &gih,
+        )
+        .unwrap();
+
+        let all = format::decode_gih_all(&gih).unwrap();
+        assert_eq!(tip.bitmap.width, 2);
+        assert_eq!((tip.width(), tip.height()), (2, 2));
+        assert!((tip.bitmap.get(0, 0) - all.frames[0].coverage[0] as f32 / 255.0).abs() < 1e-6);
+        assert_eq!(tip.suggested_spacing, Some(0.4));
+        assert_eq!(tip.frames.len(), 2);
+        assert!((tip.frames[0].get(0, 0) - 51.0 / 255.0).abs() < 1e-6);
+        assert!((tip.frames[1].get(1, 1) - 204.0 / 255.0).abs() < 1e-6);
+        let hose = tip.hose.expect("multi-frame hose present");
+        assert_eq!(hose.ranks[0], 3);
+        assert_eq!(hose.modes[0], crita_brush_engine::GihMode::Random);
+
+        // Truncated later cell: decode_gih_all fails but frame 0 decodes, so the
+        // fallback yields frame 0 with no hose instead of an error.
+        let mut partial_cell1 = Vec::new();
+        partial_cell1.extend_from_slice(&33u32.to_be_bytes());
+        partial_cell1.extend_from_slice(&2u32.to_be_bytes());
+        partial_cell1.extend_from_slice(&64u32.to_be_bytes());
+        partial_cell1.extend_from_slice(&64u32.to_be_bytes());
+        partial_cell1.extend_from_slice(&1u32.to_be_bytes());
+        partial_cell1.extend_from_slice(b"GIMP");
+        partial_cell1.extend_from_slice(&25u32.to_be_bytes());
+        partial_cell1.extend_from_slice(b"test\0");
+        partial_cell1.extend_from_slice(&[0u8; 6]); // 64x64 pixels promised, 6 given
+        let mut truncated_hose = b"hose\n2 ncells:2 rank0:2 sel0:random\n".to_vec();
+        truncated_hose.extend_from_slice(&f0);
+        truncated_hose.extend_from_slice(&partial_cell1);
+        assert!(format::decode_gih_all(&truncated_hose).is_err());
+        let fb = prepare_tip_bytes(
+            AssetId::from_raw("t"),
+            "trunc".into(),
+            Path::new("t.gih"),
+            &truncated_hose,
+        )
+        .expect("fallback decodes frame 0");
+        assert!((fb.bitmap.get(0, 0) - 11.0 / 255.0).abs() < 1e-6);
+        assert!(fb.hose.is_none() && fb.frames.is_empty());
     }
 
     #[test]
