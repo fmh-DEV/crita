@@ -20,7 +20,7 @@ use crita_brush_engine::{
     registry, Image, PaintOp, PenSample, PixelBrushParams, Rgba, StrokeSample, StrokeSession,
     Surface, TipType,
 };
-use crita_engine::{History, LiveStroke, TileStore, ToolState};
+use crita_engine::{max_scatter_reach_px, History, LiveStroke, TileCapture, ToolState};
 use crita_input::TabletSample;
 use eframe::egui;
 
@@ -148,6 +148,8 @@ pub struct CritaApp {
     pub(crate) tools: ToolState,
     /// Unified undo/redo history (`SetBrush` + tile-handle paint edits).
     pub(crate) history: History,
+    /// Per-stroke `before` tile backup accumulator over `canvas`.
+    pub(crate) stroke_recorder: Option<TileCapture>,
 
     /// Physical scale factor (Retina/HiDPI): canvas dimensions are multiplied
     /// by this, pointer coordinates are divided by it (golden rule 3: the
@@ -159,11 +161,9 @@ pub struct CritaApp {
     /// before the real 2.0 arrives) the buffer is resampled and rebuilt at the
     /// new factor so it is never upscaled blocky on screen.
     pub(crate) canvas_scale: f32,
-    /// Display mirror of `tiles` read by `CanvasSource`/dumps/picker, updated
-    /// only inside dirty rects from `tiles` (ADR-0028 S1).
+    /// Physical RGBA buffer painted directly by the engine and read by
+    /// `CanvasSource` (no intermediate storage or per-segment mirror copy).
     pub(crate) canvas: Image,
-    /// Authoritative sparse pixel store for painting (`Arc` CoW tiles).
-    pub(crate) tiles: TileStore,
     /// Document size preset (A4 at 300/450/600 dpi). Changing it rebuilds the
     /// canvas at the new physical size.
     pub(crate) doc: DocPreset,
@@ -285,7 +285,6 @@ impl CritaApp {
         let doc = DocPreset::default();
         let (canvas_w, canvas_h) = doc.size();
         let canvas = Image::new(canvas_w, canvas_h, Rgba::TRANSPARENT);
-        let tiles = TileStore::new(canvas_w, canvas_h);
         let canvas_view = CanvasView::new(
             egui::Rect::NOTHING,
             Point::new(canvas_w as f64 * 0.5, canvas_h as f64 * 0.5),
@@ -340,11 +339,11 @@ impl CritaApp {
             tool: Tool::Brush,
             tools,
             history: History::default(),
+            stroke_recorder: None,
             pixels_per_point,
             doc,
             canvas_scale: pixels_per_point,
             canvas,
-            tiles,
             canvas_view,
             canvas_damage: CanvasDamage::new(),
             prefilter: 1,
@@ -453,14 +452,17 @@ impl CritaApp {
     /// `radius` clipped its corners and left the outer edge of curves broken.
     pub(crate) fn dirty_radius(&self) -> f32 {
         let radius = self.physical_brush_size() * 0.5;
-        if self.tools.engine_id == "defaultbrush" {
+        let base = if self.tools.engine_id == "defaultbrush" {
             self.brush_editor
                 .opts
                 .tip
                 .max_alpha_half_extent(radius, self.brush_editor.opts.rotation_option.is_checked)
         } else {
             radius
-        }
+        };
+        // Scatter can land dabs far from the path point; include its proven max
+        // reach so BOTH pre-paint tile capture and display damage cover them.
+        base + max_scatter_reach_px(&self.tools.brush)
     }
 
     /// Keeps the canvas buffer at the display's physical resolution. When the
@@ -492,7 +494,6 @@ impl CritaApp {
         let (w, h) = preset.size();
         self.doc = preset;
         self.canvas = Image::new(w.max(1), h.max(1), Rgba::TRANSPARENT);
-        self.tiles = TileStore::new(w.max(1), h.max(1));
         self.history.clear();
         self.stroke = None;
         self.live_stroke = None;
@@ -1054,20 +1055,11 @@ impl CritaApp {
 }
 
 impl CritaApp {
-    /// Copies a dirty rect from `tiles` into the display mirror and marks it
-    /// damaged for upload.
-    pub(crate) fn present_dirty(&mut self, rect: DirtyRect) {
-        self.tiles
-            .copy_rect_to(&mut self.canvas, dirty_to_rect(rect));
-        self.canvas_damage.mark(rect);
-    }
-
-    /// Syncs a whole (inclusive) engine rect after undo/redo handle restore.
-    pub(crate) fn present_rect(&mut self, bounds: crita_engine::Rect) {
+    /// Marks an engine `Rect` (inclusive) as damaged for display upload.
+    pub(crate) fn mark_engine_rect(&mut self, bounds: crita_engine::Rect) {
         if bounds.is_empty() {
             return;
         }
-        self.tiles.copy_rect_to(&mut self.canvas, bounds);
         self.canvas_damage.mark(DirtyRect {
             min: [bounds.min[0].max(0) as usize, bounds.min[1].max(0) as usize],
             max: [bounds.max[0].max(0) as usize, bounds.max[1].max(0) as usize],

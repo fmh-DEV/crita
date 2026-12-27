@@ -48,43 +48,32 @@ created before its implementation exists (ADR-0004). Core crates never depend on
 egui/craft (Golden rule 1). `crita-render` owns layer compositing and area
 reduction over `Image`/`Surface` data.
 
-### 2. Layer pixel storage: sparse inline 128×128 tiles (`TileStore`) + write-tracked patches
+### 2. Layer pixel buffer and exact tile patches (`Image` + `TilePatch`)
 
-A layer's pixels live in a `TileStore` (in `crita-engine`), NOT a full `Vec<Rgba>`:
+Paint strokes run **directly on `crita_brush_engine::Image`** (flat `Vec<Rgba>`
+buffer owned by `CritaApp`), never through an intermediate sparse-tile surface.
+Reason (measured during S1, `--release` 200px brush): `PixelBrush` uses a
+contiguous slice fast path (`row_mut`/`rows_mut` in `dab.rs`) on `Image`; routing
+painting through a 2D sparse `TileStore` disabled that fast path (~3× slower on
+Pixel: ~470–609 ms vs ~148 ms over 202 samples, and ColorSmudge ~420–506 ms vs
+~295 ms) and forced a second per-segment copy into a display mirror. Painting on
+`Image` restores the original hot path with zero mirror copy.
 
-- Tiles are 128×128 px `Arc<Tile>` handles in a flat `Vec<Option<Arc<Tile>>>` (O(1)
-  indexing; empty tiles are `None` and allocate zero pixel memory; `Tile` holds
-  cropped straight-alpha `Rgba` f32 pixels). `TileStore` implements `Surface`
-  (`get`/`set_pixel`/`blend_pixel` with single-tile lookup), plugging directly
-  into `PixelBrush`, `ColorSmudgeBrush` and `StrokeSession` without changing
-  `brush-engine` pixel math.
-- **Exact dirty-tile capture by real writes, not geometry estimates:** during a
-  capture window (`TileStore::begin_capture` / `end_capture_patch`), the store
-  itself tracks written grid slots in a `u64` bitset and clones each tile once
-  (its pre-write value) on its **first write** in the window. This makes before
-  and after coverage **provably exact for Scatter of any magnitude, brush-size
-  growth and filter tail emission** — removing every `brush_size * 0.5` reach
-  heuristic from undo and `LiveStroke`. `TilePatch` stores parallel `keys`,
-  `before` and `after` arrays with identical key sets, wrapped in `Arc` inside
-  history entries for cheap sharing. `LiveStroke` keeps a map of pristine
-  `before` tiles for all grid slots ever reached by its re-renders (merging new
-  pristine slots on expansion) and rebuilds `after` for that exact key set.
-- Measured hot-path note (2026-12-27, `--release`, 200px brush, 202 samples):
-  final `Arc<Tile>` handle store measured PixelBrush warm loop `Image` ≈ 154 ms
-  vs `TileStore` ≈ 609 ms (~3 ms/sample of 200px brush) and ColorSmudge warm loop
-  `Image` ≈ 295 ms vs `TileStore` ≈ 506 ms. Two separate causes measured:
-  (1) Pixel Brush's `dab.rs` has a contiguous row-slice fast path
-  (`row_mut`/`rows_mut`) that flat `Image` serves and sparse 2D tiles cannot
-  (`row_mut` stays `None`, falling back to per-pixel `get`/`set_pixel`); (2)
-  calling `Arc::make_mut` per pixel adds ~25% over inline `Tile` writes (the
-  pixel `Vec` clone itself happens ONLY on a tile's first write per capture
-  window because `before` holds the previous `Arc` — safe mutable access still
-  goes through `make_mut`). Chosen tradeoff: accept the small per-pixel
-  uniqueness-check cost in exchange for **zero pixel copies in every
-  undo/redo/clear/LiveStroke baseline restore and history snapshot**.
-  Follow-up benchmark-driven optimization (not guessed in S1): a dab-batched /
-  contiguous-row surface adapter or cursor cache to recover slice speed on
-  `TileStore` if large-brush Pixel strokes approach latency budget.
+Undo/redo captures patches of 128-px tiles from `Image` (`TileCapture` →
+`TilePatch` with identical `before`/`after` key sets, shared via `Arc`):
+
+- **Scatter-safe capture bound:** pre-paint capture rects use `dirty_radius()`
+  expanded by `max_scatter_reach_px` — a conservative upper bound derived from
+  `scatter_offset` (`jitter <= diameter * amount`, with `amount` provably
+  clamped to `[strength_min, strength_max]` by `size_like_value` in
+  `sensors.rs`). `0.0` when Scatter is disabled, so normal brushes pay nothing
+  extra. Tests cover high-Scatter undo leaving zero residual pixels.
+- `clear_canvas` backs up only tiles containing non-transparent pixels into a
+  `TilePatch` (no full `Vec<Rgba>` snapshot).
+- `LiveStroke` shares its initial `Arc<TilePatch>` with `History` (no duplicate
+  baseline), restores pristine baseline tiles on `Image` before replaying, and
+  tracks `extra_before` pristine tiles reached by larger re-renders so shrinking
+  back leaves no leftover pixels.
 
 ### 3. One journal for DOCUMENT undo AND redo — never replay paint for redo
 
@@ -101,21 +90,23 @@ review; supersedes ADR-0019's journal coupling for brush drafts.)
 
 - **Paint entries:** `History::record_paint(patch)` returns `None` (no push)
   when the patch is empty, otherwise pushes and returns a monotonic `entry_id`.
-  **Undo calls `patch.restore_before` on the `TileStore`; redo calls
-  `patch.restore_after`.** Never replay a stroke for redo (correct for
+  **Undo calls `patch.restore_before(canvas)` on the `Image` canvas; redo calls
+  `patch.restore_after(canvas)`.** Never replay a stroke for redo (correct for
   non-commutative ColorSmudge). Depth cap is **100** entries. `History::undo` /
-  `redo` return `Option<Rect>` — the exact dirty display bounds to sync from
-  `TileStore` into the display mirror and mark damaged.
+  `redo` return `Option<Rect>` — the dirty bounds to mark in `canvas_damage`
+  (pixels are already restored in the display buffer itself).
 - **Layer/tree entries (added in S2):** reversible operations (`AddLayer`,
   `RemoveLayer` carrying the removed `Layer` value with its ID, `SetLayerVisibility`,
   `SetLayerOpacity`, `MoveLayer`). Redo re-applies the forward structural
   operation; nothing is regenerated.
 
 **`LiveStroke` ↔ `History` cursor rule:**
-`LiveStroke` stores `history_id` of its `Paint` entry. Live re-render restores
-its pristine baseline tiles onto the `TileStore`, replays through a fresh
-write-capture window, merges any newly reached pristine keys into its `before`
-map, and calls `History::update_paint(history_id, new_patch)` which replaces
+`LiveStroke` stores `history_id` of its `Paint` entry and shares its initial
+`Arc<TilePatch>` baseline. Live re-render restores pristine baseline tiles
+(`patch.before` + `extra_before`) onto `Image`, captures clean `extra` tiles
+within the scatter-aware reach before replaying `op` directly on `Image`,
+builds a merged before/after `TilePatch`, and calls
+`History::update_paint(history_id, new_patch)` which replaces
 the entry's patch **in place** (accumulating `bounds` for display sync) and
 never pushes a new entry. `update_paint` returns `false` whenever the cursor is
 below the top (`can_redo()`), and any undo, redo, `clear_canvas`, new stroke or
@@ -201,23 +192,20 @@ accordingly so there is one canonical way to launch the app.
 Implement strictly in order; do not create types for a later slice before its
 slice's consumer exists (no orphan scaffolding):
 
-1. **S1 — `TileStore` + unified document undo/redo journal (one active pixel layer):**
-   - Add `TileStore` (inline `Tile` in a sparse 128-px grid, `Surface` impl) with
-     bitset write-capture windows (`begin_capture`/`end_capture_patch`) and
-     `TilePatch` before/after snapshots of identical tile key sets; unit tests
-     verify exact dirty-tile coverage (including far Scatter writes), symmetric
-     undo/redo restoration, and `clear_patch` round-trip.
-   - Migrate `LiveStroke` over `TileStore` (`before_map` of pristine tiles +
-     write-captured re-render merging new pristine keys), keeping exactness
+1. **S1 — `Image` + `TilePatch` + unified document undo/redo journal (one active layer):**
+   - Add `TileCapture`/`TilePatch` over `Image` (128-px before/after tile
+     snapshots sharing the same key set, wrapped in `Arc`), `max_scatter_reach_px`
+     bound and `clear_patch`; painting stays directly on `Image`.
+   - Migrate `LiveStroke` over `Image` (`Arc<TilePatch>` baseline + `extra_before`
+     pristine tiles and scatter-aware reach), keeping exactness
      tests green (`rerender_with_op` via `ToolState::build_paint_op`).
    - Replace `CritaApp`'s `undo_stack` and write-only `Journal` with one `History`
      journal (undo + redo, cap 100) of `Paint` entries (`Arc<TilePatch>`). Keep
      `SetBrush` OUT of `History` (tool state only). `clear_canvas` becomes a
      `TilePatch` (no `Vec<Rgba>` full clone). Add `Redo` command, button and
      Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z / Ctrl+Y shortcuts.
-   - Keep `CritaApp.canvas` as the flat `Image` display mirror synced from
-     `TileStore` by dirty rect (`present_dirty` / `present_rect`); undo/redo
-     mark only `bounds` dirty.
+   - `CritaApp.canvas: Image` IS both paint target and display buffer (no
+     mirror copy); undo/redo restore touched tiles in place and mark `bounds` dirty.
    - Exit tests: undo/redo Pixel and ColorSmudge strokes pixel-exactly without
      replay; brush slider edits never undo via Ctrl+Z; live preview re-render
      updates history in place and undo restores exact pre-stroke pixels.
@@ -227,12 +215,13 @@ slice's consumer exists (no orphan scaffolding):
 2. **S2 — `Document` layer stack + compositor + Layers panel + tree commands:**
    - `Document { width, height, dpi, layers: Vec<Layer>, active: LayerId }` with
      typed `LayerId(u64)` and `Layer { id, name, visible, opacity, blend_mode,
-     tiles: TileStore }` in `crita-engine`. Painting targets `active` layer's
-     `TileStore`; `LiveStroke` and `PaintEdit` carry `layer_id` so undoing a
-     stroke on layer B never touches layer A.
+     image: Image }` in `crita-engine`. Painting targets `active` layer's `Image`
+     directly (native speed); `LiveStroke` and paint `History` entries carry
+     `layer_id` so undoing a stroke on layer B never touches layer A.
    - `crita-render` dirty-rect compositor (`Normal` + `Multiply`, per-layer
      opacity/visibility, transparent base) tested against a serial reference;
-     display dirty-rect compositing into `CritaApp`'s `display` buffer.
+     display dirty-rect compositing from visible layer images into
+     `CritaApp.canvas` (which serves as the display mirror in S2).
    - Minimal Layers dock panel (ADR-0007 registry + craft primitives where
      available): bottom-to-top list, select active, add, remove, visibility
      toggle, opacity slider — every mutation an invertible command in the

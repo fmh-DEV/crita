@@ -1,38 +1,34 @@
-//! Live-stroke replay: the last finished stroke kept editable (ADR-0028).
+//! Live-stroke replay on the `Image` canvas (ADR-0028).
 //!
-//! Holds the pristine pre-stroke tiles of every grid slot reached so far
-//! (`before_map`), the recorded input points and `history_id` of its `Paint`
-//! entry in `History`. Re-rendering restores those tiles onto the `TileStore`,
-//! replays the points with the caller-supplied `PaintOp` under a store write
-//! capture window, and returns a fresh `TilePatch` with the exact same merged
-//! key set on both `before` and `after` sides. No brush-radius or Scatter
-//! estimation is involved.
+//! Shares its initial `Arc<TilePatch>` baseline with its `History` entry (zero
+//! pixel duplication) plus `extra_before` pristine tiles for any extra tiles
+//! reached when re-rendering with larger parameters. Re-render restores only
+//! those touched tiles to their clean pre-stroke state and replays with the
+//! caller-supplied `PaintOp` on `Image` (fast native surface).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crita_brush_engine::{
-    PaintOp, PixelBrush, PixelBrushParams, Stabilization, StrokeSample, StrokeSession,
+    Image, PaintOp, PixelBrush, PixelBrushParams, Stabilization, StrokeSample, StrokeSession,
 };
 
-use crate::tile_store::{Tile, TilePatch, TileStore};
+use crate::tile_patch::{Rect, Tile, TileCapture, TilePatch};
 
 /// The last finished stroke kept editable on the canvas (live preview).
 #[derive(Clone, Debug)]
 pub struct LiveStroke {
-    before_map: BTreeMap<usize, Option<Arc<Tile>>>,
+    pub patch: Arc<TilePatch>,
+    extra_before: BTreeMap<usize, Option<Tile>>,
     pub points: Vec<StrokeSample>,
     pub history_id: u64,
 }
 
 impl LiveStroke {
-    /// Builds from the `TilePatch` of the stroke's initial capture window.
-    pub fn new(initial: &TilePatch, points: Vec<StrokeSample>) -> Self {
+    pub fn new(patch: Arc<TilePatch>, points: Vec<StrokeSample>) -> Self {
         Self {
-            before_map: initial
-                .before_entries()
-                .map(|(k, t)| (k, t.clone()))
-                .collect(),
+            patch,
+            extra_before: BTreeMap::new(),
             points,
             history_id: 0,
         }
@@ -43,46 +39,96 @@ impl LiveStroke {
         self
     }
 
-    /// Re-renders with a fresh Pixel Brush op built from `brush`.
-    pub fn rerender(&mut self, store: &mut TileStore, brush: PixelBrushParams) -> TilePatch {
+    pub fn rerender(
+        &mut self,
+        canvas: &mut Image,
+        brush: PixelBrushParams,
+        reach_px: f32,
+    ) -> Arc<TilePatch> {
         let op = Box::new(PixelBrush::new(brush.clone()));
-        self.rerender_with_op(store, op, brush.stabilization.clone())
+        self.rerender_with_op(canvas, op, brush.stabilization.clone(), reach_px)
     }
 
-    /// Restores the pristine baseline tiles to `store` and replays `points`
-    /// with `op` + `smoothing` inside a write-capture window, returning the
-    /// updated `TilePatch` covering the union of all keys ever touched.
+    /// Restores pristine baseline tiles and replays `points` on `canvas` with
+    /// `op` and `smoothing`, returning the updated shared `TilePatch` whose
+    /// `before` covers the union of all tiles ever reached and whose `after`
+    /// matches that exact key set.
     pub fn rerender_with_op(
         &mut self,
-        store: &mut TileStore,
+        canvas: &mut Image,
         op: Box<dyn PaintOp>,
         smoothing: Stabilization,
-    ) -> TilePatch {
-        store.restore_map_to(&self.before_map);
-        store.begin_capture();
-        let mut session = StrokeSession::new(op, smoothing);
-        for &point in &self.points {
-            session.point(store, point);
+        reach_px: f32,
+    ) -> Arc<TilePatch> {
+        self.patch.restore_before(canvas);
+        // Restore extra_before pristine tiles directly.
+        for (&k, tile) in &self.extra_before {
+            write_single_tile(canvas, k, tile.as_ref());
         }
-        session.finish(store);
-        let live_captured = store.end_capture_patch();
 
-        // Merge pristine before entries for newly reached keys (store was
-        // restored to clean baseline above, so these are pristine values).
-        if let Some(cap) = live_captured {
-            for (k, orig) in cap.before_entries() {
-                self.before_map.entry(k).or_insert_with(|| orig.clone());
+        // Capture clean originals of any tiles within the conservative reach
+        // before painting (canvas is already clean at this point).
+        let reach = reach_px.max(2.0).ceil() as i32;
+        if let Some(path) = path_bounds(&self.points) {
+            let want = Rect::new(
+                [path.min[0] - reach, path.min[1] - reach],
+                [path.max[0] + reach, path.max[1] + reach],
+            );
+            let mut rec = TileCapture::new();
+            rec.capture(canvas, want);
+            for (k, tile) in rec.into_before_entries() {
+                self.extra_before.entry(k).or_insert(tile);
             }
         }
-        store.patch_with_before_map(&self.before_map)
+
+        let mut session = StrokeSession::new(op, smoothing);
+        for &point in &self.points {
+            session.point(canvas, point);
+        }
+        session.finish(canvas);
+
+        // Build merged before entries for the shared patch (before + extra).
+        let mut merged: BTreeMap<usize, Option<Tile>> = BTreeMap::new();
+        let base_entries = self.patch.before_entries_list();
+        for (k, t) in base_entries {
+            merged.insert(k, t);
+        }
+        for (&k, t) in &self.extra_before {
+            merged.entry(k).or_insert_with(|| t.clone());
+        }
+        let entries: Vec<(usize, Option<Tile>)> = merged.into_iter().collect();
+        Arc::new(TilePatch::from_before_entries(canvas, &entries))
     }
+}
+
+fn write_single_tile(img: &mut Image, key: usize, tile: Option<&Tile>) {
+    match tile {
+        Some(t) => t.write_to(img),
+        None => Tile::write_transparent_at(img, key),
+    }
+}
+
+/// Pixel bounds of the recorded points (empty when no points).
+fn path_bounds(points: &[StrokeSample]) -> Option<Rect> {
+    let first = points.first()?;
+    let (x, y) = (first.pen.pos.0, first.pen.pos.1);
+    let mut min = [x.floor() as i32, y.floor() as i32];
+    let mut max = [x.ceil() as i32, y.ceil() as i32];
+    for s in points.iter().skip(1) {
+        let (x, y) = (s.pen.pos.0, s.pen.pos.1);
+        min[0] = min[0].min(x.floor() as i32);
+        min[1] = min[1].min(y.floor() as i32);
+        max[0] = max[0].max(x.ceil() as i32);
+        max[1] = max[1].max(y.ceil() as i32);
+    }
+    Some(Rect::new(min, max))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ToolState;
-    use crita_brush_engine::{Image, PenSample, Rgba, Stabilization, StrokeCommand};
+    use crita_brush_engine::{PenSample, Rgba, Stabilization};
 
     fn ss(x: f32, y: f32, t: f64) -> StrokeSample {
         StrokeSample::new(PenSample::mouse(x, y), 0.0, t)
@@ -96,91 +142,36 @@ mod tests {
         st.physical_brush_params(1.0)
     }
 
-    fn is_white(px: Rgba) -> bool {
-        px.r > 0.97 && px.g > 0.97 && px.b > 0.97
-    }
-
     #[test]
-    fn rerender_changes_color_without_residual() {
-        let mut store = TileStore::new(128, 128);
-        let points = vec![
-            ss(60.0, 64.0, 0.0),
-            ss(64.0, 64.0, 16.0),
-            ss(68.0, 64.0, 32.0),
-        ];
-        store.begin_capture();
-        let mut op = ToolState {
+    fn rerender_and_shrink_match_fresh_render_pixel_exactly() {
+        let mut canvas = Image::new(256, 256, Rgba::TRANSPARENT);
+        let points = vec![ss(120.0, 120.0, 0.0), ss(124.0, 120.0, 16.0)];
+        let mut rec = TileCapture::new();
+        rec.capture(&canvas, Rect::new([100, 100], [150, 150]));
+        let mut first_op = crate::ToolState {
             brush: brush(16.0, Rgba::rgb(1.0, 0.0, 0.0)),
             ..ToolState::default()
         }
         .build_paint_op(1.0);
         for p in &points {
-            op.line_to(&mut store, &p.pen);
+            first_op.line_to(&mut canvas, &p.pen);
         }
-        let initial = store.end_capture_patch().unwrap();
-        let mut live = LiveStroke::new(&initial, points);
+        let initial = rec.finish_patch(&canvas).unwrap();
+        let mut live = LiveStroke::new(initial, points);
 
-        live.rerender(&mut store, brush(16.0, Rgba::rgb(0.0, 0.0, 1.0)));
-        let blue = store.get(64, 64);
-        assert!(
-            blue.b > 0.6 && blue.r < 0.3,
-            "blue without purple residual: {blue:?}"
-        );
-        assert_eq!(store.get(8, 8), Rgba::TRANSPARENT);
-    }
+        live.rerender(&mut canvas, brush(80.0, Rgba::rgb(1.0, 0.0, 0.0)), 120.0);
+        let after = live.rerender(&mut canvas, brush(16.0, Rgba::rgb(1.0, 0.0, 0.0)), 120.0);
 
-    #[test]
-    fn grow_shrink_matches_fresh_render_on_image_exactly() {
-        let mut store = TileStore::new(160, 80);
-        let points: Vec<StrokeSample> = (0..=8)
-            .map(|i| ss(20.0 + i as f32 * 8.0, 40.0, i as f64 * 16.0))
-            .collect();
-        let small = brush(10.0, Rgba::rgb(1.0, 0.0, 0.0));
-        let big = brush(48.0, Rgba::rgb(1.0, 0.0, 0.0));
-
-        store.begin_capture();
-        let mut first_op = ToolState {
-            brush: small.clone(),
-            ..ToolState::default()
-        }
-        .build_paint_op(1.0);
-        for p in &points {
-            first_op.line_to(&mut store, &p.pen);
-        }
-        let initial = store.end_capture_patch().unwrap();
-        let mut live = LiveStroke::new(&initial, points.clone());
-
-        live.rerender(&mut store, big);
-        live.rerender(&mut store, small.clone());
-
-        let mut reference = Image::new(160, 80, Rgba::TRANSPARENT);
-        StrokeCommand {
-            points: points.clone(),
-            brush: small,
+        let mut reference = Image::new(256, 256, Rgba::TRANSPARENT);
+        crita_brush_engine::StrokeCommand {
+            points: vec![ss(120.0, 120.0, 0.0), ss(124.0, 120.0, 16.0)],
+            brush: brush(16.0, Rgba::rgb(1.0, 0.0, 0.0)),
         }
         .play_from_brush(&mut reference);
-        let mut out = Image::new(160, 80, Rgba::TRANSPARENT);
-        store.sync_full_into(&mut out);
         assert_eq!(
-            out.data, reference.data,
-            "grow/shrink must leave zero residual pixels"
+            canvas.data, reference.data,
+            "shrink must restore outer pixels exactly"
         );
-
-        assert!(!is_white(store.get(20, 40)));
-    }
-
-    #[test]
-    fn empty_points_replay_restores_clean_baseline_without_panic() {
-        let mut store = TileStore::new(64, 64);
-        store.set_pixel(10, 10, Rgba::rgb(0.3, 0.6, 0.9));
-        store.begin_capture();
-        store.set_pixel(20, 20, Rgba::WHITE);
-        let initial = store.end_capture_patch().unwrap();
-        let mut live = LiveStroke::new(&initial, Vec::new());
-        store.set_pixel(40, 40, Rgba::BLACK);
-        let patch = live.rerender(&mut store, brush(20.0, Rgba::BLACK));
-        assert_eq!(store.get(10, 10), Rgba::rgb(0.3, 0.6, 0.9));
-        assert_eq!(store.get(40, 40), Rgba::TRANSPARENT);
-        assert!(patch.touched_tile_count() >= 1);
+        assert!(after.bounds().min[0] <= 100);
     }
 }

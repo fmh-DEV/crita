@@ -61,26 +61,26 @@ impl CritaApp {
 
     fn undo(&mut self) {
         self.live_stroke = None;
-        if let Some(bounds) = self.history.undo(&mut self.tiles) {
-            self.present_rect(bounds);
+        if let Some(bounds) = self.history.undo(&mut self.canvas) {
+            self.mark_engine_rect(bounds);
         }
     }
 
     fn redo(&mut self) {
         self.live_stroke = None;
-        if let Some(bounds) = self.history.redo(&mut self.tiles) {
-            self.present_rect(bounds);
+        if let Some(bounds) = self.history.redo(&mut self.canvas) {
+            self.mark_engine_rect(bounds);
         }
     }
 
     fn clear_canvas(&mut self) {
         self.stroke = None;
         self.live_stroke = None;
-        if let Some(patch) = self.tiles.clear_patch() {
-            self.history.record_paint(patch);
+        self.stroke_recorder = None;
+        if let Some(patch) = crita_engine::TilePatch::clear_patch(&self.canvas) {
+            self.history.record_paint(std::sync::Arc::new(patch));
         }
-        self.tiles.clear();
-        self.tiles.sync_full_into(&mut self.canvas);
+        self.canvas.data.fill(crita_brush_engine::Rgba::TRANSPARENT);
         self.canvas_damage.mark_all(self.physical_size());
     }
 

@@ -119,16 +119,16 @@ current scope. Open questions live in docs/decisions/ (ADRs).
   `KisNode`/`KisImage` C++/Qt hierarchy verbatim, and never copy PhotoCraft's
   photo-editor flows or render shortcuts. Rule of thumb: "the artist sees it
   on the pixel?" → Krita/Crita-native; "Rust systems plumbing?" → PhotoCraft.
-- Document/Layers/Undo/Save (ADR-0028): `Document` and layer `TileStore`
-  (128-px sparse inline tiles implementing `Surface`, bitset write-capture) live
-  in `crita-engine`. One `History` journal (undo + redo) for DOCUMENT edits only
-  (paint `TilePatch` snapshots and reversible layer tree commands; never replay
-  ColorSmudge for redo, never `SetBrush` sliders). `.crita` v1 is a zip of JSON
-  manifest + non-empty
-  lossless f32 tiles (document pixels/metadata only, not tool drafts). Vertical slices
-  S1 (TileStore + unified History) → S2 (Layers + dirty-rect compositor + panel)
-  → S3 (Save/Open) → S4 (`apps/crita` binary). Eraser/Fill/Select tiles stay off
-  the toolbar until implemented on the canvas.
+- Document/Layers/Undo/Save (ADR-0028): paint runs directly on flat `Image`
+  (keeps `row_mut` slice fast path; no sparse `TileStore` wrapper on the paint
+  path); undo/redo stores 128-px `TilePatch` before/after snapshots over `Image`
+  with `max_scatter_reach_px` capture bound, in one `History` journal (undo +
+  redo) for DOCUMENT edits only (never `SetBrush` sliders, never replay
+  ColorSmudge for redo). `.crita` v1 is a zip of JSON manifest + lossless f32
+  tiles (document pixels/metadata only, not tool drafts; hardened anti-OOM
+  reads). Vertical slices: S1 (TilePatch + unified document History) → S2
+  (Layers + dirty-rect compositor + panel) → S3 (Save/Open) → S4 (`apps/crita`
+  binary). Eraser/Fill/Select stay off the toolbar until implemented on canvas.
 - Graph boundaries (ADR-0025): **in-memory, typed Rust structures** (layer tree,
   compositor, `Journal` undo, layer-dependency DAG) for the paint engine and
   layers; an **embedded graph DB (Grafeo)** only outside the paint loop, for the
@@ -151,8 +151,8 @@ current scope. Open questions live in docs/decisions/ (ADRs).
   smoothing; the editor edits a draft and the app commits `tools.setBrush`
   (validated, applied directly — tool state, NOT in document Ctrl+Z, Krita/CSP
   UX per ADR-0028). Document undo/redo is the single `History` journal of
-  paint patches / layer commands (before/after tile snapshots in `TileStore`,
-  captured from actual writes so Scatter never leaks; redo never replays
+  paint `TilePatch` before/after snapshots over `Image` (scatter-bounded
+  capture, redo never replays
   ColorSmudge). UI never writes `PixelBrushParams` directly. See ADR-0019.
 - Stroke smoothing is core, not UI: `brush-engine::smoothing` ports Krita's
   `KisToolFreehandHelper` (None/Basic/Weighted/Stabilizer/Pixel) and

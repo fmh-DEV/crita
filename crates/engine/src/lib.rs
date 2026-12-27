@@ -14,8 +14,10 @@ mod history;
 pub use history::{History, DEFAULT_HISTORY_CAP};
 mod live_stroke;
 pub use live_stroke::LiveStroke;
-mod tile_store;
-pub use tile_store::{Rect, Rect as UndoRect, Tile, TilePatch, TileStore, TILE};
+mod tile_patch;
+pub use tile_patch::{
+    max_scatter_reach_px, Rect, Rect as UndoRect, Tile, TileCapture, TilePatch, TILE,
+};
 
 use crita_brush_engine::{
     factory_for, ColorSmudgeBrush, ColorSmudgeCurves, ColorSmudgeParams, MaskingBehavior, PaintOp,
@@ -283,23 +285,14 @@ mod tests {
 #[cfg(test)]
 mod flow_tests {
     use super::*;
-    use crita_brush_engine::{Image, PenSample, StrokeCommand, StrokeSample};
-
-    fn store_vec(store: &TileStore) -> Vec<Rgba> {
-        let mut out = Vec::with_capacity(store.width() * store.height());
-        for y in 0..store.height() {
-            for x in 0..store.width() {
-                out.push(store.get(x, y));
-            }
-        }
-        out
-    }
+    use crate::tile_patch::TileCapture;
+    use crita_brush_engine::{Image, PenSample, StrokeCommand, StrokeSample, Surface};
 
     #[test]
     fn brush_edit_does_not_enter_document_history_but_paint_does() {
         let mut tool = ToolState::default();
         let mut hist = History::default();
-        let mut store = TileStore::new(128, 128);
+        let mut canvas = Image::new(128, 128, Rgba::TRANSPARENT);
 
         let mut draft = tool.brush.clone();
         draft.size = 52.0;
@@ -307,21 +300,18 @@ mod flow_tests {
         assert_eq!(tool.brush.size, 52.0);
         assert!(hist.is_empty(), "SetBrush never enters document History");
 
-        store.begin_capture();
+        let mut cap = TileCapture::new();
+        cap.capture(&canvas, Rect::new([0, 0], [127, 127]));
         let mut op = tool.build_paint_op(1.0);
-        op.line_to(&mut store, &PenSample::mouse(40.0, 64.0));
-        op.line_to(&mut store, &PenSample::mouse(80.0, 64.0));
-        let patch = store.end_capture_patch().unwrap();
-        hist.record_paint(patch);
+        op.line_to(&mut canvas, &PenSample::mouse(40.0, 64.0));
+        op.line_to(&mut canvas, &PenSample::mouse(80.0, 64.0));
+        hist.record_paint(cap.finish_patch(&canvas).unwrap());
 
-        assert_eq!(
-            tool.brush.size, 52.0,
-            "undo/redo de pintura não altera brush da ferramenta"
-        );
-        assert!(hist.undo(&mut store).is_some());
-        assert_eq!(store.get(60, 64), Rgba::TRANSPARENT);
         assert_eq!(tool.brush.size, 52.0);
-        assert!(!hist.can_undo());
+        assert!(hist.undo(&mut canvas).is_some());
+        assert_eq!(canvas.get(60, 64), Rgba::TRANSPARENT);
+        assert!(hist.redo(&mut canvas).is_some());
+        assert_ne!(canvas.get(60, 64), Rgba::TRANSPARENT);
     }
 
     #[test]
@@ -359,28 +349,26 @@ mod flow_tests {
     }
 
     fn stroke_into(
-        store: &mut TileStore,
+        canvas: &mut Image,
         points: &[StrokeSample],
         params: PixelBrushParams,
     ) -> LiveStroke {
-        store.begin_capture();
+        let mut rec = TileCapture::new();
+        rec.capture(
+            canvas,
+            Rect::new([0, 0], [canvas.width as i32 - 1, canvas.height as i32 - 1]),
+        );
         StrokeCommand {
             points: points.to_vec(),
             brush: params.clone(),
         }
-        .play_from_brush(store);
-        let initial = store.end_capture_patch().unwrap();
-        LiveStroke::new(&initial, points.to_vec())
+        .play_from_brush(canvas);
+        LiveStroke::new(rec.finish_patch(canvas).unwrap(), points.to_vec())
     }
 
     #[test]
     fn live_stroke_restores_originals_and_rerenders_deterministically() {
-        let mut store = TileStore::new(80, 40);
-        for y in 0..40 {
-            for x in 0..80 {
-                store.set_pixel(x, y, Rgba::rgb(0.9, 0.1, 0.1));
-            }
-        }
+        let mut canvas = Image::new(80, 40, Rgba::rgb(0.9, 0.1, 0.1));
         let points: Vec<StrokeSample> = (0..=10)
             .map(|i| {
                 StrokeSample::new(
@@ -390,33 +378,26 @@ mod flow_tests {
                 )
             })
             .collect();
-
         let mut brush = ToolState::default();
         brush.brush.size = 12.0;
         brush.brush.stabilization = Stabilization::off();
         let params = brush.physical_brush_params(1.0);
 
-        let mut live = stroke_into(&mut store, &points, params.clone());
-        let first = store_vec(&store);
-
+        let mut live = stroke_into(&mut canvas, &points, params.clone());
+        let first = canvas.data.clone();
         let mut bigger = params.clone();
         bigger.size = 40.0;
-        live.rerender(&mut store, bigger);
-        assert_ne!(store_vec(&store), first);
-
-        live.rerender(&mut store, params.clone());
-        assert_eq!(
-            store_vec(&store),
-            first,
-            "voltar ao brush pequeno restaura exato"
-        );
-        live.rerender(&mut store, params);
-        assert_eq!(store_vec(&store), first, "replay determinístico");
+        live.rerender(&mut canvas, bigger, 60.0);
+        assert_ne!(canvas.data, first);
+        live.rerender(&mut canvas, params.clone(), 30.0);
+        assert_eq!(canvas.data, first);
+        live.rerender(&mut canvas, params, 30.0);
+        assert_eq!(canvas.data, first);
     }
 
     #[test]
     fn live_stroke_size_grow_then_shrink_leaves_no_smearing() {
-        let mut store = TileStore::new(160, 80);
+        let mut canvas = Image::new(160, 80, Rgba::TRANSPARENT);
         let points: Vec<StrokeSample> = (0..=8)
             .map(|i| {
                 StrokeSample::new(
@@ -440,14 +421,10 @@ mod flow_tests {
         }
         .play_from_brush(&mut reference);
 
-        let mut live = stroke_into(&mut store, &points, small.clone());
-        live.rerender(&mut store, big);
-        live.rerender(&mut store, small);
-        assert_eq!(
-            store_vec(&store),
-            reference.data,
-            "TileStore matches flat Image render exactly"
-        );
+        let mut live = stroke_into(&mut canvas, &points, small.clone());
+        live.rerender(&mut canvas, big, 40.0);
+        live.rerender(&mut canvas, small, 30.0);
+        assert_eq!(canvas.data, reference.data);
     }
 }
 

@@ -608,10 +608,9 @@ mod command_tests {
         let mut app = make();
         for y in 10..40 {
             for x in 10..60 {
-                app.tiles.set_pixel(x, y, Rgba::rgb(0.0, 0.5, 0.0));
+                app.canvas.set_pixel(x, y, Rgba::rgb(0.0, 0.5, 0.0));
             }
         }
-        app.tiles.sync_full_into(&mut app.canvas);
         let painted = app.canvas.data.clone();
         app.dispatch(AppCommand::ClearCanvas);
         assert!(
@@ -916,6 +915,44 @@ mod incremental_undo_tests {
         assert_eq!(diffs, 0, "{msg}: {diffs} pixels differem");
     }
 
+    #[test]
+    fn high_scatter_stroke_undo_via_app_leaves_zero_residual() {
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 24.0;
+        draft.stabilization = Stabilization::off();
+        draft.scatter_option.is_checked = true;
+        draft.scatter_option.strength = 2.5;
+        draft.scatter_option.strength_max = 2.5;
+        draft.scatter_x = true;
+        draft.scatter_y = true;
+        app.tools.set_brush(draft.clone());
+        app.brush_editor.opts = draft;
+
+        let pristine = app.canvas.data.clone();
+        let ctx = egui::Context::default();
+        let h = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+        app.begin_stroke((cx - 50.0, h / 2.0), 0.0);
+        for i in 1..=15 {
+            app.continue_stroke((cx - 50.0 + i as f32 * 8.0, h / 2.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert_ne!(app.canvas.data, pristine);
+        assert_eq!(app.history.applied_len(), 1);
+
+        app.dispatch(crate::app::commands::AppCommand::Undo);
+        assert_same_canvas(
+            &pristine,
+            &app.canvas.data,
+            "undo com Scatter alto deve limpar 100% dos dabs",
+        );
+        app.dispatch(crate::app::commands::AppCommand::Redo);
+        assert_ne!(app.canvas.data, pristine, "redo repoe traco com scatter");
+    }
+
     /// A finished stroke pushes a *tile* undo entry (not a full-buffer copy), and
     /// undo restores exactly the pre-stroke pixels.
     #[test]
@@ -970,8 +1007,7 @@ mod incremental_undo_tests {
 
         // Pre-fill a corner the stroke will never touch.
         let (w, h) = (app.canvas.width, app.canvas.height);
-        app.tiles.set_pixel(w - 3, h - 3, Rgba::rgb(1.0, 0.0, 1.0));
-        app.tiles.sync_full_into(&mut app.canvas);
+        app.canvas.set_pixel(w - 3, h - 3, Rgba::rgb(1.0, 0.0, 1.0));
         let corner = app.canvas.get(w - 3, h - 3);
         let pristine = app.canvas.data.clone();
 

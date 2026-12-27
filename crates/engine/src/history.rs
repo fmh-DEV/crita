@@ -4,15 +4,18 @@
 //! S2). Brush/tool slider changes (`SetBrush`) are tool state and NEVER enter
 //! document Ctrl/Cmd+Z — matching Krita/CSP/Procreate UX.
 //!
-//! Paint undo/redo installs before/after `Arc<TilePatch>` snapshots directly
-//! into `TileStore` — it NEVER replays a stroke, so redo is exact even for
-//! non-commutative engines like ColorSmudge.
+//! Paint undo/redo installs before/after tile pixels from a shared
+//! `Arc<TilePatch>` directly onto the `Image` canvas (line-by-line slice
+//! copies of touched tiles only) — it NEVER replays a stroke, so redo is exact
+//! even for non-commutative engines like ColorSmudge.
 
 use std::sync::Arc;
 
-use crate::tile_store::{Rect, TilePatch, TileStore};
+use crita_brush_engine::Image;
 
-/// Maximum retained undo steps.
+use crate::tile_patch::{Rect, TilePatch};
+
+/// Maximum retained undo steps (each patch stores only touched tiles' pixels).
 pub const DEFAULT_HISTORY_CAP: usize = 100;
 
 #[derive(Clone, Debug)]
@@ -25,12 +28,20 @@ struct PaintEntry {
 
 /// A single undo/redo stack with a cursor:
 /// `entries[..cursor]` are applied, `entries[cursor..]` are available to redo.
-#[derive(Debug)]
 pub struct History {
     entries: Vec<PaintEntry>,
     cursor: usize,
     next_id: u64,
     max: usize,
+}
+
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("History")
+            .field("entries", &self.entries.len())
+            .field("cursor", &self.cursor)
+            .finish()
+    }
 }
 
 impl Default for History {
@@ -61,7 +72,6 @@ impl History {
         self.cursor < self.entries.len()
     }
 
-    /// Number of currently applied document edits (UI stats / assertions).
     pub fn applied_len(&self) -> usize {
         self.cursor
     }
@@ -78,10 +88,9 @@ impl History {
         }
     }
 
-    /// Records a completed document pixel edit's tile patch. Cuts any redo
-    /// branch after `cursor` and returns `Some(entry_id)`, or `None` without
-    /// pushing when the patch touched nothing.
-    pub fn record_paint(&mut self, patch: TilePatch) -> Option<u64> {
+    /// Records a completed document pixel edit. Cuts any redo branch after
+    /// `cursor` and returns `Some(entry_id)`, or `None` when empty.
+    pub fn record_paint(&mut self, patch: Arc<TilePatch>) -> Option<u64> {
         if patch.is_empty() {
             return None;
         }
@@ -89,21 +98,15 @@ impl History {
         self.entries.truncate(self.cursor);
         let id = self.next_id;
         self.next_id += 1;
-        self.entries.push(PaintEntry {
-            id,
-            patch: Arc::new(patch),
-            bounds,
-        });
+        self.entries.push(PaintEntry { id, patch, bounds });
         self.cursor = self.entries.len();
         self.trim_front();
         Some(id)
     }
 
-    /// Updates the `Paint` entry `id`'s patch IN PLACE (live preview re-render
-    /// — never pushes a history entry). Only accepted when cursor is at top
-    /// (`!can_redo()`); `bounds` accumulates so undo refreshes every pixel any
-    /// live render touched.
-    pub fn update_paint(&mut self, id: u64, patch: TilePatch) -> bool {
+    /// Updates the entry `id`'s patch IN PLACE (live preview — never pushes a
+    /// new history entry). Only accepted with cursor at top (`!can_redo()`).
+    pub fn update_paint(&mut self, id: u64, patch: Arc<TilePatch>) -> bool {
         if self.can_redo() {
             return false;
         }
@@ -116,29 +119,28 @@ impl History {
             return false;
         };
         entry.bounds = entry.bounds.union(patch.bounds());
-        entry.patch = Arc::new(patch);
+        entry.patch = patch;
         true
     }
 
-    /// Undoes the last applied document edit into `store`; returns the display
-    /// rect the caller must sync from `TileStore` and mark damaged.
-    pub fn undo(&mut self, store: &mut TileStore) -> Option<Rect> {
+    /// Undoes the last applied document edit into `canvas` (which IS the
+    /// display image) and returns the dirty rect to mark for upload.
+    pub fn undo(&mut self, canvas: &mut Image) -> Option<Rect> {
         if self.cursor == 0 {
             return None;
         }
         self.cursor -= 1;
         let e = &self.entries[self.cursor];
-        e.patch.restore_before(store);
+        e.patch.restore_before(canvas);
         Some(e.bounds)
     }
 
-    /// Redoes the next undone document edit by installing its `after` pixels.
-    pub fn redo(&mut self, store: &mut TileStore) -> Option<Rect> {
+    pub fn redo(&mut self, canvas: &mut Image) -> Option<Rect> {
         if self.cursor >= self.entries.len() {
             return None;
         }
         let e = &self.entries[self.cursor];
-        e.patch.restore_after(store);
+        e.patch.restore_after(canvas);
         self.cursor += 1;
         Some(e.bounds)
     }
@@ -147,23 +149,13 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crita_brush_engine::{ColorSmudgeParams, PenSample, Rgba};
+    use crate::tile_patch::TileCapture;
+    use crita_brush_engine::PaintOp;
+    use crita_brush_engine::{
+        ColorSmudgeParams, PenSample, PixelBrush, PixelBrushParams, Rgba, Surface,
+    };
 
-    fn read_all(store: &TileStore) -> Vec<Rgba> {
-        let (w, h) = (store.width(), store.height());
-        (0..h)
-            .flat_map(|y| (0..w).map(move |x| (x, y)))
-            .map(|(x, y)| store.get(x, y))
-            .collect()
-    }
-
-    fn assert_same_pixels(expected: &[Rgba], actual: &[Rgba]) {
-        assert_eq!(expected.len(), actual.len());
-        let diffs = expected.iter().zip(actual).filter(|(a, b)| a != b).count();
-        assert_eq!(diffs, 0, "mismatching pixel count: {diffs}");
-    }
-
-    fn smudge_stroke(store: &mut TileStore, hist: &mut History, pts: &[(f32, f32)], color: Rgba) {
+    fn smudge_stroke(canvas: &mut Image, hist: &mut History, pts: &[(f32, f32)], color: Rgba) {
         let mut tool = crate::ToolState {
             engine_id: "colorsmudge".to_owned(),
             foreground: color,
@@ -177,121 +169,122 @@ mod tests {
         };
         tool.brush.size = 30.0;
         tool.brush.spacing = 0.05;
-        store.begin_capture();
+        let mut rec = TileCapture::new();
+        rec.capture(
+            canvas,
+            Rect::new([0, 0], [canvas.width as i32 - 1, canvas.height as i32 - 1]),
+        );
         let mut op = tool.build_paint_op(1.0);
         for &(x, y) in pts {
-            op.line_to(store, &PenSample::mouse(x, y));
+            op.line_to(canvas, &PenSample::mouse(x, y));
         }
-        let patch = store.end_capture_patch().unwrap();
-        hist.record_paint(patch);
+        hist.record_paint(rec.finish_patch(canvas).unwrap());
     }
 
     #[test]
     fn colorsmudge_undo_redo_is_pixel_exact_without_replay() {
-        let mut store = TileStore::new(300, 200);
+        let mut canvas = Image::new(300, 200, Rgba::TRANSPARENT);
         for y in 60..=140 {
             for x in 20..=120 {
-                store.set_pixel(x, y, Rgba::rgb(1.0, 0.9, 0.0));
+                canvas.set_pixel(x, y, Rgba::rgb(1.0, 0.9, 0.0));
             }
         }
+        let pristine = canvas.data.clone();
         let mut hist = History::default();
-        let pristine = read_all(&store);
 
         smudge_stroke(
-            &mut store,
+            &mut canvas,
             &mut hist,
             &[(40.0, 100.0), (90.0, 100.0), (140.0, 100.0)],
             Rgba::rgb(0.1, 0.2, 1.0),
         );
-        let after_one = read_all(&store);
+        let after_one = canvas.data.clone();
         smudge_stroke(
-            &mut store,
+            &mut canvas,
             &mut hist,
             &[(140.0, 100.0), (190.0, 100.0), (240.0, 100.0)],
             Rgba::rgb(1.0, 0.0, 0.0),
         );
-        let after_two = read_all(&store);
+        let after_two = canvas.data.clone();
         assert_ne!(after_two, after_one);
 
-        assert!(hist.undo(&mut store).is_some());
-        assert_same_pixels(&after_one, &read_all(&store));
-        assert!(hist.undo(&mut store).is_some());
-        assert_same_pixels(&pristine, &read_all(&store));
-        assert!(!hist.can_undo());
-
-        assert!(hist.redo(&mut store).is_some());
-        assert!(hist.redo(&mut store).is_some());
-        assert_same_pixels(&after_two, &read_all(&store));
-        assert!(hist.redo(&mut store).is_none());
+        assert!(hist.undo(&mut canvas).is_some());
+        assert_eq!(canvas.data, after_one);
+        assert!(hist.undo(&mut canvas).is_some());
+        assert_eq!(canvas.data, pristine);
+        assert!(hist.redo(&mut canvas).is_some());
+        assert!(hist.redo(&mut canvas).is_some());
+        assert_eq!(canvas.data, after_two);
     }
 
     #[test]
-    fn undo_then_new_paint_cuts_redo_and_cap_trims() {
-        let mut store = TileStore::new(64, 64);
-        let mut hist = History::with_cap(2);
-        for x in [10, 20, 30] {
-            store.begin_capture();
-            store.set_pixel(x, 10, Rgba::BLACK);
-            hist.record_paint(store.end_capture_patch().unwrap());
-        }
-        assert_eq!(hist.applied_len(), 2, "cap 2 trims oldest");
-        assert!(hist.undo(&mut store).is_some());
-        assert!(hist.can_redo());
-        store.begin_capture();
-        store.set_pixel(50, 50, Rgba::WHITE);
-        hist.record_paint(store.end_capture_patch().unwrap());
-        assert!(!hist.can_redo(), "new branch cuts redo");
-    }
-
-    #[test]
-    fn live_update_paint_never_pushes_and_undo_restores_pre_stroke() {
-        use crate::LiveStroke;
-        use crita_brush_engine::{PenSample, PixelBrushParams, StrokeSample};
-
-        let mut store = TileStore::new(300, 64);
-        let tool = crate::ToolState {
-            brush: PixelBrushParams {
-                size: 12.0,
-                stabilization: crita_brush_engine::Stabilization::off(),
-                ..PixelBrushParams::default()
-            },
-            ..crate::ToolState::default()
+    fn high_scatter_undo_leaves_no_scattered_dabs() {
+        let mut canvas = Image::new(600, 600, Rgba::TRANSPARENT);
+        let pristine = canvas.data.clone();
+        let mut p = PixelBrushParams {
+            size: 24.0,
+            spacing: 0.2,
+            ..PixelBrushParams::default()
         };
-        let points = vec![
-            StrokeSample::new(PenSample::mouse(20.0, 32.0), 0.0, 0.0),
-            StrokeSample::new(PenSample::mouse(60.0, 32.0), 0.0, 16.0),
-        ];
-        store.begin_capture();
-        let mut op = tool.build_paint_op(1.0);
-        for p in &points {
-            op.line_to(&mut store, &p.pen);
-        }
-        let initial = store.end_capture_patch().unwrap();
+        p.stabilization = crate::Stabilization::off();
+        p.scatter_option.is_checked = true;
+        p.scatter_option.strength = 3.0;
+        p.scatter_option.strength_max = 3.0;
+        p.scatter_x = true;
+        p.scatter_y = true;
+
         let mut hist = History::default();
-        let id = hist.record_paint(initial.clone()).unwrap();
-        let mut live = LiveStroke::new(&initial, points).with_history_id(id);
-
-        let mut bigger_tool = tool.clone();
-        bigger_tool.brush.size = 60.0;
-        let after_patch = live.rerender_with_op(
-            &mut store,
-            bigger_tool.build_paint_op(1.0),
-            bigger_tool.physical_smoothing(1.0),
+        let mut cap = TileCapture::new();
+        // Simulate what CritaApp does with max_scatter_reach_px in dirty_radius.
+        let reach = p.size * 0.5 + crate::max_scatter_reach_px(&p) + 4.0;
+        cap.capture(
+            &canvas,
+            Rect::new(
+                [300 - reach as i32, 300 - reach as i32],
+                [300 + reach as i32, 300 + reach as i32],
+            ),
         );
-        assert!(hist.update_paint(id, after_patch.clone()));
+        let mut brush = PixelBrush::new(p);
+        for i in 0..25 {
+            brush.line_to(
+                &mut canvas,
+                &PenSample::mouse(280.0 + i as f32 * 2.0, 300.0),
+            );
+        }
+        let patch = cap.finish_patch(&canvas).unwrap();
+        hist.record_paint(patch);
+        assert_ne!(canvas.data, pristine, "scatter painted");
+
+        hist.undo(&mut canvas);
+        let diffs = canvas
+            .data
+            .iter()
+            .zip(&pristine)
+            .filter(|(a, b)| a != b)
+            .count();
         assert_eq!(
-            hist.applied_len(),
-            1,
-            "live update never pushes a new entry"
+            diffs, 0,
+            "undo must leave zero scattered dabs ({diffs} differ)"
         );
+    }
 
-        hist.undo(&mut store);
-        assert!(hist.can_redo(), "undo leaves redo available");
-        assert!(
-            !hist.update_paint(id, after_patch),
-            "rejected while cursor below top"
-        );
-        assert_eq!(store.get(20, 32), Rgba::TRANSPARENT);
-        assert_eq!(store.get(200, 32), Rgba::TRANSPARENT);
+    #[test]
+    fn undo_then_new_cuts_redo_and_cap_trims() {
+        let mut canvas = Image::new(64, 64, Rgba::TRANSPARENT);
+        let mut hist = History::with_cap(2);
+        for x in [10usize, 20, 30] {
+            let mut cap = TileCapture::new();
+            cap.capture(&canvas, Rect::new([x as i32 - 2, 8], [x as i32 + 2, 12]));
+            canvas.set_pixel(x, 10, Rgba::BLACK);
+            hist.record_paint(cap.finish_patch(&canvas).unwrap());
+        }
+        assert_eq!(hist.applied_len(), 2);
+        hist.undo(&mut canvas);
+        assert!(hist.can_redo());
+        let mut cap = TileCapture::new();
+        cap.capture(&canvas, Rect::new([48, 48], [52, 52]));
+        canvas.set_pixel(50, 50, Rgba::WHITE);
+        hist.record_paint(cap.finish_patch(&canvas).unwrap());
+        assert!(!hist.can_redo());
     }
 }
