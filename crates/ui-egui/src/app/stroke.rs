@@ -131,6 +131,9 @@ impl CritaApp {
         let radius = self.dirty_radius();
         let size = [self.canvas.width, self.canvas.height];
         let last = self.last_pos.unwrap_or(pos);
+        self.move_events_window = self.move_events_window.saturating_add(1);
+        self.moves_this_frame = self.moves_this_frame.saturating_add(1);
+        self.move_dist_window += f64::from((pos.0 - last.0).hypot(pos.1 - last.1));
         let mut dirty: Option<DirtyRect> = None;
         if let Some(rec) = self.stroke_recorder.as_mut() {
             let seg = DirtyRect::around(last, pos, radius, size);

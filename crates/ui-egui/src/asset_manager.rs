@@ -146,6 +146,12 @@ pub(crate) struct AssetManagerState {
     thumbs: std::collections::HashMap<(crita_assets::AssetId, u32), egui::TextureHandle>,
     /// A `.kpp` preset mapped this pass, for the app to install into the brush.
     pub(crate) preset_to_apply: Option<PendingPreset>,
+    /// Cross-engine preset refusal pending a switch action:
+    /// `(preset_id, target_engine_id, preset_name)`. Shown as an inline warning
+    /// with a "Switch engine & Apply" button instead of only a faint status line.
+    engine_mismatch: Option<(crita_assets::AssetId, String, String)>,
+    /// `(target_engine_id, preset_id)` requested by the mismatch banner button.
+    switch_engine_request: Option<(String, crita_assets::AssetId)>,
     /// Hide presets whose engine differs from the active engine (ADR-0002).
     /// On by default so the grid only shows applicable presets.
     only_compatible_presets: bool,
@@ -203,6 +209,8 @@ impl Default for AssetManagerState {
             new_tag: String::new(),
             thumbs: std::collections::HashMap::new(),
             preset_to_apply: None,
+            engine_mismatch: None,
+            switch_engine_request: None,
             only_compatible_presets: true,
             tags_cache: None,
             entries_cache: None,
@@ -219,6 +227,16 @@ impl AssetManagerState {
 
     pub(crate) fn set_status(&mut self, msg: impl Into<String>) {
         self.status = Some(msg.into());
+    }
+
+    pub(crate) fn take_engine_switch_request(&mut self) -> Option<(String, crita_assets::AssetId)> {
+        self.switch_engine_request.take()
+    }
+
+    pub(crate) fn request_engine_switch_for_mismatch(&mut self) {
+        if let Some((preset_id, target_engine, _)) = &self.engine_mismatch {
+            self.switch_engine_request = Some((target_engine.clone(), preset_id.clone()));
+        }
     }
 
     /// Test-only: the current status line.
@@ -367,6 +385,25 @@ pub(crate) fn show(
     });
     if let Some(status) = &state.status {
         ui.label(egui::RichText::new(status).small().weak());
+    }
+    if let Some((_, target_engine, preset_name)) = state.engine_mismatch.clone() {
+        let target_label = crita_brush_engine::factory_for(&target_engine)
+            .map(|f| f.name)
+            .unwrap_or(target_engine.as_str());
+        ui.label(
+            egui::RichText::new(format!(
+                "{} '{preset_name}'",
+                t("Preset uses another engine:")
+            ))
+            .color(egui::Color32::from_rgb(215, 120, 20))
+            .strong(),
+        );
+        if Button::new(format!("{}: {target_label}", t("Switch engine & Apply")))
+            .show(ui)
+            .clicked()
+        {
+            state.request_engine_switch_for_mismatch();
+        }
     }
     ui.separator();
 
@@ -801,7 +838,14 @@ fn inspector(
 /// Resolves and applies the asset into the active brush, choosing the action by
 /// kind; requests the app to install it. The app then shows the unsupported
 /// fields notice (for `.kpp`) and marks the asset used.
-fn apply_asset(
+fn target_engine_id_for(paintop_id: Option<&str>) -> Option<String> {
+    crita_brush_engine::registry()
+        .iter()
+        .find(|f| crita_assets::paintop_matches_engine(paintop_id, f.id))
+        .map(|f| f.id.to_owned())
+}
+
+pub(crate) fn apply_asset(
     id: &crita_assets::AssetId,
     assets: &mut BrushAssets,
     state: &mut AssetManagerState,
@@ -811,10 +855,13 @@ fn apply_asset(
     let Some(entry) = assets.entry(id) else {
         return;
     };
+    if matches!(entry.kind, AssetKind::BrushPreset) {
+        state.engine_mismatch = None;
+    }
     match entry.kind {
         AssetKind::BrushPreset => {
             // ADR-0002: never force a preset from another engine into the
-            // active one. Refuse with a clear status instead.
+            // active one. Refuse with a clear status + switch action instead.
             if !crita_assets::paintop_matches_engine(entry.paintop_id.as_deref(), active_engine_id)
             {
                 let preset_engine = entry
@@ -822,6 +869,9 @@ fn apply_asset(
                     .as_deref()
                     .map(crita_assets::paintop_display_name)
                     .unwrap_or("unknown engine");
+                if let Some(target) = target_engine_id_for(entry.paintop_id.as_deref()) {
+                    state.engine_mismatch = Some((id.clone(), target, entry.name.clone()));
+                }
                 state.set_status(format!(
                     "Cannot apply '{}': uses {} (active engine is {})",
                     entry.name,
@@ -836,6 +886,9 @@ fn apply_asset(
                     // even if the pre-check above somehow passed a stale flag.
                     if !applied.is_compatible {
                         let preset_engine = crita_assets::paintop_display_name(&applied.paintop_id);
+                        if let Some(target) = target_engine_id_for(Some(&applied.paintop_id)) {
+                            state.engine_mismatch = Some((id.clone(), target, entry.name.clone()));
+                        }
                         state.set_status(format!(
                             "Cannot apply '{}': uses {} (active engine is {})",
                             entry.name,

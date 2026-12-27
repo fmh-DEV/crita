@@ -6,6 +6,44 @@ use eframe::egui;
 
 use super::{CritaApp, DocPreset};
 
+/// Builds a clear user-facing warning when a `.kpp` ColorSmudge preset fell
+/// back from an unported strategy (LightnessMap / ImageStamp / GradientMap).
+pub(crate) fn strategy_fallback_notice(unsupported: &[String]) -> Option<String> {
+    let entry = unsupported
+        .iter()
+        .find(|s| s.contains("colorsmudge strategy"))?;
+    let after_prefix = entry
+        .split_once("colorsmudge strategy")
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(entry.as_str());
+    let strategy = after_prefix
+        .split_once(" (")
+        .map(|(name, _)| name)
+        .unwrap_or(after_prefix);
+    Some(
+        crate::i18n::t(
+            "Preset strategy runs in fallback (not the Krita strategy) — brush feel differs:",
+        ) + &format!(" {strategy}"),
+    )
+}
+
+/// True when the active ColorSmudge brush deposits ~no new colour (pure
+/// smudge/blender mode: curve gate off or scalar Color Rate at 0).
+pub(crate) fn is_pure_blender(tools: &crita_engine::ToolState) -> bool {
+    if tools.engine_id != "colorsmudge" {
+        return false;
+    }
+    let gated_off = tools
+        .colorsmudge_curves
+        .as_ref()
+        .is_some_and(|c| !c.color_rate.is_checked);
+    let scalar_zero = tools
+        .colorsmudge
+        .map(|p| p.color_rate <= 1e-4)
+        .unwrap_or(false);
+    gated_off || scalar_zero
+}
+
 impl CritaApp {
     pub(crate) fn reactivate_colorsmudge_gates(
         &mut self,
@@ -45,6 +83,25 @@ impl CritaApp {
         ui.add_space(4.0);
         ui.label(crate::i18n::t("Tool Settings"));
         ui.separator();
+        if is_colorsmudge {
+            if let Some(notice) = &self.preset_strategy_notice {
+                ui.label(
+                    egui::RichText::new(notice)
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(205, 125, 20)),
+                );
+            }
+            if is_pure_blender(&self.tools) {
+                ui.label(
+                    egui::RichText::new(crate::i18n::t(
+                        "Pure blender: drags existing canvas ink (Color Rate off/0). Raise Color Rate below to deposit new colour.",
+                    ))
+                    .small()
+                    .color(egui::Color32::from_rgb(180, 110, 25)),
+                );
+            }
+        }
         // CSP flow: Advanced Tool Settings marks options with an eye; those
         // appear here, in a fixed order, as compact controls.
         use crate::brush_editor::OptionId;

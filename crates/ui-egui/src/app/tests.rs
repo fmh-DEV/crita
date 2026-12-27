@@ -792,6 +792,170 @@ mod command_tests {
     }
 
     #[test]
+    fn colorsmudge_dirty_radius_covers_rotated_predefined_tip() {
+        let mut app = make();
+        app.tools.engine_id = "colorsmudge".to_owned();
+        let mut b = app.tools.brush.clone();
+        b.size = 196.0;
+        b.brush_type = crita_brush_engine::BrushType::Predefined;
+        b.sampled.bitmap = crita_brush_engine::GrayTile::from_u8(196, 124, vec![255u8; 196 * 124]);
+        b.tip.angle = std::f32::consts::FRAC_PI_4;
+        b.tip.ratio = 1.0;
+        b.rotation_option.is_checked = false;
+        app.tools.set_brush(b);
+        let r = app.dirty_radius();
+        // Half-extents (98, 62) at 45°: a*cos + b*sin = 113.14 px > 98 px radius.
+        assert!(
+            r >= 113.0,
+            "rotated non-square tip must not be clipped by dirty radius: got {r}"
+        );
+    }
+
+    #[test]
+    fn tool_group_select_colorsmudge_initializes_paintable_brush_and_keeps_last() {
+        use crita_brush_engine::{PenSample, StrokeSample, StrokeSession};
+        let mut app = make();
+        assert!(app.tools.colorsmudge.is_none());
+        app.select_brush_engine("colorsmudge");
+        assert_eq!(app.tools.engine_id, "colorsmudge");
+        assert!(app.tools.colorsmudge.is_some());
+
+        let paint_px = |app: &CritaApp| {
+            let mut cv = Image::new(400, 200, Rgba::TRANSPARENT);
+            let mut s = StrokeSession::new(
+                app.tools.build_paint_op(1.0),
+                app.tools.physical_smoothing(1.0),
+            );
+            s.point(
+                &mut cv,
+                StrokeSample::new(PenSample::mouse(60.0, 100.0), 0.0, 0.0),
+            );
+            s.point(
+                &mut cv,
+                StrokeSample::new(PenSample::mouse(320.0, 100.0), 0.0, 200.0),
+            );
+            s.finish(&mut cv);
+            cv.data.iter().filter(|p| p.a > 0.01).count()
+        };
+        assert!(
+            paint_px(&app) > 0,
+            "initial ColorSmudge brush paints without Apply"
+        );
+
+        app.tools.colorsmudge.as_mut().unwrap().color_rate = 0.77;
+        app.select_brush_engine("defaultbrush");
+        app.select_brush_engine("colorsmudge");
+        assert!((app.tools.colorsmudge.unwrap().color_rate - 0.77).abs() < 1e-6);
+    }
+
+    #[test]
+    fn colorsmudge_strategy_fallback_notice_and_pure_blender_hint() {
+        use super::super::tool_settings::{is_pure_blender, strategy_fallback_notice};
+        let raw = vec![
+            "colorsmudge strategy LightnessMap (KisColorSmudgeStrategyLightness) not ported; using Mask/MaskLegacy fallback".to_owned(),
+        ];
+        let notice = strategy_fallback_notice(&raw).expect("fallback notice");
+        assert!(notice.contains("LightnessMap"), "{notice}");
+        assert!(strategy_fallback_notice(&["MaskedBrush".to_owned()]).is_none());
+
+        let mut app = make();
+        app.tools.engine_id = "colorsmudge".to_owned();
+        app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            color_rate: 1.0,
+            ..Default::default()
+        });
+        let mut curves = crita_brush_engine::ColorSmudgeCurves::default();
+        curves.color_rate.is_checked = false;
+        app.tools.colorsmudge_curves = Some(Box::new(curves));
+        assert!(
+            is_pure_blender(&app.tools),
+            "unchecked ColorRate curve is a pure blender"
+        );
+        app.commit_tool_colorsmudge(
+            app.tools.colorsmudge.unwrap(),
+            crate::brush_editor::ColorSmudgeDirty {
+                color_rate: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !is_pure_blender(&app.tools),
+            "slider edit re-checks gate and clears hint"
+        );
+    }
+
+    #[test]
+    fn cross_engine_refusal_switches_engine_and_applies_preset() {
+        let root = std::env::temp_dir().join(format!(
+            "crita_cs_switch_test_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let presets_dir = root.join("paintoppresets");
+        std::fs::create_dir_all(&presets_dir).unwrap();
+        let xml = r#"<Preset name="CSDummy" paintopid="colorsmudge">
+            <param name="brush_definition" type="string"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator type="circle" diameter="20" ratio="1" spikes="2"/></Brush>]]></param>
+            <param name="ColorRateValue" type="string">0.6</param>
+            <param name="PressureColorRate" type="string">true</param>
+        </Preset>"#;
+        {
+            let file = std::fs::File::create(presets_dir.join("cs_dummy.kpp")).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 4, 4);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk("preset".to_string(), xml.to_string())
+                .unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[128u8; 16]).unwrap();
+        }
+        let mut assets = crate::brush_assets::BrushAssets::with_data_dir(
+            crita_assets::DataDir::at(root.join("data")),
+        );
+        assets.scan_external_dir(&presets_dir, "p");
+        let entry = assets
+            .list(crita_assets::AssetKind::BrushPreset, "", None)
+            .into_iter()
+            .find(|e| e.paintop_id.as_deref() == Some("colorsmudge"))
+            .expect("cs preset indexed");
+
+        let mut app = make();
+        app.brush_editor.assets = assets;
+        app.tools.engine_id = "defaultbrush".to_owned();
+        let mut apply = crate::asset_manager::AssetApply::None;
+        crate::asset_manager::apply_asset(
+            &entry.id,
+            &mut app.brush_editor.assets,
+            &mut app.asset_manager,
+            &mut apply,
+            "defaultbrush",
+        );
+        assert!(
+            app.asset_manager.preset_to_apply.is_none(),
+            "cross-engine refused"
+        );
+
+        // Button path: request switch for the refused preset, then app consumes it.
+        app.asset_manager.request_engine_switch_for_mismatch();
+        app.take_pending_engine_switch();
+        assert_eq!(
+            app.tools.engine_id, "colorsmudge",
+            "switched to preset engine"
+        );
+        assert!(
+            app.asset_manager.preset_to_apply.is_some(),
+            "preset now applied"
+        );
+        assert!(
+            app.asset_manager.take_engine_switch_request().is_none(),
+            "request consumed once"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn select_tool_sets_the_active_tool() {
         let mut app = make();
         assert_eq!(app.tool, Tool::Brush);

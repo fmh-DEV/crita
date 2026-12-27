@@ -245,9 +245,26 @@ pub struct CritaApp {
     pub(crate) import_picks: Vec<(craft::host::PickId, crate::app::file_import::ImportTarget)>,
     /// The docked CSP-style Asset Manager panel state.
     pub(crate) asset_manager: crate::asset_manager::AssetManagerState,
+    /// Persistent notice when the installed ColorSmudge preset fell back from
+    /// an unported strategy (cleared on next preset install).
+    pub(crate) preset_strategy_notice: Option<String>,
     pub(crate) line_ms_sum: f32,
     pub(crate) line_ms_worst: f32,
     pub(crate) line_n: u32,
+    /// Hot-path telemetry window (500 ms): raw move calls, their travelled
+    /// distance, frames that had moves, raster read/prefilter cost and active
+    /// frame intervals.
+    pub(crate) move_events_window: u32,
+    pub(crate) move_dist_window: f64,
+    pub(crate) moves_this_frame: u32,
+    pub(crate) active_frames_window: u32,
+    pub(crate) read_ms_window: f64,
+    pub(crate) read_px_window: u64,
+    pub(crate) read_calls_window: u64,
+    pub(crate) frame_ms_sum: f64,
+    pub(crate) frame_ms_worst: f32,
+    pub(crate) frame_dt_n: u32,
+    pub(crate) last_frame_tick: Option<Instant>,
     pub(crate) stats: String,
     pub(crate) stats_since: Instant,
 }
@@ -383,9 +400,21 @@ impl CritaApp {
             file_panels,
             import_picks: Vec::new(),
             asset_manager: crate::asset_manager::AssetManagerState::default(),
+            preset_strategy_notice: None,
             line_ms_sum: 0.0,
             line_ms_worst: 0.0,
             line_n: 0,
+            move_events_window: 0,
+            move_dist_window: 0.0,
+            moves_this_frame: 0,
+            active_frames_window: 0,
+            read_ms_window: 0.0,
+            read_px_window: 0,
+            read_calls_window: 0,
+            frame_ms_sum: 0.0,
+            frame_ms_worst: 0.0,
+            frame_dt_n: 0,
+            last_frame_tick: None,
             stats: "paint with the mouse or the pen".to_string(),
             stats_since: Instant::now(),
         }
@@ -458,7 +487,26 @@ impl CritaApp {
                 .tip
                 .max_alpha_half_extent(radius, self.brush_editor.opts.rotation_option.is_checked)
         } else {
-            radius
+            // ColorSmudge dabs stamp the sampled/predefined bitmap rotated by
+            // `tip.angle`: a non-square tip reaches beyond size/2 along its
+            // diagonal (`(a,b)` rotated half-extents), which plain `radius`
+            // clipped from display uploads at e.g. 45°.
+            let p = self.tools.physical_brush_params(1.0);
+            let (w, h) = (p.sampled.bitmap.width, p.sampled.bitmap.height);
+            if p.brush_type != crita_brush_engine::BrushType::Predefined || w == 0 || h == 0 {
+                p.tip
+                    .max_alpha_half_extent(radius, p.rotation_option.is_checked)
+            } else {
+                let maxwh = w.max(h) as f32;
+                let ax = (w as f32 / maxwh) * radius;
+                let ay = (h as f32 / maxwh) * radius;
+                if p.rotation_option.is_checked {
+                    (ax * ax + ay * ay).sqrt()
+                } else {
+                    let (sin, cos) = p.tip.angle.sin_cos();
+                    (ax * cos.abs() + ay * sin.abs()).max(ax * sin.abs() + ay * cos.abs())
+                }
+            }
         };
         // Scatter can land dabs far from the path point; include its proven max
         // reach so BOTH pre-paint tile capture and display damage cover them.
@@ -673,23 +721,79 @@ impl CritaApp {
     }
 
     pub(crate) fn tick_stats(&mut self, ctx: &egui::Context) {
+        // Runs once per frame from dock end-of-frame: track active frame
+        // intervals (excluding the 500 ms idle timer repaints) and drain the
+        // `RasterSource::read` counters accumulated since the last tick.
+        let now = Instant::now();
+        if let Some(prev) = self.last_frame_tick.replace(now) {
+            let dt_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+            if self.moves_this_frame > 0 || dt_ms < 100.0 {
+                self.frame_ms_sum += f64::from(dt_ms);
+                self.frame_ms_worst = self.frame_ms_worst.max(dt_ms);
+                self.frame_dt_n += 1;
+            }
+        }
+        if self.moves_this_frame > 0 {
+            self.active_frames_window += 1;
+        }
+        self.moves_this_frame = 0;
+        let (read_ns, read_px, read_calls) = self.canvas_damage.take_read_stats();
+        self.read_ms_window += (read_ns as f64) / 1e6;
+        self.read_px_window = self.read_px_window.saturating_add(read_px);
+        self.read_calls_window = self.read_calls_window.saturating_add(read_calls);
+
         if self.stats_since.elapsed() >= Duration::from_millis(500) {
             let avg = if self.line_n > 0 {
                 self.line_ms_sum / self.line_n as f32
             } else {
                 0.0
             };
+            let moves_per_frame = if self.active_frames_window > 0 {
+                f64::from(self.move_events_window) / f64::from(self.active_frames_window)
+            } else {
+                0.0
+            };
+            let avg_seg_px = if self.move_events_window > 0 {
+                self.move_dist_window / f64::from(self.move_events_window)
+            } else {
+                0.0
+            };
+            let canvas_px = (self.canvas.width * self.canvas.height).max(1) as f64;
+            let avg_read_pct = if self.read_calls_window > 0 {
+                (self.read_px_window as f64 / self.read_calls_window as f64) / canvas_px * 100.0
+            } else {
+                0.0
+            };
+            let frame_avg = if self.frame_dt_n > 0 {
+                (self.frame_ms_sum / f64::from(self.frame_dt_n)) as f32
+            } else {
+                0.0
+            };
             self.stats = format!(
-                "engine: avg {:.2} ms/line | worst {:.2} ms | n={} | undo: {}",
+                "engine: {:.2}/{:.1}ms | read: {:.2}ms ({:.1}%area) | mv/f: {:.1} ({:.1}px) | frame: {:.1}/{:.1}ms | undo: {}",
                 avg,
                 self.line_ms_worst,
-                self.line_n,
+                self.read_ms_window,
+                avg_read_pct,
+                moves_per_frame,
+                avg_seg_px,
+                frame_avg,
+                self.frame_ms_worst,
                 self.history.applied_len()
             );
             self.line_ms_sum = 0.0;
             self.line_ms_worst = 0.0;
             self.line_n = 0;
-            self.stats_since = Instant::now();
+            self.move_events_window = 0;
+            self.move_dist_window = 0.0;
+            self.active_frames_window = 0;
+            self.read_ms_window = 0.0;
+            self.read_px_window = 0;
+            self.read_calls_window = 0;
+            self.frame_ms_sum = 0.0;
+            self.frame_ms_worst = 0.0;
+            self.frame_dt_n = 0;
+            self.stats_since = now;
         }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -856,11 +960,14 @@ impl CritaApp {
             &mut self.brush_editor.assets,
             &active_engine,
         );
+        self.take_pending_engine_switch();
 
         // A `.kpp` preset mapped by the panel is installed into the active brush.
-        if let Some((params, colorsmudge, colorsmudge_curves, _unsupported, name)) =
+        if let Some((params, colorsmudge, colorsmudge_curves, unsupported, name)) =
             self.asset_manager.preset_to_apply.take()
         {
+            self.preset_strategy_notice =
+                super::tool_settings::strategy_fallback_notice(&unsupported);
             // Preserve the current colour (foreground comes from the picker).
             let color = self.brush_editor.opts.color;
             self.brush_editor.opts = params;
@@ -967,6 +1074,47 @@ impl CritaApp {
         }
     }
 
+    pub(crate) fn take_pending_engine_switch(&mut self) {
+        let Some((target_engine, preset_id)) = self.asset_manager.take_engine_switch_request()
+        else {
+            return;
+        };
+        self.tools.engine_id = target_engine.clone();
+        let mut apply = crate::asset_manager::AssetApply::None;
+        crate::asset_manager::apply_asset(
+            &preset_id,
+            &mut self.brush_editor.assets,
+            &mut self.asset_manager,
+            &mut apply,
+            &target_engine,
+        );
+        if let crate::asset_manager::AssetApply::Applied { id } = apply {
+            self.apply_asset_to_brush(&id);
+        }
+    }
+
+    pub(crate) fn select_brush_engine(&mut self, engine_id: &str) {
+        self.tools.engine_id = engine_id.to_string();
+        if engine_id == "colorsmudge" {
+            // Entering Color Smudge without ever applying a `.kpp` must already
+            // paint (scalars apply directly when `colorsmudge_curves` is None),
+            // and re-entering must keep the user's last smudge preset.
+            if self.tools.colorsmudge.is_none() {
+                self.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
+                    krita_engine: true,
+                    ..Default::default()
+                });
+                self.tools.colorsmudge_curves = None;
+            }
+            if let Some(cs) = self.tools.colorsmudge {
+                self.brush_editor.colorsmudge = cs;
+                self.brush_editor.colorsmudge_dirty = false;
+                self.brush_editor.colorsmudge_dirty_flags =
+                    crate::brush_editor::ColorSmudgeDirty::default();
+            }
+        }
+    }
+
     pub(crate) fn tool_group_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.label(crate::i18n::t("Brushes"));
@@ -976,7 +1124,7 @@ impl CritaApp {
                 .selectable_label(self.tools.engine_id == factory.id, factory.name)
                 .clicked()
             {
-                self.tools.engine_id = factory.id.to_string();
+                self.select_brush_engine(factory.id);
             }
         }
     }

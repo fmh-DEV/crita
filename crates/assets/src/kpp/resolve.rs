@@ -25,13 +25,31 @@ fn file_cache_key(path: &Path) -> Option<FileCacheKey> {
 }
 
 /// Small bounded LRU for prepared tips: a multi-frame `.gih` can weigh tens of
-/// MB in RAM, so unbounded caching would blow memory across large libraries.
+/// MB in RAM, so caching is capped by BOTH entry count and estimated bitmap
+/// bytes (RAM stays bounded even after the user switches back to Pixel Brush).
 const MAX_CACHED_TIPS: usize = 8;
+const MAX_CACHED_TIP_BYTES: usize = 128 * 1024 * 1024;
+
+fn estimated_tip_bytes(t: &crate::PreparedBrushTip) -> usize {
+    let gray = |w: u32, h: u32| (w as usize).saturating_mul(h as usize);
+    let mut b = gray(t.bitmap.width, t.bitmap.height);
+    if let Some(cb) = &t.color_bitmap {
+        b = b.saturating_add(gray(cb.width, cb.height).saturating_mul(4));
+    }
+    for f in t.frames.iter() {
+        b = b.saturating_add(gray(f.width, f.height));
+    }
+    for cf in t.color_frames.iter().flatten() {
+        b = b.saturating_add(gray(cf.width, cf.height).saturating_mul(4));
+    }
+    b
+}
 
 #[derive(Default)]
 struct TipCache {
     map: HashMap<FileCacheKey, crate::PreparedBrushTip>,
     lru: VecDeque<FileCacheKey>,
+    bytes: usize,
 }
 
 impl TipCache {
@@ -45,15 +63,37 @@ impl TipCache {
     }
 
     fn insert(&mut self, key: FileCacheKey, tip: crate::PreparedBrushTip) {
+        self.insert_bounded(key, tip, MAX_CACHED_TIPS, MAX_CACHED_TIP_BYTES);
+    }
+
+    fn insert_bounded(
+        &mut self,
+        key: FileCacheKey,
+        tip: crate::PreparedBrushTip,
+        max_items: usize,
+        max_bytes: usize,
+    ) {
+        let new_bytes = estimated_tip_bytes(&tip);
+        if new_bytes > max_bytes || max_items == 0 {
+            return;
+        }
         self.lru.retain(|k| k != &key);
-        self.map.insert(key.clone(), tip);
+        if let Some(old) = self.map.insert(key.clone(), tip) {
+            self.bytes = self.bytes.saturating_sub(estimated_tip_bytes(&old));
+        }
+        self.bytes = self.bytes.saturating_add(new_bytes);
         self.lru.push_back(key);
-        while self.map.len() > MAX_CACHED_TIPS {
+        while self.map.len() > max_items || self.bytes > max_bytes {
             match self.lru.pop_front() {
                 Some(oldest) => {
-                    self.map.remove(&oldest);
+                    if let Some(evicted) = self.map.remove(&oldest) {
+                        self.bytes = self.bytes.saturating_sub(estimated_tip_bytes(&evicted));
+                    }
                 }
-                None => break,
+                None => {
+                    self.bytes = 0;
+                    break;
+                }
             }
         }
     }
@@ -407,10 +447,54 @@ mod tests {
             "touched key survived eviction"
         );
 
+        // Byte budget evicts before item count when items are large.
+        let mut budget_cache = TipCache::default();
+        let one = estimated_tip_bytes(
+            &crate::prepare_tip(
+                crate::AssetId::from_raw("b"),
+                "b".into(),
+                &dir.join("tip_00.gbr"),
+            )
+            .unwrap(),
+        );
+        let budget = one * 2; // room for 2 tips by bytes, max_items allows 8
+        for (i, k) in keys.iter().take(4).enumerate() {
+            let tip = crate::prepare_tip(
+                crate::AssetId::from_raw("b"),
+                format!("b{i}"),
+                &dir.join(format!("tip_{i:02}.gbr")),
+            )
+            .unwrap();
+            budget_cache.insert_bounded(k.clone(), tip, 8, budget);
+        }
+        assert_eq!(budget_cache.map.len(), 2);
+        assert!(budget_cache.bytes <= budget);
+        // A single item larger than the byte budget is not cached at all.
+        budget_cache.insert_bounded(
+            keys[0].clone(),
+            {
+                let mut big = crate::prepare_tip(
+                    crate::AssetId::from_raw("b"),
+                    "big".into(),
+                    &dir.join("tip_00.gbr"),
+                )
+                .unwrap();
+                big.bitmap = crita_brush_engine::GrayTile::from_u8(64, 64, vec![1u8; 64 * 64]);
+                big
+            },
+            8,
+            budget,
+        );
+        assert!(!budget_cache.map.contains_key(&keys[0]) || budget_cache.bytes <= budget);
+        assert!(budget_cache.bytes <= budget);
+
         // Global process-wide cache also never exceeds the bound.
         let global = tip_cache().lock().unwrap();
         assert_eq!(global.map.len(), global.lru.len());
         assert!(global.map.len() <= MAX_CACHED_TIPS);
+        let sum_bytes: usize = global.map.values().map(estimated_tip_bytes).sum();
+        assert_eq!(sum_bytes, global.bytes);
+        assert!(global.bytes <= MAX_CACHED_TIP_BYTES);
         drop(global);
         let _ = std::fs::remove_dir_all(&dir);
     }

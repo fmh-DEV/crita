@@ -14,7 +14,9 @@
 //! * Internal folder `CRITA_ASSETS_DIR` or `<cwd>/assets` (Crita's own layout).
 //! * External Krita folders (`CRITA_KRITA_DIR` / OS defaults), read-only.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crita_assets::{
     AssetFilter, AssetFormat, AssetId, AssetKind, AssetMetadata, AssetOrigin, BundleError, Catalog,
@@ -105,6 +107,105 @@ pub struct BrushAssets {
     /// mark-used/library toggle). The Asset Manager caches its tag list and
     /// query results keyed on this, so an idle frame never re-queries.
     generation: u64,
+    /// Bounded LRU of mapped `.kpp` presets, keyed by `(path, len, mtime_secs)`:
+    /// skips re-inflating 27–75 MB XML text chunks and re-parsing roxmltree on
+    /// every preset switch (bitmaps inside stay `Arc`-shared).
+    preset_cache: PresetCache,
+}
+
+type PresetKey = (PathBuf, u64, u64);
+
+const MAX_CACHED_PRESETS: usize = 8;
+const MAX_PRESET_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Default)]
+struct PresetCache {
+    map: HashMap<PresetKey, AppliedPreset>,
+    lru: VecDeque<PresetKey>,
+    bytes: usize,
+    #[cfg(test)]
+    hits: u64,
+}
+
+fn estimated_applied_bytes(p: &AppliedPreset) -> usize {
+    let gray = |w: u32, h: u32| (w as usize).saturating_mul(h as usize);
+    let s = &p.params.sampled;
+    let mut b = gray(s.bitmap.width, s.bitmap.height);
+    if let Some(cb) = &s.color_bitmap {
+        b = b.saturating_add(gray(cb.width, cb.height).saturating_mul(4));
+    }
+    for f in s.frames.iter() {
+        b = b.saturating_add(gray(f.width, f.height));
+    }
+    for cf in s.color_frames.iter().flatten() {
+        b = b.saturating_add(gray(cf.width, cf.height).saturating_mul(4));
+    }
+    if let Some(tb) = &p.params.texture.bitmap {
+        b = b.saturating_add(gray(tb.width, tb.height));
+    }
+    b
+}
+
+impl PresetCache {
+    fn get(&mut self, key: &PresetKey) -> Option<AppliedPreset> {
+        let hit = self.map.get(key).cloned();
+        if hit.is_some() {
+            self.lru.retain(|k| k != key);
+            self.lru.push_back(key.clone());
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+        }
+        hit
+    }
+
+    fn insert(&mut self, key: PresetKey, p: AppliedPreset) {
+        self.insert_bounded(key, p, MAX_CACHED_PRESETS, MAX_PRESET_CACHE_BYTES);
+    }
+
+    fn insert_bounded(
+        &mut self,
+        key: PresetKey,
+        p: AppliedPreset,
+        max_items: usize,
+        max_bytes: usize,
+    ) {
+        let nb = estimated_applied_bytes(&p);
+        if nb > max_bytes || max_items == 0 {
+            return;
+        }
+        self.lru.retain(|k| k != &key);
+        if let Some(old) = self.map.insert(key.clone(), p) {
+            self.bytes = self.bytes.saturating_sub(estimated_applied_bytes(&old));
+        }
+        self.bytes = self.bytes.saturating_add(nb);
+        self.lru.push_back(key);
+        while self.map.len() > max_items || self.bytes > max_bytes {
+            match self.lru.pop_front() {
+                Some(oldest) => {
+                    if let Some(ev) = self.map.remove(&oldest) {
+                        self.bytes = self.bytes.saturating_sub(estimated_applied_bytes(&ev));
+                    }
+                }
+                None => {
+                    self.bytes = 0;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn preset_cache_key(path: &Path) -> Option<PresetKey> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((path.to_path_buf(), md.len(), mtime))
 }
 
 impl BrushAssets {
@@ -211,6 +312,7 @@ impl BrushAssets {
             roots: Vec::new(),
             internal_root: None,
             generation: 0,
+            preset_cache: PresetCache::default(),
         }
     }
 
@@ -559,6 +661,17 @@ impl BrushAssets {
         // The preset's engine (from the header) decides compatibility (ADR-0002).
         let is_compatible =
             crita_assets::paintop_matches_engine(meta.paintop_id.as_deref(), active_engine_id);
+        let key = preset_cache_key(&meta.source);
+        if let Some(k) = &key {
+            if let Some(mut hit) = self.preset_cache.get(k) {
+                hit.is_compatible = is_compatible;
+                if is_compatible {
+                    self.catalog.mark_used(id, now_unix());
+                    self.save_user_meta();
+                }
+                return Ok(hit);
+            }
+        }
         match crita_assets::import_kpp_typed(&meta.source, &mut self.catalog) {
             Ok((preset, report)) => {
                 if is_compatible {
@@ -578,7 +691,7 @@ impl BrushAssets {
                         (*fallback, None, None)
                     }
                 };
-                Ok(AppliedPreset {
+                let applied = AppliedPreset {
                     params,
                     colorsmudge,
                     colorsmudge_curves,
@@ -590,7 +703,11 @@ impl BrushAssets {
                         .clone()
                         .unwrap_or_else(|| report.paintop_id.clone()),
                     is_compatible,
-                })
+                };
+                if let Some(k) = key {
+                    self.preset_cache.insert(k, applied.clone());
+                }
+                Ok(applied)
             }
             Err(e) => {
                 let _: KppError = e;
@@ -820,6 +937,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn apply_kpp_caches_mapped_preset_and_recomputes_compatibility() {
+        let root = temp("preset_cache_hit");
+        let tips = root.join("tips");
+        let presets = root.join("paintoppresets");
+        std::fs::create_dir_all(&tips).unwrap();
+        std::fs::create_dir_all(&presets).unwrap();
+        write_png(
+            &tips.join("cache_tip.png"),
+            4,
+            4,
+            &[
+                0, 64, 128, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            ],
+        );
+        let xml = r#"<Preset name="CachePreset" paintopid="paintbrush">
+            <param name="brush_definition" type="string"><![CDATA[<Brush type="png_brush" filename="cache_tip.png" spacing="0.1" scale="1"/>]]></param>
+        </Preset>"#;
+        let kpp_path = presets.join("cache_preset.kpp");
+        {
+            let file = std::fs::File::create(&kpp_path).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 4, 4);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk("preset".to_string(), xml.to_string())
+                .unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[128u8; 16]).unwrap();
+        }
+        let mut assets = BrushAssets::with_data_dir(crita_assets::DataDir::at(root.join("data")));
+        assets.scan_external_dir(&tips, "tips");
+        assets.scan_external_dir(&presets, "presets");
+        let entry = assets
+            .list(AssetKind::BrushPreset, "", None)
+            .into_iter()
+            .find(|e| e.paintop_id.as_deref() == Some("paintbrush"))
+            .expect("preset indexed");
+        assert_eq!(assets.preset_cache.hits, 0);
+        let first = assets.apply_kpp(&entry.id, "defaultbrush").unwrap();
+        assert!(first.is_compatible);
+        assert_eq!(assets.preset_cache.hits, 0);
+        // Re-apply with a different active engine (incompatible): cache hit still
+        // recomputes `is_compatible` and does not mark used when incompatible.
+        let second = assets.apply_kpp(&entry.id, "colorsmudge").unwrap();
+        assert_eq!(
+            assets.preset_cache.hits, 1,
+            "second apply hits mapped preset cache"
+        );
+        assert!(!second.is_compatible, "is_compatible recomputed per call");
+        assert_eq!(first.params.size, second.params.size);
+        // And back on matching engine it is compatible again and marks used.
+        let third = assets.apply_kpp(&entry.id, "defaultbrush").unwrap();
+        assert!(third.is_compatible);
+        assert_eq!(assets.preset_cache.hits, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preset_cache_bounded_by_items_and_bytes() {
+        let mut cache = PresetCache::default();
+        let base = AppliedPreset {
+            params: PixelBrushParams {
+                sampled: SampledTip {
+                    bitmap: GrayTile::from_u8(64, 64, vec![255u8; 64 * 64]),
+                    ..SampledTip::default()
+                },
+                ..PixelBrushParams::default()
+            },
+            colorsmudge: None,
+            colorsmudge_curves: None,
+            unsupported_fields: Vec::new(),
+            warnings: Vec::new(),
+            unmapped_keys: Vec::new(),
+            paintop_id: "paintbrush".into(),
+            is_compatible: true,
+        };
+        let one = estimated_applied_bytes(&base);
+        assert!(one >= 4096);
+        let budget = one * 2;
+        for i in 0..5u8 {
+            let key = (PathBuf::from(format!("/tmp/p{i}.kpp")), 1, 1);
+            cache.insert_bounded(key, base.clone(), 8, budget);
+        }
+        assert_eq!(
+            cache.map.len(),
+            2,
+            "byte budget caps entries at 2 despite max_items=8"
+        );
+        assert!(cache.bytes <= budget);
+        // Oversized single entry is never inserted.
+        let huge = (PathBuf::from("/tmp/huge.kpp"), 1, 1);
+        cache.insert_bounded(huge.clone(), base, 8, one / 2);
+        assert!(!cache.map.contains_key(&huge));
+        assert!(cache.bytes <= budget);
     }
 
     #[test]

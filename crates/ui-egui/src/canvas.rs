@@ -57,6 +57,25 @@ pub struct CanvasDamage {
     /// Highest revision a display has asked about; changes at or below it can
     /// be dropped.
     seen: std::cell::Cell<u64>,
+    /// Read/prefilter telemetry accumulated from `RasterSource::read` (`&self`)
+    /// and drained by the app's per-frame stats tick.
+    read_ns: std::cell::Cell<u64>,
+    read_px: std::cell::Cell<u64>,
+    read_calls: std::cell::Cell<u64>,
+}
+
+impl CanvasDamage {
+    pub fn take_read_stats(&self) -> (u64, u64, u64) {
+        let out = (
+            self.read_ns.get(),
+            self.read_px.get(),
+            self.read_calls.get(),
+        );
+        self.read_ns.set(0);
+        self.read_px.set(0);
+        self.read_calls.set(0);
+        out
+    }
 }
 
 impl CanvasDamage {
@@ -191,6 +210,26 @@ impl RasterSource for CanvasSource<'_> {
     }
 
     fn read(&self, region: CraftPixelRect, factor: u32, out: &mut egui::ColorImage) {
+        let t0 = std::time::Instant::now();
+        self.read_region(region, factor, out);
+        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.damage
+            .read_ns
+            .set(self.damage.read_ns.get().saturating_add(ns));
+        self.damage.read_px.set(
+            self.damage
+                .read_px
+                .get()
+                .saturating_add((out.size[0] as u64).saturating_mul(out.size[1] as u64)),
+        );
+        self.damage
+            .read_calls
+            .set(self.damage.read_calls.get().saturating_add(1));
+    }
+}
+
+impl<'a> CanvasSource<'a> {
+    fn read_region(&self, region: CraftPixelRect, factor: u32, out: &mut egui::ColorImage) {
         // `region`/`factor` are in physical document pixels.
         let region = RenderPixelRect::new(region.x0, region.y0, region.x1, region.y1);
         // Fast path: no prefilter and no reduction (100 % or zoomed in). Read the
@@ -501,6 +540,28 @@ mod tests {
             [9, 9],
             "out = tamanho pedido, transparência fora do documento"
         );
+    }
+
+    #[test]
+    fn raster_read_stats_accumulate_and_drain_once() {
+        use craft::ui::canvas::RasterSource as _;
+        let img = Image::new(64, 64, Rgba::TRANSPARENT);
+        let mut damage = CanvasDamage::new();
+        damage.mark(DirtyRect {
+            min: [0, 0],
+            max: [15, 15],
+        });
+        let mut out = egui::ColorImage::default();
+        {
+            let src = CanvasSource::new(&img, &damage, 1);
+            let _rev = src.revision();
+            src.read(CraftPixelRect::new(0, 0, 16, 16), 1, &mut out);
+        }
+        let (ns, px, calls) = damage.take_read_stats();
+        assert!(ns > 0);
+        assert_eq!(px, 16 * 16);
+        assert_eq!(calls, 1);
+        assert_eq!(damage.take_read_stats(), (0, 0, 0), "drain resets counters");
     }
 
     #[test]
