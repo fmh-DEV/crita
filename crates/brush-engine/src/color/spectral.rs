@@ -94,9 +94,6 @@ const XYZ_RGB: [[f64; 3]; 3] = [
     [0.05568392, -0.20417438, 1.05799454],
 ];
 
-/// Mistura de pigmento entre duas cores sRGB encodadas 0..1; `t` e a
-/// fracao de `b` (0 → `a`, 1 → `b`). Saida sRGB 0..1 (fora de gamut e
-/// clampada, como no `spectral.py`). Alpha nao participa.
 /// Precomputed 38-band reflectance, K/S ratios and CIE Y luminance for one
 /// constant sRGB color (bit-exact with calling `spectral_mix` repeatedly).
 #[derive(Clone, Copy, Debug)]

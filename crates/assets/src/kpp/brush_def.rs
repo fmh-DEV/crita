@@ -28,7 +28,22 @@ pub(crate) fn map_brush_definition(
     // Krita stores `<Brush angle>` in RADIANS (e.g. 0.174533 = 10°, 1.5708 = 90°),
     // not degrees — so it is assigned to `tip.angle` (already radians) as-is.
     let angle_rad = brush.attribute("angle").and_then(|s| s.parse::<f32>().ok());
-    let scale = brush.attribute("scale").and_then(|s| s.parse::<f32>().ok());
+    let brush_version = brush
+        .attribute("BrushVersion")
+        .or_else(|| brush.attribute("brushVersion"))
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let scale = brush
+        .attribute("scale")
+        .and_then(|s| s.parse::<f32>().ok())
+        .map(|sc| {
+            // Krita `libs/brush/kis_predefined_brush_factory.cpp:109-111`: legacy
+            // `BrushVersion="1"` predefined brushes store half the v2 scale.
+            if brush_version == Some(1) {
+                sc * 2.0
+            } else {
+                sc
+            }
+        });
 
     let is_gbr = filename.to_ascii_lowercase().ends_with(".gbr");
     let is_gih = filename.to_ascii_lowercase().ends_with(".gih");

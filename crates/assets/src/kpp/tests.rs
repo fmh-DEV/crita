@@ -1537,6 +1537,45 @@ fn predefined_size_is_scale_times_natural_tip_diameter() {
 }
 
 #[test]
+fn brush_version_1_doubles_predefined_scale_only() {
+    let dir = std::env::temp_dir().join("crita_brush_version_scale_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tip_path = dir.join("chisel.gbr");
+    let px: Vec<u8> = (0..(40 * 20)).map(|i| (i % 256) as u8).collect();
+    let gbr = crate::format::tests::gbr_bytes(40, 20, 1, 10, &px);
+    std::fs::write(&tip_path, &gbr).unwrap();
+
+    let mut cat = Catalog::default();
+    cat.index_single_file(&tip_path, Some(crate::AssetKind::BrushTip), &[])
+        .unwrap();
+
+    let make_xml = |version_attr: &str| {
+        format!(
+            r#"<Preset paintopid="paintbrush" name="Predef">
+            <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="chisel.gbr" scale="0.5" {version_attr}/>]]></param>
+        </Preset>"#
+        )
+    };
+    for (attr, expected) in [
+        (r#"BrushVersion="1""#, 40.0),
+        (r#"BrushVersion="2""#, 20.0),
+        ("", 20.0),
+    ] {
+        let xml = make_xml(attr);
+        let (p, rep) = map_preset_xml(&xml, &mut cat, Some("Predef")).unwrap();
+        assert!(rep.warnings.is_empty(), "{attr}: {:?}", rep.warnings);
+        assert_eq!(p.brush_type, BrushType::Predefined);
+        assert!(
+            (p.size - expected).abs() < 0.01,
+            "{attr}: expected size {expected}, got {}",
+            p.size
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn pressure_texture_strength_switch_is_mapped() {
     // `PressureTexture/Strength/` is the Texture Strength master switch in
     // real presets; it must be honoured and recognized (not unmapped).
