@@ -2,7 +2,7 @@
 //!
 //! Starts from `Rgba::TRANSPARENT` (paper white is only applied later in the
 //! display adapter's over-white step), composites bottom-to-top with per-layer
-//! opacity/visibility and `Normal`/`Multiply` blend modes using Krita
+//! opacity/visibility and layer blend modes (`LayerBlend`) using Krita
 //! `blend_pixel_with_op` math. `composite_layers_rect` and `composite_layers`
 //! share one pixel function so a region composite always equals the full
 //! composite cropped to that region, and never touches pixels outside `region`.
@@ -16,6 +16,10 @@ pub enum LayerBlend {
     #[default]
     Normal,
     Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
 }
 
 impl LayerBlend {
@@ -23,6 +27,10 @@ impl LayerBlend {
         match self {
             LayerBlend::Normal => BrushCompositeOp::Normal,
             LayerBlend::Multiply => BrushCompositeOp::Multiply,
+            LayerBlend::Screen => BrushCompositeOp::Screen,
+            LayerBlend::Overlay => BrushCompositeOp::Overlay,
+            LayerBlend::Darken => BrushCompositeOp::Darken,
+            LayerBlend::Lighten => BrushCompositeOp::Lighten,
         }
     }
 }
@@ -188,5 +196,61 @@ mod tests {
         };
         let none = composite_layers(&[hidden], 2, 1);
         assert_eq!(none.get(0, 0), Rgba::TRANSPARENT);
+    }
+
+    #[test]
+    fn new_blend_modes_match_independent_golden_formulas_and_full_rect() {
+        // Opaque base (d = 0.2, 0.6, 0.8) + opaque source (s = 0.5, 0.4, 0.25).
+        let mut base = Image::new(3, 1, Rgba::TRANSPARENT);
+        base.data[0] = Rgba::rgb(0.2, 0.6, 0.8);
+        base.data[1] = Rgba::rgb(0.2, 0.6, 0.8);
+        base.data[2] = Rgba::rgb(0.2, 0.6, 0.8);
+        let mut top = Image::new(3, 1, Rgba::TRANSPARENT);
+        for px in &mut top.data {
+            *px = Rgba::rgb(0.5, 0.4, 0.25);
+        }
+        let cases = [
+            (LayerBlend::Multiply, [0.1, 0.24, 0.2]),
+            (LayerBlend::Screen, [0.6, 0.76, 0.85]),
+            (LayerBlend::Darken, [0.2, 0.4, 0.25]),
+            (LayerBlend::Lighten, [0.5, 0.6, 0.8]),
+            // Krita's `composite.rs` Overlay evaluates `overlay(src, dst)`
+            // (branches on src <= 0.5 here): 2*s*d per channel.
+            (LayerBlend::Overlay, [0.2, 0.48, 0.4]),
+        ];
+        for (mode, expected) in cases {
+            let layers = [
+                LayerView {
+                    image: &base,
+                    opacity: 1.0,
+                    visible: true,
+                    blend: LayerBlend::Normal,
+                },
+                LayerView {
+                    image: &top,
+                    opacity: 1.0,
+                    visible: true,
+                    blend: mode,
+                },
+            ];
+            let full = composite_layers(&layers, 3, 1);
+            for (c, &want) in expected.iter().enumerate() {
+                let got = match c {
+                    0 => full.data[0].r,
+                    1 => full.data[0].g,
+                    _ => full.data[0].b,
+                };
+                assert!(
+                    (got - want).abs() < 1e-4,
+                    "{mode:?} channel {c}: got {got}, want {want}"
+                );
+            }
+            let sentinel = Rgba::rgb(0.99, 0.99, 0.99);
+            let mut partial = Image::new(3, 1, sentinel);
+            composite_layers_rect(&layers, &mut partial, PixelRect::new(1, 0, 2, 1));
+            assert_eq!(partial.data[0], sentinel);
+            assert_eq!(partial.data[2], sentinel);
+            assert_eq!(partial.data[1], full.data[1]);
+        }
     }
 }

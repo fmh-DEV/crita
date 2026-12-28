@@ -34,7 +34,7 @@ impl CanvasTool for BrushTool<'_> {
                 self.app.pick_at(pos);
                 ToolAction::Done
             }
-            Tool::Brush => {
+            Tool::Brush | Tool::Eraser => {
                 self.app.begin_stroke(pos, pointer.time);
                 ToolAction::Claimed
             }
@@ -53,7 +53,7 @@ impl CanvasTool for BrushTool<'_> {
     /// polyline (straight chords between sparse samples). Taking every move
     /// feeds the real high-rate samples, so fast curves stay smooth.
     fn takes_every_move(&self) -> bool {
-        self.app.tool == Tool::Brush
+        matches!(self.app.tool, Tool::Brush | Tool::Eraser)
     }
 
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
@@ -73,7 +73,7 @@ impl CanvasTool for BrushTool<'_> {
     }
 
     fn paint(&self, draw: &craft::ui::primitives::Draw<'_>, cx: &ToolContext<'_>) {
-        if self.app.tool != Tool::Brush {
+        if !matches!(self.app.tool, Tool::Brush | Tool::Eraser) {
             return;
         }
         let (Some(pointer), Some(space)) = (cx.pointer.as_ref(), cx.space()) else {

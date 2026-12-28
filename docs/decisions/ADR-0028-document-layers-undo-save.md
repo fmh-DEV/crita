@@ -97,8 +97,13 @@ review; supersedes ADR-0019's journal coupling for brush drafts.)
   (pixels are already restored in the display buffer itself).
 - **Layer/tree entries (added in S2):** reversible operations (`AddLayer`,
   `RemoveLayer` carrying the removed `Layer` value with its ID, `SetLayerVisibility`,
-  `SetLayerOpacity`, `MoveLayer`). Redo re-applies the forward structural
-  operation; nothing is regenerated.
+  `SetLayerOpacity`, `MoveLayer`, `DuplicateLayer`, `SetLayerBlendMode`,
+  `SetLayerName`). Redo re-applies the forward structural operation; nothing is
+  regenerated. `RemoveLayer` and `DuplicateLayer` transfer `Option<Layer>` pixel
+  ownership into/out of the History slot instead of cloning on undo/redo.
+  Consecutive `SetLayerOpacity` or same-layer `MoveLayer` edits at the stack top
+  coalesce into one entry; a net-zero merge pops the entry and resyncs `cursor =
+  entries.len()`. `SetLayerName` is dispatched once on Enter/focus loss.
 
 **`LiveStroke` ↔ `History` cursor rule:**
 `LiveStroke` stores `history_id` of its `Paint` entry and shares its initial
@@ -118,17 +123,21 @@ history clear sets `live_stroke = None` first.
   starts from **`Rgba::TRANSPARENT`** (fixing the hardcoded white background of
   the current `composite` helper — white stays only in the display adapter's
   over-white step for the screen), composites bottom-to-top visible layers with
-  per-layer `opacity` and blend mode (v1: `Normal`, `Multiply` using existing
-  `brush-engine::blend` math; extend modes only with Krita formulas + golden
-  tests per ADR-0020). Also `composite_layers_rect` for a dirty sub-rect so the
-  per-frame cost stays proportional to damage, never full-canvas copies.
+  per-layer `opacity` and blend mode (`LayerBlend`: `Normal`, `Multiply`,
+  `Screen`, `Overlay`, `Darken`, `Lighten` via `blend_pixel_with_op`, golden
+  tests in `layers_comp.rs`). Also `composite_layers_rect` for a dirty sub-rect
+  so the per-frame cost stays proportional to damage, never full-canvas copies.
 - `CritaApp` keeps a flat display buffer `display: Image` (f32) so the existing
   `CanvasSource` (`RasterSource` → `reduce_by_factor` → `RasterDisplay`)
   continues to work unchanged. Dirty rects are composited from visible layers
   into `display` for only those rects, and marked in `canvas_damage` (dirty-rect
   upload preserved, Golden rule 3).
-- Eraser/fill/select return to the toolbar only when implemented behind
-  `BrushTool`/`ToolHost` with real handlers and journal entries.
+- `Eraser` is on the toolbar behind `BrushTool`/`ToolHost` (uses the brush tip,
+  spacing, size, texture and opacity as destination-out: cloned `ToolState`
+  with `transparent_erase = true` + `composite_op = Erase` /
+  `PaintingMode::Erase`, `TilePatch` undo, `transparent_erase` in `ToolState`
+  left untouched). Fill/select stay off the toolbar until implemented with
+  real handlers and journal entries.
 
 ### 5. File format (`.crita`) — decoupled from `ToolState`
 

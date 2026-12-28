@@ -97,6 +97,10 @@ struct LayerMetaIn {
 enum BlendIn {
     Normal,
     Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
 }
 
 fn rgba_arr(c: Rgba) -> [f32; 4] {
@@ -207,10 +211,7 @@ pub fn save_document(
             name: layer.name.clone(),
             visible: layer.visible,
             opacity: layer.opacity,
-            blend_mode: match layer.blend_mode {
-                LayerBlendMode::Normal => "normal",
-                LayerBlendMode::Multiply => "multiply",
-            },
+            blend_mode: layer.blend_mode.as_str(),
             tiles_non_empty_count: count,
         });
     }
@@ -471,6 +472,10 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
         let blend = match m.blend_mode {
             BlendIn::Normal => LayerBlendMode::Normal,
             BlendIn::Multiply => LayerBlendMode::Multiply,
+            BlendIn::Screen => LayerBlendMode::Screen,
+            BlendIn::Overlay => LayerBlendMode::Overlay,
+            BlendIn::Darken => LayerBlendMode::Darken,
+            BlendIn::Lighten => LayerBlendMode::Lighten,
         };
         let mut img = Image::new(w, h, Rgba::TRANSPARENT);
         let mut found = 0usize;
@@ -675,6 +680,10 @@ mod tests {
                     blend: match l.blend_mode {
                         LayerBlendMode::Normal => crita_render::LayerBlend::Normal,
                         LayerBlendMode::Multiply => crita_render::LayerBlend::Multiply,
+                        LayerBlendMode::Screen => crita_render::LayerBlend::Screen,
+                        LayerBlendMode::Overlay => crita_render::LayerBlend::Overlay,
+                        LayerBlendMode::Darken => crita_render::LayerBlend::Darken,
+                        LayerBlendMode::Lighten => crita_render::LayerBlend::Lighten,
                     },
                 })
                 .collect()
@@ -693,6 +702,37 @@ mod tests {
         save_document(&path, &doc2, fg, bg).unwrap();
         assert_eq!(load_document(&path).unwrap().document.layers.len(), 2);
         assert!(!tmp_sibling_path(&path).exists());
+    }
+
+    #[test]
+    fn all_six_blend_modes_round_trip_in_v1_manifest() {
+        let path = tmp_path("blend_modes");
+        let mut doc = Document::new(32, 24, 300);
+        let base_id = doc.active;
+        doc.layer_mut(base_id)
+            .unwrap()
+            .image
+            .data
+            .fill(Rgba::rgb(0.4, 0.5, 0.6));
+        let modes = LayerBlendMode::ALL;
+        for &mode in &modes[1..] {
+            let id = doc.allocate_layer_id();
+            doc.layers.push(Layer {
+                id,
+                name: format!("Blend {}", mode.as_str()),
+                visible: true,
+                opacity: 0.8,
+                blend_mode: mode,
+                image: Image::new(32, 24, Rgba::rgb(0.2, 0.7, 0.3)),
+            });
+        }
+        save_document(&path, &doc, Rgba::TRANSPARENT, Rgba::rgb(1.0, 1.0, 1.0)).unwrap();
+        let loaded = load_document(&path).unwrap();
+        assert_eq!(loaded.document.layers.len(), 6);
+        for (orig, got) in doc.layers.iter().zip(&loaded.document.layers) {
+            assert_eq!(orig.blend_mode, got.blend_mode);
+        }
+        let _ = std::fs::remove_file(&path);
         let _ = fs::remove_file(&path);
     }
 

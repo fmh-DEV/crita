@@ -14,6 +14,44 @@ pub enum LayerBlendMode {
     #[default]
     Normal,
     Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+}
+
+impl LayerBlendMode {
+    pub const ALL: [LayerBlendMode; 6] = [
+        LayerBlendMode::Normal,
+        LayerBlendMode::Multiply,
+        LayerBlendMode::Screen,
+        LayerBlendMode::Overlay,
+        LayerBlendMode::Darken,
+        LayerBlendMode::Lighten,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LayerBlendMode::Normal => "Normal",
+            LayerBlendMode::Multiply => "Multiply",
+            LayerBlendMode::Screen => "Screen",
+            LayerBlendMode::Overlay => "Overlay",
+            LayerBlendMode::Darken => "Darken",
+            LayerBlendMode::Lighten => "Lighten",
+        }
+    }
+
+    /// Lowercase token stored in `.crita` `manifest.json` (`format_version: 1`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LayerBlendMode::Normal => "normal",
+            LayerBlendMode::Multiply => "multiply",
+            LayerBlendMode::Screen => "screen",
+            LayerBlendMode::Overlay => "overlay",
+            LayerBlendMode::Darken => "darken",
+            LayerBlendMode::Lighten => "lighten",
+        }
+    }
 }
 
 pub struct Layer {
@@ -23,6 +61,23 @@ pub struct Layer {
     pub opacity: f32,
     pub blend_mode: LayerBlendMode,
     pub image: Image,
+}
+
+impl Layer {
+    /// Copies pixels and properties into a fresh layer with a new identity
+    /// (pixel buffer copied once at command time, never during undo/redo).
+    pub fn duplicated_with(&self, new_id: LayerId, name: String) -> Layer {
+        let mut image = Image::new(self.image.width, self.image.height, Rgba::TRANSPARENT);
+        image.data.copy_from_slice(&self.image.data);
+        Layer {
+            id: new_id,
+            name,
+            visible: self.visible,
+            opacity: self.opacity,
+            blend_mode: self.blend_mode,
+            image,
+        }
+    }
 }
 
 /// Lightweight layer metadata without pixel storage (used by `AddLayer`).
@@ -185,6 +240,45 @@ pub enum LayerTreeEdit {
         before: f32,
         after: f32,
     },
+    /// Reorders one layer within the bottom-to-top stack (`active` by ID is
+    /// unaffected).
+    MoveLayer {
+        layer_id: LayerId,
+        from_index: usize,
+        to_index: usize,
+    },
+    /// Inserts a duplicated layer. Like `RemoveLayer`, pixel ownership moves
+    /// between `doc` and the `layer` slot instead of cloning on redo.
+    DuplicateLayer {
+        layer_id: LayerId,
+        layer: Option<Layer>,
+        index: usize,
+        prev_active: LayerId,
+    },
+    SetLayerBlendMode {
+        layer_id: LayerId,
+        before: LayerBlendMode,
+        after: LayerBlendMode,
+    },
+    SetLayerName {
+        layer_id: LayerId,
+        before: String,
+        after: String,
+    },
+}
+
+fn move_layer_to(doc: &mut Document, layer_id: LayerId, target: usize) {
+    let len = doc.layers.len();
+    if len < 2 {
+        return;
+    }
+    if let Some(cur) = doc.layer_index(layer_id) {
+        let dst = target.min(len - 1);
+        if cur != dst {
+            let l = doc.layers.remove(cur);
+            doc.layers.insert(dst, l);
+        }
+    }
 }
 
 impl LayerTreeEdit {
@@ -230,6 +324,41 @@ impl LayerTreeEdit {
             } => {
                 if let Some(l) = doc.layer_mut(*layer_id) {
                     l.opacity = after.clamp(0.0, 1.0);
+                }
+            }
+            LayerTreeEdit::MoveLayer {
+                layer_id, to_index, ..
+            } => {
+                move_layer_to(doc, *layer_id, *to_index);
+            }
+            LayerTreeEdit::DuplicateLayer {
+                layer_id,
+                layer,
+                index,
+                ..
+            } => {
+                if doc.layer_index(*layer_id).is_none() {
+                    if let Some(owned) = layer.take() {
+                        let pos = (*index).min(doc.layers.len());
+                        doc.layers.insert(pos, owned);
+                    }
+                }
+                if doc.layer_index(*layer_id).is_some() {
+                    doc.active = *layer_id;
+                }
+            }
+            LayerTreeEdit::SetLayerBlendMode {
+                layer_id, after, ..
+            } => {
+                if let Some(l) = doc.layer_mut(*layer_id) {
+                    l.blend_mode = *after;
+                }
+            }
+            LayerTreeEdit::SetLayerName {
+                layer_id, after, ..
+            } => {
+                if let Some(l) = doc.layer_mut(*layer_id) {
+                    l.name = after.clone();
                 }
             }
         }
@@ -285,6 +414,45 @@ impl LayerTreeEdit {
             } => {
                 if let Some(l) = doc.layer_mut(*layer_id) {
                     l.opacity = before.clamp(0.0, 1.0);
+                }
+            }
+            LayerTreeEdit::MoveLayer {
+                layer_id,
+                from_index,
+                ..
+            } => {
+                move_layer_to(doc, *layer_id, *from_index);
+            }
+            LayerTreeEdit::DuplicateLayer {
+                layer_id,
+                layer,
+                prev_active,
+                ..
+            } => {
+                if let Some(pos) = doc.layer_index(*layer_id) {
+                    let removed = doc.layers.remove(pos);
+                    *layer = Some(removed);
+                }
+                if !doc.layers.is_empty() {
+                    doc.active = if doc.layer_index(*prev_active).is_some() {
+                        *prev_active
+                    } else {
+                        doc.active_layer().id
+                    };
+                }
+            }
+            LayerTreeEdit::SetLayerBlendMode {
+                layer_id, before, ..
+            } => {
+                if let Some(l) = doc.layer_mut(*layer_id) {
+                    l.blend_mode = *before;
+                }
+            }
+            LayerTreeEdit::SetLayerName {
+                layer_id, before, ..
+            } => {
+                if let Some(l) = doc.layer_mut(*layer_id) {
+                    l.name = before.clone();
                 }
             }
         }
@@ -375,8 +543,128 @@ mod tests {
 
     fn edit_ptr(e: &LayerTreeEdit) -> *const Rgba {
         match e {
-            LayerTreeEdit::RemoveLayer { layer: Some(l), .. } => l.image.data.as_ptr(),
+            LayerTreeEdit::RemoveLayer { layer: Some(l), .. }
+            | LayerTreeEdit::DuplicateLayer { layer: Some(l), .. } => l.image.data.as_ptr(),
             _ => std::ptr::null(),
         }
+    }
+
+    #[test]
+    fn move_layer_reorders_bottom_to_top_and_keeps_active_id() {
+        let mut doc = Document::new(8, 8, 300);
+        let bottom = doc.active;
+        let mid = doc.allocate_layer_id();
+        let top = doc.allocate_layer_id();
+        for (id, name) in [(mid, "Mid"), (top, "Top")] {
+            doc.layers.push(Layer {
+                id,
+                name: name.into(),
+                visible: true,
+                opacity: 1.0,
+                blend_mode: LayerBlendMode::Normal,
+                image: Image::new(8, 8, Rgba::TRANSPARENT),
+            });
+        }
+        doc.active = top;
+
+        let mut edit = LayerTreeEdit::MoveLayer {
+            layer_id: top,
+            from_index: 2,
+            to_index: 0,
+        };
+        edit.apply(&mut doc);
+        assert_eq!(
+            doc.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![top, bottom, mid]
+        );
+        assert_eq!(doc.active, top, "active tracked by LayerId, not index");
+
+        edit.revert(&mut doc);
+        assert_eq!(
+            doc.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![bottom, mid, top]
+        );
+        edit.apply(&mut doc);
+        assert_eq!(doc.layers[0].id, top);
+    }
+
+    #[test]
+    fn duplicate_layer_moves_slot_ownership_and_restores_active() {
+        let mut doc = Document::new(8, 8, 300);
+        let base_id = doc.active;
+        doc.active_layer_mut()
+            .image
+            .set_pixel(2, 3, Rgba::rgb(0.25, 0.5, 0.75));
+        let new_id = doc.allocate_layer_id();
+        let dup = doc
+            .layer(base_id)
+            .unwrap()
+            .duplicated_with(new_id, "Layer 1 copy".into());
+        let dup_ptr = dup.image.data.as_ptr();
+        let mut edit = LayerTreeEdit::DuplicateLayer {
+            layer_id: new_id,
+            layer: Some(dup),
+            index: 1,
+            prev_active: base_id,
+        };
+        edit.apply(&mut doc);
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.active, new_id);
+        assert_eq!(doc.layers[1].image.get(2, 3), Rgba::rgb(0.25, 0.5, 0.75));
+
+        // Mutating the duplicate leaves the original untouched.
+        doc.layer_mut(new_id)
+            .unwrap()
+            .image
+            .set_pixel(2, 3, Rgba::TRANSPARENT);
+        assert_eq!(
+            doc.layer(base_id).unwrap().image.get(2, 3),
+            Rgba::rgb(0.25, 0.5, 0.75)
+        );
+        doc.layer_mut(new_id)
+            .unwrap()
+            .image
+            .set_pixel(2, 3, Rgba::rgb(0.25, 0.5, 0.75));
+
+        edit.revert(&mut doc);
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.active, base_id);
+        assert_eq!(
+            edit_ptr(&edit),
+            dup_ptr,
+            "undo parks same pixel Vec in slot"
+        );
+        edit.apply(&mut doc);
+        assert_eq!(
+            doc.layers[1].image.data.as_ptr(),
+            dup_ptr,
+            "redo reuses slot Vec"
+        );
+        assert_eq!(doc.active, new_id);
+    }
+
+    #[test]
+    fn set_name_and_blend_mode_edits_round_trip() {
+        let mut doc = Document::new(4, 4, 300);
+        let id = doc.active;
+        let mut name_edit = LayerTreeEdit::SetLayerName {
+            layer_id: id,
+            before: doc.layer(id).unwrap().name.clone(),
+            after: "Inks".into(),
+        };
+        name_edit.apply(&mut doc);
+        assert_eq!(doc.layer(id).unwrap().name, "Inks");
+        name_edit.revert(&mut doc);
+        assert_eq!(doc.layer(id).unwrap().name, "Layer 1");
+
+        let mut blend_edit = LayerTreeEdit::SetLayerBlendMode {
+            layer_id: id,
+            before: LayerBlendMode::Normal,
+            after: LayerBlendMode::Screen,
+        };
+        blend_edit.apply(&mut doc);
+        assert_eq!(doc.layer(id).unwrap().blend_mode, LayerBlendMode::Screen);
+        blend_edit.revert(&mut doc);
+        assert_eq!(doc.layer(id).unwrap().blend_mode, LayerBlendMode::Normal);
     }
 }

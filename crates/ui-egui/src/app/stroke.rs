@@ -71,10 +71,12 @@ impl CritaApp {
         // it is safe to drop its baseline now; `end_stroke` re-establishes the
         // live state for the stroke starting here.
         self.live_stroke = None;
-        let c = self.brush_color;
-        self.color_history.retain(|h| *h != c);
-        self.color_history.insert(0, c);
-        self.color_history.truncate(16);
+        if self.tool != super::state::Tool::Eraser && !self.tools.transparent_erase {
+            let c = self.brush_color;
+            self.color_history.retain(|h| *h != c);
+            self.color_history.insert(0, c);
+            self.color_history.truncate(16);
+        }
         let brush = self.current_brush();
         // The recorded command carries the PHYSICAL brush (size/device_scale/
         // stabilization), so replay is deterministic regardless of DPI.
@@ -233,7 +235,7 @@ impl CritaApp {
     /// and parameters (Pixel or ColorSmudge). No-op when idle/none.
     pub(crate) fn rerender_live_stroke(&mut self) {
         self.sync_tools_color();
-        let op = self.tools.build_paint_op(1.0);
+        let op = self.current_brush();
         let smoothing = self.physical_smoothing();
         let reach = self.dirty_radius();
         let Some(id) = self.live_stroke.as_ref().map(|l| l.history_id) else {

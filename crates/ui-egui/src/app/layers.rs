@@ -4,10 +4,15 @@
 //! segment). Every layer-tree mutation in the widget goes through
 //! `AppCommand`/`dispatch` (ADR-0026 rule 3).
 
+use eframe::egui;
+
 use super::commands::AppCommand;
 use super::state::dirty_to_rect;
 use super::state::CritaApp;
 use crate::canvas::DirtyRect;
+
+const THUMB_SIDE: usize = 48;
+const THUMB_UPDATES_PER_FRAME: usize = 2;
 
 fn layer_views<'a>(doc: &'a crita_engine::Document) -> Vec<crita_render::LayerView<'a>> {
     doc.layers
@@ -19,9 +24,44 @@ fn layer_views<'a>(doc: &'a crita_engine::Document) -> Vec<crita_render::LayerVi
             blend: match l.blend_mode {
                 crita_engine::LayerBlendMode::Normal => crita_render::LayerBlend::Normal,
                 crita_engine::LayerBlendMode::Multiply => crita_render::LayerBlend::Multiply,
+                crita_engine::LayerBlendMode::Screen => crita_render::LayerBlend::Screen,
+                crita_engine::LayerBlendMode::Overlay => crita_render::LayerBlend::Overlay,
+                crita_engine::LayerBlendMode::Darken => crita_render::LayerBlend::Darken,
+                crita_engine::LayerBlendMode::Lighten => crita_render::LayerBlend::Lighten,
             },
         })
         .collect()
+}
+
+fn layer_thumbnail_image(layer: &crita_engine::Layer) -> egui::ColorImage {
+    let (w, h) = (layer.image.width, layer.image.height);
+    let mut pixels = Vec::with_capacity(THUMB_SIDE * THUMB_SIDE);
+    for y in 0..THUMB_SIDE {
+        let sy = (y * h / THUMB_SIDE).min(h.saturating_sub(1));
+        for x in 0..THUMB_SIDE {
+            let sx = (x * w / THUMB_SIDE).min(w.saturating_sub(1));
+            let p = if w > 0 && h > 0 {
+                layer.image.data[sy * w + sx]
+            } else {
+                crita_brush_engine::Rgba::TRANSPARENT
+            };
+            let bg = if (x / 8 + y / 8).is_multiple_of(2) {
+                0.88
+            } else {
+                0.78
+            };
+            let ch = |c: f32| {
+                ((c.clamp(0.0, 1.0) * p.a + bg * (1.0 - p.a)).clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            pixels.push(egui::Color32::from_rgba_unmultiplied(
+                ch(p.r),
+                ch(p.g),
+                ch(p.b),
+                255,
+            ));
+        }
+    }
+    egui::ColorImage::new([THUMB_SIDE, THUMB_SIDE], pixels)
 }
 
 impl CritaApp {
@@ -49,6 +89,7 @@ impl CritaApp {
             min: [x0 as usize, y0 as usize],
             max: [(x1 - 1) as usize, (y1 - 1) as usize],
         });
+        self.layer_thumb_rev = self.layer_thumb_rev.wrapping_add(1);
     }
 
     pub(crate) fn recompose_display_dirty(&mut self, rect: DirtyRect) {
@@ -66,75 +107,60 @@ impl CritaApp {
         );
         self.comp_ms_window += t0.elapsed().as_secs_f64() * 1e3;
         self.canvas_damage.mark_all(self.physical_size());
+        self.layer_thumb_rev = self.layer_thumb_rev.wrapping_add(1);
     }
 
     /// Applies a reversible layer tree edit to `document` and records it in
     /// the unified document `History` (with one full dirty-rect mirror pass).
     pub(crate) fn apply_layer_edit(&mut self, mut edit: crita_engine::LayerTreeEdit) {
-        // A new AddLayer layer is always transparent: display pixels don't
-        // change, so skip the full-canvas recomposition for that case.
-        let transparent_add = matches!(&edit, crita_engine::LayerTreeEdit::AddLayer { .. });
+        // Metadata-only edits (new transparent layer, rename) never change
+        // display pixels: skip the full-canvas recomposition.
+        let no_pixel_change = matches!(
+            &edit,
+            crita_engine::LayerTreeEdit::AddLayer { .. }
+                | crita_engine::LayerTreeEdit::SetLayerName { .. }
+        );
         edit.apply(&mut self.document);
         self.history.record_layer_edit(edit);
         self.live_stroke = None;
         self.stroke = None;
         self.stroke_recorder = None;
         self.stroke_points.clear();
-        if !transparent_add {
+        if !no_pixel_change {
             self.recompose_display_full();
         }
         self.document_dirty = true;
     }
 
-    pub(crate) fn layers_panel(&mut self, ui: &mut eframe::egui::Ui) {
+    pub(crate) fn layers_panel(&mut self, ui: &mut egui::Ui) {
         let active = self.document.active;
         let count = self.document.layers.len();
         ui.horizontal(|ui| {
             ui.label(crate::i18n::t("Layers"));
-            ui.with_layout(
-                eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
-                |ui| {
-                    if ui
-                        .add_enabled(
-                            count > 1,
-                            eframe::egui::Button::new(crate::i18n::t("Remove")),
-                        )
-                        .clicked()
-                    {
-                        self.dispatch(AppCommand::RemoveLayer(active));
-                    }
-                    if ui.button(crate::i18n::t("Add")).clicked() {
-                        self.dispatch(AppCommand::AddLayer);
-                    }
-                },
-            );
+            ui.weak(format!("({count})"));
         });
-        ui.separator();
 
-        // Display top-to-bottom (topmost layer first), while `doc.layers`
-        // remains bottom-to-top for compositing.
-        let rows: Vec<(crita_engine::LayerId, String, bool, bool)> = self
+        // Active-layer properties: blend mode, opacity, rename (committed on
+        // Enter/focus loss so typing never floods History).
+        let active_props = self
             .document
-            .layers
-            .iter()
-            .rev()
-            .map(|l| (l.id, l.name.clone(), l.visible, l.id == active))
-            .collect();
-        for (id, name, visible, is_active) in rows {
-            ui.horizontal(|ui| {
-                let mut vis = visible;
-                if ui.checkbox(&mut vis, "").changed() {
-                    self.dispatch(AppCommand::SetLayerVisibility(id, vis));
-                }
-                if ui.selectable_label(is_active, name).clicked() {
-                    self.dispatch(AppCommand::SelectLayer(id));
-                }
-            });
-        }
+            .layer(active)
+            .map(|l| (l.blend_mode, l.opacity, l.name.clone()));
+        if let Some((cur_mode, cur_opacity, cur_name)) = active_props {
+            let mut mode = cur_mode;
+            egui::ComboBox::from_id_salt("layer_blend_mode")
+                .selected_text(crate::i18n::t(mode.label()))
+                .width(ui.available_width().max(80.0))
+                .show_ui(ui, |ui| {
+                    for m in crita_engine::LayerBlendMode::ALL {
+                        ui.selectable_value(&mut mode, m, crate::i18n::t(m.label()));
+                    }
+                });
+            if mode != cur_mode {
+                self.dispatch(AppCommand::SetLayerBlendMode(active, mode));
+            }
 
-        ui.separator();
-        if let Some(l) = self.document.layer(active) {
-            let mut opacity = l.opacity;
+            let mut opacity = cur_opacity;
             if crate::widgets::slider_f32(
                 ui,
                 &mut opacity,
@@ -145,6 +171,165 @@ impl CritaApp {
             ) {
                 self.dispatch(AppCommand::SetLayerOpacity(active, opacity));
             }
+
+            if self.layer_rename_sync_id != Some(active) {
+                self.layer_name_draft = cur_name.clone();
+                self.layer_rename_sync_id = Some(active);
+            }
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.layer_name_draft)
+                    .hint_text(crate::i18n::t("Layer name"))
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.lost_focus() {
+                let next = self.layer_name_draft.trim().to_owned();
+                if !next.is_empty() && next != cur_name {
+                    self.dispatch(AppCommand::SetLayerName(active, next));
+                }
+            }
+            if !resp.has_focus() {
+                self.layer_name_draft = self
+                    .document
+                    .layer(active)
+                    .map(|l| l.name.clone())
+                    .unwrap_or_default();
+            }
         }
+
+        ui.separator();
+
+        // Keep cache bounded to live layer ids.
+        let live_ids: std::collections::HashSet<crita_engine::LayerId> =
+            self.document.layers.iter().map(|l| l.id).collect();
+        self.layer_thumb_cache.retain(|id, _| live_ids.contains(id));
+
+        // Display top-to-bottom (topmost layer first), while `doc.layers`
+        // remains bottom-to-top for compositing.
+        let rows: Vec<(crita_engine::LayerId, String, bool, bool)> = self
+            .document
+            .layers
+            .iter()
+            .rev()
+            .map(|l| (l.id, l.name.clone(), l.visible, l.id == active))
+            .collect();
+        let mut updates = 0usize;
+        let mut stale_left = false;
+        let mut clicked: Option<crita_engine::LayerId> = None;
+        let mut toggled_vis: Option<(crita_engine::LayerId, bool)> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("layers_list_scroll")
+            .max_height(300.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (id, name, visible, is_active) in &rows {
+                    let needs_thumb = self
+                        .layer_thumb_cache
+                        .get(id)
+                        .map(|(rev, _)| *rev != self.layer_thumb_rev)
+                        .unwrap_or(true);
+                    if needs_thumb {
+                        if updates < THUMB_UPDATES_PER_FRAME {
+                            if let Some(layer) = self.document.layer(*id) {
+                                let image = layer_thumbnail_image(layer);
+                                if let Some((rev, h)) = self.layer_thumb_cache.get_mut(id) {
+                                    *rev = self.layer_thumb_rev;
+                                    h.set(image, egui::TextureOptions::LINEAR);
+                                } else {
+                                    let handle = ui.ctx().load_texture(
+                                        format!("layer-thumb-{}", id.0),
+                                        image,
+                                        egui::TextureOptions::LINEAR,
+                                    );
+                                    self.layer_thumb_cache
+                                        .insert(*id, (self.layer_thumb_rev, handle));
+                                }
+                                updates += 1;
+                            }
+                        } else {
+                            stale_left = true;
+                        }
+                    }
+
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            let mut vis = *visible;
+                            if ui.checkbox(&mut vis, "").changed() {
+                                toggled_vis = Some((*id, vis));
+                            }
+                            if let Some((_, tex)) = self.layer_thumb_cache.get(id) {
+                                let img = ui.add(
+                                    egui::Image::new(tex)
+                                        .fit_to_exact_size(egui::vec2(48.0, 48.0))
+                                        .sense(egui::Sense::click()),
+                                );
+                                if *is_active {
+                                    ui.painter().rect_stroke(
+                                        img.rect.expand(1.0),
+                                        3.0,
+                                        egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                }
+                                if img.clicked() {
+                                    clicked = Some(*id);
+                                }
+                            } else {
+                                ui.allocate_space(egui::vec2(48.0, 48.0));
+                            }
+                            if ui
+                                .add_sized(
+                                    [ui.available_width().max(40.0), 28.0],
+                                    egui::Button::selectable(*is_active, name),
+                                )
+                                .clicked()
+                            {
+                                clicked = Some(*id);
+                            }
+                        });
+                    });
+                }
+            });
+        if stale_left {
+            ui.ctx().request_repaint();
+        }
+        if let Some((id, vis)) = toggled_vis {
+            self.dispatch(AppCommand::SetLayerVisibility(id, vis));
+        }
+        if let Some(id) = clicked {
+            self.dispatch(AppCommand::SelectLayer(id));
+        }
+
+        ui.separator();
+
+        // Touch-friendly action bar (ADR-0026: ~28 px min height, all actions
+        // go through AppCommand::dispatch).
+        let active_index = self.document.active_index();
+        let can_up = active_index + 1 < count;
+        let can_down = active_index > 0;
+        ui.horizontal_wrapped(|ui| {
+            let btn = |ui: &mut egui::Ui, label: String, tip: &str, enabled: bool| {
+                ui.add_enabled(
+                    enabled,
+                    egui::Button::new(label).min_size(egui::vec2(44.0, 28.0)),
+                )
+                .on_hover_text(tip)
+            };
+            if btn(ui, crate::i18n::t("Add"), "Add layer", true).clicked() {
+                self.dispatch(AppCommand::AddLayer);
+            }
+            if btn(ui, crate::i18n::t("Duplicate"), "Duplicate layer", true).clicked() {
+                self.dispatch(AppCommand::DuplicateLayer(active));
+            }
+            if btn(ui, crate::i18n::t("Up"), "Move layer up", can_up).clicked() {
+                self.dispatch(AppCommand::MoveLayerUp(active));
+            }
+            if btn(ui, crate::i18n::t("Down"), "Move layer down", can_down).clicked() {
+                self.dispatch(AppCommand::MoveLayerDown(active));
+            }
+            if btn(ui, crate::i18n::t("Remove"), "Remove layer", count > 1).clicked() {
+                self.dispatch(AppCommand::RemoveLayer(active));
+            }
+        });
     }
 }

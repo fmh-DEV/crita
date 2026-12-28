@@ -41,8 +41,12 @@ impl Entry {
         match self {
             Entry::Paint(e) => e.patch.byte_size(),
             Entry::Tree { edit } => match edit {
-                LayerTreeEdit::RemoveLayer { layer: Some(l), .. } => {
+                LayerTreeEdit::RemoveLayer { layer: Some(l), .. }
+                | LayerTreeEdit::DuplicateLayer { layer: Some(l), .. } => {
                     l.image.data.len() * std::mem::size_of::<Rgba>() + l.name.len()
+                }
+                LayerTreeEdit::SetLayerName { before, after, .. } => {
+                    before.len() + after.len() + std::mem::size_of::<usize>() * 4
                 }
                 _ => std::mem::size_of::<usize>() * 4,
             },
@@ -188,6 +192,37 @@ impl History {
                     if net_zero {
                         self.entries.pop();
                         // Keep cursor == entries.len() at stack top after pop.
+                        self.cursor = self.entries.len();
+                    }
+                    return;
+                }
+            }
+        }
+        if let LayerTreeEdit::MoveLayer {
+            layer_id, to_index, ..
+        } = &edit
+        {
+            if self.cursor == self.entries.len() {
+                let mut merged = false;
+                let mut net_zero = false;
+                if let Some(Entry::Tree {
+                    edit:
+                        LayerTreeEdit::MoveLayer {
+                            layer_id: last_id,
+                            from_index,
+                            to_index: last_to,
+                        },
+                }) = self.entries.last_mut()
+                {
+                    if last_id == layer_id {
+                        *last_to = *to_index;
+                        net_zero = *from_index == *last_to;
+                        merged = true;
+                    }
+                }
+                if merged {
+                    if net_zero {
+                        self.entries.pop();
                         self.cursor = self.entries.len();
                     }
                     return;
@@ -749,5 +784,93 @@ mod tests {
         assert!(hist.can_redo());
         hist.redo(&mut doc);
         assert_eq!(doc.layer(lid).unwrap().image.data, after_stroke);
+    }
+
+    #[test]
+    fn move_coalesces_and_net_zero_undo_never_panics() {
+        let mut doc = Document::new(8, 8, 300);
+        let a = doc.active;
+        let b = doc.allocate_layer_id();
+        doc.layers.push(Layer {
+            id: b,
+            name: "B".into(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
+            image: Image::new(8, 8, Rgba::TRANSPARENT),
+        });
+        let mut hist = History::default();
+
+        // Two cancelling moves at stack top net to zero and leave an empty log.
+        let mut e1 = LayerTreeEdit::MoveLayer {
+            layer_id: b,
+            from_index: 1,
+            to_index: 0,
+        };
+        e1.apply(&mut doc);
+        hist.record_layer_edit(e1);
+        let mut e2 = LayerTreeEdit::MoveLayer {
+            layer_id: b,
+            from_index: 0,
+            to_index: 1,
+        };
+        e2.apply(&mut doc);
+        hist.record_layer_edit(e2);
+        assert!(hist.is_empty());
+        assert_eq!(hist.applied_len(), 0);
+        assert!(hist.undo(&mut doc).is_none());
+        assert_eq!(doc.layer_index(b), Some(1));
+        assert_eq!(doc.layer_index(a), Some(0));
+
+        // Non-zero merges of the same layer collapse to a single undo step.
+        let mut e3 = LayerTreeEdit::MoveLayer {
+            layer_id: b,
+            from_index: 1,
+            to_index: 0,
+        };
+        e3.apply(&mut doc);
+        hist.record_layer_edit(e3);
+        assert_eq!(hist.applied_len(), 1);
+        assert!(hist.undo(&mut doc).is_some());
+        assert_eq!(doc.layer_index(b), Some(1));
+        assert!(!hist.can_undo());
+    }
+
+    #[test]
+    fn duplicate_undo_redo_reuses_slot_pixels_without_cloning() {
+        let mut doc = Document::new(8, 8, 300);
+        let a = doc.active;
+        doc.active_layer_mut()
+            .image
+            .set_pixel(1, 1, Rgba::rgb(0.8, 0.1, 0.2));
+        let b = doc.allocate_layer_id();
+        let dup = doc.layer(a).unwrap().duplicated_with(b, "copy".into());
+        let ptr = dup.image.data.as_ptr();
+        let mut edit = LayerTreeEdit::DuplicateLayer {
+            layer_id: b,
+            layer: Some(dup),
+            index: 1,
+            prev_active: a,
+        };
+        edit.apply(&mut doc);
+        let mut hist = History::default();
+        hist.record_layer_edit(edit);
+        let bytes_when_applied = hist.retained_bytes();
+
+        assert!(hist.undo(&mut doc).is_some());
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.active, a);
+        assert!(
+            hist.retained_bytes() > bytes_when_applied,
+            "pixels moved from doc into History slot add retained bytes"
+        );
+        let parked_bytes = hist.retained_bytes();
+
+        assert!(hist.redo(&mut doc).is_some());
+        assert_eq!(hist.retained_bytes(), bytes_when_applied);
+        assert!(parked_bytes > hist.retained_bytes());
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.active, b);
+        assert_eq!(doc.layer(b).unwrap().image.data.as_ptr(), ptr);
     }
 }

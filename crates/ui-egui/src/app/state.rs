@@ -97,23 +97,27 @@ impl DocPreset {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tool {
     Brush,
+    Eraser,
     Eyedropper,
 }
 
 impl Tool {
     /// Tools exposed on the left toolbar with their `craft` SVG icon id
     /// (ADR-0026). Only tools with real canvas behaviour exist in the enum:
-    /// Erase currently works via the colour panel's "no colour" flag; Fill and
-    /// Select have no canvas handler yet. Each returns (variant + icon +
-    /// handler) when implemented, so a pen/touch user never taps a dead target.
-    pub(crate) const ICONS: [(Tool, &'static str); 2] =
-        [(Tool::Brush, "brush"), (Tool::Eyedropper, "eyedropper")];
+    /// Brush paints, Eraser removes alpha (destination-out) and Eyedropper
+    /// picks colour; Fill and Select stay off until they have a handler.
+    pub(crate) const ICONS: [(Tool, &'static str); 3] = [
+        (Tool::Brush, "brush"),
+        (Tool::Eraser, "eraser"),
+        (Tool::Eyedropper, "eyedropper"),
+    ];
 
     /// The tool's accessible name and tooltip, as a lookup key for `i18n::t`
-    /// ("Brush", "Eyedropper").
+    /// ("Brush", "Eraser", "Eyedropper").
     pub(crate) fn label(self) -> &'static str {
         match self {
             Tool::Brush => "Brush",
+            Tool::Eraser => "Eraser",
             Tool::Eyedropper => "Eyedropper",
         }
     }
@@ -122,6 +126,7 @@ impl Tool {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Tool::Brush => "brush",
+            Tool::Eraser => "eraser",
             Tool::Eyedropper => "eyedropper",
         }
     }
@@ -179,6 +184,15 @@ pub struct CritaApp {
     pub(crate) comp_ms_window: f64,
     /// Pending unsaved-changes confirmation action (top bar banner).
     pub(crate) pending_discard: Option<super::commands::PendingDiscard>,
+    /// Layer thumbnail cache keyed by layer id -> `(content_rev, texture)`;
+    /// refreshed with a small per-frame budget in `layers_panel`.
+    pub(crate) layer_thumb_cache:
+        std::collections::HashMap<crita_engine::LayerId, (u64, eframe::egui::TextureHandle)>,
+    /// Bumped on display mirror recompositions so dirty thumbnails refresh.
+    pub(crate) layer_thumb_rev: u64,
+    /// Rename draft for the active layer (committed on Enter / focus loss).
+    pub(crate) layer_name_draft: String,
+    pub(crate) layer_rename_sync_id: Option<crita_engine::LayerId>,
     /// Document size preset (A4 at 300/450/600 dpi). Changing it rebuilds the
     /// canvas at the new physical size.
     pub(crate) doc: DocPreset,
@@ -383,6 +397,10 @@ impl CritaApp {
             doc_io_status: None,
             comp_ms_window: 0.0,
             pending_discard: None,
+            layer_thumb_cache: std::collections::HashMap::new(),
+            layer_thumb_rev: 0,
+            layer_name_draft: String::new(),
+            layer_rename_sync_id: None,
             canvas_view,
             canvas_damage: CanvasDamage::new(),
             prefilter: 1,
@@ -583,6 +601,13 @@ impl CritaApp {
     /// it edits, like Krita's option widgets — ADR-0006, item 2). Engines
     /// without an editor in the shell yet get factory defaults.
     pub(crate) fn current_brush(&self) -> Box<dyn PaintOp> {
+        if self.tool == Tool::Eraser {
+            let mut tools = self.tools.clone();
+            tools.transparent_erase = true;
+            tools.brush.composite_op = crita_brush_engine::BrushCompositeOp::Erase;
+            tools.brush.color_dynamics.painting_mode = crita_brush_engine::PaintingMode::Erase;
+            return tools.build_paint_op(1.0);
+        }
         self.tools.build_paint_op(1.0)
     }
 
@@ -593,7 +618,12 @@ impl CritaApp {
     /// dabs on any DPI (logical vs physical divergence was the replay bug).
     pub(crate) fn physical_brush_params(&self) -> PixelBrushParams {
         // The backing buffer is the physical document, so dpi_scale = 1.
-        self.tools.physical_brush_params(1.0)
+        let mut params = self.tools.physical_brush_params(1.0);
+        if self.tool == Tool::Eraser {
+            params.color_dynamics.painting_mode = crita_brush_engine::PaintingMode::Erase;
+            params.composite_op = crita_brush_engine::BrushCompositeOp::Erase;
+        }
+        params
     }
 
     pub(crate) fn sample(&self, cx: f32, cy: f32) -> PenSample {

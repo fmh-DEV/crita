@@ -46,6 +46,16 @@ pub enum AppCommand {
     SetLayerVisibility(crita_engine::LayerId, bool),
     /// Set layer opacity (undoable).
     SetLayerOpacity(crita_engine::LayerId, f32),
+    /// Duplicate a layer's pixels and properties directly above it (undoable).
+    DuplicateLayer(crita_engine::LayerId),
+    /// Move a layer one step toward the visual top of the stack (undoable).
+    MoveLayerUp(crita_engine::LayerId),
+    /// Move a layer one step toward the visual bottom of the stack (undoable).
+    MoveLayerDown(crita_engine::LayerId),
+    /// Set layer blend mode (undoable).
+    SetLayerBlendMode(crita_engine::LayerId, crita_engine::LayerBlendMode),
+    /// Rename a layer (undoable; empty/whitespace-only names ignored).
+    SetLayerName(crita_engine::LayerId, String),
     /// Switch document preset — guarded by unsaved-changes confirmation.
     SetDocPreset(DocPreset),
     /// Confirm discarding unsaved changes for the pending action.
@@ -157,6 +167,67 @@ impl CritaApp {
                             layer_id: id,
                             before: l.opacity,
                             after: clamped,
+                        });
+                    }
+                }
+            }
+            AppCommand::DuplicateLayer(id) => {
+                if let Some(index) = self.document.layer_index(id) {
+                    let new_id = self.document.allocate_layer_id();
+                    let prev_active = self.document.active;
+                    let dup = {
+                        let src = self.document.layer(id).expect("checked above");
+                        src.duplicated_with(new_id, format!("{} copy", src.name))
+                    };
+                    self.apply_layer_edit(crita_engine::LayerTreeEdit::DuplicateLayer {
+                        layer_id: new_id,
+                        layer: Some(dup),
+                        index: index + 1,
+                        prev_active,
+                    });
+                }
+            }
+            AppCommand::MoveLayerUp(id) => {
+                if let Some(index) = self.document.layer_index(id) {
+                    if index + 1 < self.document.layers.len() {
+                        self.apply_layer_edit(crita_engine::LayerTreeEdit::MoveLayer {
+                            layer_id: id,
+                            from_index: index,
+                            to_index: index + 1,
+                        });
+                    }
+                }
+            }
+            AppCommand::MoveLayerDown(id) => {
+                if let Some(index) = self.document.layer_index(id) {
+                    if index > 0 {
+                        self.apply_layer_edit(crita_engine::LayerTreeEdit::MoveLayer {
+                            layer_id: id,
+                            from_index: index,
+                            to_index: index - 1,
+                        });
+                    }
+                }
+            }
+            AppCommand::SetLayerBlendMode(id, after) => {
+                if let Some(l) = self.document.layer(id) {
+                    if l.blend_mode != after {
+                        self.apply_layer_edit(crita_engine::LayerTreeEdit::SetLayerBlendMode {
+                            layer_id: id,
+                            before: l.blend_mode,
+                            after,
+                        });
+                    }
+                }
+            }
+            AppCommand::SetLayerName(id, after) => {
+                let trimmed = after.trim();
+                if let Some(l) = self.document.layer(id) {
+                    if !trimmed.is_empty() && l.name != trimmed {
+                        self.apply_layer_edit(crita_engine::LayerTreeEdit::SetLayerName {
+                            layer_id: id,
+                            before: l.name.clone(),
+                            after: trimmed.to_owned(),
                         });
                     }
                 }
