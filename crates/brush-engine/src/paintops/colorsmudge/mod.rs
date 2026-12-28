@@ -35,6 +35,9 @@ struct ColorSmudgeState {
     dab_index: u32,
     /// Reusable mask scratch (`AutoBrushMask::into_data` → next dab).
     mask_buf: Vec<f32>,
+    /// Per-dab effective coverage (`m` after texture/cutoff × `final_opacity`)
+    /// for pixels the final blit paints; 0 on skipped pixels.
+    eff_buf: Vec<f32>,
     /// Per-stroke texture offset (Krita: `isRandomOffsetX/Y`), drawn once on
     /// the first dab of the stroke when `base.texture` is active.
     tex_offset: Option<(f32, f32)>,
@@ -51,6 +54,7 @@ impl Default for ColorSmudgeState {
             metrics: crate::sensors::StrokeMetrics::new(0),
             dab_index: 0,
             mask_buf: Vec::new(),
+            eff_buf: Vec::new(),
             tex_offset: None,
         }
     }
@@ -65,6 +69,7 @@ impl ColorSmudgeState {
         self.metrics = crate::sensors::StrokeMetrics::new(0);
         self.dab_index = 0;
         self.mask_buf.clear();
+        self.eff_buf.clear();
         self.tex_offset = None;
     }
 }
@@ -185,6 +190,7 @@ impl ColorSmudgeBrush {
                 metrics,
                 dab_index,
                 mask_buf,
+                eff_buf,
                 tex_offset,
                 ..
             } = &mut self.state;
@@ -197,6 +203,7 @@ impl ColorSmudgeBrush {
                 dab_index: &mut *dab_index,
                 mask_buf: &mut *mask_buf,
                 blend_buf: &mut *blend_buf,
+                eff_buf: &mut *eff_buf,
                 tex_offset: &mut *tex_offset,
             };
             krita::paint_krita_dab(&self.params, surface, last_pos, x, y, pressure, &mut ctx);
@@ -250,6 +257,7 @@ impl PaintOp for ColorSmudgeBrush {
                 metrics,
                 dab_index,
                 mask_buf,
+                eff_buf,
                 tex_offset,
                 ..
             } = &mut self.state;
@@ -284,6 +292,7 @@ impl PaintOp for ColorSmudgeBrush {
                     dab_index: &mut *dab_index,
                     mask_buf: &mut *mask_buf,
                     blend_buf: &mut *blend_buf,
+                    eff_buf: &mut *eff_buf,
                     tex_offset: &mut *tex_offset,
                 };
                 krita::paint_krita_dab(&params, surface, last_pos, dx, dy, dab_pressure, &mut ctx);
