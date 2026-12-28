@@ -9,6 +9,7 @@ use craft::host::{PickId, PickRequest, Picked};
 use crita_brush_engine::{Image, Rgba};
 use eframe::egui;
 
+use super::commands::PendingDiscard;
 use super::state::DocPreset;
 use super::CritaApp;
 use craft::behavior::kurbo::Point;
@@ -20,14 +21,24 @@ pub(crate) enum DocPickKind {
     SaveAs,
 }
 
+/// Grouped `.crita` file I/O and unsaved-discard UI state (ADR-0028 S3).
+#[derive(Default)]
+pub(crate) struct DocIoState {
+    pub dirty: bool,
+    pub path: Option<std::path::PathBuf>,
+    pub picks: Vec<(PickId, DocPickKind)>,
+    pub status: Option<String>,
+    pub pending_discard: Option<PendingDiscard>,
+}
+
 impl CritaApp {
     pub(crate) fn command_new_document(&mut self) {
         let (w, h) = self.doc.size();
         self.document = crita_engine::Document::new(w, h, self.doc.dpi());
         self.reset_canvas_and_history_for_new_doc(w, h);
-        self.document_path = None;
-        self.document_dirty = false;
-        self.doc_io_status = Some(crate::i18n::t("New document created"));
+        self.doc_io.path = None;
+        self.doc_io.dirty = false;
+        self.doc_io.status = Some(crate::i18n::t("New document created"));
     }
 
     pub(crate) fn command_open_document_dialog(&mut self) {
@@ -35,11 +46,11 @@ impl CritaApp {
             .title(crate::i18n::t("Open .crita document"))
             .filter("Crita document", &["crita"]);
         let id = self.file_service.pick(req);
-        self.doc_picks.push((id, DocPickKind::Open));
+        self.doc_io.picks.push((id, DocPickKind::Open));
     }
 
     pub(crate) fn command_save_document(&mut self) {
-        match self.document_path.clone() {
+        match self.doc_io.path.clone() {
             Some(p) => self.save_document_to_path(&p),
             None => self.command_save_as_dialog(),
         }
@@ -47,7 +58,8 @@ impl CritaApp {
 
     pub(crate) fn command_save_as_dialog(&mut self) {
         let name = self
-            .document_path
+            .doc_io
+            .path
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
@@ -59,7 +71,7 @@ impl CritaApp {
             .suggested_extension("crita")
             .save_as(true);
         let id = self.file_service.pick(req);
-        self.doc_picks.push((id, DocPickKind::SaveAs));
+        self.doc_io.picks.push((id, DocPickKind::SaveAs));
     }
 
     pub(crate) fn save_document_to_path(&mut self, path: &Path) {
@@ -71,14 +83,14 @@ impl CritaApp {
             self.tools.background,
         ) {
             Ok(()) => {
-                self.pending_discard = None;
-                self.document_path = Some(path.to_path_buf());
-                self.document_dirty = false;
-                self.doc_io_status =
+                self.doc_io.pending_discard = None;
+                self.doc_io.path = Some(path.to_path_buf());
+                self.doc_io.dirty = false;
+                self.doc_io.status =
                     Some(format!("{} {}", crate::i18n::t("Saved"), path.display()));
             }
             Err(e) => {
-                self.doc_io_status = Some(e.to_string());
+                self.doc_io.status = Some(e.to_string());
             }
         }
     }
@@ -102,14 +114,14 @@ impl CritaApp {
                 self.tools.foreground = loaded.foreground;
                 self.tools.background = loaded.background;
                 self.reset_canvas_and_history_for_new_doc(w, h);
-                self.document_path = Some(path.to_path_buf());
-                self.document_dirty = false;
+                self.doc_io.path = Some(path.to_path_buf());
+                self.doc_io.dirty = false;
                 self.preset_strategy_notice = None;
-                self.doc_io_status =
+                self.doc_io.status =
                     Some(format!("{} {}", crate::i18n::t("Opened"), path.display()));
             }
             Err(e) => {
-                self.doc_io_status = Some(e.to_string());
+                self.doc_io.status = Some(e.to_string());
             }
         }
     }
@@ -121,6 +133,7 @@ impl CritaApp {
         }
         self.recompose_display_full();
         self.history.clear();
+        self.layers_ui.clear_thumbs();
         self.stroke = None;
         self.live_stroke = None;
         self.stroke_recorder = None;
@@ -129,8 +142,8 @@ impl CritaApp {
         self.stroke_sample = None;
         self.last_pos = None;
         self.last_input = None;
-        self.document_dirty = false;
-        self.pending_discard = None;
+        self.doc_io.dirty = false;
+        self.doc_io.pending_discard = None;
         self.canvas_view = CanvasView::new(
             egui::Rect::NOTHING,
             Point::new(w as f64 * 0.5, h as f64 * 0.5),
@@ -139,18 +152,18 @@ impl CritaApp {
     }
 
     pub(crate) fn collect_document_pick_answers(&mut self) {
-        if self.doc_picks.is_empty() {
+        if self.doc_io.picks.is_empty() {
             return;
         }
         let mut still: Vec<(PickId, DocPickKind)> = Vec::new();
         let mut answers: Vec<Option<Picked>> = Vec::new();
-        for (id, kind) in self.doc_picks.drain(..) {
+        for (id, kind) in self.doc_io.picks.drain(..) {
             match self.file_service.take_answer(id) {
                 None => still.push((id, kind)),
                 other => answers.push(other),
             }
         }
-        self.doc_picks = still;
+        self.doc_io.picks = still;
         for answer in answers.into_iter().flatten() {
             match answer {
                 Picked::Paths(paths) => {

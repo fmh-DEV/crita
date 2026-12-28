@@ -1686,14 +1686,14 @@ mod doc_command_tests {
         draw_stroke(&mut app, 50.0, craft::theme::Srgba::rgb(1.0, 0.0, 0.0));
         app.dispatch(AppCommand::AddLayer);
         draw_stroke(&mut app, 120.0, craft::theme::Srgba::rgb(0.0, 0.2, 1.0));
-        assert!(app.document_dirty, "painting marks document dirty");
+        assert!(app.doc_io.dirty, "painting marks document dirty");
 
         // Save via AppCommand::SaveDocument using remembered path (no OS dialog in tests).
-        app.document_path = Some(path.clone());
+        app.doc_io.path = Some(path.clone());
         app.dispatch(AppCommand::SaveDocument);
         assert!(path.exists(), "SaveDocument wrote file via AppCommand");
-        assert!(!app.document_dirty, "Save clears dirty flag");
-        assert!(app.doc_io_status.is_some());
+        assert!(!app.doc_io.dirty, "Save clears dirty flag");
+        assert!(app.doc_io.status.is_some());
 
         let expected_canvas = app.canvas.data.clone();
         let expected_layers = app.document.layers.len();
@@ -1701,11 +1701,11 @@ mod doc_command_tests {
 
         // Mutate doc further then open saved file via loader path.
         draw_stroke(&mut app, 150.0, craft::theme::Srgba::rgb(0.0, 1.0, 0.0));
-        assert!(app.document_dirty);
+        assert!(app.doc_io.dirty);
         app.open_document_from_path(&path);
         assert_eq!(app.document.layers.len(), expected_layers);
         assert_eq!(app.document.active, expected_active);
-        assert!(!app.document_dirty);
+        assert!(!app.doc_io.dirty);
         assert!(app.history.is_empty(), "open clears undo/redo history");
         assert!(!app.history.can_redo());
         assert_eq!(
@@ -1724,15 +1724,15 @@ mod doc_command_tests {
             "corrupt open leaves current canvas untouched"
         );
         assert_eq!(app.document.layers.len(), before_layers);
-        assert_eq!(app.document_path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.doc_io.path.as_deref(), Some(path.as_path()));
 
         // NewDocument clears layers/history/path/dirty and resets canvas to transparent.
         app.dispatch(AppCommand::NewDocument);
         assert_eq!(app.document.layers.len(), 1);
         assert_eq!(app.document.width, app.doc.size().0);
         assert!(app.history.is_empty());
-        assert!(app.document_path.is_none());
-        assert!(!app.document_dirty);
+        assert!(app.doc_io.path.is_none());
+        assert!(!app.doc_io.dirty);
         assert!(app.canvas.data.iter().all(|p| p.a == 0.0));
         assert_eq!(app.canvas.width, app.document.width);
 
@@ -1777,7 +1777,7 @@ mod s4_smoke_tests {
         }
         app.end_stroke(&ctx2);
 
-        app.document_path = Some(path.clone());
+        app.doc_io.path = Some(path.clone());
         app.dispatch(AppCommand::SaveDocument);
         let expected_pixels = app.canvas.data.clone();
         assert!(app.document.layers.len() == 2);
@@ -1785,11 +1785,11 @@ mod s4_smoke_tests {
         // New via AppCommand then Open via AppCommand (explicit path, headless).
         app.dispatch(AppCommand::NewDocument);
         assert_eq!(app.document.layers.len(), 1);
-        assert!(app.document_path.is_none());
+        assert!(app.doc_io.path.is_none());
         app.dispatch(AppCommand::OpenDocumentPath(path.clone()));
         assert_eq!(app.document.layers.len(), 2);
-        assert_eq!(app.document_path.as_deref(), Some(path.as_path()));
-        assert!(!app.document_dirty);
+        assert_eq!(app.doc_io.path.as_deref(), Some(path.as_path()));
+        assert!(!app.doc_io.dirty);
         assert_eq!(
             app.canvas.data, expected_pixels,
             "composite identical after AppCommand round trip"
@@ -1846,41 +1846,41 @@ mod hardening_ui_tests {
         app.begin_stroke((20.0, 30.0), 0.0);
         app.continue_stroke((120.0, 30.0), 50.0);
         app.end_stroke(&eframe::egui::Context::default());
-        assert!(app.document_dirty);
+        assert!(app.doc_io.dirty);
         let layers_before = app.document.layers.len();
         let canvas_before = app.canvas.data.clone();
         let hist_before = app.history.applied_len();
 
         // NewDocument while dirty -> pending confirmation, nothing discarded.
         app.dispatch(AppCommand::NewDocument);
-        assert!(app.pending_discard.is_some());
+        assert!(app.doc_io.pending_discard.is_some());
         assert_eq!(app.document.layers.len(), layers_before);
         assert_eq!(app.canvas.data, canvas_before);
         assert_eq!(app.history.applied_len(), hist_before);
 
         // Cancel leaves document untouched and clears pending.
         app.dispatch(AppCommand::CancelDiscard);
-        assert!(app.pending_discard.is_none());
+        assert!(app.doc_io.pending_discard.is_none());
         assert_eq!(app.canvas.data, canvas_before);
 
         // SetDocPreset while dirty also guards.
         app.dispatch(AppCommand::SetDocPreset(DocPreset::A4_450));
-        assert!(app.pending_discard.is_some());
+        assert!(app.doc_io.pending_discard.is_some());
         assert_eq!(app.document.width, 180);
 
         // Confirm executes the pending SetPreset and clears dirty.
         app.dispatch(AppCommand::ConfirmDiscard);
-        assert!(app.pending_discard.is_none());
+        assert!(app.doc_io.pending_discard.is_none());
         assert_eq!(app.document.width, DocPreset::A4_450.size().0);
-        assert!(!app.document_dirty);
+        assert!(!app.doc_io.dirty);
         assert_eq!(app.document.layers.len(), 1);
 
         // Clean state NewDocument now runs immediately without prompt.
         app.document = crita_engine::Document::new(180, 160, 300);
         app.canvas = Image::new(180, 160, Rgba::TRANSPARENT);
-        app.document_dirty = false;
+        app.doc_io.dirty = false;
         app.dispatch(AppCommand::NewDocument);
-        assert!(app.pending_discard.is_none());
+        assert!(app.doc_io.pending_discard.is_none());
     }
 }
 
@@ -1954,31 +1954,31 @@ mod pending_discard_lifecycle_tests {
             std::env::temp_dir().join(format!("crita_pending_clear_{}.crita", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut app = dirty_app_with_stroke();
-        assert!(app.document_dirty);
+        assert!(app.doc_io.dirty);
 
         // Click New (creates pending prompt), then Save resolves dirty state:
         app.dispatch(AppCommand::NewDocument);
-        assert!(app.pending_discard.is_some());
-        app.document_path = Some(path.clone());
+        assert!(app.doc_io.pending_discard.is_some());
+        app.doc_io.path = Some(path.clone());
         app.dispatch(AppCommand::SaveDocument);
         assert!(
-            app.pending_discard.is_none(),
+            app.doc_io.pending_discard.is_none(),
             "successful Save clears stale pending_discard prompt"
         );
-        assert!(!app.document_dirty);
+        assert!(!app.doc_io.dirty);
         assert!(
             app.history.can_undo(),
             "pending prompt was not executed by Save"
         );
 
         // New pending prompt is cancelled when user starts drawing a new stroke.
-        app.document_dirty = true; // simulate unsaved edit made after Save
+        app.doc_io.dirty = true; // simulate unsaved edit made after Save
         app.dispatch(AppCommand::NewDocument);
-        assert!(app.pending_discard.is_some());
+        assert!(app.doc_io.pending_discard.is_some());
         app.begin_stroke((30.0, 90.0), 0.0);
         app.end_stroke(&eframe::egui::Context::default());
         assert!(
-            app.pending_discard.is_none(),
+            app.doc_io.pending_discard.is_none(),
             "new stroke cancels stale pending discard prompt"
         );
 
@@ -2170,12 +2170,12 @@ mod layers_ux_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("modes.crita");
         app.save_document_to_path(&path);
-        assert!(path.exists(), "save succeeded: {:?}", app.doc_io_status);
+        assert!(path.exists(), "save succeeded: {:?}", app.doc_io.status);
 
         app.dispatch(AppCommand::NewDocument);
         assert_eq!(app.document.layers.len(), 1);
         assert!(
-            app.pending_discard.is_none(),
+            app.doc_io.pending_discard.is_none(),
             "clean saved doc discards without prompt"
         );
         app.dispatch(AppCommand::OpenDocumentPath(path.clone()));
@@ -2271,5 +2271,229 @@ mod layers_ux_tests {
             .click();
         h.run();
         assert_eq!(h.state().document.layers.len(), initial_count + 1);
+    }
+}
+
+#[cfg(test)]
+mod layers_review_fix_tests {
+    use crate::app::commands::AppCommand;
+    use crate::app::state::{CritaApp, Tool};
+    use crita_brush_engine::{
+        BrushCompositeOp, ColorSmudgeParams, GrayTile, Image, Rgba, Stabilization, Surface,
+    };
+    use std::sync::Arc;
+
+    fn small_app() -> CritaApp {
+        let ctx = eframe::egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document = crita_engine::Document::new(160, 160, 300);
+        app.canvas = Image::new(160, 160, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.canvas_damage.mark_all([160, 160]);
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        app.tools.transparent_erase = false;
+        app.color_ctx.set_no_color(false);
+        app.brush_color = craft::theme::Srgba::rgb(0.0, 0.0, 1.0);
+        let mut draft = app.tools.brush.clone();
+        draft.size = 40.0;
+        draft.spacing = 0.5;
+        draft.opacity = 1.0;
+        draft.composite_op = BrushCompositeOp::Normal;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(draft);
+        app
+    }
+
+    fn paint_stroke(app: &mut CritaApp) {
+        let ctx = eframe::egui::Context::default();
+        app.begin_stroke((40.0, 80.0), 0.0);
+        for i in 1..=10 {
+            app.continue_stroke((40.0 + i as f32 * 8.0, 80.0), i as f64 * 0.016);
+        }
+        app.end_stroke(&ctx);
+    }
+
+    #[test]
+    fn per_layer_thumb_revs_track_only_pixel_changes() {
+        let mut app = small_app();
+        let a = app.document.active;
+        app.layers_ui.mark_thumb_dirty(a);
+        let a_rev0 = app.layers_ui.thumb_rev(a);
+        let b_id = app.document.allocate_layer_id();
+        app.document.layers.push(crita_engine::Layer {
+            id: b_id,
+            name: "B".into(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: crita_engine::LayerBlendMode::Normal,
+            image: Image::new(160, 160, Rgba::TRANSPARENT),
+        });
+        let b_rev0 = app.layers_ui.thumb_rev(b_id);
+
+        app.dispatch(AppCommand::SelectLayer(b_id));
+        paint_stroke(&mut app);
+        let b_rev1 = app.layers_ui.thumb_rev(b_id);
+        assert!(b_rev1 > b_rev0, "painting on B bumps B thumb rev");
+        assert_eq!(
+            app.layers_ui.thumb_rev(a),
+            a_rev0,
+            "layer A thumb rev untouched"
+        );
+
+        app.dispatch(AppCommand::Undo);
+        let b_rev2 = app.layers_ui.thumb_rev(b_id);
+        assert!(b_rev2 > b_rev1, "undo of paint on B dirties B thumb");
+        assert_eq!(app.layers_ui.thumb_rev(a), a_rev0);
+        app.dispatch(AppCommand::Redo);
+        let b_rev3 = app.layers_ui.thumb_rev(b_id);
+        assert!(b_rev3 > b_rev2);
+        assert_eq!(app.layers_ui.thumb_rev(a), a_rev0);
+
+        // Layer metadata / stack order edits never touch raw pixels -> no thumb rev bump.
+        app.dispatch(AppCommand::SetLayerOpacity(b_id, 0.5));
+        app.dispatch(AppCommand::SetLayerBlendMode(
+            b_id,
+            crita_engine::LayerBlendMode::Multiply,
+        ));
+        app.dispatch(AppCommand::SetLayerVisibility(b_id, false));
+        app.dispatch(AppCommand::SetLayerVisibility(b_id, true));
+        app.dispatch(AppCommand::MoveLayerDown(b_id));
+        app.dispatch(AppCommand::SetLayerName(b_id, "Renamed".into()));
+        assert_eq!(app.layers_ui.thumb_rev(a), a_rev0);
+        assert_eq!(app.layers_ui.thumb_rev(b_id), b_rev3);
+
+        // clear_thumbs / document reset clears cache, revs and rename sync id.
+        let dummy_tex = eframe::egui::Context::default().load_texture(
+            "test-thumb",
+            eframe::egui::ColorImage::new([1, 1], vec![eframe::egui::Color32::WHITE]),
+            eframe::egui::TextureOptions::LINEAR,
+        );
+        app.layers_ui.thumb_cache.insert(b_id, (b_rev3, dummy_tex));
+        app.layers_ui.rename_sync_id = Some(b_id);
+        app.doc_io.dirty = false;
+        app.dispatch(AppCommand::NewDocument);
+        assert_eq!(app.layers_ui.thumb_cache.len(), 0);
+        assert_eq!(app.layers_ui.thumb_revs.len(), 0);
+        assert!(app.layers_ui.rename_sync_id.is_none());
+    }
+
+    #[test]
+    fn can_add_layer_budget_and_utf8_name_cap_round_trip() {
+        let mut app = small_app();
+        app.document = crita_engine::Document::new(10, 10, 300);
+        app.canvas = Image::new(10, 10, Rgba::TRANSPARENT);
+        let one = app.document.layer_pixel_bytes();
+        assert_eq!(one, 10 * 10 * 16);
+        assert!(app.document.can_add_layer_within(one * 2));
+        assert!(!app.document.can_add_layer_within(one * 2 - 1));
+
+        app.document = crita_engine::Document::new(160, 160, 300);
+        let a = app.document.active;
+        let long_name = "猫".repeat(30_000);
+        assert!(long_name.len() > crita_engine::MAX_LAYER_NAME_BYTES);
+        app.dispatch(AppCommand::SetLayerName(a, long_name));
+        let saved_name = app.document.layer(a).unwrap().name.clone();
+        assert!(std::str::from_utf8(saved_name.as_bytes()).is_ok());
+        assert!(saved_name.len() <= crita_engine::MAX_LAYER_NAME_BYTES);
+        assert!(saved_name.is_char_boundary(saved_name.len()));
+        let expected_len = crita_engine::MAX_LAYER_NAME_BYTES / 3 * 3;
+        assert_eq!(saved_name.len(), expected_len);
+        assert_eq!(saved_name, "猫".repeat(expected_len / 3));
+
+        let dir =
+            std::env::temp_dir().join(format!("crita_name_cap_{}_{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cap.crita");
+        app.save_document_to_path(&path);
+        assert!(path.exists(), "save ok: {:?}", app.doc_io.status);
+        app.dispatch(AppCommand::NewDocument);
+        app.dispatch(AppCommand::OpenDocumentPath(path.clone()));
+        assert_eq!(app.document.layer(a).unwrap().name, saved_name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mean_alpha_center(app: &CritaApp, id: crita_engine::LayerId) -> f32 {
+        let img = &app.document.layer(id).unwrap().image;
+        let mut sum = 0.0f32;
+        let mut n = 0u32;
+        for y in 74..=86 {
+            for x in 70..=90 {
+                sum += img.get(x, y).a;
+                n += 1;
+            }
+        }
+        sum / n as f32
+    }
+
+    #[test]
+    fn eraser_removes_alpha_on_pixel_and_colorsmudge_new_and_legacy() {
+        let cases: Vec<(&str, bool, f32)> = vec![
+            ("defaultbrush", true, 1.0),
+            ("colorsmudge", true, 0.2),
+            ("colorsmudge", false, 0.2),
+            ("colorsmudge", false, 0.0),
+        ];
+        for (engine, new_engine, sr) in cases {
+            let mut app = small_app();
+            let lid = app.document.active;
+            app.document
+                .layer_mut(lid)
+                .unwrap()
+                .image
+                .data
+                .fill(Rgba::rgb(1.0, 0.0, 0.0));
+            app.recompose_display_full();
+            app.tools.engine_id = engine.to_owned();
+            if engine == "colorsmudge" {
+                app.tools.colorsmudge = Some(ColorSmudgeParams {
+                    krita_engine: true,
+                    use_new_engine: new_engine,
+                    smudge_rate: sr,
+                    ..ColorSmudgeParams::default()
+                });
+            }
+            let original_sr = app.tools.colorsmudge.map(|c| c.smudge_rate);
+
+            app.dispatch(AppCommand::SelectTool(Tool::Eraser));
+            paint_stroke(&mut app);
+            let mean_a = mean_alpha_center(&app, lid);
+            assert!(
+                mean_a < 0.05,
+                "Eraser should cleanly remove alpha for {engine} new_engine={new_engine} sr={sr}: got mean alpha {mean_a}"
+            );
+            assert_eq!(app.tools.colorsmudge.map(|c| c.smudge_rate), original_sr);
+            assert!(!app.tools.transparent_erase);
+            assert_eq!(app.tools.brush.composite_op, BrushCompositeOp::Normal);
+
+            app.dispatch(AppCommand::Undo);
+            assert!(
+                (mean_alpha_center(&app, lid) - 1.0).abs() < 1e-3,
+                "undo restores erased pixels for {engine}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_state_clone_shares_bitmap_buffers_via_arc() {
+        let mut app = small_app();
+        let tip = GrayTile::from_fn(32, 32, |x, y| if x == y { 1.0 } else { 0.0 });
+        app.tools.brush.sampled.bitmap = tip;
+        app.tools.brush.texture.bitmap = Some(GrayTile::from_fn(16, 16, |_, _| 0.5));
+        let cloned = app.tools.clone();
+        assert!(Arc::ptr_eq(
+            &cloned.brush.sampled.bitmap.data,
+            &app.tools.brush.sampled.bitmap.data
+        ));
+        assert!(Arc::ptr_eq(
+            &cloned.brush.texture.bitmap.as_ref().unwrap().data,
+            &app.tools.brush.texture.bitmap.as_ref().unwrap().data
+        ));
+        let _ = app.current_brush();
+        assert!(!Arc::ptr_eq(
+            &app.tools.brush.sampled.bitmap.data,
+            &app.tools.brush.texture.bitmap.as_ref().unwrap().data
+        ));
     }
 }

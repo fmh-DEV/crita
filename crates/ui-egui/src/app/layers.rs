@@ -14,6 +14,33 @@ use crate::canvas::DirtyRect;
 const THUMB_SIDE: usize = 48;
 const THUMB_UPDATES_PER_FRAME: usize = 2;
 
+/// Layer panel UI state: per-layer thumbnail textures and pixel revisions
+/// (revisions bump ONLY when that layer's raw pixels change), plus rename draft.
+#[derive(Default)]
+pub(crate) struct LayersUiState {
+    pub thumb_cache: std::collections::HashMap<crita_engine::LayerId, (u64, egui::TextureHandle)>,
+    pub thumb_revs: std::collections::HashMap<crita_engine::LayerId, u64>,
+    pub name_draft: String,
+    pub rename_sync_id: Option<crita_engine::LayerId>,
+}
+
+impl LayersUiState {
+    pub fn thumb_rev(&self, id: crita_engine::LayerId) -> u64 {
+        self.thumb_revs.get(&id).copied().unwrap_or(0)
+    }
+
+    pub fn mark_thumb_dirty(&mut self, id: crita_engine::LayerId) {
+        let entry = self.thumb_revs.entry(id).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    pub fn clear_thumbs(&mut self) {
+        self.thumb_cache.clear();
+        self.thumb_revs.clear();
+        self.rename_sync_id = None;
+    }
+}
+
 fn layer_views<'a>(doc: &'a crita_engine::Document) -> Vec<crita_render::LayerView<'a>> {
     doc.layers
         .iter()
@@ -89,7 +116,6 @@ impl CritaApp {
             min: [x0 as usize, y0 as usize],
             max: [(x1 - 1) as usize, (y1 - 1) as usize],
         });
-        self.layer_thumb_rev = self.layer_thumb_rev.wrapping_add(1);
     }
 
     pub(crate) fn recompose_display_dirty(&mut self, rect: DirtyRect) {
@@ -107,7 +133,6 @@ impl CritaApp {
         );
         self.comp_ms_window += t0.elapsed().as_secs_f64() * 1e3;
         self.canvas_damage.mark_all(self.physical_size());
-        self.layer_thumb_rev = self.layer_thumb_rev.wrapping_add(1);
     }
 
     /// Applies a reversible layer tree edit to `document` and records it in
@@ -129,7 +154,7 @@ impl CritaApp {
         if !no_pixel_change {
             self.recompose_display_full();
         }
-        self.document_dirty = true;
+        self.doc_io.dirty = true;
     }
 
     pub(crate) fn layers_panel(&mut self, ui: &mut egui::Ui) {
@@ -137,7 +162,17 @@ impl CritaApp {
         let count = self.document.layers.len();
         ui.horizontal(|ui| {
             ui.label(crate::i18n::t("Layers"));
-            ui.weak(format!("({count})"));
+            let mb = self.document.pixel_bytes() as f64 / (1024.0 * 1024.0);
+            let ram_text = format!("({count} · {mb:.0} MB)");
+            if self.document.pixel_bytes().saturating_mul(2)
+                > crita_engine::DEFAULT_MAX_DOCUMENT_BYTES
+            {
+                ui.label(
+                    egui::RichText::new(ram_text).color(egui::Color32::from_rgb(215, 140, 30)),
+                );
+            } else {
+                ui.weak(ram_text);
+            }
         });
 
         // Active-layer properties: blend mode, opacity, rename (committed on
@@ -172,23 +207,23 @@ impl CritaApp {
                 self.dispatch(AppCommand::SetLayerOpacity(active, opacity));
             }
 
-            if self.layer_rename_sync_id != Some(active) {
-                self.layer_name_draft = cur_name.clone();
-                self.layer_rename_sync_id = Some(active);
+            if self.layers_ui.rename_sync_id != Some(active) {
+                self.layers_ui.name_draft = cur_name.clone();
+                self.layers_ui.rename_sync_id = Some(active);
             }
             let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.layer_name_draft)
+                egui::TextEdit::singleline(&mut self.layers_ui.name_draft)
                     .hint_text(crate::i18n::t("Layer name"))
                     .desired_width(f32::INFINITY),
             );
             if resp.lost_focus() {
-                let next = self.layer_name_draft.trim().to_owned();
+                let next = self.layers_ui.name_draft.trim().to_owned();
                 if !next.is_empty() && next != cur_name {
                     self.dispatch(AppCommand::SetLayerName(active, next));
                 }
             }
             if !resp.has_focus() {
-                self.layer_name_draft = self
+                self.layers_ui.name_draft = self
                     .document
                     .layer(active)
                     .map(|l| l.name.clone())
@@ -201,7 +236,12 @@ impl CritaApp {
         // Keep cache bounded to live layer ids.
         let live_ids: std::collections::HashSet<crita_engine::LayerId> =
             self.document.layers.iter().map(|l| l.id).collect();
-        self.layer_thumb_cache.retain(|id, _| live_ids.contains(id));
+        self.layers_ui
+            .thumb_cache
+            .retain(|id, _| live_ids.contains(id));
+        self.layers_ui
+            .thumb_revs
+            .retain(|id, _| live_ids.contains(id));
 
         // Display top-to-bottom (topmost layer first), while `doc.layers`
         // remains bottom-to-top for compositing.
@@ -223,17 +263,19 @@ impl CritaApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (id, name, visible, is_active) in &rows {
+                    let want_rev = self.layers_ui.thumb_rev(*id);
                     let needs_thumb = self
-                        .layer_thumb_cache
+                        .layers_ui
+                        .thumb_cache
                         .get(id)
-                        .map(|(rev, _)| *rev != self.layer_thumb_rev)
+                        .map(|(rev, _)| *rev != want_rev)
                         .unwrap_or(true);
                     if needs_thumb {
                         if updates < THUMB_UPDATES_PER_FRAME {
                             if let Some(layer) = self.document.layer(*id) {
                                 let image = layer_thumbnail_image(layer);
-                                if let Some((rev, h)) = self.layer_thumb_cache.get_mut(id) {
-                                    *rev = self.layer_thumb_rev;
+                                if let Some((rev, h)) = self.layers_ui.thumb_cache.get_mut(id) {
+                                    *rev = want_rev;
                                     h.set(image, egui::TextureOptions::LINEAR);
                                 } else {
                                     let handle = ui.ctx().load_texture(
@@ -241,8 +283,7 @@ impl CritaApp {
                                         image,
                                         egui::TextureOptions::LINEAR,
                                     );
-                                    self.layer_thumb_cache
-                                        .insert(*id, (self.layer_thumb_rev, handle));
+                                    self.layers_ui.thumb_cache.insert(*id, (want_rev, handle));
                                 }
                                 updates += 1;
                             }
@@ -257,7 +298,7 @@ impl CritaApp {
                             if ui.checkbox(&mut vis, "").changed() {
                                 toggled_vis = Some((*id, vis));
                             }
-                            if let Some((_, tex)) = self.layer_thumb_cache.get(id) {
+                            if let Some((_, tex)) = self.layers_ui.thumb_cache.get(id) {
                                 let img = ui.add(
                                     egui::Image::new(tex)
                                         .fit_to_exact_size(egui::vec2(48.0, 48.0))

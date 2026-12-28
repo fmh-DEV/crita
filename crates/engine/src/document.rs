@@ -6,6 +6,11 @@ use crita_brush_engine::{Image, Rgba};
 
 use crate::tile_patch::Rect;
 
+/// Default RAM ceiling for a document's dense layer pixel buffers (4 GiB).
+pub const DEFAULT_MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Maximum UTF-8 byte length of a layer name in `.crita` and layer commands.
+pub const MAX_LAYER_NAME_BYTES: usize = 65_536;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LayerId(pub u64);
 
@@ -208,6 +213,30 @@ impl Document {
 
     pub fn full_rect(&self) -> Rect {
         Rect::new([0, 0], [self.width as i32 - 1, self.height as i32 - 1])
+    }
+
+    /// Total bytes of dense pixel storage across all layers (`Rgba` = 16 B/px).
+    pub fn pixel_bytes(&self) -> usize {
+        self.layers.iter().fold(0usize, |acc, l| {
+            acc.saturating_add(
+                l.image
+                    .data
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Rgba>()),
+            )
+        })
+    }
+
+    /// Pixel bytes one newly allocated layer of this document size would take.
+    pub fn layer_pixel_bytes(&self) -> usize {
+        self.width
+            .saturating_mul(self.height)
+            .saturating_mul(std::mem::size_of::<Rgba>())
+    }
+
+    /// Whether adding one more full layer buffer keeps pixel storage <= `max_bytes`.
+    pub fn can_add_layer_within(&self, max_bytes: usize) -> bool {
+        self.pixel_bytes().saturating_add(self.layer_pixel_bytes()) <= max_bytes
     }
 }
 
@@ -666,5 +695,28 @@ mod tests {
         assert_eq!(doc.layer(id).unwrap().blend_mode, LayerBlendMode::Screen);
         blend_edit.revert(&mut doc);
         assert_eq!(doc.layer(id).unwrap().blend_mode, LayerBlendMode::Normal);
+    }
+
+    #[test]
+    fn layer_pixel_budget_helpers_track_exact_bytes() {
+        let mut doc = Document::new(10, 10, 300);
+        let one_layer = 10 * 10 * std::mem::size_of::<Rgba>();
+        assert_eq!(doc.layer_pixel_bytes(), one_layer);
+        assert_eq!(doc.pixel_bytes(), one_layer);
+        assert!(doc.can_add_layer_within(one_layer * 2));
+        assert!(!doc.can_add_layer_within(one_layer * 2 - 1));
+
+        let top = doc.allocate_layer_id();
+        doc.layers.push(Layer {
+            id: top,
+            name: "two".into(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
+            image: Image::new(10, 10, Rgba::TRANSPARENT),
+        });
+        assert_eq!(doc.pixel_bytes(), one_layer * 2);
+        assert!(doc.can_add_layer_within(one_layer * 3));
+        assert!(!doc.can_add_layer_within(one_layer * 3 - 1));
     }
 }

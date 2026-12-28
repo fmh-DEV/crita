@@ -60,6 +60,8 @@ impl Entry {
 pub struct HistoryDirty {
     pub rect: Rect,
     pub tree_changed: bool,
+    /// Layer whose pixels changed (`Some` for Paint entries, `None` for Tree edits).
+    pub layer_id: Option<LayerId>,
 }
 
 pub struct History {
@@ -286,6 +288,7 @@ impl History {
                 HistoryDirty {
                     rect: e.bounds,
                     tree_changed: false,
+                    layer_id: Some(e.layer_id),
                 }
             }
             Entry::Tree { edit } => {
@@ -297,6 +300,7 @@ impl History {
                 HistoryDirty {
                     rect: doc.full_rect(),
                     tree_changed: true,
+                    layer_id: None,
                 }
             }
         }

@@ -80,8 +80,8 @@ impl CritaApp {
     }
 
     fn guard_discard_or(&mut self, action: PendingDiscard) {
-        if self.document_dirty {
-            self.pending_discard = Some(action);
+        if self.doc_io.dirty {
+            self.doc_io.pending_discard = Some(action);
         } else {
             self.run_discard_action(action);
         }
@@ -110,6 +110,14 @@ impl CritaApp {
                 }
             }
             AppCommand::AddLayer => {
+                if !self
+                    .document
+                    .can_add_layer_within(crita_engine::DEFAULT_MAX_DOCUMENT_BYTES)
+                {
+                    self.doc_io.status =
+                        Some(crate::i18n::t("Memory limit reached for new layer (4 GiB)"));
+                    return;
+                }
                 let prev_active = self.document.active;
                 let index = self.document.active_index() + 1;
                 let id = self.document.allocate_layer_id();
@@ -172,13 +180,24 @@ impl CritaApp {
                 }
             }
             AppCommand::DuplicateLayer(id) => {
-                if let Some(index) = self.document.layer_index(id) {
-                    let new_id = self.document.allocate_layer_id();
-                    let prev_active = self.document.active;
-                    let dup = {
-                        let src = self.document.layer(id).expect("checked above");
-                        src.duplicated_with(new_id, format!("{} copy", src.name))
-                    };
+                if !self
+                    .document
+                    .can_add_layer_within(crita_engine::DEFAULT_MAX_DOCUMENT_BYTES)
+                {
+                    self.doc_io.status =
+                        Some(crate::i18n::t("Memory limit reached for new layer (4 GiB)"));
+                    return;
+                }
+                let Some(index) = self.document.layer_index(id) else {
+                    return;
+                };
+                let new_id = self.document.allocate_layer_id();
+                let prev_active = self.document.active;
+                let dup = self
+                    .document
+                    .layer(id)
+                    .map(|src| src.duplicated_with(new_id, format!("{} copy", src.name)));
+                if let Some(dup) = dup {
                     self.apply_layer_edit(crita_engine::LayerTreeEdit::DuplicateLayer {
                         layer_id: new_id,
                         layer: Some(dup),
@@ -222,12 +241,23 @@ impl CritaApp {
             }
             AppCommand::SetLayerName(id, after) => {
                 let trimmed = after.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let mut end = crita_engine::MAX_LAYER_NAME_BYTES.min(trimmed.len());
+                while !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let next = &trimmed[..end];
+                if next.is_empty() {
+                    return;
+                }
                 if let Some(l) = self.document.layer(id) {
-                    if !trimmed.is_empty() && l.name != trimmed {
+                    if l.name != next {
                         self.apply_layer_edit(crita_engine::LayerTreeEdit::SetLayerName {
                             layer_id: id,
                             before: l.name.clone(),
-                            after: trimmed.to_owned(),
+                            after: next.to_owned(),
                         });
                     }
                 }
@@ -241,12 +271,12 @@ impl CritaApp {
                 }
             }
             AppCommand::ConfirmDiscard => {
-                if let Some(action) = self.pending_discard.take() {
+                if let Some(action) = self.doc_io.pending_discard.take() {
                     self.run_discard_action(action);
                 }
             }
             AppCommand::CancelDiscard => {
-                self.pending_discard = None;
+                self.doc_io.pending_discard = None;
             }
             AppCommand::SaveDocument => self.command_save_document(),
             AppCommand::SaveDocumentAs => self.command_save_as_dialog(),
@@ -289,7 +319,10 @@ impl CritaApp {
         } else {
             self.recompose_display_rect(d.rect);
         }
-        self.document_dirty = true;
+        if let Some(lid) = d.layer_id {
+            self.layers_ui.mark_thumb_dirty(lid);
+        }
+        self.doc_io.dirty = true;
     }
 
     fn clear_canvas(&mut self) {
@@ -308,7 +341,8 @@ impl CritaApp {
                 .data
                 .fill(crita_brush_engine::Rgba::TRANSPARENT);
             self.recompose_display_rect(full);
-            self.document_dirty = true;
+            self.layers_ui.mark_thumb_dirty(lid);
+            self.doc_io.dirty = true;
         }
     }
 

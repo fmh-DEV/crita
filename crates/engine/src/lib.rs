@@ -11,7 +11,10 @@ mod history;
 pub use history::{History, HistoryDirty, DEFAULT_HISTORY_CAP, DEFAULT_HISTORY_MAX_BYTES};
 mod document;
 pub mod io;
-pub use document::{Document, Layer, LayerBlendMode, LayerId, LayerMeta, LayerTreeEdit};
+pub use document::{
+    Document, Layer, LayerBlendMode, LayerId, LayerMeta, LayerTreeEdit, DEFAULT_MAX_DOCUMENT_BYTES,
+    MAX_LAYER_NAME_BYTES,
+};
 mod live_stroke;
 pub use live_stroke::LiveStroke;
 mod tile_patch;

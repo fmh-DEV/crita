@@ -407,7 +407,7 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
                 "layer opacity outside 0..=1".into(),
             ));
         }
-        if l.name.len() > 65_536 {
+        if l.name.len() > crate::document::MAX_LAYER_NAME_BYTES {
             return Err(DocumentIoError::BadFormat("layer name too long".into()));
         }
         let layer_max_tiles = tw
@@ -732,7 +732,6 @@ mod tests {
         for (orig, got) in doc.layers.iter().zip(&loaded.document.layers) {
             assert_eq!(orig.blend_mode, got.blend_mode);
         }
-        let _ = std::fs::remove_file(&path);
         let _ = fs::remove_file(&path);
     }
 

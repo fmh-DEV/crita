@@ -60,7 +60,7 @@ impl CritaApp {
     }
 
     pub(crate) fn begin_stroke(&mut self, pos: (f32, f32), time_s: f64) {
-        self.pending_discard = None;
+        self.doc_io.pending_discard = None;
         self.sync_tools_color();
         // Start the incremental undo recorder for this stroke (no full-buffer
         // snapshot): the tiles this segment touches are backed up *before* they
@@ -116,6 +116,7 @@ impl CritaApp {
         self.last_pos = Some(pos);
         if let Some(rect) = dirty {
             self.recompose_display_dirty(rect);
+            self.layers_ui.mark_thumb_dirty(self.document.active);
         }
     }
 
@@ -168,6 +169,7 @@ impl CritaApp {
         self.last_pos = Some(pos);
         if let Some(rect) = dirty {
             self.recompose_display_dirty(rect);
+            self.layers_ui.mark_thumb_dirty(self.document.active);
         }
     }
 
@@ -193,6 +195,7 @@ impl CritaApp {
         }
         if let Some(rect) = dirty {
             self.recompose_display_dirty(rect);
+            self.layers_ui.mark_thumb_dirty(self.document.active);
         }
         if !self.stroke_points.is_empty() {
             let points = std::mem::take(&mut self.stroke_points);
@@ -206,11 +209,12 @@ impl CritaApp {
                 match self.history.record_paint(layer_id, patch) {
                     Some(id) => {
                         self.live_stroke = Some(live.with_history_id(id));
-                        self.document_dirty = true;
+                        self.doc_io.dirty = true;
                     }
                     None => self.live_stroke = None,
                 }
                 self.recompose_display_rect(bounds);
+                self.layers_ui.mark_thumb_dirty(layer_id);
             } else {
                 self.live_stroke = None;
             }
@@ -238,7 +242,11 @@ impl CritaApp {
         let op = self.current_brush();
         let smoothing = self.physical_smoothing();
         let reach = self.dirty_radius();
-        let Some(id) = self.live_stroke.as_ref().map(|l| l.history_id) else {
+        let Some((id, target_layer_id)) = self
+            .live_stroke
+            .as_ref()
+            .map(|l| (l.history_id, l.layer_id))
+        else {
             return;
         };
         let after_patch = {
@@ -254,7 +262,8 @@ impl CritaApp {
         let bounds = after_patch.bounds();
         if !bounds.is_empty() {
             self.recompose_display_rect(bounds);
-            self.document_dirty = true;
+            self.layers_ui.mark_thumb_dirty(target_layer_id);
+            self.doc_io.dirty = true;
         }
         if !self.history.update_paint(id, after_patch) {
             self.live_stroke = None;
@@ -314,7 +323,9 @@ impl CritaApp {
         if let Some((min, max)) =
             session.tick_airbrush(&mut self.document.layers[layer_idx].image, dt)
         {
+            let lid = self.document.layers[layer_idx].id;
             self.recompose_display_dirty(DirtyRect { min, max });
+            self.layers_ui.mark_thumb_dirty(lid);
         }
         // Keep animating while the stroke is alive (the pointer may be still).
         ctx.request_repaint();

@@ -172,27 +172,12 @@ pub struct CritaApp {
     pub(crate) canvas: Image,
     /// Layer stack document (paint target is `active` layer; `canvas` above is the display mirror).
     pub(crate) document: crita_engine::Document,
-    /// True when document content differs from last save/new/open (S3 indicator).
-    pub(crate) document_dirty: bool,
-    /// File path of the current `.crita` document when saved/loaded.
-    pub(crate) document_path: Option<std::path::PathBuf>,
-    /// Pending `.crita` dialog tickets `(PickId, kind)`.
-    pub(crate) doc_picks: Vec<(craft::host::PickId, super::doc_io::DocPickKind)>,
-    /// Last document I/O status or error shown in the status bar.
-    pub(crate) doc_io_status: Option<String>,
+    /// Grouped `.crita` file I/O and unsaved-discard UI state (S3).
+    pub(crate) doc_io: super::doc_io::DocIoState,
     /// Display mirror recomposition ms accumulated per stats window.
     pub(crate) comp_ms_window: f64,
-    /// Pending unsaved-changes confirmation action (top bar banner).
-    pub(crate) pending_discard: Option<super::commands::PendingDiscard>,
-    /// Layer thumbnail cache keyed by layer id -> `(content_rev, texture)`;
-    /// refreshed with a small per-frame budget in `layers_panel`.
-    pub(crate) layer_thumb_cache:
-        std::collections::HashMap<crita_engine::LayerId, (u64, eframe::egui::TextureHandle)>,
-    /// Bumped on display mirror recompositions so dirty thumbnails refresh.
-    pub(crate) layer_thumb_rev: u64,
-    /// Rename draft for the active layer (committed on Enter / focus loss).
-    pub(crate) layer_name_draft: String,
-    pub(crate) layer_rename_sync_id: Option<crita_engine::LayerId>,
+    /// Layer panel thumbnail cache, per-layer revisions and rename draft.
+    pub(crate) layers_ui: super::layers::LayersUiState,
     /// Document size preset (A4 at 300/450/600 dpi). Changing it rebuilds the
     /// canvas at the new physical size.
     pub(crate) doc: DocPreset,
@@ -391,16 +376,9 @@ impl CritaApp {
             canvas_scale: pixels_per_point,
             canvas,
             document: crita_engine::Document::new(canvas_w, canvas_h, doc.dpi()),
-            document_dirty: false,
-            document_path: None,
-            doc_picks: Vec::new(),
-            doc_io_status: None,
+            doc_io: super::doc_io::DocIoState::default(),
             comp_ms_window: 0.0,
-            pending_discard: None,
-            layer_thumb_cache: std::collections::HashMap::new(),
-            layer_thumb_rev: 0,
-            layer_name_draft: String::new(),
-            layer_rename_sync_id: None,
+            layers_ui: super::layers::LayersUiState::default(),
             canvas_view,
             canvas_damage: CanvasDamage::new(),
             prefilter: 1,
@@ -583,7 +561,8 @@ impl CritaApp {
         self.doc = preset;
         self.canvas = Image::new(w.max(1), h.max(1), Rgba::TRANSPARENT);
         self.document = crita_engine::Document::new(w.max(1), h.max(1), preset.dpi());
-        self.document_dirty = false;
+        self.doc_io.dirty = false;
+        self.layers_ui.clear_thumbs();
         self.history.clear();
         self.stroke = None;
         self.live_stroke = None;
@@ -606,6 +585,19 @@ impl CritaApp {
             tools.transparent_erase = true;
             tools.brush.composite_op = crita_brush_engine::BrushCompositeOp::Erase;
             tools.brush.color_dynamics.painting_mode = crita_brush_engine::PaintingMode::Erase;
+            if tools.engine_id == "colorsmudge" {
+                // Legacy ColorSmudge scales Step-3 erase alpha by `sr * op`
+                // (`final_opacity = smudge_rate * opacity`), so a low SmudgeRate
+                // or pressure curve on `sr` makes a weak/dead eraser. Pin `sr = 1`
+                // on this scratch clone only: NewEngine keeps `final_opacity = 1`
+                // and Legacy computes `1 * opacity`. `ToolState` is untouched.
+                let mut cs = tools.colorsmudge.unwrap_or_default();
+                cs.smudge_rate = 1.0;
+                tools.colorsmudge = Some(cs);
+                if let Some(curves) = tools.colorsmudge_curves.as_mut() {
+                    curves.smudge_rate.is_checked = false;
+                }
+            }
             return tools.build_paint_op(1.0);
         }
         self.tools.build_paint_op(1.0)
@@ -881,7 +873,7 @@ impl CritaApp {
                 if let Some(inset) = &inset {
                     ui.add_space(inset.leading);
                 }
-                ui.strong(if self.document_dirty {
+                ui.strong(if self.doc_io.dirty {
                     "Crita *"
                 } else {
                     "Crita"
@@ -906,7 +898,7 @@ impl CritaApp {
                     }
                 });
                 ui.separator();
-                if self.pending_discard.is_some() {
+                if self.doc_io.pending_discard.is_some() {
                     ui.label(
                         egui::RichText::new(crate::i18n::t("Unsaved changes — discard?"))
                             .color(egui::Color32::from_rgb(215, 110, 20))
@@ -1227,7 +1219,7 @@ impl CritaApp {
     pub(crate) fn status_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if let Some(s) = &self.doc_io_status {
+                if let Some(s) = &self.doc_io.status {
                     ui.label(s);
                     ui.separator();
                 }
