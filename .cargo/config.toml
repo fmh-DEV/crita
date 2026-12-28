@@ -1,0 +1,4 @@
+# Disable rustc incremental cache: this repo builds dev crates at opt-level=3,
+# and the incremental directory accumulated ~145 GB on exFAT SSD volumes.
+[build]
+incremental = false

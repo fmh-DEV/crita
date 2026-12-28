@@ -1,17 +1,14 @@
-//! Estado de ferramenta e comandos — a camada entre a UI e o brush engine,
-//! no formato do `engine-core` do PhotoCraft.
+//! Tool and document state between the UI and the brush engine
+//! (PhotoCraft `engine-core` shape, ADR-0024/0028).
 //!
-//! A UI nunca escreve o brush direto no engine: ela edita um **draft** e
-//! commita `ToolState::set_brush` (com coalescing por gesto) no `History`
-//! unificado (undo + redo). Traços são gravados como `PaintEdit` de handles de
-//! tiles antes/depois — nunca por replay para o redo (ADR-0028).
-//!
-//! Por enquanto o brush é [`PixelBrushParams`] (o preset que o Pixel Brush
-//! consome). `BrushOptions` da UI some; o editor passa a editar um draft deste
-//! tipo e o comando valida/clampa antes de aplicar.
+//! Brush edits are tool state: the UI commits drafts via `ToolState::set_brush`,
+//! which never enters document Ctrl/Cmd+Z. Document `History` (undo + redo)
+//! holds only document edits (`TilePatch` before/after over `Image`, plus
+//! reversible layer tree edits in S2); redo restores `after` tiles and never
+//! replays ColorSmudge strokes (ADR-0028).
 
 mod history;
-pub use history::{History, DEFAULT_HISTORY_CAP};
+pub use history::{History, DEFAULT_HISTORY_CAP, DEFAULT_HISTORY_MAX_BYTES};
 mod live_stroke;
 pub use live_stroke::LiveStroke;
 mod tile_patch;

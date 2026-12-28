@@ -124,7 +124,9 @@ current scope. Open questions live in docs/decisions/ (ADRs).
   path); undo/redo stores 128-px `TilePatch` before/after snapshots over `Image`
   with `max_scatter_reach_px` capture bound, in one `History` journal (undo +
   redo) for DOCUMENT edits only (never `SetBrush` sliders, never replay
-  ColorSmudge for redo). `.crita` v1 is a zip of JSON manifest + lossless f32
+  ColorSmudge for redo), bounded by 100 entries AND 512 MiB of patch bytes
+  (`.cargo/config.toml` sets `incremental = false` so rustc incremental cache
+  never balloons on the SSD). `.crita` v1 is a zip of JSON manifest + lossless f32
   tiles (document pixels/metadata only, not tool drafts; hardened anti-OOM
   reads). Vertical slices: S1 (TilePatch + unified document History) → S2
   (Layers + dirty-rect compositor + panel) → S3 (Save/Open) → S4 (`apps/crita`

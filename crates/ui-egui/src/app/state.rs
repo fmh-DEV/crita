@@ -146,7 +146,8 @@ pub struct CritaApp {
     /// `paintopid` of the engine selected in the tool group panel.
     /// Tool state owned by the core: engine, brush preset and smoothing.
     pub(crate) tools: ToolState,
-    /// Unified undo/redo history (`SetBrush` + tile-handle paint edits).
+    /// Unified document undo/redo history (`TilePatch` strokes and reversible
+    /// layer tree edits; `SetBrush` slider changes never enter it, ADR-0028 §3).
     pub(crate) history: History,
     /// Per-stroke `before` tile backup accumulator over `canvas`.
     pub(crate) stroke_recorder: Option<TileCapture>,

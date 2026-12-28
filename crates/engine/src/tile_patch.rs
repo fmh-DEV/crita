@@ -172,6 +172,16 @@ impl TilePatch {
         self.keys.is_empty()
     }
 
+    /// Approximate heap bytes held by the before/after pixel snapshots.
+    pub fn byte_size(&self) -> usize {
+        let px_bytes = std::mem::size_of::<Rgba>();
+        let tile_bytes = |t: &Option<Tile>| t.as_ref().map_or(0, |t| t.pixels.len() * px_bytes);
+        self.before.iter().map(tile_bytes).sum::<usize>()
+            + self.after.iter().map(tile_bytes).sum::<usize>()
+            + self.keys.len()
+                * (std::mem::size_of::<usize>() + std::mem::size_of::<Option<Tile>>() * 2)
+    }
+
     pub fn touched_tile_count(&self) -> usize {
         self.keys.len()
     }

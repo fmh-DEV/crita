@@ -251,12 +251,18 @@ slice's consumer exists (no orphan scaffolding):
 
 ## Consequences
 
-- Undo and redo share one linear history with `ToolState` edits and layer tree
-  changes; redo is pixel-exact for ColorSmudge because it restores after-tile
-  handles instead of replaying non-commutative dabs. Memory and undo depth stop
-  scaling with full A4 pixel copies.
-- Sparse tiles defer full-layer 139–557 MB allocations and integrate with
-  `Surface` without touching Krita-ported pixel math (`brush-engine` untouched).
+- Undo and redo share one linear document `History` of paint `TilePatch`
+  entries and reversible layer tree changes; `ToolState`/`SetBrush` brush
+  slider edits stay out of `History`. Redo is pixel-exact for ColorSmudge
+  because it restores `after` tile pixels instead of replaying non-commutative
+  dabs. `History` is bounded by entry count (100) AND retained patch bytes
+  (`DEFAULT_HISTORY_MAX_BYTES` = 512 MiB), so undo depth cannot retain unbounded
+  RAM on large-brush/scatter strokes.
+- Paint targets a flat dense `Layer.image: Image` (fast native slice path; no
+  `TileStore` wrapper on the hot path). Layers are allocated as full A4 buffers
+  (~139 MB f32 at 300 dpi; ~557 MB at 600 dpi per layer), so layer count and
+  document resolution must be budgeted explicitly in S2 and display mirror
+  updates must composite dirty rects once, never copy full frames per segment.
 - Save/Open ships before `ToolState` polymorphic preset refactor because
   `.crita` persists document content, not tool drafts. `ToolState` factory
   refactor remains tied to the third engine's arrival as previously agreed.

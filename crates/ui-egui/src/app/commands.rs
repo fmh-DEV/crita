@@ -17,7 +17,7 @@ use crate::panels;
 /// are mirrored by `ExposedSettings`, not encoded here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppCommand {
-    /// Undo the last command (paint or brush edit).
+    /// Undo the last document edit (stroke or layer edit; never brush sliders).
     Undo,
     /// Redo the next undone command.
     Redo,

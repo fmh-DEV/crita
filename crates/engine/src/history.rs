@@ -17,6 +17,8 @@ use crate::tile_patch::{Rect, TilePatch};
 
 /// Maximum retained undo steps (each patch stores only touched tiles' pixels).
 pub const DEFAULT_HISTORY_CAP: usize = 100;
+/// Heap budget for retained undo patches (bounds RAM on large brushes/scatter).
+pub const DEFAULT_HISTORY_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 struct PaintEntry {
@@ -26,6 +28,12 @@ struct PaintEntry {
     bounds: Rect,
 }
 
+impl PaintEntry {
+    fn bytes(&self) -> usize {
+        self.patch.byte_size()
+    }
+}
+
 /// A single undo/redo stack with a cursor:
 /// `entries[..cursor]` are applied, `entries[cursor..]` are available to redo.
 pub struct History {
@@ -33,6 +41,8 @@ pub struct History {
     cursor: usize,
     next_id: u64,
     max: usize,
+    max_bytes: usize,
+    bytes: usize,
 }
 
 impl std::fmt::Debug for History {
@@ -40,6 +50,7 @@ impl std::fmt::Debug for History {
         f.debug_struct("History")
             .field("entries", &self.entries.len())
             .field("cursor", &self.cursor)
+            .field("bytes", &self.bytes)
             .finish()
     }
 }
@@ -52,12 +63,22 @@ impl Default for History {
 
 impl History {
     pub fn with_cap(max: usize) -> Self {
+        Self::with_cap_and_bytes(max, DEFAULT_HISTORY_MAX_BYTES)
+    }
+
+    pub fn with_cap_and_bytes(max: usize, max_bytes: usize) -> Self {
         Self {
             entries: Vec::new(),
             cursor: 0,
             next_id: 1,
             max: max.max(1),
+            max_bytes: max_bytes.max(1),
+            bytes: 0,
         }
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn is_empty(&self) -> bool {
@@ -79,11 +100,15 @@ impl History {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.cursor = 0;
+        self.bytes = 0;
     }
 
     fn trim_front(&mut self) {
-        while self.entries.len() > self.max {
-            self.entries.remove(0);
+        while (self.entries.len() > self.max || self.bytes > self.max_bytes)
+            && !self.entries.is_empty()
+        {
+            let old = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(old.bytes());
             self.cursor = self.cursor.saturating_sub(1);
         }
     }
@@ -95,9 +120,12 @@ impl History {
             return None;
         }
         let bounds = patch.bounds();
-        self.entries.truncate(self.cursor);
+        for e in self.entries.drain(self.cursor..) {
+            self.bytes = self.bytes.saturating_sub(e.bytes());
+        }
         let id = self.next_id;
         self.next_id += 1;
+        self.bytes = self.bytes.saturating_add(patch.byte_size());
         self.entries.push(PaintEntry { id, patch, bounds });
         self.cursor = self.entries.len();
         self.trim_front();
@@ -118,8 +146,15 @@ impl History {
         else {
             return false;
         };
+        let old_bytes = entry.bytes();
+        let new_bytes = patch.byte_size();
+        self.bytes = self
+            .bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
         entry.bounds = entry.bounds.union(patch.bounds());
         entry.patch = patch;
+        self.trim_front();
         true
     }
 
@@ -286,5 +321,52 @@ mod tests {
         canvas.set_pixel(50, 50, Rgba::WHITE);
         hist.record_paint(cap.finish_patch(&canvas).unwrap());
         assert!(!hist.can_redo());
+    }
+
+    #[test]
+    fn byte_budget_evicts_oldest_and_accounts_for_cut_redo_and_live_updates() {
+        let mk_patch = |x: usize| {
+            let mut c = Image::new(64, 64, Rgba::TRANSPARENT);
+            let mut cap = TileCapture::new();
+            cap.capture(&c, Rect::new([x as i32, 0], [x as i32 + 63, 63]));
+            for p in &mut c.data {
+                p.a = 1.0;
+            }
+            cap.finish_patch(&c).unwrap()
+        };
+        let full_patch = mk_patch(0);
+        let one_patch_bytes = full_patch.byte_size();
+        assert!(one_patch_bytes > 0);
+
+        // Byte budget fits 2 patches even though entry cap allows 10.
+        let mut hist = History::with_cap_and_bytes(10, one_patch_bytes * 2);
+        let mut c_undo = Image::new(64, 64, Rgba::TRANSPARENT);
+        let _id1 = hist.record_paint(full_patch.clone()).unwrap();
+        hist.record_paint(mk_patch(0)).unwrap();
+        hist.record_paint(mk_patch(0)).unwrap(); // evicts oldest (id1)
+        assert_eq!(hist.applied_len(), 2);
+        assert!(hist.retained_bytes() <= one_patch_bytes * 2);
+
+        // Undo twice + record new entry cuts the redo branch and its bytes.
+        assert!(hist.undo(&mut c_undo).is_some());
+        assert!(hist.can_redo());
+        hist.record_paint(mk_patch(0)).unwrap();
+        assert!(!hist.can_redo());
+        assert!(hist.retained_bytes() <= one_patch_bytes * 2);
+
+        // In-place live update replacing small patch with larger one updates bytes.
+        let mut small = History::with_cap_and_bytes(10, one_patch_bytes * 10);
+        let mut small_canvas = Image::new(16, 16, Rgba::TRANSPARENT);
+        let mut cap = TileCapture::new();
+        cap.capture(&small_canvas, Rect::new([0, 0], [3, 3]));
+        small_canvas.set_pixel(1, 1, Rgba::BLACK);
+        let small_patch = cap.finish_patch(&small_canvas).unwrap();
+        let small_bytes = small_patch.byte_size();
+        let id_s = small.record_paint(small_patch).unwrap();
+        assert_eq!(small.retained_bytes(), small_bytes);
+        assert!(small.update_paint(id_s, full_patch));
+        assert!(small.retained_bytes() >= one_patch_bytes);
+        small.clear();
+        assert_eq!(small.retained_bytes(), 0);
     }
 }
