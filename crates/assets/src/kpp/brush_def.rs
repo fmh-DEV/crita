@@ -36,9 +36,10 @@ pub(crate) fn map_brush_definition(
         .attribute("scale")
         .and_then(|s| s.parse::<f32>().ok())
         .map(|sc| {
-            // Krita `libs/brush/kis_predefined_brush_factory.cpp:109-111`: legacy
-            // `BrushVersion="1"` predefined brushes store half the v2 scale.
-            if brush_version == Some(1) {
+            // Krita `libs/brush/kis_predefined_brush_factory.cpp:106-110`: legacy
+            // `BrushVersion="1"` (and omitted, which defaults to `"1"`)
+            // predefined brushes store half the v2 scale.
+            if brush_version.unwrap_or(1) == 1 {
                 sc * 2.0
             } else {
                 sc

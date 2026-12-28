@@ -1504,7 +1504,7 @@ fn predefined_size_is_scale_times_natural_tip_diameter() {
         .unwrap();
 
     let xml = r#"<Preset paintopid="paintbrush" name="Predef">
-            <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="chisel.gbr" scale="0.5" spacing="0.1"/>]]></param>
+            <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="chisel.gbr" scale="0.5" spacing="0.1" BrushVersion="2"/>]]></param>
         </Preset>"#;
     let (p, rep) = map_preset_xml(xml, &mut cat, Some("Predef")).unwrap();
     assert!(
@@ -1560,7 +1560,7 @@ fn brush_version_1_doubles_predefined_scale_only() {
     for (attr, expected) in [
         (r#"BrushVersion="1""#, 40.0),
         (r#"BrushVersion="2""#, 20.0),
-        ("", 20.0),
+        ("", 40.0),
     ] {
         let xml = make_xml(attr);
         let (p, rep) = map_preset_xml(&xml, &mut cat, Some("Predef")).unwrap();
@@ -2622,7 +2622,7 @@ fn predefined_svg_tip_resolves_with_scale_times_max_dimension() {
     let (mut cat, _rep2) = Catalog::scan(&dir);
 
     let xml = r#"<Preset name="P" paintopid="paintbrush">
-        <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="tri.svg" scale="0.5" spacing="0.1"/>]]></param>
+        <param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="tri.svg" scale="0.5" spacing="0.1" BrushVersion="2"/>]]></param>
     </Preset>"#;
     let (p, rep) = map_preset_xml(xml, &mut cat, Some("P")).unwrap();
     assert!(
@@ -3766,7 +3766,7 @@ fn standalone_kpp_uses_embedded_tip_and_texture_when_catalog_empty() {
     let tex = tiny_tex_png();
     let tip_b64 = b64encode(&gbr);
     let tex_b64 = b64encode(&tex);
-    let brush_xml = "<Brush type=\"gbr_brush\" filename=\"standalone-tip.gbr\" md5sum=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" scale=\"2.0\" brushApplication=\"0\" spacing=\"0.25\" useAutoSpacing=\"0\"/>";
+    let brush_xml = "<Brush type=\"gbr_brush\" filename=\"standalone-tip.gbr\" md5sum=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" scale=\"2.0\" BrushVersion=\"2\" brushApplication=\"0\" spacing=\"0.25\" useAutoSpacing=\"0\"/>";
     let brush_esc = brush_xml.replace('<', "&lt;").replace('>', "&gt;");
     let xml = format!(
         "<Preset name=\"Standalone\" paintopid=\"colorsmudge\">\
