@@ -1945,6 +1945,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "crita"
+version = "0.1.0"
+dependencies = [
+ "crita-ui-egui",
+ "eframe",
+]
+
+[[package]]
 name = "crita-assets"
 version = "0.1.0"
 dependencies = [

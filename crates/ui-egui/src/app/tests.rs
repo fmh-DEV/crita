@@ -1740,3 +1740,61 @@ mod doc_command_tests {
         let _ = std::fs::remove_file(&bad);
     }
 }
+
+#[cfg(test)]
+mod s4_smoke_tests {
+    use crate::app::commands::AppCommand;
+    use crate::app::state::{CritaApp, Tool};
+    use crita_brush_engine::{Image, Rgba};
+
+    #[test]
+    fn s4_headless_paint_save_new_open_round_trip_via_appcommand() {
+        let path =
+            std::env::temp_dir().join(format!("crita_s4_smoke_{}.crita", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let ctx = eframe::egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document = crita_engine::Document::new(240, 200, 300);
+        app.canvas = Image::new(240, 200, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+
+        // Paint on two layers.
+        app.brush_color = craft::theme::Srgba::rgb(0.9, 0.1, 0.1);
+        let ctx2 = eframe::egui::Context::default();
+        app.begin_stroke((40.0, 60.0), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((40.0 + i as f32 * 22.0, 60.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx2);
+        app.dispatch(AppCommand::AddLayer);
+        app.brush_color = craft::theme::Srgba::rgb(0.1, 0.3, 0.95);
+        app.begin_stroke((40.0, 140.0), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((40.0 + i as f32 * 22.0, 140.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx2);
+
+        app.document_path = Some(path.clone());
+        app.dispatch(AppCommand::SaveDocument);
+        let expected_pixels = app.canvas.data.clone();
+        assert!(app.document.layers.len() == 2);
+
+        // New via AppCommand then Open via AppCommand (explicit path, headless).
+        app.dispatch(AppCommand::NewDocument);
+        assert_eq!(app.document.layers.len(), 1);
+        assert!(app.document_path.is_none());
+        app.dispatch(AppCommand::OpenDocumentPath(path.clone()));
+        assert_eq!(app.document.layers.len(), 2);
+        assert_eq!(app.document_path.as_deref(), Some(path.as_path()));
+        assert!(!app.document_dirty);
+        assert_eq!(
+            app.canvas.data, expected_pixels,
+            "composite identical after AppCommand round trip"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+}

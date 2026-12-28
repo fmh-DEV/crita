@@ -43,6 +43,8 @@ pub enum AppCommand {
     NewDocument,
     /// Open a `.crita` file via non-blocking picker.
     OpenDocument,
+    /// Open a `.crita` file at an explicit path (CLI / recent files / tests).
+    OpenDocumentPath(std::path::PathBuf),
     /// Save to current path, or prompt Save As if never saved.
     SaveDocument,
     /// Prompt Save As via non-blocking picker.
@@ -50,6 +52,10 @@ pub enum AppCommand {
 }
 
 impl CritaApp {
+    pub(crate) fn open_document_path_cmd(&mut self, path: std::path::PathBuf) {
+        self.dispatch(AppCommand::OpenDocumentPath(path));
+    }
+
     /// Runs one command. Single mutation path for these actions.
     pub(crate) fn dispatch(&mut self, cmd: AppCommand) {
         match cmd {
@@ -127,6 +133,7 @@ impl CritaApp {
             }
             AppCommand::NewDocument => self.command_new_document(),
             AppCommand::OpenDocument => self.command_open_document_dialog(),
+            AppCommand::OpenDocumentPath(p) => self.open_document_from_path(&p),
             AppCommand::SaveDocument => self.command_save_document(),
             AppCommand::SaveDocumentAs => self.command_save_as_dialog(),
             AppCommand::SaveDiagnosticDump => {

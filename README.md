@@ -28,11 +28,12 @@ Current workspace crates:
 | `assets` | Brush-asset catalog: disk scan, metadata index, lazy prepared-tip cache |
 | `input` | Pen-tablet input (pressure/tilt/rotation/eraser), macOS AppKit today |
 | `ui-egui` | The application shell (craft + egui/eframe) |
+| `apps/crita` | The canonical `crita` desktop binary (`cargo run -p crita`) |
 
 ## Running the app
 
 ```bash
-cargo run -p crita-ui-egui --example shell
+cargo run -p crita --locked
 ```
 
 `CRAFT_I18N_DIR` is optional: point it at a `storytold/craft-i18n` checkout to

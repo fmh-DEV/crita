@@ -25,7 +25,7 @@ in `Cargo.lock`, which is committed — always use `--locked` so you build exact
 what CI builds:
 
 ```bash
-cargo run -p crita-ui-egui --example shell        # run the app
+cargo run -p crita        # run the app
 
 cargo fmt --all --check
 cargo test  --workspace --locked
@@ -50,7 +50,7 @@ revisions, so:
    isolated PR so it can be bisected and reverted on its own.
 3. Read the upstream release notes / diff for each bump.
 4. Run the full test suite **and** a manual smoke test of
-   `cargo run -p crita-ui-egui --example shell` (draw, open docks, change the
+   `cargo run -p crita` (draw, open docks, change the
    brush) before opening the PR.
 
 ## 4. Layering rules

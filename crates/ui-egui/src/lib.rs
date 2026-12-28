@@ -17,3 +17,25 @@ pub mod widgets;
 pub mod window;
 
 pub use app::CritaApp;
+
+/// Runs the native Crita application window (canonical shell entry point).
+pub fn run() -> eframe::Result<()> {
+    run_with_initial_file(None)
+}
+
+/// Runs the shell and opens `initial_file` (a `.crita` path) on startup if given.
+pub fn run_with_initial_file(initial_file: Option<std::path::PathBuf>) -> eframe::Result<()> {
+    let decision = window::decide();
+    let options = window::native_options(&decision);
+    eframe::run_native(
+        "crita",
+        options,
+        Box::new(move |cc| {
+            let mut app = CritaApp::with_decision(cc, decision);
+            if let Some(path) = initial_file {
+                app.open_document_path_cmd(path);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}

@@ -241,7 +241,7 @@ slice's consumer exists (no orphan scaffolding):
      pixels → save → load → tile values bit-exact, composite identical,
      visibility/opacity/names preserved; corrupt/truncated archive rejected
      with `Err` and zero mutation of the current document.
-4. **S4 — `apps/crita` binary + release-mode smoke check:**
+4. **S4 — `apps/crita` binary + release-mode smoke check (implemented):**
    - Create `apps/crita` per §6, update `Cargo.toml` members, README and CI
      (`cargo check -p crita` instead of only `--example shell`).
    - Headless smoke/integration test constructing `CritaApp` with a `Document`,

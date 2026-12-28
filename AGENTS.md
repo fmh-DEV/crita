@@ -137,7 +137,7 @@ current scope. Open questions live in docs/decisions/ (ADRs).
   Layers panel uses `AppCommand`. S3 landed: `.crita` v1 (zip manifest + lossless f32 128-px
   tiles, atomic tmp+rename, hardened whitelist/exact-length reads) in
   `crita-engine::io`; `AppCommand::{NewDocument,OpenDocument,SaveDocument,
-  SaveDocumentAs}` + File menu via non-blocking `craft::dialogs`. Eraser/Fill/Select stay off the toolbar until implemented on canvas.
+  SaveDocumentAs}` + File menu via non-blocking `craft::dialogs`. S4 landed: canonical binary `apps/crita` (`cargo run -p crita`); `crita_ui_egui::run()` is the shared shell entry (`shell` example is a thin wrapper). Eraser/Fill/Select stay off the toolbar until implemented on canvas.
 - Graph boundaries (ADR-0025): **in-memory, typed Rust structures** (layer tree,
   compositor, `Journal` undo, layer-dependency DAG) for the paint engine and
   layers; an **embedded graph DB (Grafeo)** only outside the paint loop, for the
