@@ -856,7 +856,7 @@ impl CritaApp {
                     }
                 });
             if chosen != self.doc {
-                self.set_document(chosen);
+                self.dispatch(AppCommand::SetDocPreset(chosen));
             }
             ui.horizontal(|ui| {
                 if ui.button(crate::i18n::t("Undo")).clicked() {

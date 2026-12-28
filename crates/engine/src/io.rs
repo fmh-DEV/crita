@@ -285,6 +285,19 @@ pub fn load_document(path: &Path) -> Result<LoadedDocument, DocumentIoError> {
     read_zip_from_reader(file)
 }
 
+fn parse_canonical_tile_name(name: &str) -> Option<(u64, usize, usize)> {
+    let rest = name.strip_prefix("tiles/")?.strip_suffix(".bin")?;
+    let (lid_s, coords) = rest.split_once('/')?;
+    let (tx_s, ty_s) = coords.split_once('_')?;
+    let lid: u64 = lid_s.parse().ok()?;
+    let tx: usize = tx_s.parse().ok()?;
+    let ty: usize = ty_s.parse().ok()?;
+    if format!("tiles/{lid}/{tx}_{ty}.bin") != name {
+        return None;
+    }
+    Some((lid, tx, ty))
+}
+
 pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
     reader: R,
 ) -> Result<LoadedDocument, DocumentIoError> {
@@ -293,29 +306,26 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
     if archive.is_empty() {
         return Err(DocumentIoError::BadFormat("empty archive".into()));
     }
-    // Collect header names once into a name -> index map (never call by_name on
-    // an untrusted archive string). Reject duplicate or weird entry names.
-    let mut by_name: HashMap<String, usize> = HashMap::with_capacity(archive.len());
+    // Pass 1 borrows `&str` names only (zero String/HashMap allocation):
+    // reject unsafe names and locate `manifest.json` before parsing manifest.
+    let mut manifest_idx: Option<usize> = None;
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| DocumentIoError::BadFormat(format!("zip header {i}: {e}")))?;
-        let name = entry.name().to_owned();
+        let name = entry.name();
         if name.contains('\\') || name.starts_with('/') || name.split('/').any(|seg| seg == "..") {
             return Err(DocumentIoError::BadFormat(format!(
                 "unsafe entry name '{name}'"
             )));
         }
-        if by_name.insert(name.clone(), i).is_some() {
-            return Err(DocumentIoError::BadFormat(format!(
-                "duplicate entry '{name}'"
-            )));
+        if name == "manifest.json" && manifest_idx.replace(i).is_some() {
+            return Err(DocumentIoError::BadFormat("duplicate manifest.json".into()));
         }
     }
+    let manifest_idx =
+        manifest_idx.ok_or_else(|| DocumentIoError::BadFormat("missing manifest.json".into()))?;
 
-    let manifest_idx = *by_name
-        .get("manifest.json")
-        .ok_or_else(|| DocumentIoError::BadFormat("missing manifest.json".into()))?;
     let manifest_bytes = {
         let mut e = archive
             .by_index(manifest_idx)
@@ -371,7 +381,6 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
     let ts = TILE as usize;
     let tw = w.div_ceil(ts);
     let th = h.div_ceil(ts);
-    let mut allowed_names: HashSet<String> = HashSet::new();
     let mut expected_total_tiles = 0usize;
     let mut seen_ids = HashSet::with_capacity(manifest.layers.len());
     for l in &manifest.layers {
@@ -400,11 +409,6 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
         expected_total_tiles = expected_total_tiles
             .checked_add(l.tiles_non_empty_count)
             .ok_or_else(|| DocumentIoError::BadFormat("tile count overflow".into()))?;
-        for ty in 0..th {
-            for tx in 0..tw {
-                allowed_names.insert(format!("tiles/{}/{tx}_{ty}.bin", l.id));
-            }
-        }
     }
     let active_layer = LayerId(manifest.active_layer);
     if !seen_ids.contains(&manifest.active_layer) {
@@ -418,11 +422,35 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
             archive.len()
         )));
     }
-    for name in by_name.keys() {
-        if name != "manifest.json" && !allowed_names.contains(name) {
+    const MAX_TOTAL_TILES: usize = 262_144;
+    if expected_total_tiles > MAX_TOTAL_TILES {
+        return Err(DocumentIoError::BadFormat(format!(
+            "declared tile count {expected_total_tiles} exceeds cap {MAX_TOTAL_TILES}"
+        )));
+    }
+    // archive.len() already validated above BEFORE allocating any map/Strings.
+    let mut by_name: HashMap<String, usize> = HashMap::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| DocumentIoError::BadFormat(format!("zip header {i}: {e}")))?;
+        let name = entry.name();
+        if by_name.insert(name.to_owned(), i).is_some() {
             return Err(DocumentIoError::BadFormat(format!(
-                "unreferenced or out-of-range tile entry '{name}'"
+                "duplicate entry '{name}'"
             )));
+        }
+        if name != "manifest.json" {
+            let Some((lid, tx, ty)) = parse_canonical_tile_name(name) else {
+                return Err(DocumentIoError::BadFormat(format!(
+                    "non-canonical tile entry '{name}'"
+                )));
+            };
+            if !seen_ids.contains(&lid) || tx >= tw || ty >= th {
+                return Err(DocumentIoError::BadFormat(format!(
+                    "unreferenced or out-of-range tile entry '{name}'"
+                )));
+            }
         }
     }
 
@@ -704,7 +732,21 @@ mod tests {
         }
         assert!(load_document(&bomb).is_err());
 
-        for p in [bad1, trunc, path, trav, bomb] {
+        // Non-canonical tile path rejected cleanly after count validation.
+        let noncanon = dir.join(format!("crita_noncanon_{}.crita", std::process::id()));
+        {
+            let f = File::create(&noncanon).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::FileOptions::default();
+            z.start_file("manifest.json", opts).unwrap();
+            z.write_all(b"{\"format_version\":1,\"width\":16,\"height\":16,\"dpi\":300,\"foreground\":[1,1,1,1],\"background\":[1,1,1,1],\"active_layer\":1,\"layers\":[{\"id\":1,\"name\":\"L\",\"visible\":true,\"opacity\":1,\"blend_mode\":\"normal\",\"tiles_non_empty_count\":1}]}").unwrap();
+            z.start_file("tiles/1/00_0.bin", opts).unwrap();
+            z.write_all(&[0u8; 4096]).unwrap();
+            z.finish().unwrap();
+        }
+        assert!(load_document(&noncanon).is_err());
+
+        for p in [bad1, trunc, path, trav, bomb, noncanon] {
             let _ = fs::remove_file(p);
         }
     }

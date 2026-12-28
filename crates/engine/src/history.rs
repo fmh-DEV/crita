@@ -7,7 +7,9 @@
 //! Paint undo/redo installs `before`/`after` tile pixels from a shared
 //! `Arc<TilePatch>` onto the owning layer's `Image` — it NEVER replays a
 //! stroke, so redo is exact even for non-commutative engines like ColorSmudge.
-//! Bounded by BOTH entry count and retained heap bytes.
+//! Bounded by entry count AND derived retained bytes (`entries` sum; no
+//! separately mutated byte counter that could drift). The newest entry is
+//! never evicted by byte pressure so its own Ctrl+Z always survives.
 
 use std::sync::Arc;
 
@@ -34,14 +36,15 @@ enum Entry {
 }
 
 impl Entry {
+    /// Bytes retained by this entry right now (derived, never cached).
     fn bytes(&self) -> usize {
         match self {
             Entry::Paint(e) => e.patch.byte_size(),
             Entry::Tree { edit } => match edit {
-                LayerTreeEdit::RemoveLayer { layer, .. } => {
-                    layer.image.data.len() * std::mem::size_of::<Rgba>()
+                LayerTreeEdit::RemoveLayer { layer: Some(l), .. } => {
+                    l.image.data.len() * std::mem::size_of::<Rgba>() + l.name.len()
                 }
-                _ => std::mem::size_of::<LayerTreeEdit>(),
+                _ => std::mem::size_of::<usize>() * 4,
             },
         }
     }
@@ -61,7 +64,6 @@ pub struct History {
     next_id: u64,
     max: usize,
     max_bytes: usize,
-    bytes: usize,
 }
 
 impl std::fmt::Debug for History {
@@ -69,7 +71,7 @@ impl std::fmt::Debug for History {
         f.debug_struct("History")
             .field("entries", &self.entries.len())
             .field("cursor", &self.cursor)
-            .field("bytes", &self.bytes)
+            .field("bytes", &self.total_bytes())
             .finish()
     }
 }
@@ -92,12 +94,15 @@ impl History {
             next_id: 1,
             max: max.max(1),
             max_bytes: max_bytes.max(1),
-            bytes: 0,
         }
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.bytes
+        self.total_bytes()
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.entries.iter().map(Entry::bytes).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -119,23 +124,19 @@ impl History {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.cursor = 0;
-        self.bytes = 0;
     }
 
     fn trim_front(&mut self) {
-        while (self.entries.len() > self.max || self.bytes > self.max_bytes)
-            && !self.entries.is_empty()
-        {
+        let mut bytes = self.total_bytes();
+        while (self.entries.len() > self.max || bytes > self.max_bytes) && self.entries.len() > 1 {
             let old = self.entries.remove(0);
-            self.bytes = self.bytes.saturating_sub(old.bytes());
+            bytes = bytes.saturating_sub(old.bytes());
             self.cursor = self.cursor.saturating_sub(1);
         }
     }
 
     fn cut_redo_branch(&mut self) {
-        for e in self.entries.drain(self.cursor..) {
-            self.bytes = self.bytes.saturating_sub(e.bytes());
-        }
+        self.entries.truncate(self.cursor);
     }
 
     pub fn record_paint(&mut self, layer_id: LayerId, patch: Arc<TilePatch>) -> Option<u64> {
@@ -146,7 +147,6 @@ impl History {
         self.cut_redo_branch();
         let id = self.next_id;
         self.next_id += 1;
-        self.bytes = self.bytes.saturating_add(patch.byte_size());
         self.entries.push(Entry::Paint(PaintEntry {
             id,
             layer_id,
@@ -158,22 +158,46 @@ impl History {
         Some(id)
     }
 
-    /// Records an already-applied reversible layer tree edit.
+    /// Records an already-applied reversible layer tree edit. Consecutive
+    /// `SetLayerOpacity` edits of the SAME `layer_id` at the stack top merge
+    /// into one entry (`before` from first edit, `after` from latest).
     pub fn record_layer_edit(&mut self, edit: LayerTreeEdit) -> u64 {
-        self.cut_redo_branch();
-        let id = self.next_id;
-        self.next_id += 1;
-        let eb = match &edit {
-            LayerTreeEdit::RemoveLayer { layer, .. } => {
-                layer.image.data.len() * std::mem::size_of::<Rgba>()
+        if let LayerTreeEdit::SetLayerOpacity {
+            layer_id, after, ..
+        } = &edit
+        {
+            if self.cursor == self.entries.len() {
+                let mut merged = false;
+                let mut net_zero = false;
+                if let Some(Entry::Tree {
+                    edit:
+                        LayerTreeEdit::SetLayerOpacity {
+                            layer_id: last_id,
+                            before,
+                            after: last_after,
+                        },
+                }) = self.entries.last_mut()
+                {
+                    if last_id == layer_id {
+                        *last_after = *after;
+                        net_zero = (*before - *last_after).abs() <= f32::EPSILON;
+                        merged = true;
+                    }
+                }
+                if merged {
+                    if net_zero {
+                        self.entries.pop();
+                    }
+                    return self.next_id;
+                }
             }
-            _ => std::mem::size_of::<usize>() * 4,
-        };
-        self.bytes = self.bytes.saturating_add(eb);
+        }
+        self.cut_redo_branch();
+        self.next_id += 1;
         self.entries.push(Entry::Tree { edit });
         self.cursor = self.entries.len();
         self.trim_front();
-        id
+        self.next_id
     }
 
     pub fn update_paint(&mut self, id: u64, patch: Arc<TilePatch>) -> bool {
@@ -191,12 +215,6 @@ impl History {
         let Some(entry) = found else {
             return false;
         };
-        let old_bytes = entry.patch.byte_size();
-        let new_bytes = patch.byte_size();
-        self.bytes = self
-            .bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
         entry.bounds = entry.bounds.union(patch.bounds());
         entry.patch = patch;
         self.trim_front();
@@ -208,8 +226,7 @@ impl History {
             return None;
         }
         self.cursor -= 1;
-        let d = self.apply_entry(self.cursor, false, doc);
-        Some(d)
+        Some(self.apply_entry(self.cursor, false, doc))
     }
 
     pub fn redo(&mut self, doc: &mut Document) -> Option<HistoryDirty> {
@@ -221,8 +238,8 @@ impl History {
         Some(d)
     }
 
-    fn apply_entry(&self, idx: usize, forward: bool, doc: &mut Document) -> HistoryDirty {
-        match &self.entries[idx] {
+    fn apply_entry(&mut self, idx: usize, forward: bool, doc: &mut Document) -> HistoryDirty {
+        match &mut self.entries[idx] {
             Entry::Paint(e) => {
                 if let Some(layer) = doc.layer_mut(e.layer_id) {
                     if forward {
@@ -283,7 +300,7 @@ mod tests {
         tool.brush.spacing = 0.05;
         let mut rec = TileCapture::new();
         {
-            let img = &doc.layer_mut(layer_id).unwrap().image;
+            let img = &doc.layer(layer_id).unwrap().image;
             rec.capture(
                 img,
                 Rect::new([0, 0], [img.width as i32 - 1, img.height as i32 - 1]),
@@ -374,7 +391,6 @@ mod tests {
         );
         let b_painted = doc.layer(b).unwrap().image.data.clone();
 
-        // Undo stroke on B (after user conceptually switches active to A).
         doc.active = a;
         hist.undo(&mut doc);
         assert_eq!(
@@ -390,11 +406,10 @@ mod tests {
         hist.redo(&mut doc);
         assert_eq!(doc.layer(b).unwrap().image.data, b_painted);
 
-        // Remove B with a tree edit, undo removes nothing on A and restores B pixels.
         let idx = doc.layer_index(b).unwrap();
-        let removed = doc.layers.remove(idx);
-        let edit = LayerTreeEdit::RemoveLayer {
-            layer: removed,
+        let mut edit = LayerTreeEdit::RemoveLayer {
+            layer_id: b,
+            layer: None,
             index: idx,
             prev_active: b,
             next_active: a,
@@ -408,7 +423,6 @@ mod tests {
         assert_eq!(doc.layer(b).unwrap().image.data, b_painted);
         assert!(hist.redo(&mut doc).is_some());
         assert_eq!(doc.layers.len(), 1);
-        // Undo remove once more, then undo the stroke recorded BEFORE remove:
         hist.undo(&mut doc);
         hist.undo(&mut doc);
         assert_eq!(
@@ -443,14 +457,13 @@ mod tests {
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
         };
-        let edit = LayerTreeEdit::AddLayer {
+        let mut edit = LayerTreeEdit::AddLayer {
             meta,
             index: 1,
             prev_active: first,
         };
         edit.apply(&mut doc);
         hist.record_layer_edit(edit);
-        // Paint on B then undo paint then undo AddLayer.
         paint_into_doc_layer(
             &mut doc,
             id_b,
@@ -462,11 +475,143 @@ mod tests {
         assert!(hist.undo(&mut doc).is_some());
         assert!(hist.undo(&mut doc).is_some());
         assert_eq!(doc.layers.len(), 1);
-        // Redo AddLayer then redo paint patch restores painted pixels on B.
         assert!(hist.redo(&mut doc).is_some());
         assert_eq!(doc.layers.len(), 2);
         assert!(hist.redo(&mut doc).is_some());
         assert_eq!(doc.layer(id_b).unwrap().image.data, b_after);
+    }
+
+    #[test]
+    fn set_layer_opacity_drag_coalesces_into_single_undo_step() {
+        let mut doc = Document::new(80, 80, 300);
+        let lid = doc.active;
+        let mut hist = History::default();
+        // Existing stroke in History BEFORE the slider gesture.
+        paint_into_doc_layer(
+            &mut doc,
+            lid,
+            &mut hist,
+            &[(10.0, 10.0), (50.0, 10.0)],
+            Rgba::rgb(1.0, 0.0, 0.0),
+        );
+        let base_len = hist.applied_len();
+        assert_eq!(base_len, 1);
+
+        let before = doc.layer(lid).unwrap().opacity;
+        for step in 1..=50u32 {
+            let after = before - step as f32 * 0.01;
+            let mut e = LayerTreeEdit::SetLayerOpacity {
+                layer_id: lid,
+                before,
+                after,
+            };
+            e.apply(&mut doc);
+            hist.record_layer_edit(e);
+        }
+        assert_eq!(
+            hist.applied_len(),
+            base_len + 1,
+            "50 drag ticks merge into ONE undo entry"
+        );
+        assert!((doc.layer(lid).unwrap().opacity - (before - 0.5)).abs() < 1e-4);
+        hist.undo(&mut doc);
+        assert!(
+            (doc.layer(lid).unwrap().opacity - before).abs() < 1e-6,
+            "one undo restores pre-drag opacity"
+        );
+        hist.redo(&mut doc);
+        assert!((doc.layer(lid).unwrap().opacity - (before - 0.5)).abs() < 1e-4);
+
+        // Interleaving another layer or another edit kind starts a new entry.
+        let other = LayerId(99);
+        for op_after in [0.2f32, 0.3] {
+            let mut e = LayerTreeEdit::SetLayerOpacity {
+                layer_id: other,
+                before: 0.8,
+                after: op_after,
+            };
+            e.apply(&mut doc);
+            hist.record_layer_edit(e);
+        }
+        assert_eq!(hist.applied_len(), base_len + 2);
+
+        // Coalescing disabled mid-stack after undo (cuts redo instead of merging).
+        hist.undo(&mut doc);
+        assert!(hist.can_redo());
+        let mut cut = LayerTreeEdit::SetLayerOpacity {
+            layer_id: lid,
+            before: 0.5,
+            after: 0.4,
+        };
+        cut.apply(&mut doc);
+        hist.record_layer_edit(cut);
+        assert!(!hist.can_redo());
+    }
+
+    #[test]
+    fn remove_layer_oversized_keeps_own_undo_and_moves_bytes_between_slot_and_doc() {
+        let mut doc = Document::new(64, 64, 300);
+        let lid = doc.active;
+        doc.active_layer_mut()
+            .image
+            .data
+            .fill(Rgba::rgb(0.5, 0.2, 0.1));
+        doc.layers.push(Layer {
+            id: LayerId(2),
+            name: "B".into(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
+            image: Image::new(64, 64, Rgba::TRANSPARENT),
+        });
+        let b = LayerId(2);
+        doc.active_layer_mut()
+            .image
+            .data
+            .fill(Rgba::rgb(0.2, 0.6, 0.9));
+        doc.active = b;
+        let ptr_before = doc.layer(b).unwrap().image.data.as_ptr();
+        let layer_bytes = 64 * 64 * 16;
+
+        // Budget smaller than the removed layer's pixels: newest entry must still survive.
+        let mut hist = History::with_cap_and_bytes(100, layer_bytes / 4);
+        let idx = doc.layer_index(b).unwrap();
+        let mut edit = LayerTreeEdit::RemoveLayer {
+            layer_id: b,
+            layer: None,
+            index: idx,
+            prev_active: b,
+            next_active: lid,
+        };
+        edit.apply(&mut doc);
+        hist.record_layer_edit(edit);
+        assert!(
+            hist.can_undo(),
+            "RemoveLayer bigger than budget keeps its own undo"
+        );
+        assert_eq!(hist.applied_len(), 1);
+        assert_eq!(
+            hist.retained_bytes(),
+            layer_bytes + 1,
+            "removed layer pixels + 1-byte name live in History slot now"
+        );
+
+        // Undo moves pixels back into doc (entry slot None -> retained bytes ~0).
+        hist.undo(&mut doc);
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(
+            doc.layer(b).unwrap().image.data.as_ptr(),
+            ptr_before,
+            "no pixel clone"
+        );
+        assert!(hist.retained_bytes() < layer_bytes / 4);
+
+        // Redo moves back into slot and undo once more works repeatedly.
+        hist.redo(&mut doc);
+        assert_eq!(doc.layers.len(), 1);
+        hist.undo(&mut doc);
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.layer(b).unwrap().image.data.as_ptr(), ptr_before);
     }
 
     #[test]

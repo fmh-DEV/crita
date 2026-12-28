@@ -38,11 +38,13 @@ impl CritaApp {
             return;
         }
         let views = layer_views(&self.document);
+        let t0 = std::time::Instant::now();
         crita_render::composite_layers_rect(
             &views,
             &mut self.canvas,
             crita_render::PixelRect::new(x0, y0, x1, y1),
         );
+        self.comp_ms_window += t0.elapsed().as_secs_f64() * 1e3;
         self.canvas_damage.mark(DirtyRect {
             min: [x0 as usize, y0 as usize],
             max: [(x1 - 1) as usize, (y1 - 1) as usize],
@@ -56,17 +58,19 @@ impl CritaApp {
     pub(crate) fn recompose_display_full(&mut self) {
         let (w, h) = (self.canvas.width, self.canvas.height);
         let views = layer_views(&self.document);
+        let t0 = std::time::Instant::now();
         crita_render::composite_layers_rect(
             &views,
             &mut self.canvas,
             crita_render::PixelRect::of_size(w, h),
         );
+        self.comp_ms_window += t0.elapsed().as_secs_f64() * 1e3;
         self.canvas_damage.mark_all(self.physical_size());
     }
 
     /// Applies a reversible layer tree edit to `document` and records it in
     /// the unified document `History` (with one full dirty-rect mirror pass).
-    pub(crate) fn apply_layer_edit(&mut self, edit: crita_engine::LayerTreeEdit) {
+    pub(crate) fn apply_layer_edit(&mut self, mut edit: crita_engine::LayerTreeEdit) {
         edit.apply(&mut self.document);
         self.history.record_layer_edit(edit);
         self.live_stroke = None;

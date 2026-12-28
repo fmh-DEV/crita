@@ -100,8 +100,6 @@ impl CritaApp {
                 );
                 self.tools.foreground = loaded.foreground;
                 self.tools.background = loaded.background;
-                self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
-                self.recompose_display_full();
                 self.reset_canvas_and_history_for_new_doc(w, h);
                 self.document_path = Some(path.to_path_buf());
                 self.document_dirty = false;
@@ -131,7 +129,6 @@ impl CritaApp {
         self.last_pos = None;
         self.last_input = None;
         self.document_dirty = false;
-        self.canvas_damage.mark_all([w, h]);
         self.canvas_view = CanvasView::new(
             egui::Rect::NOTHING,
             Point::new(w as f64 * 0.5, h as f64 * 0.5),

@@ -9,12 +9,19 @@
 use craft::behavior::dock::Action;
 
 use super::diagnostics::{dump_canvas, request_window_dump};
-use super::state::{CritaApp, Tool};
+use super::state::{CritaApp, DocPreset, Tool};
 use crate::panels;
 
 /// One user-level action. Deliberately small: these are the direct actions
 /// the shell already had. Parameter edits stay in `ToolState` (ADR-0019) and
 /// are mirrored by `ExposedSettings`, not encoded here.
+pub(crate) enum PendingDiscard {
+    NewDocument,
+    OpenDialog,
+    OpenPath(std::path::PathBuf),
+    SetPreset(DocPreset),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppCommand {
     /// Undo the last document edit (stroke or layer edit; never brush sliders).
@@ -39,6 +46,12 @@ pub enum AppCommand {
     SetLayerVisibility(crita_engine::LayerId, bool),
     /// Set layer opacity (undoable).
     SetLayerOpacity(crita_engine::LayerId, f32),
+    /// Switch document preset — guarded by unsaved-changes confirmation.
+    SetDocPreset(DocPreset),
+    /// Confirm discarding unsaved changes for the pending action.
+    ConfirmDiscard,
+    /// Cancel pending unsaved-changes confirmation.
+    CancelDiscard,
     /// Create a new empty document at current preset size/dpi (clears undo).
     NewDocument,
     /// Open a `.crita` file via non-blocking picker.
@@ -54,6 +67,23 @@ pub enum AppCommand {
 impl CritaApp {
     pub(crate) fn open_document_path_cmd(&mut self, path: std::path::PathBuf) {
         self.dispatch(AppCommand::OpenDocumentPath(path));
+    }
+
+    fn guard_discard_or(&mut self, action: PendingDiscard) {
+        if self.document_dirty {
+            self.pending_discard = Some(action);
+        } else {
+            self.run_discard_action(action);
+        }
+    }
+
+    fn run_discard_action(&mut self, action: PendingDiscard) {
+        match action {
+            PendingDiscard::NewDocument => self.command_new_document(),
+            PendingDiscard::OpenDialog => self.command_open_document_dialog(),
+            PendingDiscard::OpenPath(p) => self.open_document_from_path(&p),
+            PendingDiscard::SetPreset(p) => self.set_document(p),
+        }
     }
 
     /// Runs one command. Single mutation path for these actions.
@@ -99,9 +129,9 @@ impl CritaApp {
                         idx - 1
                     };
                     let next_active = self.document.layers[neighbor].id;
-                    let layer = self.document.layers.remove(idx);
                     self.apply_layer_edit(crita_engine::LayerTreeEdit::RemoveLayer {
-                        layer,
+                        layer_id: id,
+                        layer: None,
                         index: idx,
                         prev_active,
                         next_active,
@@ -131,9 +161,22 @@ impl CritaApp {
                     }
                 }
             }
-            AppCommand::NewDocument => self.command_new_document(),
-            AppCommand::OpenDocument => self.command_open_document_dialog(),
-            AppCommand::OpenDocumentPath(p) => self.open_document_from_path(&p),
+            AppCommand::NewDocument => self.guard_discard_or(PendingDiscard::NewDocument),
+            AppCommand::OpenDocument => self.guard_discard_or(PendingDiscard::OpenDialog),
+            AppCommand::OpenDocumentPath(p) => self.guard_discard_or(PendingDiscard::OpenPath(p)),
+            AppCommand::SetDocPreset(p) => {
+                if p != self.doc {
+                    self.guard_discard_or(PendingDiscard::SetPreset(p));
+                }
+            }
+            AppCommand::ConfirmDiscard => {
+                if let Some(action) = self.pending_discard.take() {
+                    self.run_discard_action(action);
+                }
+            }
+            AppCommand::CancelDiscard => {
+                self.pending_discard = None;
+            }
             AppCommand::SaveDocument => self.command_save_document(),
             AppCommand::SaveDocumentAs => self.command_save_as_dialog(),
             AppCommand::SaveDiagnosticDump => {

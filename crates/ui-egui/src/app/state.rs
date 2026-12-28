@@ -175,6 +175,10 @@ pub struct CritaApp {
     pub(crate) doc_picks: Vec<(craft::host::PickId, super::doc_io::DocPickKind)>,
     /// Last document I/O status or error shown in the status bar.
     pub(crate) doc_io_status: Option<String>,
+    /// Display mirror recomposition ms accumulated per stats window.
+    pub(crate) comp_ms_window: f64,
+    /// Pending unsaved-changes confirmation action (top bar banner).
+    pub(crate) pending_discard: Option<super::commands::PendingDiscard>,
     /// Document size preset (A4 at 300/450/600 dpi). Changing it rebuilds the
     /// canvas at the new physical size.
     pub(crate) doc: DocPreset,
@@ -377,6 +381,8 @@ impl CritaApp {
             document_path: None,
             doc_picks: Vec::new(),
             doc_io_status: None,
+            comp_ms_window: 0.0,
+            pending_discard: None,
             canvas_view,
             canvas_damage: CanvasDamage::new(),
             prefilter: 1,
@@ -788,9 +794,10 @@ impl CritaApp {
                 0.0
             };
             self.stats = format!(
-                "engine: {:.2}/{:.1}ms | read: {:.2}ms ({:.1}%area) | mv/f: {:.1} ({:.1}px) | frame: {:.1}/{:.1}ms | undo: {}",
+                "engine: {:.2}/{:.1}ms | comp: {:.2}ms | read: {:.2}ms ({:.1}%area) | mv/f: {:.1} ({:.1}px) | frame: {:.1}/{:.1}ms | undo: {}",
                 avg,
                 self.line_ms_worst,
+                self.comp_ms_window,
                 self.read_ms_window,
                 avg_read_pct,
                 moves_per_frame,
@@ -805,6 +812,7 @@ impl CritaApp {
             self.move_events_window = 0;
             self.move_dist_window = 0.0;
             self.active_frames_window = 0;
+            self.comp_ms_window = 0.0;
             self.read_ms_window = 0.0;
             self.read_px_window = 0;
             self.read_calls_window = 0;
@@ -868,6 +876,20 @@ impl CritaApp {
                     }
                 });
                 ui.separator();
+                if self.pending_discard.is_some() {
+                    ui.label(
+                        egui::RichText::new(crate::i18n::t("Unsaved changes — discard?"))
+                            .color(egui::Color32::from_rgb(215, 110, 20))
+                            .strong(),
+                    );
+                    if ui.button(crate::i18n::t("Discard")).clicked() {
+                        self.dispatch(AppCommand::ConfirmDiscard);
+                    }
+                    if ui.button(crate::i18n::t("Cancel")).clicked() {
+                        self.dispatch(AppCommand::CancelDiscard);
+                    }
+                    ui.separator();
+                }
                 ui.menu_button(crate::i18n::t("Window"), |ui| {
                     for (id, label) in panels::ALL {
                         if id == CANVAS {

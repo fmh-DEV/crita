@@ -120,7 +120,7 @@ impl Document {
         loop {
             let next = self.next_layer_id.max(1);
             self.next_layer_id = next.saturating_add(1).max(1);
-            if doc_has_no_id(self, LayerId(next)) {
+            if self.layer_index(LayerId(next)).is_none() {
                 return LayerId(next);
             }
         }
@@ -158,6 +158,8 @@ impl Document {
 
 /// Reversible layer-tree mutations stored in the unified document `History`.
 /// `apply` performs the forward (redo) mutation; `revert` undoes it.
+/// Both take `&mut self` because `RemoveLayer` moves pixel ownership between
+/// `doc` and the `History` slot instead of cloning pixel buffers.
 pub enum LayerTreeEdit {
     AddLayer {
         meta: LayerMeta,
@@ -165,7 +167,10 @@ pub enum LayerTreeEdit {
         prev_active: LayerId,
     },
     RemoveLayer {
-        layer: Layer,
+        layer_id: LayerId,
+        /// Pixel owner while removed from `doc`: `Some` when pixels live in
+        /// the History slot, `None` when pixels live in `doc.layers`.
+        layer: Option<Layer>,
         index: usize,
         prev_active: LayerId,
         next_active: LayerId,
@@ -183,7 +188,7 @@ pub enum LayerTreeEdit {
 }
 
 impl LayerTreeEdit {
-    pub fn apply(&self, doc: &mut Document) {
+    pub fn apply(&mut self, doc: &mut Document) {
         match self {
             LayerTreeEdit::AddLayer { meta, index, .. } => {
                 if doc.layer_index(meta.id).is_none() {
@@ -194,18 +199,24 @@ impl LayerTreeEdit {
                 doc.active = meta.id;
             }
             LayerTreeEdit::RemoveLayer {
-                layer, next_active, ..
+                layer_id,
+                layer,
+                next_active,
+                ..
             } => {
+                // Move `Layer` (Vec pointer) from `doc` into the History slot.
                 if doc.layers.len() > 1 {
-                    if let Some(pos) = doc.layer_index(layer.id) {
-                        doc.layers.remove(pos);
+                    if let Some(pos) = doc.layer_index(*layer_id) {
+                        *layer = Some(doc.layers.remove(pos));
                     }
                 }
-                doc.active = if doc.layer_index(*next_active).is_some() {
-                    *next_active
-                } else {
-                    doc.active_layer().id
-                };
+                if !doc.layers.is_empty() {
+                    doc.active = if doc.layer_index(*next_active).is_some() {
+                        *next_active
+                    } else {
+                        doc.active_layer().id
+                    };
+                }
             }
             LayerTreeEdit::SetLayerVisibility {
                 layer_id, after, ..
@@ -224,7 +235,7 @@ impl LayerTreeEdit {
         }
     }
 
-    pub fn revert(&self, doc: &mut Document) {
+    pub fn revert(&mut self, doc: &mut Document) {
         match self {
             LayerTreeEdit::AddLayer {
                 meta, prev_active, ..
@@ -232,27 +243,35 @@ impl LayerTreeEdit {
                 if let Some(pos) = doc.layer_index(meta.id) {
                     doc.layers.remove(pos);
                 }
-                doc.active = if doc.layer_index(*prev_active).is_some() {
-                    *prev_active
-                } else {
-                    doc.active_layer().id
-                };
+                if !doc.layers.is_empty() {
+                    doc.active = if doc.layer_index(*prev_active).is_some() {
+                        *prev_active
+                    } else {
+                        doc.active_layer().id
+                    };
+                }
             }
             LayerTreeEdit::RemoveLayer {
+                layer_id,
                 layer,
                 index,
                 prev_active,
                 ..
             } => {
-                if doc.layer_index(layer.id).is_none() {
-                    let pos = (*index).min(doc.layers.len());
-                    doc.layers.insert(pos, clone_layer(layer));
+                // Move `Layer` from History slot back into `doc` (no clone).
+                if doc.layer_index(*layer_id).is_none() {
+                    if let Some(owned) = layer.take() {
+                        let pos = (*index).min(doc.layers.len());
+                        doc.layers.insert(pos, owned);
+                    }
                 }
-                doc.active = if doc.layer_index(*prev_active).is_some() {
-                    *prev_active
-                } else {
-                    layer.id
-                };
+                if !doc.layers.is_empty() {
+                    doc.active = if doc.layer_index(*prev_active).is_some() {
+                        *prev_active
+                    } else {
+                        doc.active_layer().id
+                    };
+                }
             }
             LayerTreeEdit::SetLayerVisibility {
                 layer_id, before, ..
@@ -270,23 +289,6 @@ impl LayerTreeEdit {
             }
         }
     }
-}
-
-pub(crate) fn clone_layer(l: &Layer) -> Layer {
-    let mut image = Image::new(l.image.width, l.image.height, Rgba::TRANSPARENT);
-    image.data.copy_from_slice(&l.image.data);
-    Layer {
-        id: l.id,
-        name: l.name.clone(),
-        visible: l.visible,
-        opacity: l.opacity,
-        blend_mode: l.blend_mode,
-        image,
-    }
-}
-
-fn doc_has_no_id(doc: &Document, id: LayerId) -> bool {
-    doc.layer_index(id).is_none()
 }
 
 #[cfg(test)]
@@ -319,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_layer_edit_apply_revert_restores_pixels_and_active_id() {
+    fn remove_layer_edit_moves_ownership_without_pixel_clones_and_restores() {
         let mut doc = Document::new(16, 16, 300);
         let bottom = doc.active;
         doc.active_layer_mut()
@@ -338,23 +340,43 @@ mod tests {
         doc.active_layer_mut()
             .image
             .set_pixel(8, 8, Rgba::rgb(0.0, 1.0, 0.0));
-        let removed = doc.layers.remove(1);
-        let edit = LayerTreeEdit::RemoveLayer {
-            layer: removed,
+
+        let ptr_in_doc = doc.layers[1].image.data.as_ptr();
+        let mut edit = LayerTreeEdit::RemoveLayer {
+            layer_id: top_id,
+            layer: None,
             index: 1,
             prev_active: top_id,
             next_active: bottom,
         };
-        edit.apply(&mut doc); // already removed above; idempotent
+        edit.apply(&mut doc);
         assert_eq!(doc.layers.len(), 1);
         assert_eq!(doc.active, bottom);
+        assert_eq!(
+            edit_ptr(&edit),
+            ptr_in_doc,
+            "pixel Vec moved to History slot without cloning"
+        );
+
         edit.revert(&mut doc);
         assert_eq!(doc.layers.len(), 2);
         assert_eq!(doc.active, top_id);
+        assert_eq!(
+            doc.layers[1].image.data.as_ptr(),
+            ptr_in_doc,
+            "same Vec pointer back in doc"
+        );
         assert_eq!(doc.layers[1].image.get(8, 8), Rgba::rgb(0.0, 1.0, 0.0));
         assert_eq!(doc.layers[1].opacity, 0.7);
         edit.apply(&mut doc);
         assert_eq!(doc.layers.len(), 1);
         assert_eq!(doc.active, bottom);
+    }
+
+    fn edit_ptr(e: &LayerTreeEdit) -> *const Rgba {
+        match e {
+            LayerTreeEdit::RemoveLayer { layer: Some(l), .. } => l.image.data.as_ptr(),
+            _ => std::ptr::null(),
+        }
     }
 }

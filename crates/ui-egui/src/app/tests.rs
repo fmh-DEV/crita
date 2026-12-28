@@ -1798,3 +1798,88 @@ mod s4_smoke_tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[cfg(test)]
+mod hardening_ui_tests {
+    use crate::app::commands::AppCommand;
+    use crate::app::state::{CritaApp, DocPreset, Tool};
+    use crita_brush_engine::{Image, Rgba};
+
+    fn app_small() -> CritaApp {
+        let ctx = eframe::egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document = crita_engine::Document::new(180, 160, 300);
+        app.canvas = Image::new(180, 160, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        app
+    }
+
+    #[test]
+    fn layer_opacity_slider_through_dispatch_coalesces_to_one_undo() {
+        let mut app = app_small();
+        let lid = app.document.active;
+        // Paint one stroke so a paint undo entry precedes slider drag.
+        app.begin_stroke((30.0, 60.0), 0.0);
+        app.continue_stroke((140.0, 60.0), 50.0);
+        app.end_stroke(&eframe::egui::Context::default());
+        let entries_before = app.history.applied_len();
+        assert_eq!(entries_before, 1);
+
+        for i in 1..=60u32 {
+            app.dispatch(AppCommand::SetLayerOpacity(lid, 1.0 - i as f32 / 100.0));
+        }
+        assert_eq!(
+            app.history.applied_len(),
+            entries_before + 1,
+            "60 dispatches coalesce into 1 undo step"
+        );
+        app.dispatch(AppCommand::Undo);
+        assert!((app.document.layer(lid).unwrap().opacity - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dirty_document_guards_new_open_and_preset_until_confirmed_or_cancelled() {
+        let mut app = app_small();
+        app.begin_stroke((20.0, 30.0), 0.0);
+        app.continue_stroke((120.0, 30.0), 50.0);
+        app.end_stroke(&eframe::egui::Context::default());
+        assert!(app.document_dirty);
+        let layers_before = app.document.layers.len();
+        let canvas_before = app.canvas.data.clone();
+        let hist_before = app.history.applied_len();
+
+        // NewDocument while dirty -> pending confirmation, nothing discarded.
+        app.dispatch(AppCommand::NewDocument);
+        assert!(app.pending_discard.is_some());
+        assert_eq!(app.document.layers.len(), layers_before);
+        assert_eq!(app.canvas.data, canvas_before);
+        assert_eq!(app.history.applied_len(), hist_before);
+
+        // Cancel leaves document untouched and clears pending.
+        app.dispatch(AppCommand::CancelDiscard);
+        assert!(app.pending_discard.is_none());
+        assert_eq!(app.canvas.data, canvas_before);
+
+        // SetDocPreset while dirty also guards.
+        app.dispatch(AppCommand::SetDocPreset(DocPreset::A4_450));
+        assert!(app.pending_discard.is_some());
+        assert_eq!(app.document.width, 180);
+
+        // Confirm executes the pending SetPreset and clears dirty.
+        app.dispatch(AppCommand::ConfirmDiscard);
+        assert!(app.pending_discard.is_none());
+        assert_eq!(app.document.width, DocPreset::A4_450.size().0);
+        assert!(!app.document_dirty);
+        assert_eq!(app.document.layers.len(), 1);
+
+        // Clean state NewDocument now runs immediately without prompt.
+        app.document = crita_engine::Document::new(180, 160, 300);
+        app.canvas = Image::new(180, 160, Rgba::TRANSPARENT);
+        app.document_dirty = false;
+        app.dispatch(AppCommand::NewDocument);
+        assert!(app.pending_discard.is_none());
+    }
+}
