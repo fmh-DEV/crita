@@ -67,6 +67,7 @@ struct LayerMetaOut {
     visible: bool,
     opacity: f32,
     blend_mode: &'static str,
+    locked: bool,
     tiles_non_empty_count: usize,
 }
 
@@ -89,6 +90,8 @@ struct LayerMetaIn {
     visible: bool,
     opacity: f32,
     blend_mode: BlendIn,
+    #[serde(default)]
+    locked: bool,
     tiles_non_empty_count: usize,
 }
 
@@ -212,6 +215,7 @@ pub fn save_document(
             visible: layer.visible,
             opacity: layer.opacity,
             blend_mode: layer.blend_mode.as_str(),
+            locked: layer.locked,
             tiles_non_empty_count: count,
         });
     }
@@ -554,6 +558,7 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
             visible: m.visible,
             opacity: m.opacity,
             blend_mode: blend,
+            locked: m.locked,
             image: img,
         });
     }
@@ -598,6 +603,7 @@ mod tests {
             }
         }
         doc.layers.push(Layer {
+            locked: false,
             id: b,
             name: "Mid Multiply".into(),
             visible: true,
@@ -618,6 +624,7 @@ mod tests {
             }
         }
         doc.layers.push(Layer {
+            locked: false,
             id: LayerId(9),
             name: "Hidden Top".into(),
             visible: false,
@@ -718,6 +725,7 @@ mod tests {
         for &mode in &modes[1..] {
             let id = doc.allocate_layer_id();
             doc.layers.push(Layer {
+                locked: false,
                 id,
                 name: format!("Blend {}", mode.as_str()),
                 visible: true,
@@ -799,5 +807,32 @@ mod tests {
         for p in [bad1, trunc, path, trav, bomb, noncanon] {
             let _ = fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn locked_flag_round_trips_and_defaults_false_without_manifest_field() {
+        let path = tmp_path("locked_roundtrip");
+        let (mut doc, fg, bg) = sample_doc();
+        let lid = doc.active;
+        doc.layer_mut(lid).unwrap().locked = true;
+        save_document(&path, &doc, fg, bg).unwrap();
+        let loaded = load_document(&path).unwrap();
+        assert!(loaded.document.layer(lid).unwrap().locked);
+        assert!(!loaded.document.layers[1].locked);
+        let _ = fs::remove_file(&path);
+
+        // Legacy v1 manifest without "locked" field still parses (serde default).
+        let legacy = tmp_path("legacy_no_locked");
+        {
+            let f = File::create(&legacy).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::FileOptions::default();
+            z.start_file("manifest.json", opts).unwrap();
+            z.write_all(b"{\"format_version\":1,\"width\":16,\"height\":16,\"dpi\":300,\"foreground\":[1,1,1,1],\"background\":[1,1,1,1],\"active_layer\":1,\"layers\":[{\"id\":1,\"name\":\"L\",\"visible\":true,\"opacity\":1,\"blend_mode\":\"normal\",\"tiles_non_empty_count\":0}]}").unwrap();
+            z.finish().unwrap();
+        }
+        let loaded_legacy = load_document(&legacy).unwrap();
+        assert!(!loaded_legacy.document.layer(LayerId(1)).unwrap().locked);
+        let _ = fs::remove_file(&legacy);
     }
 }

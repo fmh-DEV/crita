@@ -112,6 +112,29 @@ impl eframe::App for CritaApp {
         } else if redo_key {
             self.dispatch(crate::app::commands::AppCommand::Redo);
         }
+        // Layer shortcuts (Cmd/Ctrl+J duplicate, Cmd/Ctrl+E merge down,
+        // Cmd/Ctrl+[ move down, Cmd/Ctrl+] move up). Skipped while typing in a
+        // text field so '[' / ']' in names never reorder layers.
+        if !ui.ctx().text_edit_focused() {
+            use crate::app::commands::AppCommand;
+            let active = self.document.active;
+            let (dup, merge, down, up) = ui.ctx().input_mut(|i| {
+                let dup = i.consume_key(egui::Modifiers::COMMAND, egui::Key::J);
+                let merge = i.consume_key(egui::Modifiers::COMMAND, egui::Key::E);
+                let down = i.consume_key(egui::Modifiers::COMMAND, egui::Key::OpenBracket);
+                let up = i.consume_key(egui::Modifiers::COMMAND, egui::Key::CloseBracket);
+                (dup, merge, down, up)
+            });
+            if dup {
+                self.dispatch(AppCommand::DuplicateLayer(active));
+            } else if merge {
+                self.dispatch(AppCommand::MergeDown);
+            } else if down {
+                self.dispatch(AppCommand::MoveLayerDown(active));
+            } else if up {
+                self.dispatch(AppCommand::MoveLayerUp(active));
+            }
+        }
         // Flush a pending window screenshot: the dump command cannot request it
         // (no `egui::Context` at dispatch time), so `App::ui` does, once.
         self.flush_pending_window_dump(ui.ctx());

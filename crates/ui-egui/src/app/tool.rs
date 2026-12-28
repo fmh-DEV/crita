@@ -35,6 +35,9 @@ impl CanvasTool for BrushTool<'_> {
                 ToolAction::Done
             }
             Tool::Brush | Tool::Eraser => {
+                if self.app.document.active_layer().locked {
+                    return ToolAction::Ignored;
+                }
                 self.app.begin_stroke(pos, pointer.time);
                 ToolAction::Claimed
             }

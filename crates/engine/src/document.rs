@@ -2,7 +2,7 @@
 //! layer buffers painted directly (native slice fast path). `layers` order is
 //! bottom-to-top (`layers[0]` is the bottom-most layer).
 
-use crita_brush_engine::{Image, Rgba};
+use crita_brush_engine::{blend_pixel_with_op, BrushCompositeOp, Image, Rgba};
 
 use crate::tile_patch::Rect;
 
@@ -57,6 +57,17 @@ impl LayerBlendMode {
             LayerBlendMode::Lighten => "lighten",
         }
     }
+
+    pub fn brush_op(self) -> BrushCompositeOp {
+        match self {
+            LayerBlendMode::Normal => BrushCompositeOp::Normal,
+            LayerBlendMode::Multiply => BrushCompositeOp::Multiply,
+            LayerBlendMode::Screen => BrushCompositeOp::Screen,
+            LayerBlendMode::Overlay => BrushCompositeOp::Overlay,
+            LayerBlendMode::Darken => BrushCompositeOp::Darken,
+            LayerBlendMode::Lighten => BrushCompositeOp::Lighten,
+        }
+    }
 }
 
 pub struct Layer {
@@ -65,6 +76,8 @@ pub struct Layer {
     pub visible: bool,
     pub opacity: f32,
     pub blend_mode: LayerBlendMode,
+    /// Locks pixel edits (painting, erasing, Clear, Merge Down) on this layer.
+    pub locked: bool,
     pub image: Image,
 }
 
@@ -80,6 +93,7 @@ impl Layer {
             visible: self.visible,
             opacity: self.opacity,
             blend_mode: self.blend_mode,
+            locked: self.locked,
             image,
         }
     }
@@ -93,6 +107,7 @@ pub struct LayerMeta {
     pub visible: bool,
     pub opacity: f32,
     pub blend_mode: LayerBlendMode,
+    pub locked: bool,
 }
 
 impl LayerMeta {
@@ -103,6 +118,7 @@ impl LayerMeta {
             visible: l.visible,
             opacity: l.opacity,
             blend_mode: l.blend_mode,
+            locked: l.locked,
         }
     }
 
@@ -113,6 +129,7 @@ impl LayerMeta {
             visible: self.visible,
             opacity: self.opacity,
             blend_mode: self.blend_mode,
+            locked: self.locked,
             image: Image::new(width, height, Rgba::TRANSPARENT),
         }
     }
@@ -133,6 +150,7 @@ impl Document {
         let w = width.max(1);
         let h = height.max(1);
         let first = Layer {
+            locked: false,
             id: LayerId(1),
             name: "Layer 1".to_owned(),
             visible: true,
@@ -294,6 +312,40 @@ pub enum LayerTreeEdit {
         before: String,
         after: String,
     },
+    SetLayerLocked {
+        layer_id: LayerId,
+        before: bool,
+        after: bool,
+    },
+    /// Merges `source_id` into `target_id` and removes `source_id` from the
+    /// stack. Target keeps its name/opacity/blend/visibility; merged pixels
+    /// blend source onto target pixels using source's opacity/blend mode.
+    /// Pixel `Vec`s swap by pointer between `doc` and slots on undo/redo.
+    MergeDown {
+        target_id: LayerId,
+        source_id: LayerId,
+        target_before: Option<Vec<Rgba>>,
+        target_after: Option<Vec<Rgba>>,
+        source: Option<Layer>,
+        source_index: usize,
+        prev_active: LayerId,
+    },
+}
+
+fn merged_target_pixels(target: &Layer, source: &Layer) -> Vec<Rgba> {
+    let mut out = target.image.data.clone();
+    if !source.visible {
+        return out;
+    }
+    let op = source.blend_mode.brush_op();
+    for (dst, &src) in out.iter_mut().zip(source.image.data.iter()) {
+        let sa = (src.a * source.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        if sa <= 0.0 {
+            continue;
+        }
+        *dst = blend_pixel_with_op(op, *dst, src, sa);
+    }
+    out
 }
 
 fn move_layer_to(doc: &mut Document, layer_id: LayerId, target: usize) {
@@ -390,6 +442,48 @@ impl LayerTreeEdit {
                     l.name = after.clone();
                 }
             }
+            LayerTreeEdit::SetLayerLocked {
+                layer_id, after, ..
+            } => {
+                if let Some(l) = doc.layer_mut(*layer_id) {
+                    l.locked = *after;
+                }
+            }
+            LayerTreeEdit::MergeDown {
+                target_id,
+                source_id,
+                target_before,
+                target_after,
+                source,
+                ..
+            } => {
+                if let Some(after_vec) = target_after.take() {
+                    if let Some(t) = doc.layer_mut(*target_id) {
+                        let mut a = after_vec;
+                        std::mem::swap(&mut t.image.data, &mut a);
+                        *target_before = Some(a);
+                    } else {
+                        *target_after = Some(after_vec);
+                    }
+                } else {
+                    let merged = match (doc.layer(*target_id), doc.layer(*source_id)) {
+                        (Some(t), Some(s)) => Some(merged_target_pixels(t, s)),
+                        _ => None,
+                    };
+                    if let Some(merged) = merged {
+                        if let Some(tm) = doc.layer_mut(*target_id) {
+                            let old = std::mem::replace(&mut tm.image.data, merged);
+                            *target_before = Some(old);
+                        }
+                    }
+                }
+                if let Some(pos) = doc.layer_index(*source_id) {
+                    *source = Some(doc.layers.remove(pos));
+                }
+                if doc.layer_index(*target_id).is_some() {
+                    doc.active = *target_id;
+                }
+            }
         }
     }
 
@@ -484,6 +578,47 @@ impl LayerTreeEdit {
                     l.name = before.clone();
                 }
             }
+            LayerTreeEdit::SetLayerLocked {
+                layer_id, before, ..
+            } => {
+                if let Some(l) = doc.layer_mut(*layer_id) {
+                    l.locked = *before;
+                }
+            }
+            LayerTreeEdit::MergeDown {
+                target_id,
+                source_id,
+                target_before,
+                target_after,
+                source,
+                source_index,
+                prev_active,
+            } => {
+                if let Some(before_vec) = target_before.take() {
+                    if let Some(t) = doc.layer_mut(*target_id) {
+                        let mut b = before_vec;
+                        std::mem::swap(&mut t.image.data, &mut b);
+                        *target_after = Some(b);
+                    } else {
+                        *target_before = Some(before_vec);
+                    }
+                }
+                if doc.layer_index(*source_id).is_none() {
+                    if let Some(owned) = source.take() {
+                        let pos = (*source_index).min(doc.layers.len());
+                        doc.layers.insert(pos, owned);
+                    }
+                }
+                if !doc.layers.is_empty() {
+                    doc.active = if doc.layer_index(*prev_active).is_some() {
+                        *prev_active
+                    } else if doc.layer_index(*target_id).is_some() {
+                        *target_id
+                    } else {
+                        doc.active_layer().id
+                    };
+                }
+            }
         }
     }
 }
@@ -499,6 +634,7 @@ mod tests {
         let a = doc.active;
         let id_b = doc.allocate_layer_id();
         let meta = LayerMeta {
+            locked: false,
             id: id_b,
             name: "Top".into(),
             visible: true,
@@ -526,6 +662,7 @@ mod tests {
             .set_pixel(3, 3, Rgba::rgb(1.0, 0.0, 0.0));
         let top_id = doc.allocate_layer_id();
         doc.layers.push(Layer {
+            locked: false,
             id: top_id,
             name: "L2".into(),
             visible: true,
@@ -573,7 +710,10 @@ mod tests {
     fn edit_ptr(e: &LayerTreeEdit) -> *const Rgba {
         match e {
             LayerTreeEdit::RemoveLayer { layer: Some(l), .. }
-            | LayerTreeEdit::DuplicateLayer { layer: Some(l), .. } => l.image.data.as_ptr(),
+            | LayerTreeEdit::DuplicateLayer { layer: Some(l), .. }
+            | LayerTreeEdit::MergeDown {
+                source: Some(l), ..
+            } => l.image.data.as_ptr(),
             _ => std::ptr::null(),
         }
     }
@@ -586,6 +726,7 @@ mod tests {
         let top = doc.allocate_layer_id();
         for (id, name) in [(mid, "Mid"), (top, "Top")] {
             doc.layers.push(Layer {
+                locked: false,
                 id,
                 name: name.into(),
                 visible: true,
@@ -708,6 +849,7 @@ mod tests {
 
         let top = doc.allocate_layer_id();
         doc.layers.push(Layer {
+            locked: false,
             id: top,
             name: "two".into(),
             visible: true,
@@ -718,5 +860,66 @@ mod tests {
         assert_eq!(doc.pixel_bytes(), one_layer * 2);
         assert!(doc.can_add_layer_within(one_layer * 3));
         assert!(!doc.can_add_layer_within(one_layer * 3 - 1));
+    }
+
+    #[test]
+    fn merge_down_swaps_vecs_by_pointer_and_restores_pixels_exactly() {
+        let mut doc = Document::new(16, 16, 300);
+        let a = doc.active;
+        doc.layer_mut(a).unwrap().image.data.fill(Rgba {
+            r: 0.2,
+            g: 0.4,
+            b: 0.6,
+            a: 0.5,
+        });
+        let b = doc.allocate_layer_id();
+        doc.layers.push(Layer {
+            id: b,
+            name: "Upper".into(),
+            visible: true,
+            opacity: 0.7,
+            blend_mode: LayerBlendMode::Screen,
+            locked: false,
+            image: Image::new(16, 16, Rgba::rgb(0.8, 0.1, 0.3)),
+        });
+        doc.active = b;
+
+        let target_ptr0 = doc.layer(a).unwrap().image.data.as_ptr();
+        let source_ptr0 = doc.layer(b).unwrap().image.data.as_ptr();
+        let expected = merged_target_pixels(doc.layer(a).unwrap(), doc.layer(b).unwrap());
+
+        let mut edit = LayerTreeEdit::MergeDown {
+            target_id: a,
+            source_id: b,
+            target_before: None,
+            target_after: None,
+            source: None,
+            source_index: 1,
+            prev_active: b,
+        };
+        edit.apply(&mut doc);
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.active, a);
+        assert_eq!(doc.layer(a).unwrap().image.data, expected);
+        assert_ne!(doc.layer(a).unwrap().image.data.as_ptr(), target_ptr0);
+
+        edit.revert(&mut doc);
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.layers[1].id, b);
+        assert_eq!(doc.active, b);
+        assert_eq!(
+            doc.layer(a).unwrap().image.data.as_ptr(),
+            target_ptr0,
+            "original target Vec pointer swapped back without cloning"
+        );
+        assert_eq!(
+            doc.layer(b).unwrap().image.data.as_ptr(),
+            source_ptr0,
+            "source Vec moved back into doc with original pointer (zero clone)"
+        );
+
+        edit.apply(&mut doc);
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.layer(a).unwrap().image.data, expected);
     }
 }

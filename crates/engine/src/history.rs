@@ -48,6 +48,27 @@ impl Entry {
                 LayerTreeEdit::SetLayerName { before, after, .. } => {
                     before.len() + after.len() + std::mem::size_of::<usize>() * 4
                 }
+                LayerTreeEdit::MergeDown {
+                    target_before,
+                    target_after,
+                    source,
+                    ..
+                } => {
+                    let mut n = std::mem::size_of::<usize>() * 8;
+                    for v in target_before.iter().chain(target_after.iter()) {
+                        n = n.saturating_add(v.len().saturating_mul(std::mem::size_of::<Rgba>()));
+                    }
+                    if let Some(l) = source {
+                        n = n.saturating_add(
+                            l.image
+                                .data
+                                .len()
+                                .saturating_mul(std::mem::size_of::<Rgba>())
+                                + l.name.len(),
+                        );
+                    }
+                    n
+                }
                 _ => std::mem::size_of::<usize>() * 4,
             },
         }
@@ -60,7 +81,8 @@ impl Entry {
 pub struct HistoryDirty {
     pub rect: Rect,
     pub tree_changed: bool,
-    /// Layer whose pixels changed (`Some` for Paint entries, `None` for Tree edits).
+    /// Layer whose raw pixels changed (`Some` for Paint and MergeDown entries,
+    /// `None` for metadata-only or pure stack edits).
     pub layer_id: Option<LayerId>,
 }
 
@@ -292,6 +314,10 @@ impl History {
                 }
             }
             Entry::Tree { edit } => {
+                let pixels_layer = match edit {
+                    LayerTreeEdit::MergeDown { target_id, .. } => Some(*target_id),
+                    _ => None,
+                };
                 if forward {
                     edit.apply(doc);
                 } else {
@@ -300,7 +326,7 @@ impl History {
                 HistoryDirty {
                     rect: doc.full_rect(),
                     tree_changed: true,
-                    layer_id: None,
+                    layer_id: pixels_layer,
                 }
             }
         }
@@ -412,6 +438,7 @@ mod tests {
             .for_each(|p| *p = Rgba::rgb(0.2, 0.3, 0.4));
         let b = doc.allocate_layer_id();
         doc.layers.push(Layer {
+            locked: false,
             id: b,
             name: "B".into(),
             visible: true,
@@ -490,6 +517,7 @@ mod tests {
         let mut hist = History::default();
         let id_b = doc.allocate_layer_id();
         let meta = LayerMeta {
+            locked: false,
             id: id_b,
             name: "New".into(),
             visible: true,
@@ -596,6 +624,7 @@ mod tests {
             .data
             .fill(Rgba::rgb(0.5, 0.2, 0.1));
         doc.layers.push(Layer {
+            locked: false,
             id: LayerId(2),
             name: "B".into(),
             visible: true,
@@ -796,6 +825,7 @@ mod tests {
         let a = doc.active;
         let b = doc.allocate_layer_id();
         doc.layers.push(Layer {
+            locked: false,
             id: b,
             name: "B".into(),
             visible: true,

@@ -103,7 +103,14 @@ review; supersedes ADR-0019's journal coupling for brush drafts.)
   ownership into/out of the History slot instead of cloning on undo/redo.
   Consecutive `SetLayerOpacity` or same-layer `MoveLayer` edits at the stack top
   coalesce into one entry; a net-zero merge pops the entry and resyncs `cursor =
-  entries.len()`. `SetLayerName` is dispatched once on Enter/focus loss.
+  entries.len()`. `SetLayerName` is dispatched once on Enter/focus loss. `SetLayerLocked` toggles
+  `Layer.locked` (pixel-edit lock, optional `locked` field with `#[serde(default)]` in
+  `.crita` v1 so `format_version` stays 1; blocks painting, Clear and Merge Down).
+  `MergeDown` computes merged target pixels once (`source` blended onto target's
+  pixels with source opacity/blend mode; target metadata preserved) and thereafter
+  swaps `Vec<Rgba>` pointers between `doc` and `target_before`/`target_after` slots
+  on redo/undo while moving the removed source `Layer` in/out of a slot like
+  `RemoveLayer` (zero pixel clones on undo/redo).
 
 **`LiveStroke` ↔ `History` cursor rule:**
 `LiveStroke` stores `history_id` of its `Paint` entry and shares its initial

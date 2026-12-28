@@ -60,6 +60,10 @@ impl CritaApp {
     }
 
     pub(crate) fn begin_stroke(&mut self, pos: (f32, f32), time_s: f64) {
+        if self.document.active_layer().locked {
+            self.doc_io.status = Some(crate::i18n::t("Layer is locked"));
+            return;
+        }
         self.doc_io.pending_discard = None;
         self.sync_tools_color();
         // Start the incremental undo recorder for this stroke (no full-buffer

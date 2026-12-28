@@ -56,6 +56,10 @@ pub enum AppCommand {
     SetLayerBlendMode(crita_engine::LayerId, crita_engine::LayerBlendMode),
     /// Rename a layer (undoable; empty/whitespace-only names ignored).
     SetLayerName(crita_engine::LayerId, String),
+    /// Lock/unlock pixel edits on a layer (undoable).
+    SetLayerLocked(crita_engine::LayerId, bool),
+    /// Merge the active layer down into the layer directly below it (undoable).
+    MergeDown,
     /// Switch document preset — guarded by unsaved-changes confirmation.
     SetDocPreset(DocPreset),
     /// Confirm discarding unsaved changes for the pending action.
@@ -123,6 +127,7 @@ impl CritaApp {
                 let id = self.document.allocate_layer_id();
                 let name = format!("Layer {}", self.document.layers.len() + 1);
                 let meta = crita_engine::LayerMeta {
+                    locked: false,
                     id,
                     name,
                     visible: true,
@@ -262,6 +267,47 @@ impl CritaApp {
                     }
                 }
             }
+            AppCommand::SetLayerLocked(id, after) => {
+                if let Some(l) = self.document.layer(id) {
+                    if l.locked != after {
+                        self.apply_layer_edit(crita_engine::LayerTreeEdit::SetLayerLocked {
+                            layer_id: id,
+                            before: l.locked,
+                            after,
+                        });
+                    }
+                }
+            }
+            AppCommand::MergeDown => {
+                let source_id = self.document.active;
+                let Some(source_index) = self.document.layer_index(source_id) else {
+                    return;
+                };
+                if source_index == 0 {
+                    return;
+                }
+                let source_ok = self
+                    .document
+                    .layer(source_id)
+                    .is_some_and(|l| l.visible && !l.locked);
+                let target_id = self.document.layers[source_index - 1].id;
+                let target_ok = self.document.layer(target_id).is_some_and(|l| !l.locked);
+                if !source_ok || !target_ok {
+                    self.doc_io.status =
+                        Some(crate::i18n::t("Cannot merge a locked or hidden layer"));
+                    return;
+                }
+                let prev_active = self.document.active;
+                self.apply_layer_edit(crita_engine::LayerTreeEdit::MergeDown {
+                    target_id,
+                    source_id,
+                    target_before: None,
+                    target_after: None,
+                    source: None,
+                    source_index,
+                    prev_active,
+                });
+            }
             AppCommand::NewDocument => self.guard_discard_or(PendingDiscard::NewDocument),
             AppCommand::OpenDocument => self.guard_discard_or(PendingDiscard::OpenDialog),
             AppCommand::OpenDocumentPath(p) => self.guard_discard_or(PendingDiscard::OpenPath(p)),
@@ -326,6 +372,10 @@ impl CritaApp {
     }
 
     fn clear_canvas(&mut self) {
+        if self.document.active_layer().locked {
+            self.doc_io.status = Some(crate::i18n::t("Layer is locked"));
+            return;
+        }
         self.stroke = None;
         self.live_stroke = None;
         self.stroke_recorder = None;

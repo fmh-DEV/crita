@@ -144,7 +144,11 @@ impl CritaApp {
             &edit,
             crita_engine::LayerTreeEdit::AddLayer { .. }
                 | crita_engine::LayerTreeEdit::SetLayerName { .. }
+                | crita_engine::LayerTreeEdit::SetLayerLocked { .. }
         );
+        if let crita_engine::LayerTreeEdit::MergeDown { target_id, .. } = &edit {
+            self.layers_ui.mark_thumb_dirty(*target_id);
+        }
         edit.apply(&mut self.document);
         self.history.record_layer_edit(edit);
         self.live_stroke = None;
@@ -348,6 +352,22 @@ impl CritaApp {
         let active_index = self.document.active_index();
         let can_up = active_index + 1 < count;
         let can_down = active_index > 0;
+        let active_locked = self
+            .document
+            .layer(active)
+            .map(|l| l.locked)
+            .unwrap_or(false);
+        let can_merge = if active_index > 0 {
+            let source_ok = self
+                .document
+                .layer(active)
+                .is_some_and(|l| l.visible && !l.locked);
+            let below_id = self.document.layers[active_index - 1].id;
+            let target_ok = self.document.layer(below_id).is_some_and(|l| !l.locked);
+            source_ok && target_ok
+        } else {
+            false
+        };
         ui.horizontal_wrapped(|ui| {
             let btn = |ui: &mut egui::Ui, label: String, tip: &str, enabled: bool| {
                 ui.add_enabled(
@@ -359,13 +379,59 @@ impl CritaApp {
             if btn(ui, crate::i18n::t("Add"), "Add layer", true).clicked() {
                 self.dispatch(AppCommand::AddLayer);
             }
-            if btn(ui, crate::i18n::t("Duplicate"), "Duplicate layer", true).clicked() {
+            if btn(
+                ui,
+                crate::i18n::t("Duplicate"),
+                "Duplicate layer (Ctrl/Cmd+J)",
+                true,
+            )
+            .clicked()
+            {
                 self.dispatch(AppCommand::DuplicateLayer(active));
             }
-            if btn(ui, crate::i18n::t("Up"), "Move layer up", can_up).clicked() {
+            if btn(
+                ui,
+                crate::i18n::t("Merge Down"),
+                "Merge active layer into layer below (Ctrl/Cmd+E)",
+                can_merge,
+            )
+            .clicked()
+            {
+                self.dispatch(AppCommand::MergeDown);
+            }
+            let lock_label = if active_locked {
+                crate::i18n::t("Unlock")
+            } else {
+                crate::i18n::t("Lock")
+            };
+            if btn(
+                ui,
+                lock_label,
+                "Lock layer pixels against painting and merge",
+                true,
+            )
+            .clicked()
+            {
+                self.dispatch(AppCommand::SetLayerLocked(active, !active_locked));
+            }
+            if btn(
+                ui,
+                crate::i18n::t("Up"),
+                "Move layer up (Ctrl/Cmd+])",
+                can_up,
+            )
+            .clicked()
+            {
                 self.dispatch(AppCommand::MoveLayerUp(active));
             }
-            if btn(ui, crate::i18n::t("Down"), "Move layer down", can_down).clicked() {
+            if btn(
+                ui,
+                crate::i18n::t("Down"),
+                "Move layer down (Ctrl/Cmd+[)",
+                can_down,
+            )
+            .clicked()
+            {
                 self.dispatch(AppCommand::MoveLayerDown(active));
             }
             if btn(ui, crate::i18n::t("Remove"), "Remove layer", count > 1).clicked() {

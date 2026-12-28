@@ -2156,6 +2156,7 @@ mod layers_ux_tests {
         for &m in &modes[1..] {
             let id = app.document.allocate_layer_id();
             app.document.layers.push(crita_engine::Layer {
+                locked: false,
                 id,
                 name: format!("M{}", m.label()),
                 visible: true,
@@ -2323,6 +2324,7 @@ mod layers_review_fix_tests {
         let a_rev0 = app.layers_ui.thumb_rev(a);
         let b_id = app.document.allocate_layer_id();
         app.document.layers.push(crita_engine::Layer {
+            locked: false,
             id: b_id,
             name: "B".into(),
             visible: true,
@@ -2495,5 +2497,214 @@ mod layers_review_fix_tests {
             &app.tools.brush.sampled.bitmap.data,
             &app.tools.brush.texture.bitmap.as_ref().unwrap().data
         ));
+    }
+}
+
+#[cfg(test)]
+mod merge_and_lock_tests {
+    use crate::app::commands::AppCommand;
+    use crate::app::state::{CritaApp, Tool};
+    use crita_brush_engine::{Image, Rgba, Stabilization, Surface};
+    use eframe::egui;
+    use egui_kittest::kittest::{By, Queryable};
+    use egui_kittest::Harness;
+
+    fn small_app() -> CritaApp {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document = crita_engine::Document::new(120, 120, 300);
+        app.canvas = Image::new(120, 120, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.canvas_damage.mark_all([120, 120]);
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        app.tools.transparent_erase = false;
+        app.color_ctx.set_no_color(false);
+        app.brush_color = craft::theme::Srgba::rgb(0.0, 1.0, 0.0);
+        let mut draft = app.tools.brush.clone();
+        draft.size = 30.0;
+        draft.spacing = 0.1;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(draft);
+        app
+    }
+
+    fn stroke(app: &mut CritaApp, y: f32) {
+        let ctx = egui::Context::default();
+        app.begin_stroke((25.0, y), 0.0);
+        for i in 1..=8 {
+            app.continue_stroke((25.0 + i as f32 * 8.0, y), i as f64 * 0.016);
+        }
+        app.end_stroke(&ctx);
+    }
+
+    #[test]
+    fn merge_down_dispatch_merges_pixels_and_undo_redo_restores_exactly() {
+        let mut app = small_app();
+        let a = app.document.active;
+        app.document
+            .layer_mut(a)
+            .unwrap()
+            .image
+            .data
+            .fill(Rgba::rgb(1.0, 0.0, 0.0));
+        app.recompose_display_full();
+        app.dispatch(AppCommand::AddLayer);
+        let b = app.document.active;
+        app.document
+            .layer_mut(b)
+            .unwrap()
+            .image
+            .data
+            .fill(Rgba::rgb(0.0, 0.0, 1.0));
+        app.recompose_display_full();
+
+        app.dispatch(AppCommand::MergeDown);
+        assert_eq!(app.document.layers.len(), 1);
+        assert_eq!(app.document.layers[0].id, a);
+        assert_eq!(app.document.active, a, "merged layer becomes active");
+        let merged_px = app.document.layer(a).unwrap().image.get(60, 60);
+        assert!(
+            merged_px.b > 0.99 && merged_px.r < 0.01,
+            "source blue baked into target"
+        );
+        assert!(app.canvas.get(60, 60).b > 0.99);
+        assert!(app.doc_io.dirty, "merge marks document dirty");
+        assert_eq!(app.layers_ui.thumb_cache.get(&a).map(|(r, _)| *r), None);
+        // Undo restores both layers, exact target red pixels and previous active id.
+        app.dispatch(AppCommand::Undo);
+        assert_eq!(app.document.layers.len(), 2);
+        assert_eq!(app.document.active, b);
+        let restored_a = app.document.layer(a).unwrap().image.get(60, 60);
+        assert!(
+            restored_a.r > 0.99 && restored_a.b < 0.01,
+            "original target pixels back"
+        );
+        assert!(app.document.layer(b).unwrap().image.get(60, 60).b > 0.99);
+
+        app.dispatch(AppCommand::Redo);
+        assert_eq!(app.document.layers.len(), 1);
+        assert_eq!(app.document.active, a);
+        assert!(app.document.layer(a).unwrap().image.get(60, 60).b > 0.99);
+    }
+
+    #[test]
+    fn layer_lock_blocks_paint_clear_and_merge_and_undoable() {
+        let mut app = small_app();
+        let a = app.document.active;
+        app.document
+            .layer_mut(a)
+            .unwrap()
+            .image
+            .data
+            .fill(Rgba::rgb(1.0, 0.0, 0.0));
+        app.recompose_display_full();
+        app.dispatch(AppCommand::AddLayer);
+        let b = app.document.active;
+
+        app.dispatch(AppCommand::SetLayerLocked(b, true));
+        assert!(app.document.layer(b).unwrap().locked);
+        app.dispatch(AppCommand::Undo);
+        assert!(!app.document.layer(b).unwrap().locked, "unlock via Undo");
+        app.dispatch(AppCommand::Redo);
+        assert!(
+            app.document.layer(b).unwrap().locked,
+            "lock restored via Redo"
+        );
+
+        // Painting on locked layer is a no-op (no stroke, no history entry).
+        let hist_before = app.history.applied_len();
+        stroke(&mut app, 60.0);
+        assert!(app.stroke.is_none(), "locked layer stroke refused");
+        assert_eq!(app.history.applied_len(), hist_before);
+        assert_eq!(
+            app.document
+                .layer(b)
+                .unwrap()
+                .image
+                .data
+                .iter()
+                .filter(|p| p.a > 0.0)
+                .count(),
+            0,
+            "locked layer B pixels untouched"
+        );
+        assert_eq!(
+            app.doc_io.status.as_deref(),
+            Some(crate::i18n::t("Layer is locked").as_str())
+        );
+
+        // ClearCanvas on locked layer refused.
+        app.dispatch(AppCommand::ClearCanvas);
+        assert_eq!(app.history.applied_len(), hist_before);
+
+        // MergeDown with locked source refused (layer count unchanged).
+        app.dispatch(AppCommand::MergeDown);
+        assert_eq!(app.document.layers.len(), 2);
+
+        // Unlock source, lock target -> still refused.
+        app.dispatch(AppCommand::SetLayerLocked(b, false));
+        app.dispatch(AppCommand::SetLayerLocked(a, true));
+        app.dispatch(AppCommand::MergeDown);
+        assert_eq!(app.document.layers.len(), 2);
+
+        // Unlock target -> merge succeeds.
+        app.dispatch(AppCommand::SetLayerLocked(a, false));
+        app.dispatch(AppCommand::MergeDown);
+        assert_eq!(app.document.layers.len(), 1);
+
+        // Bottom layer cannot MergeDown (nothing below it).
+        app.dispatch(AppCommand::MergeDown);
+        assert_eq!(app.document.layers.len(), 1);
+    }
+
+    #[test]
+    fn layers_panel_lock_and_merge_buttons_dispatch() {
+        let mut app = small_app();
+        let a = app.document.active;
+        app.document
+            .layer_mut(a)
+            .unwrap()
+            .image
+            .data
+            .fill(Rgba::rgb(0.3, 0.5, 0.7));
+        app.dispatch(AppCommand::AddLayer);
+        app.recompose_display_full();
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(egui::vec2(340.0, 760.0))
+            .build_ui_state(|ui, app: &mut CritaApp| app.layers_panel(ui), app);
+        h.run();
+
+        assert_eq!(h.state().document.layers.len(), 2);
+        h.query_all(By::new().label("Lock"))
+            .next()
+            .expect("Lock button visible")
+            .click();
+        h.run();
+        assert!(h.state().document.active_layer().locked);
+        assert!(
+            h.query_all(By::new().label("Unlock")).count() >= 1,
+            "button toggles to Unlock label when locked"
+        );
+        h.query_all(By::new().label("Unlock"))
+            .next()
+            .expect("Unlock button visible")
+            .click();
+        h.run();
+        assert!(!h.state().document.active_layer().locked);
+
+        h.query_all(By::new().label("Merge Down"))
+            .next()
+            .expect("Merge Down button visible")
+            .click();
+        h.run();
+        assert_eq!(
+            h.state().document.layers.len(),
+            1,
+            "Merge Down button merged active layer"
+        );
     }
 }

@@ -67,19 +67,64 @@ pub fn composite_layers(layers: &[LayerView<'_>], width: usize, height: usize) -
     out
 }
 
+/// Above this region area the compositor splits rows into disjoint bands on
+/// scoped threads (large layer-panel/full-canvas passes). Stroke dirty rects
+/// stay on the serial loop so small per-frame updates pay zero spawn cost.
+const PARALLEL_MIN_PIXELS: usize = 262_144;
+const MAX_PARALLEL_THREADS: usize = 8;
+
+fn composite_rows(
+    layers: &[LayerView<'_>],
+    rows: &mut [&mut [Rgba]],
+    y_start: usize,
+    x0: usize,
+    x1: usize,
+) {
+    for (i, row) in rows.iter_mut().enumerate() {
+        let y = y_start + i;
+        let data = &mut **row;
+        for (i, slot) in data[x0..x1].iter_mut().enumerate() {
+            *slot = composite_pixel(layers, x0 + i, y);
+        }
+    }
+}
+
 /// Recomputes `out` pixels inside `region` (exclusive `x1`/`y1`) from the layer
-/// stack; pixels outside `region` are left untouched.
+/// stack; pixels outside `region` are left untouched. Parallel band evaluation
+/// runs the exact same per-pixel `composite_pixel`, so output is bit-identical
+/// to the serial loop regardless of thread count.
 pub fn composite_layers_rect(layers: &[LayerView<'_>], out: &mut Image, region: PixelRect) {
     let x0 = region.x0.max(0).min(out.width as i32) as usize;
     let y0 = region.y0.max(0).min(out.height as i32) as usize;
     let x1 = region.x1.max(0).min(out.width as i32) as usize;
     let y1 = region.y1.max(0).min(out.height as i32) as usize;
-    for y in y0..y1 {
-        let row = y * out.width;
-        for x in x0..x1 {
-            out.data[row + x] = composite_pixel(layers, x, y);
-        }
+    if x1 <= x0 || y1 <= y0 {
+        return;
     }
+    let slice_h = y1 - y0;
+    let w = out.width;
+    let base = y0 * w;
+    let sub = &mut out.data[base..base + slice_h * w];
+    let mut row_refs: Vec<&mut [Rgba]> = sub.chunks_exact_mut(w).collect();
+    let total_px = (x1 - x0).saturating_mul(slice_h);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(MAX_PARALLEL_THREADS)
+        .min(slice_h);
+    if total_px < PARALLEL_MIN_PIXELS || threads <= 1 {
+        composite_rows(layers, &mut row_refs, y0, x0, x1);
+        return;
+    }
+    let band_rows = slice_h.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (b, chunk) in row_refs.chunks_mut(band_rows).enumerate() {
+            let y_start = y0 + b * band_rows;
+            s.spawn(move || {
+                composite_rows(layers, chunk, y_start, x0, x1);
+            });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -251,6 +296,54 @@ mod tests {
             assert_eq!(partial.data[0], sentinel);
             assert_eq!(partial.data[2], sentinel);
             assert_eq!(partial.data[1], full.data[1]);
+        }
+    }
+
+    #[test]
+    fn parallel_band_region_is_bit_exact_and_leaves_outside_untouched() {
+        // Region (590 x 560) is above PARALLEL_MIN_PIXELS, exercising bands.
+        let images: Vec<Image> = (0..6)
+            .map(|s| textured(640, 640, (s * 5 + 3) as u8))
+            .collect();
+        let modes = [
+            LayerBlend::Normal,
+            LayerBlend::Multiply,
+            LayerBlend::Screen,
+            LayerBlend::Overlay,
+            LayerBlend::Darken,
+            LayerBlend::Lighten,
+        ];
+        let layers: Vec<LayerView<'_>> = images
+            .iter()
+            .zip(modes.iter())
+            .enumerate()
+            .map(|(i, (img, &blend))| LayerView {
+                image: img,
+                opacity: if i == 2 { 0.0 } else { 0.6 + 0.05 * i as f32 },
+                visible: i != 4,
+                blend,
+            })
+            .collect();
+        let sentinel = Rgba::rgb(0.77, 0.66, 0.55);
+        let mut out = Image::new(640, 640, sentinel);
+        let (x0, y0, x1, y1) = (30i32, 41i32, 620i32, 601i32);
+        composite_layers_rect(&layers, &mut out, PixelRect::new(x0, y0, x1, y1));
+
+        let full = composite_layers(&layers, 640, 640);
+        for y in 0..640i32 {
+            for x in 0..640i32 {
+                let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+                let want = if inside {
+                    full.data[y as usize * 640 + x as usize]
+                } else {
+                    sentinel
+                };
+                assert_eq!(
+                    out.data[y as usize * 640 + x as usize],
+                    want,
+                    "pixel ({x},{y})"
+                );
+            }
         }
     }
 }
