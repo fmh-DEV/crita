@@ -1883,3 +1883,46 @@ mod hardening_ui_tests {
         assert!(app.pending_discard.is_none());
     }
 }
+
+#[cfg(test)]
+mod net_zero_ui_tests {
+    use crate::app::commands::AppCommand;
+    use crate::app::state::{CritaApp, Tool};
+    use crita_brush_engine::{Image, Rgba};
+
+    #[test]
+    fn layer_opacity_round_trip_to_initial_value_then_undo_does_not_panic() {
+        let ctx = eframe::egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document = crita_engine::Document::new(180, 160, 300);
+        app.canvas = Image::new(180, 160, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let lid = app.document.active;
+
+        app.begin_stroke((30.0, 60.0), 0.0);
+        app.continue_stroke((140.0, 60.0), 50.0);
+        app.end_stroke(&eframe::egui::Context::default());
+        assert_eq!(app.history.applied_len(), 1);
+        let after_stroke = app.canvas.data.clone();
+
+        app.dispatch(AppCommand::SetLayerOpacity(lid, 0.5));
+        app.dispatch(AppCommand::SetLayerOpacity(lid, 1.0));
+        assert_eq!(
+            app.history.applied_len(),
+            1,
+            "net-zero opacity edit popped cleanly"
+        );
+
+        app.dispatch(AppCommand::Undo); // must not panic and must undo the paint stroke
+        assert!(
+            app.canvas.data.iter().all(|p| p.a == 0.0),
+            "stroke undone after net-zero pop"
+        );
+        assert_ne!(app.canvas.data, after_stroke);
+        app.dispatch(AppCommand::Redo);
+        assert_eq!(app.canvas.data, after_stroke);
+    }
+}

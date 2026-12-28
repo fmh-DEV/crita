@@ -187,6 +187,8 @@ impl History {
                 if merged {
                     if net_zero {
                         self.entries.pop();
+                        // Keep cursor == entries.len() at stack top after pop.
+                        self.cursor = self.entries.len();
                     }
                     return self.next_id;
                 }
@@ -690,5 +692,64 @@ mod tests {
             .filter(|(a, b)| a != b)
             .count();
         assert_eq!(diffs, 0);
+    }
+
+    #[test]
+    fn set_layer_opacity_net_zero_pop_keeps_cursor_valid_for_undo_and_redo() {
+        let mut doc = Document::new(120, 120, 300);
+        let lid = doc.active;
+        let pristine = doc.layer(lid).unwrap().image.data.clone();
+        let mut hist = History::default();
+        paint_into_doc_layer(
+            &mut doc,
+            lid,
+            &mut hist,
+            &[(20.0, 60.0), (100.0, 60.0)],
+            Rgba::rgb(0.2, 0.4, 1.0),
+        );
+        assert_eq!(hist.applied_len(), 1);
+        let after_stroke = doc.layer(lid).unwrap().image.data.clone();
+
+        // Drag 1.0 -> 0.5 (pushes entry) then back 0.5 -> 1.0 (net-zero pops it).
+        let mut e1 = LayerTreeEdit::SetLayerOpacity {
+            layer_id: lid,
+            before: 1.0,
+            after: 0.5,
+        };
+        e1.apply(&mut doc);
+        hist.record_layer_edit(e1);
+        assert_eq!(hist.applied_len(), 2);
+
+        let mut e2 = LayerTreeEdit::SetLayerOpacity {
+            layer_id: lid,
+            before: 0.5,
+            after: 1.0,
+        };
+        e2.apply(&mut doc);
+        hist.record_layer_edit(e2);
+        assert_eq!(
+            hist.applied_len(),
+            1,
+            "net-zero opacity gesture removed its entry"
+        );
+        assert_eq!(
+            hist.applied_len(),
+            hist.cursor,
+            "cursor matches entries.len() after pop"
+        );
+
+        // Next undo MUST target the paint entry at index 0 (previously indexed OOB).
+        let d = hist
+            .undo(&mut doc)
+            .expect("undo after net-zero pop must not fail or panic");
+        assert!(!d.tree_changed, "undo targets the preceding paint entry");
+        assert_eq!(
+            doc.layer(lid).unwrap().image.data,
+            pristine,
+            "paint undone cleanly after net-zero pop"
+        );
+        assert!(hist.can_redo());
+        hist.redo(&mut doc);
+        assert_eq!(doc.layer(lid).unwrap().image.data, after_stroke);
     }
 }
