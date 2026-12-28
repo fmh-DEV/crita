@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crita_brush_engine::{Image, PixelBrushParams, Rgba};
+use crita_brush_engine::{blend_pixel_with_op, BrushCompositeOp, Image, PixelBrushParams, Rgba};
 
 /// Tile edge in pixels.
 pub const TILE: i32 = 128;
@@ -251,6 +251,83 @@ impl TilePatch {
         })
     }
 
+    /// Blends `source` in place onto `target` and builds a sparse before/after
+    /// `TilePatch` containing ONLY tiles that received at least one pixel with
+    /// `sa = (src.a * opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0) > 0.0`.
+    /// A snapshotted tile is stored as `None` only when every channel of every
+    /// pixel equals `0.0` (exact `Rgba::TRANSPARENT`); non-zero RGB on alpha 0
+    /// is preserved in `Some(Tile)`. Returns an empty patch if nothing merges.
+    pub fn merge_layers_patch(
+        target: &mut Image,
+        source: &Image,
+        opacity: f32,
+        visible: bool,
+        op: BrushCompositeOp,
+    ) -> Self {
+        let (w, h) = (target.width, target.height);
+        let tw = w.div_ceil(TILE as usize);
+        let th = h.div_ceil(TILE as usize);
+        let ts = TILE as usize;
+        let mut keys = Vec::new();
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let mut bounds = Rect::EMPTY;
+        if visible {
+            let op_alpha = opacity.clamp(0.0, 1.0);
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let key = ty * tw + tx;
+                    let x0 = tx * ts;
+                    let y0 = ty * ts;
+                    let x1 = ((tx + 1) * ts).min(w).min(source.width);
+                    let y1 = ((ty + 1) * ts).min(h).min(source.height);
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    let mut active = false;
+                    'scan: for y in y0..y1 {
+                        for x in x0..x1 {
+                            let s_px = source.data[y * source.width + x];
+                            if (s_px.a * op_alpha).clamp(0.0, 1.0) > 0.0 {
+                                active = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                    if !active {
+                        continue;
+                    }
+
+                    let orig = Tile::read_from(target, key, tw);
+                    let orig_zero = tile_is_all_zero(&orig);
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let s_px = source.data[y * source.width + x];
+                            let sa = (s_px.a * op_alpha).clamp(0.0, 1.0);
+                            if sa > 0.0 {
+                                let dst = &mut target.data[y * w + x];
+                                *dst = blend_pixel_with_op(op, *dst, s_px, sa);
+                            }
+                        }
+                    }
+                    let aft = Tile::read_from(target, key, tw);
+                    let aft_zero = tile_is_all_zero(&aft);
+                    keys.push(key);
+                    before.push(if orig_zero { None } else { Some(orig) });
+                    after.push(if aft_zero { None } else { Some(aft) });
+                    bounds = bounds.union(tile_rect(w, h, tw, key));
+                }
+            }
+        }
+        Self {
+            tw,
+            keys,
+            before,
+            after,
+            bounds,
+        }
+    }
+
     /// Builds a patch restoring `before` for these keys with `after` cloned
     /// from the current `img` pixels for the exact same key set.
     pub fn from_before_entries(img: &Image, entries: &[(usize, Option<Tile>)]) -> Self {
@@ -280,6 +357,12 @@ impl TilePatch {
             bounds,
         }
     }
+}
+
+fn tile_is_all_zero(t: &Tile) -> bool {
+    t.pixels
+        .iter()
+        .all(|p| p.r == 0.0 && p.g == 0.0 && p.b == 0.0 && p.a == 0.0)
 }
 
 fn tile_rect(w: usize, h: usize, tw: usize, key: usize) -> Rect {

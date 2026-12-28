@@ -2,14 +2,23 @@
 //! layer buffers painted directly (native slice fast path). `layers` order is
 //! bottom-to-top (`layers[0]` is the bottom-most layer).
 
-use crita_brush_engine::{blend_pixel_with_op, BrushCompositeOp, Image, Rgba};
+use crita_brush_engine::{BrushCompositeOp, Image, Rgba};
 
-use crate::tile_patch::Rect;
+use crate::tile_patch::{Rect, TilePatch};
 
 /// Default RAM ceiling for a document's dense layer pixel buffers (4 GiB).
 pub const DEFAULT_MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024 * 1024;
 /// Maximum UTF-8 byte length of a layer name in `.crita` and layer commands.
 pub const MAX_LAYER_NAME_BYTES: usize = 65_536;
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 char boundary.
+pub fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LayerId(pub u64);
@@ -320,32 +329,16 @@ pub enum LayerTreeEdit {
     /// Merges `source_id` into `target_id` and removes `source_id` from the
     /// stack. Target keeps its name/opacity/blend/visibility; merged pixels
     /// blend source onto target pixels using source's opacity/blend mode.
-    /// Pixel `Vec`s swap by pointer between `doc` and slots on undo/redo.
+    /// Target undo uses a sparse `TilePatch` (only tiles touched by source),
+    /// and the source `Layer` moves between `doc` and slot without cloning.
     MergeDown {
         target_id: LayerId,
         source_id: LayerId,
-        target_before: Option<Vec<Rgba>>,
-        target_after: Option<Vec<Rgba>>,
+        target_patch: Option<TilePatch>,
         source: Option<Layer>,
         source_index: usize,
         prev_active: LayerId,
     },
-}
-
-fn merged_target_pixels(target: &Layer, source: &Layer) -> Vec<Rgba> {
-    let mut out = target.image.data.clone();
-    if !source.visible {
-        return out;
-    }
-    let op = source.blend_mode.brush_op();
-    for (dst, &src) in out.iter_mut().zip(source.image.data.iter()) {
-        let sa = (src.a * source.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        if sa <= 0.0 {
-            continue;
-        }
-        *dst = blend_pixel_with_op(op, *dst, src, sa);
-    }
-    out
 }
 
 fn move_layer_to(doc: &mut Document, layer_id: LayerId, target: usize) {
@@ -452,29 +445,30 @@ impl LayerTreeEdit {
             LayerTreeEdit::MergeDown {
                 target_id,
                 source_id,
-                target_before,
-                target_after,
+                target_patch,
                 source,
                 ..
             } => {
-                if let Some(after_vec) = target_after.take() {
-                    if let Some(t) = doc.layer_mut(*target_id) {
-                        let mut a = after_vec;
-                        std::mem::swap(&mut t.image.data, &mut a);
-                        *target_before = Some(a);
-                    } else {
-                        *target_after = Some(after_vec);
-                    }
-                } else {
-                    let merged = match (doc.layer(*target_id), doc.layer(*source_id)) {
-                        (Some(t), Some(s)) => Some(merged_target_pixels(t, s)),
-                        _ => None,
-                    };
-                    if let Some(merged) = merged {
-                        if let Some(tm) = doc.layer_mut(*target_id) {
-                            let old = std::mem::replace(&mut tm.image.data, merged);
-                            *target_before = Some(old);
+                if doc.layer_index(*target_id).is_none() {
+                    return;
+                }
+                if target_patch.is_none() {
+                    if let Some(pos) = doc.layer_index(*source_id) {
+                        let removed = doc.layers.remove(pos);
+                        if let Some(t) = doc.layer_mut(*target_id) {
+                            *target_patch = Some(TilePatch::merge_layers_patch(
+                                &mut t.image,
+                                &removed.image,
+                                removed.opacity,
+                                removed.visible,
+                                removed.blend_mode.brush_op(),
+                            ));
                         }
+                        *source = Some(removed);
+                    }
+                } else if let Some(patch) = target_patch.as_ref() {
+                    if let Some(t) = doc.layer_mut(*target_id) {
+                        patch.restore_after(&mut t.image);
                     }
                 }
                 if let Some(pos) = doc.layer_index(*source_id) {
@@ -588,19 +582,14 @@ impl LayerTreeEdit {
             LayerTreeEdit::MergeDown {
                 target_id,
                 source_id,
-                target_before,
-                target_after,
+                target_patch,
                 source,
                 source_index,
                 prev_active,
             } => {
-                if let Some(before_vec) = target_before.take() {
+                if let Some(patch) = target_patch.as_ref() {
                     if let Some(t) = doc.layer_mut(*target_id) {
-                        let mut b = before_vec;
-                        std::mem::swap(&mut t.image.data, &mut b);
-                        *target_after = Some(b);
-                    } else {
-                        *target_before = Some(before_vec);
+                        patch.restore_before(&mut t.image);
                     }
                 }
                 if doc.layer_index(*source_id).is_none() {
@@ -862,37 +851,82 @@ mod tests {
         assert!(!doc.can_add_layer_within(one_layer * 3 - 1));
     }
 
+    fn copy_test_image(img: &Image) -> Image {
+        let mut out = Image::new(img.width, img.height, Rgba::TRANSPARENT);
+        out.data.copy_from_slice(&img.data);
+        out
+    }
+
+    fn assert_image_bits_eq(a: &Image, b: &Image) {
+        assert_eq!(a.data.len(), b.data.len());
+        for (i, (x, y)) in a.data.iter().zip(&b.data).enumerate() {
+            assert_eq!(x.r.to_bits(), y.r.to_bits(), "r at px {i}");
+            assert_eq!(x.g.to_bits(), y.g.to_bits(), "g at px {i}");
+            assert_eq!(x.b.to_bits(), y.b.to_bits(), "b at px {i}");
+            assert_eq!(x.a.to_bits(), y.a.to_bits(), "a at px {i}");
+        }
+    }
+
     #[test]
-    fn merge_down_swaps_vecs_by_pointer_and_restores_pixels_exactly() {
-        let mut doc = Document::new(16, 16, 300);
+    fn merge_down_sparse_patch_is_small_and_bit_exact_multi_step() {
+        let mut doc = Document::new(512, 512, 300);
         let a = doc.active;
         doc.layer_mut(a).unwrap().image.data.fill(Rgba {
-            r: 0.2,
-            g: 0.4,
-            b: 0.6,
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
             a: 0.5,
         });
+        let special_rgb = Rgba {
+            r: 0.7,
+            g: 0.3,
+            b: 0.9,
+            a: 0.0,
+        };
+        doc.layer_mut(a).unwrap().image.set_pixel(5, 5, special_rgb);
+        doc.layer_mut(a)
+            .unwrap()
+            .image
+            .set_pixel(400, 400, special_rgb);
+
         let b = doc.allocate_layer_id();
         doc.layers.push(Layer {
             id: b,
-            name: "Upper".into(),
+            name: "Corner Ink".into(),
             visible: true,
-            opacity: 0.7,
-            blend_mode: LayerBlendMode::Screen,
+            opacity: 0.8,
+            blend_mode: LayerBlendMode::Normal,
             locked: false,
-            image: Image::new(16, 16, Rgba::rgb(0.8, 0.1, 0.3)),
+            image: Image::new(512, 512, Rgba::TRANSPARENT),
         });
+        for y in 10..26 {
+            for x in 10..26 {
+                doc.layer_mut(b).unwrap().image.set_pixel(
+                    x,
+                    y,
+                    Rgba {
+                        r: 0.9,
+                        g: 0.4,
+                        b: 0.2,
+                        a: 0.9,
+                    },
+                );
+            }
+        }
+        // Source tile (2,2) containing ONLY alpha=0 non-zero RGB pixels must be skipped.
+        for y in 300..304 {
+            for x in 300..304 {
+                doc.layer_mut(b).unwrap().image.set_pixel(x, y, special_rgb);
+            }
+        }
         doc.active = b;
 
-        let target_ptr0 = doc.layer(a).unwrap().image.data.as_ptr();
+        let before_target = copy_test_image(&doc.layer(a).unwrap().image);
         let source_ptr0 = doc.layer(b).unwrap().image.data.as_ptr();
-        let expected = merged_target_pixels(doc.layer(a).unwrap(), doc.layer(b).unwrap());
-
         let mut edit = LayerTreeEdit::MergeDown {
             target_id: a,
             source_id: b,
-            target_before: None,
-            target_after: None,
+            target_patch: None,
             source: None,
             source_index: 1,
             prev_active: b,
@@ -900,26 +934,88 @@ mod tests {
         edit.apply(&mut doc);
         assert_eq!(doc.layers.len(), 1);
         assert_eq!(doc.active, a);
-        assert_eq!(doc.layer(a).unwrap().image.data, expected);
-        assert_ne!(doc.layer(a).unwrap().image.data.as_ptr(), target_ptr0);
+        let after_target = copy_test_image(&doc.layer(a).unwrap().image);
+        // Untouched region outside tile (0,0) stays identical (e.g. pixel 400,400 ghost).
+        assert_eq!(
+            doc.layer(a).unwrap().image.get(400, 400).r.to_bits(),
+            special_rgb.r.to_bits()
+        );
 
+        let patch_bytes = match &edit {
+            LayerTreeEdit::MergeDown {
+                target_patch: Some(p),
+                ..
+            } => {
+                assert_eq!(p.touched_tile_count(), 1, "only tile (0,0) backed up");
+                p.byte_size()
+            }
+            _ => panic!("expected target_patch to be Some after apply"),
+        };
+        let full_target_bytes = 512 * 512 * std::mem::size_of::<Rgba>();
+        let saved_pct = (1.0 - patch_bytes as f64 / full_target_bytes as f64) * 100.0;
+        eprintln!(
+            "MEASURE sparse MergeDown (filled target, 512x512, 1 touched tile): patch_bytes={patch_bytes} full_target_bytes={full_target_bytes} target_backup_savings={saved_pct:.2}%"
+        );
+        assert!(patch_bytes < full_target_bytes / 4);
+
+        // Multi-step MergeDown -> undo -> redo -> undo bit-exact.
         edit.revert(&mut doc);
+        assert_image_bits_eq(&doc.layer(a).unwrap().image, &before_target);
+        assert_eq!(doc.layer(b).unwrap().image.data.as_ptr(), source_ptr0);
         assert_eq!(doc.layers.len(), 2);
-        assert_eq!(doc.layers[1].id, b);
         assert_eq!(doc.active, b);
-        assert_eq!(
-            doc.layer(a).unwrap().image.data.as_ptr(),
-            target_ptr0,
-            "original target Vec pointer swapped back without cloning"
-        );
-        assert_eq!(
-            doc.layer(b).unwrap().image.data.as_ptr(),
-            source_ptr0,
-            "source Vec moved back into doc with original pointer (zero clone)"
-        );
 
         edit.apply(&mut doc);
+        assert_image_bits_eq(&doc.layer(a).unwrap().image, &after_target);
         assert_eq!(doc.layers.len(), 1);
-        assert_eq!(doc.layer(a).unwrap().image.data, expected);
+
+        edit.revert(&mut doc);
+        assert_image_bits_eq(&doc.layer(a).unwrap().image, &before_target);
+        assert_eq!(doc.layers.len(), 2);
+    }
+
+    #[test]
+    fn merge_down_restores_nonzero_rgb_alpha_zero_in_touched_tile() {
+        let mut doc = Document::new(300, 200, 300);
+        let a = doc.active;
+        let b = doc.allocate_layer_id();
+        doc.layers.push(Layer {
+            id: b,
+            name: "touch".into(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
+            locked: false,
+            image: Image::new(300, 200, Rgba::TRANSPARENT),
+        });
+        let ghost = Rgba {
+            r: 0.8,
+            g: 0.1,
+            b: 0.6,
+            a: 0.0,
+        };
+        // Target ghost pixel at (20,20) is inside tile (0,0) which source touches at (40,40).
+        doc.layer_mut(a).unwrap().image.set_pixel(20, 20, ghost);
+        doc.layer_mut(b)
+            .unwrap()
+            .image
+            .set_pixel(40, 40, Rgba::rgb(1.0, 0.0, 0.0));
+
+        let mut edit = LayerTreeEdit::MergeDown {
+            target_id: a,
+            source_id: b,
+            target_patch: None,
+            source: None,
+            source_index: 1,
+            prev_active: b,
+        };
+        edit.apply(&mut doc);
+        assert_ne!(doc.layer(a).unwrap().image.get(40, 40).a, 0.0);
+        edit.revert(&mut doc);
+        let got_ghost = doc.layer(a).unwrap().image.get(20, 20);
+        assert_eq!(got_ghost.r.to_bits(), ghost.r.to_bits());
+        assert_eq!(got_ghost.g.to_bits(), ghost.g.to_bits());
+        assert_eq!(got_ghost.b.to_bits(), ghost.b.to_bits());
+        assert_eq!(got_ghost.a.to_bits(), ghost.a.to_bits());
     }
 }

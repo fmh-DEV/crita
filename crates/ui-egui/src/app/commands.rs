@@ -198,10 +198,14 @@ impl CritaApp {
                 };
                 let new_id = self.document.allocate_layer_id();
                 let prev_active = self.document.active;
-                let dup = self
-                    .document
-                    .layer(id)
-                    .map(|src| src.duplicated_with(new_id, format!("{} copy", src.name)));
+                let dup = self.document.layer(id).map(|src| {
+                    const SUFFIX: &str = " copy";
+                    let prefix = crita_engine::clamp_utf8_bytes(
+                        &src.name,
+                        crita_engine::MAX_LAYER_NAME_BYTES.saturating_sub(SUFFIX.len()),
+                    );
+                    src.duplicated_with(new_id, format!("{prefix}{SUFFIX}"))
+                });
                 if let Some(dup) = dup {
                     self.apply_layer_edit(crita_engine::LayerTreeEdit::DuplicateLayer {
                         layer_id: new_id,
@@ -249,11 +253,8 @@ impl CritaApp {
                 if trimmed.is_empty() {
                     return;
                 }
-                let mut end = crita_engine::MAX_LAYER_NAME_BYTES.min(trimmed.len());
-                while !trimmed.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let next = &trimmed[..end];
+                let next =
+                    crita_engine::clamp_utf8_bytes(trimmed, crita_engine::MAX_LAYER_NAME_BYTES);
                 if next.is_empty() {
                     return;
                 }
@@ -301,8 +302,7 @@ impl CritaApp {
                 self.apply_layer_edit(crita_engine::LayerTreeEdit::MergeDown {
                     target_id,
                     source_id,
-                    target_before: None,
-                    target_after: None,
+                    target_patch: None,
                     source: None,
                     source_index,
                     prev_active,

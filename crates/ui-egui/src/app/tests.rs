@@ -2708,3 +2708,120 @@ mod merge_and_lock_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod edge_case_review_tests {
+    use crate::app::commands::AppCommand;
+    use crate::app::state::{CritaApp, Tool};
+    use crate::app::tool::BrushTool;
+    use craft::behavior::PointerButton;
+    use craft::ui::canvas::{CanvasSpace, CanvasTool, ToolAction, ToolContext, ToolPointer};
+    use crita_brush_engine::{Image, Rgba};
+    use eframe::egui;
+
+    fn small_app() -> CritaApp {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document = crita_engine::Document::new(120, 120, 300);
+        app.canvas = Image::new(120, 120, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.canvas_damage.mark_all([120, 120]);
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        app.tools.transparent_erase = false;
+        app.color_ctx.set_no_color(false);
+        app
+    }
+
+    #[test]
+    fn brush_tool_press_on_locked_layer_sets_status_and_preserves_pixels() {
+        for tool in [Tool::Brush, Tool::Eraser] {
+            let mut app = small_app();
+            let lid = app.document.active;
+            app.document
+                .layer_mut(lid)
+                .unwrap()
+                .image
+                .data
+                .fill(Rgba::rgb(0.2, 0.6, 0.8));
+            let before_pixels = app.document.layer(lid).unwrap().image.data.clone();
+            app.dispatch(AppCommand::SetLayerLocked(lid, true));
+            app.doc_io.status = None;
+            app.tool = tool;
+
+            let space = CanvasSpace::new(app.canvas_view, 1.0);
+            let mut tc = ToolContext::new(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0)),
+                Some(space),
+            )
+            .time(0.25);
+            let pointer = ToolPointer::new(egui::pos2(30.0, 30.0), PointerButton::Primary, 0.25);
+            let action = {
+                let mut bt = BrushTool {
+                    app: &mut app,
+                    ctx: egui::Context::default(),
+                };
+                bt.press(&pointer, &mut tc)
+            };
+
+            assert_eq!(
+                action,
+                ToolAction::Ignored,
+                "{tool:?} press on locked layer ignored"
+            );
+            assert!(app.stroke.is_none(), "{tool:?} did not start a stroke");
+            assert_eq!(
+                app.doc_io.status.as_deref(),
+                Some(crate::i18n::t("Layer is locked").as_str()),
+                "locked status shown for {tool:?} press via BrushTool::press"
+            );
+            assert_eq!(app.document.layer(lid).unwrap().image.data, before_pixels);
+        }
+    }
+
+    #[test]
+    fn duplicate_layer_clamps_copy_name_to_max_utf8_and_saves_cleanly() {
+        let mut app = small_app();
+        let a = app.document.active;
+        // 65_536 bytes exactly: "🎨" is 4 bytes -> 16_384 repeats = 65_536 bytes.
+        let full_name = "🎨".repeat(crita_engine::MAX_LAYER_NAME_BYTES / 4);
+        assert_eq!(full_name.len(), crita_engine::MAX_LAYER_NAME_BYTES);
+        app.dispatch(AppCommand::SetLayerName(a, full_name.clone()));
+        assert_eq!(app.document.layer(a).unwrap().name, full_name);
+
+        app.dispatch(AppCommand::DuplicateLayer(a));
+        assert_eq!(app.document.layers.len(), 2);
+        let dup_id = app.document.active;
+        let dup_name = app.document.layer(dup_id).unwrap().name.clone();
+        assert!(
+            dup_name.ends_with(" copy"),
+            "suffix preserved: ends with copy"
+        );
+        assert!(std::str::from_utf8(dup_name.as_bytes()).is_ok());
+        assert!(dup_name.len() <= crita_engine::MAX_LAYER_NAME_BYTES);
+        assert!(
+            dup_name.len() < full_name.len() + 5,
+            "prefix truncated to fit suffix"
+        );
+
+        let dir = std::env::temp_dir().join(format!("crita_dup_utf8_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dup.crita");
+        app.save_document_to_path(&path);
+        assert!(path.exists(), "save succeeded: {:?}", app.doc_io.status);
+        app.dispatch(AppCommand::NewDocument);
+        app.dispatch(AppCommand::OpenDocumentPath(path.clone()));
+        let loaded_names: Vec<&str> = app
+            .document
+            .layers
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert!(
+            loaded_names.contains(&dup_name.as_str()),
+            "long dup name survives .crita round trip"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -12,8 +12,8 @@ pub use history::{History, HistoryDirty, DEFAULT_HISTORY_CAP, DEFAULT_HISTORY_MA
 mod document;
 pub mod io;
 pub use document::{
-    Document, Layer, LayerBlendMode, LayerId, LayerMeta, LayerTreeEdit, DEFAULT_MAX_DOCUMENT_BYTES,
-    MAX_LAYER_NAME_BYTES,
+    clamp_utf8_bytes, Document, Layer, LayerBlendMode, LayerId, LayerMeta, LayerTreeEdit,
+    DEFAULT_MAX_DOCUMENT_BYTES, MAX_LAYER_NAME_BYTES,
 };
 mod live_stroke;
 pub use live_stroke::LiveStroke;

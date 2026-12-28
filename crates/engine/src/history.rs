@@ -49,15 +49,14 @@ impl Entry {
                     before.len() + after.len() + std::mem::size_of::<usize>() * 4
                 }
                 LayerTreeEdit::MergeDown {
-                    target_before,
-                    target_after,
+                    target_patch,
                     source,
                     ..
                 } => {
-                    let mut n = std::mem::size_of::<usize>() * 8;
-                    for v in target_before.iter().chain(target_after.iter()) {
-                        n = n.saturating_add(v.len().saturating_mul(std::mem::size_of::<Rgba>()));
-                    }
+                    let mut n = target_patch
+                        .as_ref()
+                        .map_or(0, TilePatch::byte_size)
+                        .saturating_add(std::mem::size_of::<usize>() * 8);
                     if let Some(l) = source {
                         n = n.saturating_add(
                             l.image
@@ -906,5 +905,86 @@ mod tests {
         assert_eq!(doc.layers.len(), 2);
         assert_eq!(doc.active, b);
         assert_eq!(doc.layer(b).unwrap().image.data.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn merge_down_history_bytes_track_sparse_patch_and_undo_redo_bit_exact() {
+        let mut doc = Document::new(512, 512, 300);
+        let a = doc.active;
+        doc.layer_mut(a)
+            .unwrap()
+            .image
+            .data
+            .fill(Rgba::rgb(0.2, 0.3, 0.4));
+        let b = doc.allocate_layer_id();
+        doc.layers.push(Layer {
+            id: b,
+            name: "Sparse top".into(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
+            locked: false,
+            image: Image::new(512, 512, Rgba::TRANSPARENT),
+        });
+        doc.layer_mut(b)
+            .unwrap()
+            .image
+            .set_pixel(20, 20, Rgba::rgb(1.0, 0.0, 0.0));
+        doc.active = b;
+
+        let mut edit = LayerTreeEdit::MergeDown {
+            target_id: a,
+            source_id: b,
+            target_patch: None,
+            source: None,
+            source_index: 1,
+            prev_active: b,
+        };
+        edit.apply(&mut doc);
+        let after_pixels = doc.layer(a).unwrap().image.data.clone();
+        let patch_bytes = match &edit {
+            LayerTreeEdit::MergeDown {
+                target_patch: Some(p),
+                ..
+            } => p.byte_size(),
+            _ => panic!("expected target_patch"),
+        };
+        eprintln!(
+            "MEASURE sparse MergeDown 1-tile patch bytes = {patch_bytes} (single 128x128 before+after tile would be {} B)",
+            2 * 128 * 128 * 16
+        );
+        let mut hist = History::default();
+        hist.record_layer_edit(edit);
+        let applied_bytes = hist.retained_bytes();
+        let source_layer_bytes = 512 * 512 * std::mem::size_of::<Rgba>();
+        assert_eq!(
+            applied_bytes,
+            patch_bytes
+                + source_layer_bytes
+                + "Sparse top".len()
+                + std::mem::size_of::<usize>() * 8,
+            "History bytes = sparse patch + source slot pixels/name + fixed overhead"
+        );
+
+        let d_undo = hist.undo(&mut doc).expect("undo merge");
+        assert_eq!(d_undo.layer_id, Some(a));
+        assert!(d_undo.tree_changed);
+        let undone_bytes = hist.retained_bytes();
+        assert!(
+            undone_bytes < applied_bytes / 4,
+            "after undo source pixels leave History slot, leaving only tiny patch ({undone_bytes} vs {applied_bytes})"
+        );
+        assert!(doc
+            .layer(a)
+            .unwrap()
+            .image
+            .data
+            .iter()
+            .all(|p| *p == Rgba::rgb(0.2, 0.3, 0.4)));
+
+        let d_redo = hist.redo(&mut doc).expect("redo merge");
+        assert_eq!(d_redo.layer_id, Some(a));
+        assert_eq!(hist.retained_bytes(), applied_bytes);
+        assert_eq!(doc.layer(a).unwrap().image.data, after_pixels);
     }
 }

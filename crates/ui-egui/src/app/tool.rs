@@ -36,6 +36,7 @@ impl CanvasTool for BrushTool<'_> {
             }
             Tool::Brush | Tool::Eraser => {
                 if self.app.document.active_layer().locked {
+                    self.app.doc_io.status = Some(crate::i18n::t("Layer is locked"));
                     return ToolAction::Ignored;
                 }
                 self.app.begin_stroke(pos, pointer.time);

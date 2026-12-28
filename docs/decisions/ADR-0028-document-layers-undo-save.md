@@ -106,11 +106,13 @@ review; supersedes ADR-0019's journal coupling for brush drafts.)
   entries.len()`. `SetLayerName` is dispatched once on Enter/focus loss. `SetLayerLocked` toggles
   `Layer.locked` (pixel-edit lock, optional `locked` field with `#[serde(default)]` in
   `.crita` v1 so `format_version` stays 1; blocks painting, Clear and Merge Down).
-  `MergeDown` computes merged target pixels once (`source` blended onto target's
-  pixels with source opacity/blend mode; target metadata preserved) and thereafter
-  swaps `Vec<Rgba>` pointers between `doc` and `target_before`/`target_after` slots
-  on redo/undo while moving the removed source `Layer` in/out of a slot like
-  `RemoveLayer` (zero pixel clones on undo/redo).
+  `MergeDown` blends `source` in place into target's `Image` (source opacity/blend
+  mode; target metadata preserved) building a sparse `TilePatch` via
+  `TilePatch::merge_layers_patch` (only tiles receiving `sa > 0` pixels are
+  backed up; all-zero tiles stored as `None`, non-zero RGB on `a = 0` preserved).
+  Redo calls `patch.restore_after` and undo `patch.restore_before`, while the
+  removed source `Layer` moves in/out of its slot like `RemoveLayer` — no full
+  target pixel buffer clone is retained in `History`.
 
 **`LiveStroke` ↔ `History` cursor rule:**
 `LiveStroke` stores `history_id` of its `Paint` entry and shares its initial
