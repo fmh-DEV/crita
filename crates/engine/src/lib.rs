@@ -10,6 +10,7 @@
 mod history;
 pub use history::{History, HistoryDirty, DEFAULT_HISTORY_CAP, DEFAULT_HISTORY_MAX_BYTES};
 mod document;
+pub mod io;
 pub use document::{Document, Layer, LayerBlendMode, LayerId, LayerMeta, LayerTreeEdit};
 mod live_stroke;
 pub use live_stroke::LiveStroke;

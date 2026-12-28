@@ -4,6 +4,7 @@
 
 mod commands;
 mod diagnostics;
+mod doc_io;
 mod dock;
 pub(crate) mod file_import;
 mod layers;

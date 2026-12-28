@@ -169,6 +169,12 @@ pub struct CritaApp {
     pub(crate) document: crita_engine::Document,
     /// True when document content differs from last save/new/open (S3 indicator).
     pub(crate) document_dirty: bool,
+    /// File path of the current `.crita` document when saved/loaded.
+    pub(crate) document_path: Option<std::path::PathBuf>,
+    /// Pending `.crita` dialog tickets `(PickId, kind)`.
+    pub(crate) doc_picks: Vec<(craft::host::PickId, super::doc_io::DocPickKind)>,
+    /// Last document I/O status or error shown in the status bar.
+    pub(crate) doc_io_status: Option<String>,
     /// Document size preset (A4 at 300/450/600 dpi). Changing it rebuilds the
     /// canvas at the new physical size.
     pub(crate) doc: DocPreset,
@@ -368,6 +374,9 @@ impl CritaApp {
             canvas,
             document: crita_engine::Document::new(canvas_w, canvas_h, doc.dpi()),
             document_dirty: false,
+            document_path: None,
+            doc_picks: Vec::new(),
+            doc_io_status: None,
             canvas_view,
             canvas_damage: CanvasDamage::new(),
             prefilter: 1,
@@ -834,7 +843,30 @@ impl CritaApp {
                 if let Some(inset) = &inset {
                     ui.add_space(inset.leading);
                 }
-                ui.strong("Crita");
+                ui.strong(if self.document_dirty {
+                    "Crita *"
+                } else {
+                    "Crita"
+                });
+                ui.separator();
+                ui.menu_button(crate::i18n::t("File"), |ui| {
+                    if ui.button(crate::i18n::t("New")).clicked() {
+                        self.dispatch(AppCommand::NewDocument);
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Open...")).clicked() {
+                        self.dispatch(AppCommand::OpenDocument);
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Save")).clicked() {
+                        self.dispatch(AppCommand::SaveDocument);
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Save As...")).clicked() {
+                        self.dispatch(AppCommand::SaveDocumentAs);
+                        ui.close();
+                    }
+                });
                 ui.separator();
                 ui.menu_button(crate::i18n::t("Window"), |ui| {
                     for (id, label) in panels::ALL {
@@ -1143,6 +1175,10 @@ impl CritaApp {
     pub(crate) fn status_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
+                if let Some(s) = &self.doc_io_status {
+                    ui.label(s);
+                    ui.separator();
+                }
                 ui.label(&self.stats);
                 ui.separator();
                 let tablet_current = *self

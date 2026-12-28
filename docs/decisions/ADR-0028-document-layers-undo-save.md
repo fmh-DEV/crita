@@ -229,7 +229,7 @@ slice's consumer exists (no orphan scaffolding):
    - Exit tests: stroke/undo/redo on non-active layer leaves other layers
      untouched; add/remove layer undo/redo restores layer contents and active
      ID; compositor output pixel-exact for opacity/visibility/multiply cases.
-3. **S3 — `.crita` Save/Open + document lifecycle commands:**
+3. **S3 — `.crita` Save/Open + document lifecycle commands (implemented):**
    - `crita-engine::io` writer/reader per §5 (atomic temp+rename save, strict
      validation on load, errors mapped to user-facing messages — never panic on
      corrupt files).

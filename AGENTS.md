@@ -134,7 +134,10 @@ current scope. Open questions live in docs/decisions/ (ADRs).
   `History` (entries carry `layer_id`); painting targets active layer `Image`
   and `CritaApp.canvas` is the display mirror recomposited over dirty rects via
   `crita-render::composite_layers_rect` (`Normal`/`Multiply`, transparent base).
-  Layers panel uses `AppCommand`. Eraser/Fill/Select stay off the toolbar until implemented on canvas.
+  Layers panel uses `AppCommand`. S3 landed: `.crita` v1 (zip manifest + lossless f32 128-px
+  tiles, atomic tmp+rename, hardened whitelist/exact-length reads) in
+  `crita-engine::io`; `AppCommand::{NewDocument,OpenDocument,SaveDocument,
+  SaveDocumentAs}` + File menu via non-blocking `craft::dialogs`. Eraser/Fill/Select stay off the toolbar until implemented on canvas.
 - Graph boundaries (ADR-0025): **in-memory, typed Rust structures** (layer tree,
   compositor, `Journal` undo, layer-dependency DAG) for the paint engine and
   layers; an **embedded graph DB (Grafeo)** only outside the paint loop, for the

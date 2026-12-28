@@ -1642,3 +1642,101 @@ mod layer_stack_tests {
         assert!(!app.document.layers.is_empty());
     }
 }
+
+#[cfg(test)]
+mod doc_command_tests {
+    use crate::app::commands::AppCommand;
+    use crate::app::state::{CritaApp, Tool};
+    use crita_brush_engine::{Image, Rgba};
+
+    fn app_small() -> CritaApp {
+        let ctx = eframe::egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document = crita_engine::Document::new(220, 180, 300);
+        app.canvas = Image::new(220, 180, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        app
+    }
+
+    fn draw_stroke(app: &mut CritaApp, y: f32, color: craft::theme::Srgba) {
+        app.brush_color = color;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 24.0;
+        draft.stabilization = crita_brush_engine::Stabilization::off();
+        app.tools.set_brush(draft);
+        app.brush_editor.opts = app.tools.brush.clone();
+        let ctx = eframe::egui::Context::default();
+        app.begin_stroke((30.0, y), 0.0);
+        for i in 1..=6 {
+            app.continue_stroke((30.0 + i as f32 * 20.0, y), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+    }
+
+    #[test]
+    fn app_command_save_open_new_round_trip_and_corrupt_open_non_mutating() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("crita_s3_cmd_{}.crita", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut app = app_small();
+
+        draw_stroke(&mut app, 50.0, craft::theme::Srgba::rgb(1.0, 0.0, 0.0));
+        app.dispatch(AppCommand::AddLayer);
+        draw_stroke(&mut app, 120.0, craft::theme::Srgba::rgb(0.0, 0.2, 1.0));
+        assert!(app.document_dirty, "painting marks document dirty");
+
+        // Save via AppCommand::SaveDocument using remembered path (no OS dialog in tests).
+        app.document_path = Some(path.clone());
+        app.dispatch(AppCommand::SaveDocument);
+        assert!(path.exists(), "SaveDocument wrote file via AppCommand");
+        assert!(!app.document_dirty, "Save clears dirty flag");
+        assert!(app.doc_io_status.is_some());
+
+        let expected_canvas = app.canvas.data.clone();
+        let expected_layers = app.document.layers.len();
+        let expected_active = app.document.active;
+
+        // Mutate doc further then open saved file via loader path.
+        draw_stroke(&mut app, 150.0, craft::theme::Srgba::rgb(0.0, 1.0, 0.0));
+        assert!(app.document_dirty);
+        app.open_document_from_path(&path);
+        assert_eq!(app.document.layers.len(), expected_layers);
+        assert_eq!(app.document.active, expected_active);
+        assert!(!app.document_dirty);
+        assert!(app.history.is_empty(), "open clears undo/redo history");
+        assert!(!app.history.can_redo());
+        assert_eq!(
+            app.canvas.data, expected_canvas,
+            "display mirror matches reopened document composite"
+        );
+
+        // Corrupt file fails without mutating current document or canvas.
+        let bad = dir.join(format!("crita_s3_corrupt_{}.crita", std::process::id()));
+        std::fs::write(&bad, b"corrupt bytes not a zip").unwrap();
+        let before_canvas = app.canvas.data.clone();
+        let before_layers = app.document.layers.len();
+        app.open_document_from_path(&bad);
+        assert_eq!(
+            app.canvas.data, before_canvas,
+            "corrupt open leaves current canvas untouched"
+        );
+        assert_eq!(app.document.layers.len(), before_layers);
+        assert_eq!(app.document_path.as_deref(), Some(path.as_path()));
+
+        // NewDocument clears layers/history/path/dirty and resets canvas to transparent.
+        app.dispatch(AppCommand::NewDocument);
+        assert_eq!(app.document.layers.len(), 1);
+        assert_eq!(app.document.width, app.doc.size().0);
+        assert!(app.history.is_empty());
+        assert!(app.document_path.is_none());
+        assert!(!app.document_dirty);
+        assert!(app.canvas.data.iter().all(|p| p.a == 0.0));
+        assert_eq!(app.canvas.width, app.document.width);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bad);
+    }
+}

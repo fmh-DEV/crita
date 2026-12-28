@@ -39,6 +39,14 @@ pub enum AppCommand {
     SetLayerVisibility(crita_engine::LayerId, bool),
     /// Set layer opacity (undoable).
     SetLayerOpacity(crita_engine::LayerId, f32),
+    /// Create a new empty document at current preset size/dpi (clears undo).
+    NewDocument,
+    /// Open a `.crita` file via non-blocking picker.
+    OpenDocument,
+    /// Save to current path, or prompt Save As if never saved.
+    SaveDocument,
+    /// Prompt Save As via non-blocking picker.
+    SaveDocumentAs,
 }
 
 impl CritaApp {
@@ -117,6 +125,10 @@ impl CritaApp {
                     }
                 }
             }
+            AppCommand::NewDocument => self.command_new_document(),
+            AppCommand::OpenDocument => self.command_open_document_dialog(),
+            AppCommand::SaveDocument => self.command_save_document(),
+            AppCommand::SaveDocumentAs => self.command_save_as_dialog(),
             AppCommand::SaveDiagnosticDump => {
                 // The canvas dump is immediate; the window screenshot needs the
                 // egui context, so `dispatch` only flags it and `App::ui` flushes

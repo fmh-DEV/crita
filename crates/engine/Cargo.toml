@@ -7,3 +7,11 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 crita-brush-engine = { path = "../brush-engine" }
+# `.crita` v1 container: zip deflate + JSON manifest (pure Rust, no GUI deps).
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# Oracle layer compositor used to assert composite-identical round trips.
+crita-render = { path = "../render" }

@@ -126,6 +126,31 @@ impl Document {
         }
     }
 
+    /// Rebuilds a document from validated saved parts preserving layer IDs.
+    pub(crate) fn from_loaded_parts(
+        width: usize,
+        height: usize,
+        dpi: u32,
+        layers: Vec<Layer>,
+        active: LayerId,
+    ) -> Result<Self, String> {
+        if layers.is_empty() {
+            return Err("document must have at least one layer".into());
+        }
+        if layers.iter().all(|l| l.id != active) {
+            return Err("active_layer does not match any saved layer".into());
+        }
+        let max_id = layers.iter().map(|l| l.id.0).max().unwrap_or(0);
+        Ok(Self {
+            width: width.max(1),
+            height: height.max(1),
+            dpi: dpi.max(1),
+            layers,
+            active,
+            next_layer_id: max_id.saturating_add(1).max(1),
+        })
+    }
+
     pub fn full_rect(&self) -> Rect {
         Rect::new([0, 0], [self.width as i32 - 1, self.height as i32 - 1])
     }

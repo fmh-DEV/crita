@@ -87,6 +87,26 @@ impl eframe::App for CritaApp {
             let undo_z = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
             (undo_z, redo_z || redo_y)
         });
+        let (save_key, save_as_key, open_key) = ui.ctx().input_mut(|i| {
+            let save_as = i.consume_key(
+                egui::Modifiers {
+                    command: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                egui::Key::S,
+            );
+            let save = i.consume_key(egui::Modifiers::COMMAND, egui::Key::S);
+            let open = i.consume_key(egui::Modifiers::COMMAND, egui::Key::O);
+            (save, save_as, open)
+        });
+        if save_as_key {
+            self.dispatch(crate::app::commands::AppCommand::SaveDocumentAs);
+        } else if save_key {
+            self.dispatch(crate::app::commands::AppCommand::SaveDocument);
+        } else if open_key {
+            self.dispatch(crate::app::commands::AppCommand::OpenDocument);
+        }
         if undo_key {
             self.dispatch(crate::app::commands::AppCommand::Undo);
         } else if redo_key {
@@ -158,6 +178,7 @@ impl eframe::App for CritaApp {
         self.service_import_requests();
         crate::app::file_import::pump(&mut self.file_panels, frame);
         self.collect_import_answers();
+        self.collect_document_pick_answers();
         self.tick_stats(ui.ctx());
     }
 }

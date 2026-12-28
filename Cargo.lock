@@ -1970,6 +1970,10 @@ name = "crita-engine"
 version = "0.1.0"
 dependencies = [
  "crita-brush-engine",
+ "crita-render",
+ "serde",
+ "serde_json",
+ "zip 0.6.6",
 ]
 
 [[package]]
