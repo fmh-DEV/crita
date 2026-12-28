@@ -14,7 +14,7 @@ use craft::ui::shell::embed::{self, CloseDecision};
 use crate::app::diagnostics::request_window_dump;
 use crate::app::CritaApp;
 use crate::panels::{
-    self, ASSET_MANAGER, BRUSH_EDITOR, CANVAS, COLOR, TOOLS, TOOL_GROUP, TOOL_SETTINGS,
+    self, ASSET_MANAGER, BRUSH_EDITOR, CANVAS, COLOR, LAYERS, TOOLS, TOOL_GROUP, TOOL_SETTINGS,
 };
 
 /// Draws each panel's body inside the dock (the dock itself is a pure
@@ -32,6 +32,7 @@ impl DockPanels<String> for Bodies<'_> {
             BRUSH_EDITOR => self.app.brush_editor_panel(ui),
             COLOR => self.app.color_panel(ui),
             ASSET_MANAGER => self.app.asset_manager_panel(ui),
+            LAYERS => self.app.layers_panel(ui),
             CANVAS => self.app.canvas_body(ui),
             _ => {}
         }

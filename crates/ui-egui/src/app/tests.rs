@@ -513,9 +513,10 @@ mod airbrush_app_tests {
         app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
 
-        // Fill the whole canvas opaque red.
+        // Fill the whole active layer opaque red (mirror recomposed below).
         let (w, h) = (app.canvas.width, app.canvas.height);
-        app.canvas = Image::new(w, h, Rgba::rgb(0.9, 0.1, 0.1));
+        app.document.active_layer_mut().image = Image::new(w, h, Rgba::rgb(0.9, 0.1, 0.1));
+        app.recompose_display_full();
         let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
         assert!(app.canvas.get(cx as usize, cy as usize).a > 0.99);
 
@@ -608,9 +609,13 @@ mod command_tests {
         let mut app = make();
         for y in 10..40 {
             for x in 10..60 {
-                app.canvas.set_pixel(x, y, Rgba::rgb(0.0, 0.5, 0.0));
+                app.document
+                    .active_layer_mut()
+                    .image
+                    .set_pixel(x, y, Rgba::rgb(0.0, 0.5, 0.0));
             }
         }
+        app.recompose_display_full();
         let painted = app.canvas.data.clone();
         app.dispatch(AppCommand::ClearCanvas);
         assert!(
@@ -1290,7 +1295,11 @@ mod incremental_undo_tests {
 
         // Pre-fill a corner the stroke will never touch.
         let (w, h) = (app.canvas.width, app.canvas.height);
-        app.canvas.set_pixel(w - 3, h - 3, Rgba::rgb(1.0, 0.0, 1.0));
+        app.document
+            .active_layer_mut()
+            .image
+            .set_pixel(w - 3, h - 3, Rgba::rgb(1.0, 0.0, 1.0));
+        app.recompose_display_full();
         let corner = app.canvas.get(w - 3, h - 3);
         let pristine = app.canvas.data.clone();
 
@@ -1504,5 +1513,132 @@ mod craft_choice_tests {
         for v in opacity_sliders(&h) {
             assert!((v - 70.0).abs() < 0.5, "ambos mostram 70%: {v}");
         }
+    }
+}
+
+#[cfg(test)]
+mod layer_stack_tests {
+    use crate::app::commands::AppCommand;
+    use crate::app::state::{CritaApp, Tool};
+    use crita_brush_engine::{Image, Rgba};
+
+    fn small_app() -> CritaApp {
+        let ctx = eframe::egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document = crita_engine::Document::new(160, 160, 300);
+        app.canvas = Image::new(160, 160, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.canvas_damage.mark_all([160, 160]);
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        app.tools.transparent_erase = false;
+        app.color_ctx.set_no_color(false);
+        app
+    }
+
+    #[test]
+    fn layer_add_select_paint_undo_targets_owner_layer_and_mirror_updates() {
+        let mut app = small_app();
+        let a = app.document.active;
+        app.document.active_layer_mut().image.data.fill(Rgba {
+            r: 0.8,
+            g: 0.1,
+            b: 0.1,
+            a: 1.0,
+        });
+        app.recompose_display_full();
+        let a_only = app.canvas.data.clone();
+
+        // Add B above active A.
+        app.dispatch(AppCommand::AddLayer);
+        assert_eq!(app.document.layers.len(), 2);
+        let b = app.document.active;
+        assert_ne!(b, a);
+        assert_eq!(app.document.layers[1].id, b, "layers[0] stays bottom");
+
+        // Paint blue stroke on B.
+        app.brush_color = craft::theme::Srgba::rgb(0.0, 0.0, 1.0);
+        let mut draft = app.tools.brush.clone();
+        draft.size = 20.0;
+        draft.stabilization = crita_brush_engine::Stabilization::off();
+        app.tools.set_brush(draft);
+        app.brush_editor.opts = app.tools.brush.clone();
+        let ctx = eframe::egui::Context::default();
+        app.begin_stroke((30.0, 80.0), 0.0);
+        for i in 1..=8 {
+            app.continue_stroke((30.0 + i as f32 * 12.0, 80.0), i as f64 * 16.0);
+        }
+        app.end_stroke(&ctx);
+        assert!(
+            app.document
+                .layer(a)
+                .unwrap()
+                .image
+                .data
+                .iter()
+                .all(|p| (p.r - 0.8).abs() < 1e-6),
+            "layer A untouched by stroke on B"
+        );
+        let b_painted = app.document.layer(b).unwrap().image.data.clone();
+        assert!(b_painted.iter().any(|p| p.b > 0.5 && p.a > 0.5));
+        assert_ne!(
+            app.canvas.data, a_only,
+            "mirror shows composited stroke on B"
+        );
+
+        // Switch active to A and undo: must undo stroke on B, leaving A untouched.
+        app.dispatch(AppCommand::SelectLayer(a));
+        app.dispatch(AppCommand::Undo);
+        assert_eq!(
+            app.document
+                .layer(b)
+                .unwrap()
+                .image
+                .data
+                .iter()
+                .filter(|p| p.a > 0.0)
+                .count(),
+            0
+        );
+        assert_eq!(
+            app.canvas.data, a_only,
+            "display mirror recomposited after undo"
+        );
+        app.dispatch(AppCommand::Redo);
+        assert_eq!(app.document.layer(b).unwrap().image.data, b_painted);
+
+        // Opacity and visibility are invertible tree commands in History.
+        let h_before = app.history.applied_len();
+        app.dispatch(AppCommand::SetLayerOpacity(b, 0.5));
+        assert!((app.document.layer(b).unwrap().opacity - 0.5).abs() < 1e-6);
+        app.dispatch(AppCommand::Undo);
+        assert!((app.document.layer(b).unwrap().opacity - 1.0).abs() < 1e-6);
+        assert_eq!(app.history.applied_len(), h_before);
+
+        app.dispatch(AppCommand::SetLayerVisibility(b, false));
+        assert_eq!(app.canvas.data, a_only, "hidden B removed from mirror");
+        app.dispatch(AppCommand::Undo);
+        assert!(app.document.layer(b).unwrap().visible);
+        assert_eq!(app.document.layer(b).unwrap().image.data, b_painted);
+
+        // Remove B then undo restores B content + active id; redo removes it again.
+        app.dispatch(AppCommand::SelectLayer(b));
+        app.dispatch(AppCommand::RemoveLayer(b));
+        assert_eq!(app.document.layers.len(), 1);
+        assert!(app.document.layer(b).is_none());
+        app.dispatch(AppCommand::Undo);
+        assert_eq!(app.document.layers.len(), 2);
+        assert_eq!(app.document.active, b);
+        assert_eq!(app.document.layer(b).unwrap().image.data, b_painted);
+        app.dispatch(AppCommand::Redo);
+        assert_eq!(app.document.layers.len(), 1);
+        app.dispatch(AppCommand::Undo);
+        assert_eq!(app.document.layers.len(), 2);
+        assert_eq!(app.document.layer(b).unwrap().image.data, b_painted);
+        // Last remaining layer cannot be removed.
+        app.dispatch(AppCommand::RemoveLayer(b));
+        app.dispatch(AppCommand::RemoveLayer(a));
+        assert!(!app.document.layers.is_empty());
     }
 }

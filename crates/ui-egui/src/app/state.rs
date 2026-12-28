@@ -165,6 +165,10 @@ pub struct CritaApp {
     /// Physical RGBA buffer painted directly by the engine and read by
     /// `CanvasSource` (no intermediate storage or per-segment mirror copy).
     pub(crate) canvas: Image,
+    /// Layer stack document (paint target is `active` layer; `canvas` above is the display mirror).
+    pub(crate) document: crita_engine::Document,
+    /// True when document content differs from last save/new/open (S3 indicator).
+    pub(crate) document_dirty: bool,
     /// Document size preset (A4 at 300/450/600 dpi). Changing it rebuilds the
     /// canvas at the new physical size.
     pub(crate) doc: DocPreset,
@@ -362,6 +366,8 @@ impl CritaApp {
             doc,
             canvas_scale: pixels_per_point,
             canvas,
+            document: crita_engine::Document::new(canvas_w, canvas_h, doc.dpi()),
+            document_dirty: false,
             canvas_view,
             canvas_damage: CanvasDamage::new(),
             prefilter: 1,
@@ -543,6 +549,8 @@ impl CritaApp {
         let (w, h) = preset.size();
         self.doc = preset;
         self.canvas = Image::new(w.max(1), h.max(1), Rgba::TRANSPARENT);
+        self.document = crita_engine::Document::new(w.max(1), h.max(1), preset.dpi());
+        self.document_dirty = false;
         self.history.clear();
         self.stroke = None;
         self.live_stroke = None;
@@ -1208,19 +1216,6 @@ impl CritaApp {
             });
         }
         self.canvas_view = new_view;
-    }
-}
-
-impl CritaApp {
-    /// Marks an engine `Rect` (inclusive) as damaged for display upload.
-    pub(crate) fn mark_engine_rect(&mut self, bounds: crita_engine::Rect) {
-        if bounds.is_empty() {
-            return;
-        }
-        self.canvas_damage.mark(DirtyRect {
-            min: [bounds.min[0].max(0) as usize, bounds.min[1].max(0) as usize],
-            max: [bounds.max[0].max(0) as usize, bounds.max[1].max(0) as usize],
-        });
     }
 }
 

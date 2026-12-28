@@ -14,6 +14,7 @@ use crita_brush_engine::{
 };
 
 use crate::tile_patch::{Rect, Tile, TileCapture, TilePatch};
+use crate::LayerId;
 
 /// The last finished stroke kept editable on the canvas (live preview).
 #[derive(Clone, Debug)]
@@ -22,6 +23,8 @@ pub struct LiveStroke {
     extra_before: BTreeMap<usize, Option<Tile>>,
     pub points: Vec<StrokeSample>,
     pub history_id: u64,
+    /// Layer this stroke painted on (redo/undo/rerender target this layer).
+    pub layer_id: LayerId,
 }
 
 impl LiveStroke {
@@ -31,11 +34,17 @@ impl LiveStroke {
             extra_before: BTreeMap::new(),
             points,
             history_id: 0,
+            layer_id: LayerId(0),
         }
     }
 
     pub fn with_history_id(mut self, id: u64) -> Self {
         self.history_id = id;
+        self
+    }
+
+    pub fn with_layer_id(mut self, layer_id: LayerId) -> Self {
+        self.layer_id = layer_id;
         self
     }
 

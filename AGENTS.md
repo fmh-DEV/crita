@@ -130,7 +130,11 @@ current scope. Open questions live in docs/decisions/ (ADRs).
   tiles (document pixels/metadata only, not tool drafts; hardened anti-OOM
   reads). Vertical slices: S1 (TilePatch + unified document History) → S2
   (Layers + dirty-rect compositor + panel) → S3 (Save/Open) → S4 (`apps/crita`
-  binary). Eraser/Fill/Select stay off the toolbar until implemented on canvas.
+  binary). S2 landed: `Document` bottom-to-top `layers` + `LayerTreeEdit` in
+  `History` (entries carry `layer_id`); painting targets active layer `Image`
+  and `CritaApp.canvas` is the display mirror recomposited over dirty rects via
+  `crita-render::composite_layers_rect` (`Normal`/`Multiply`, transparent base).
+  Layers panel uses `AppCommand`. Eraser/Fill/Select stay off the toolbar until implemented on canvas.
 - Graph boundaries (ADR-0025): **in-memory, typed Rust structures** (layer tree,
   compositor, `Journal` undo, layer-dependency DAG) for the paint engine and
   layers; an **embedded graph DB (Grafeo)** only outside the paint loop, for the

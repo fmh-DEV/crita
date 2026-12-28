@@ -90,24 +90,29 @@ impl CritaApp {
         self.stroke_points.clear();
         self.stroke_points.push(input);
         let radius = self.dirty_radius();
-        let size = [self.canvas.width, self.canvas.height];
+        let size = [self.document.width, self.document.height];
+        let layer_idx = self.document.active_index();
         let mut dirty: Option<DirtyRect> = None;
         let mut last = pos;
-        if let Some(rec) = self.stroke_recorder.as_mut() {
-            let seg = DirtyRect::around(last, pos, radius, size);
-            rec.capture(&self.canvas, dirty_to_rect(seg));
+        {
+            let rec = self.stroke_recorder.as_mut();
+            let layer_img = &mut self.document.layers[layer_idx].image;
+            if let Some(r) = rec {
+                let seg = DirtyRect::around(last, pos, radius, size);
+                r.capture(layer_img, dirty_to_rect(seg));
+            }
+            session.point_with(layer_img, input, |p| {
+                let rect = DirtyRect::around(last, p.pos, radius, size);
+                dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
+                last = p.pos;
+            });
         }
-        session.point_with(&mut self.canvas, input, |p| {
-            let rect = DirtyRect::around(last, p.pos, radius, size);
-            dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
-            last = p.pos;
-        });
         self.stroke = Some(session);
         self.stroke_sample = Some(sample);
         self.last_input = Some((pos.0, pos.1, time_ms));
         self.last_pos = Some(pos);
         if let Some(rect) = dirty {
-            self.canvas_damage.mark(rect);
+            self.recompose_display_dirty(rect);
         }
     }
 
@@ -129,7 +134,8 @@ impl CritaApp {
         let input = self.stroke_input(sample, time_ms);
         self.stroke_points.push(input);
         let radius = self.dirty_radius();
-        let size = [self.canvas.width, self.canvas.height];
+        let size = [self.document.width, self.document.height];
+        let layer_idx = self.document.active_index();
         let last = self.last_pos.unwrap_or(pos);
         self.move_events_window = self.move_events_window.saturating_add(1);
         self.moves_this_frame = self.moves_this_frame.saturating_add(1);
@@ -137,12 +143,13 @@ impl CritaApp {
         let mut dirty: Option<DirtyRect> = None;
         if let Some(rec) = self.stroke_recorder.as_mut() {
             let seg = DirtyRect::around(last, pos, radius, size);
-            rec.capture(&self.canvas, dirty_to_rect(seg));
+            rec.capture(&self.document.layers[layer_idx].image, dirty_to_rect(seg));
         }
         let mut painted = last;
+        let layer_img = &mut self.document.layers[layer_idx].image;
         let session = self.stroke.as_mut().expect("checked above");
         let t0 = Instant::now();
-        session.point_with(&mut self.canvas, input, |p| {
+        session.point_with(layer_img, input, |p| {
             let rect = DirtyRect::around(painted, p.pos, radius, size);
             dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
             painted = p.pos;
@@ -157,42 +164,50 @@ impl CritaApp {
         self.last_input = Some((pos.0, pos.1, time_ms));
         self.last_pos = Some(pos);
         if let Some(rect) = dirty {
-            self.canvas_damage.mark(rect);
+            self.recompose_display_dirty(rect);
         }
     }
 
     pub(crate) fn end_stroke(&mut self, ctx: &egui::Context) {
         let radius = self.dirty_radius();
-        let size = [self.canvas.width, self.canvas.height];
+        let size = [self.document.width, self.document.height];
+        let layer_idx = self.document.active_index();
+        let layer_id = self.document.active;
         let mut dirty: Option<DirtyRect> = None;
         let last_pos = self.last_pos.unwrap_or((0.0, 0.0));
         if let Some(rec) = self.stroke_recorder.as_mut() {
             let seg = DirtyRect::around(last_pos, last_pos, radius, size);
-            rec.capture(&self.canvas, dirty_to_rect(seg));
+            rec.capture(&self.document.layers[layer_idx].image, dirty_to_rect(seg));
         }
         if let Some(session) = self.stroke.as_mut() {
             let mut painted = last_pos;
-            session.finish_with(&mut self.canvas, |p| {
+            let layer_img = &mut self.document.layers[layer_idx].image;
+            session.finish_with(layer_img, |p| {
                 let rect = DirtyRect::around(painted, p.pos, radius, size);
                 dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
                 painted = p.pos;
             });
         }
         if let Some(rect) = dirty {
-            self.canvas_damage.mark(rect);
+            self.recompose_display_dirty(rect);
         }
         if !self.stroke_points.is_empty() {
             let points = std::mem::take(&mut self.stroke_points);
             self.stroke_brush = None;
             let recorder = self.stroke_recorder.take();
-            if let Some(patch) = recorder.and_then(|r| r.finish_patch(&self.canvas)) {
+            let patch =
+                recorder.and_then(|r| r.finish_patch(&self.document.layers[layer_idx].image));
+            if let Some(patch) = patch {
                 let bounds = patch.bounds();
-                let live = LiveStroke::new(patch.clone(), points);
-                match self.history.record_paint(patch) {
-                    Some(id) => self.live_stroke = Some(live.with_history_id(id)),
+                let live = LiveStroke::new(patch.clone(), points).with_layer_id(layer_id);
+                match self.history.record_paint(layer_id, patch) {
+                    Some(id) => {
+                        self.live_stroke = Some(live.with_history_id(id));
+                        self.document_dirty = true;
+                    }
                     None => self.live_stroke = None,
                 }
-                self.mark_engine_rect(bounds);
+                self.recompose_display_rect(bounds);
             } else {
                 self.live_stroke = None;
             }
@@ -224,14 +239,19 @@ impl CritaApp {
             return;
         };
         let after_patch = {
-            let Some(live) = self.live_stroke.as_mut() else {
+            let (live_slot, doc) = (&mut self.live_stroke, &mut self.document);
+            let Some(live) = live_slot.as_mut() else {
                 return;
             };
-            live.rerender_with_op(&mut self.canvas, op, smoothing, reach)
+            let lidx = doc
+                .layer_index(live.layer_id)
+                .unwrap_or_else(|| doc.active_index());
+            live.rerender_with_op(&mut doc.layers[lidx].image, op, smoothing, reach)
         };
         let bounds = after_patch.bounds();
         if !bounds.is_empty() {
-            self.mark_engine_rect(bounds);
+            self.recompose_display_rect(bounds);
+            self.document_dirty = true;
         }
         if !self.history.update_paint(id, after_patch) {
             self.live_stroke = None;
@@ -279,16 +299,19 @@ impl CritaApp {
         // position, within the brush radius) BEFORE the engine paints them, so
         // undo/live-preview can restore them.
         let radius = self.dirty_radius();
-        let size = [self.canvas.width, self.canvas.height];
+        let size = [self.document.width, self.document.height];
+        let layer_idx = self.document.active_index();
         if let (Some(rec), Some(last)) = (self.stroke_recorder.as_mut(), self.last_pos) {
             let rect = DirtyRect::around(last, last, radius, size);
-            rec.capture(&self.canvas, dirty_to_rect(rect));
+            rec.capture(&self.document.layers[layer_idx].image, dirty_to_rect(rect));
         }
         let Some(session) = self.stroke.as_mut() else {
             return;
         };
-        if let Some((min, max)) = session.tick_airbrush(&mut self.canvas, dt) {
-            self.canvas_damage.mark(DirtyRect { min, max });
+        if let Some((min, max)) =
+            session.tick_airbrush(&mut self.document.layers[layer_idx].image, dt)
+        {
+            self.recompose_display_dirty(DirtyRect { min, max });
         }
         // Keep animating while the stroke is alive (the pointer may be still).
         ctx.request_repaint();

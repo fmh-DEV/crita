@@ -8,7 +8,9 @@
 //! replays ColorSmudge strokes (ADR-0028).
 
 mod history;
-pub use history::{History, DEFAULT_HISTORY_CAP, DEFAULT_HISTORY_MAX_BYTES};
+pub use history::{History, HistoryDirty, DEFAULT_HISTORY_CAP, DEFAULT_HISTORY_MAX_BYTES};
+mod document;
+pub use document::{Document, Layer, LayerBlendMode, LayerId, LayerMeta, LayerTreeEdit};
 mod live_stroke;
 pub use live_stroke::LiveStroke;
 mod tile_patch;
@@ -289,7 +291,8 @@ mod flow_tests {
     fn brush_edit_does_not_enter_document_history_but_paint_does() {
         let mut tool = ToolState::default();
         let mut hist = History::default();
-        let mut canvas = Image::new(128, 128, Rgba::TRANSPARENT);
+        let mut doc = crate::Document::new(128, 128, 300);
+        let lid = doc.active;
 
         let mut draft = tool.brush.clone();
         draft.size = 52.0;
@@ -298,17 +301,21 @@ mod flow_tests {
         assert!(hist.is_empty(), "SetBrush never enters document History");
 
         let mut cap = TileCapture::new();
-        cap.capture(&canvas, Rect::new([0, 0], [127, 127]));
-        let mut op = tool.build_paint_op(1.0);
-        op.line_to(&mut canvas, &PenSample::mouse(40.0, 64.0));
-        op.line_to(&mut canvas, &PenSample::mouse(80.0, 64.0));
-        hist.record_paint(cap.finish_patch(&canvas).unwrap());
+        cap.capture(&doc.active_layer().image, Rect::new([0, 0], [127, 127]));
+        {
+            let mut op = tool.build_paint_op(1.0);
+            let img = &mut doc.active_layer_mut().image;
+            op.line_to(img, &PenSample::mouse(40.0, 64.0));
+            op.line_to(img, &PenSample::mouse(80.0, 64.0));
+        }
+        let patch = cap.finish_patch(&doc.active_layer().image).unwrap();
+        hist.record_paint(lid, patch);
 
         assert_eq!(tool.brush.size, 52.0);
-        assert!(hist.undo(&mut canvas).is_some());
-        assert_eq!(canvas.get(60, 64), Rgba::TRANSPARENT);
-        assert!(hist.redo(&mut canvas).is_some());
-        assert_ne!(canvas.get(60, 64), Rgba::TRANSPARENT);
+        assert!(hist.undo(&mut doc).is_some());
+        assert_eq!(doc.active_layer().image.get(60, 64), Rgba::TRANSPARENT);
+        assert!(hist.redo(&mut doc).is_some());
+        assert_ne!(doc.active_layer().image.get(60, 64), Rgba::TRANSPARENT);
     }
 
     #[test]

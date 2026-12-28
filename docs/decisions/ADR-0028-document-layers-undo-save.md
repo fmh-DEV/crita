@@ -212,7 +212,7 @@ slice's consumer exists (no orphan scaffolding):
    - Also extract `tool_settings_panel` (~790 lines) out of `state.rs` into
      `app/tool_settings.rs` so `state.rs` drops from ~1,874 to ~1,080 lines
      before S2 adds the Layers panel.
-2. **S2 — `Document` layer stack + compositor + Layers panel + tree commands:**
+2. **S2 — `Document` layer stack + compositor + Layers panel + tree commands (implemented):**
    - `Document { width, height, dpi, layers: Vec<Layer>, active: LayerId }` with
      typed `LayerId(u64)` and `Layer { id, name, visible, opacity, blend_mode,
      image: Image }` in `crita-engine`. Painting targets `active` layer's `Image`

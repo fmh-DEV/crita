@@ -15,7 +15,7 @@ use crate::panels;
 /// One user-level action. Deliberately small: these are the direct actions
 /// the shell already had. Parameter edits stay in `ToolState` (ADR-0019) and
 /// are mirrored by `ExposedSettings`, not encoded here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AppCommand {
     /// Undo the last document edit (stroke or layer edit; never brush sliders).
     Undo,
@@ -29,6 +29,16 @@ pub enum AppCommand {
     TogglePanel(String),
     /// Write the canvas pixels to `target/tmp`.
     SaveDiagnosticDump,
+    /// Select the active layer (selection is UI state, not undoable).
+    SelectLayer(crita_engine::LayerId),
+    /// Add a transparent layer directly above the active layer (undoable).
+    AddLayer,
+    /// Remove a layer by id (undoable; refused on the last remaining layer).
+    RemoveLayer(crita_engine::LayerId),
+    /// Toggle layer visibility (undoable).
+    SetLayerVisibility(crita_engine::LayerId, bool),
+    /// Set layer opacity (undoable).
+    SetLayerOpacity(crita_engine::LayerId, f32),
 }
 
 impl CritaApp {
@@ -40,6 +50,73 @@ impl CritaApp {
             AppCommand::ClearCanvas => self.clear_canvas(),
             AppCommand::SelectTool(tool) => self.tool = tool,
             AppCommand::TogglePanel(id) => self.toggle_panel(&id),
+            AppCommand::SelectLayer(id) => {
+                if self.document.layer(id).is_some() {
+                    self.document.active = id;
+                }
+            }
+            AppCommand::AddLayer => {
+                let prev_active = self.document.active;
+                let index = self.document.active_index() + 1;
+                let id = self.document.allocate_layer_id();
+                let name = format!("Layer {}", self.document.layers.len() + 1);
+                let meta = crita_engine::LayerMeta {
+                    id,
+                    name,
+                    visible: true,
+                    opacity: 1.0,
+                    blend_mode: crita_engine::LayerBlendMode::Normal,
+                };
+                self.apply_layer_edit(crita_engine::LayerTreeEdit::AddLayer {
+                    meta,
+                    index,
+                    prev_active,
+                });
+            }
+            AppCommand::RemoveLayer(id) => {
+                if self.document.layers.len() <= 1 {
+                    return;
+                }
+                if let Some(idx) = self.document.layer_index(id) {
+                    let prev_active = self.document.active;
+                    let neighbor = if idx + 1 < self.document.layers.len() {
+                        idx + 1
+                    } else {
+                        idx - 1
+                    };
+                    let next_active = self.document.layers[neighbor].id;
+                    let layer = self.document.layers.remove(idx);
+                    self.apply_layer_edit(crita_engine::LayerTreeEdit::RemoveLayer {
+                        layer,
+                        index: idx,
+                        prev_active,
+                        next_active,
+                    });
+                }
+            }
+            AppCommand::SetLayerVisibility(id, after) => {
+                if let Some(l) = self.document.layer(id) {
+                    if l.visible != after {
+                        self.apply_layer_edit(crita_engine::LayerTreeEdit::SetLayerVisibility {
+                            layer_id: id,
+                            before: l.visible,
+                            after,
+                        });
+                    }
+                }
+            }
+            AppCommand::SetLayerOpacity(id, after) => {
+                if let Some(l) = self.document.layer(id) {
+                    let clamped = after.clamp(0.0, 1.0);
+                    if (l.opacity - clamped).abs() > f32::EPSILON {
+                        self.apply_layer_edit(crita_engine::LayerTreeEdit::SetLayerOpacity {
+                            layer_id: id,
+                            before: l.opacity,
+                            after: clamped,
+                        });
+                    }
+                }
+            }
             AppCommand::SaveDiagnosticDump => {
                 // The canvas dump is immediate; the window screenshot needs the
                 // egui context, so `dispatch` only flags it and `App::ui` flushes
@@ -61,27 +138,45 @@ impl CritaApp {
 
     fn undo(&mut self) {
         self.live_stroke = None;
-        if let Some(bounds) = self.history.undo(&mut self.canvas) {
-            self.mark_engine_rect(bounds);
+        if let Some(d) = self.history.undo(&mut self.document) {
+            self.apply_history_dirty(d);
         }
     }
 
     fn redo(&mut self) {
         self.live_stroke = None;
-        if let Some(bounds) = self.history.redo(&mut self.canvas) {
-            self.mark_engine_rect(bounds);
+        if let Some(d) = self.history.redo(&mut self.document) {
+            self.apply_history_dirty(d);
         }
+    }
+
+    fn apply_history_dirty(&mut self, d: crita_engine::HistoryDirty) {
+        if d.tree_changed {
+            self.recompose_display_full();
+        } else {
+            self.recompose_display_rect(d.rect);
+        }
+        self.document_dirty = true;
     }
 
     fn clear_canvas(&mut self) {
         self.stroke = None;
         self.live_stroke = None;
         self.stroke_recorder = None;
-        if let Some(patch) = crita_engine::TilePatch::clear_patch(&self.canvas) {
-            self.history.record_paint(std::sync::Arc::new(patch));
+        let lid = self.document.active;
+        let full = self.document.full_rect();
+        if let Some(patch) =
+            crita_engine::TilePatch::clear_patch(&self.document.active_layer().image)
+        {
+            self.history.record_paint(lid, std::sync::Arc::new(patch));
+            self.document
+                .active_layer_mut()
+                .image
+                .data
+                .fill(crita_brush_engine::Rgba::TRANSPARENT);
+            self.recompose_display_rect(full);
+            self.document_dirty = true;
         }
-        self.canvas.data.fill(crita_brush_engine::Rgba::TRANSPARENT);
-        self.canvas_damage.mark_all(self.physical_size());
     }
 
     fn toggle_panel(&mut self, id: &str) {
