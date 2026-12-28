@@ -41,12 +41,12 @@ struct ColorSmudgeState {
     /// Per-stroke texture offset (Krita: `isRandomOffsetX/Y`), drawn once on
     /// the first dab of the stroke when `base.texture` is active.
     tex_offset: Option<(f32, f32)>,
-    /// Lazy heightmap and color-only buffers for `StrategyLightness`
-    /// (`KisColorSmudgeStrategyLightness` interstroke devices). Both start as
-    /// empty `Vec::new()` and are ONLY allocated when a LightnessMap brush runs;
-    /// `AlphaMask` brushes keep zero length forever.
-    heightmap_buf: Vec<Rgba>,
-    color_only_buf: Vec<Rgba>,
+    /// Lazy sparse 128×128 tile maps for `StrategyLightness` heightmap and
+    /// color-only state. Empty `BTreeMap`s allocate zero heap bytes; only
+    /// tiles actually touched by a LightnessMap brush are allocated, and
+    /// `reset_stroke` drops every box immediately.
+    heightmap_buf: krita::SparseTileSurface,
+    color_only_buf: krita::SparseTileSurface,
 }
 
 impl Default for ColorSmudgeState {
@@ -62,8 +62,8 @@ impl Default for ColorSmudgeState {
             mask_buf: Vec::new(),
             eff_buf: Vec::new(),
             tex_offset: None,
-            heightmap_buf: Vec::new(),
-            color_only_buf: Vec::new(),
+            heightmap_buf: krita::SparseTileSurface::default(),
+            color_only_buf: krita::SparseTileSurface::default(),
         }
     }
 }
@@ -127,7 +127,7 @@ impl ColorSmudgeBrush {
 
     #[cfg(test)]
     pub(crate) fn heightmap_buffer_len(&self) -> usize {
-        self.state.heightmap_buf.len()
+        self.state.heightmap_buf.allocated_pixels()
     }
 
     fn step(params: &ColorSmudgeParams, pressure: f32) -> f32 {

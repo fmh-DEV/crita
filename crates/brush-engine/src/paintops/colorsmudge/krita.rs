@@ -967,9 +967,138 @@ use super::params::PaintThicknessMode;
 
 /// Lazy scratch references threaded through for `StrategyLightness` only
 /// (zero allocation unless a LightnessMap brush actually paints).
+const LIGHTNESS_TILE: usize = 128;
+const LIGHTNESS_TILE_PX: usize = LIGHTNESS_TILE * LIGHTNESS_TILE;
+
+/// Sparse 128×128 tile map for `StrategyLightness` buffers. Empty `BTreeMap`
+/// allocates zero heap memory, untouched tiles read as `Rgba::TRANSPARENT`
+/// (neutral heightmap because weight alpha is 0), and `clear()` drops every
+/// heap `Box` immediately (unlike `Vec::clear()` which keeps capacity).
+#[derive(Default)]
+pub(super) struct SparseTileSurface {
+    w: usize,
+    h: usize,
+    tiles: std::collections::BTreeMap<(u32, u32), Box<[Rgba]>>,
+}
+
+impl SparseTileSurface {
+    pub(super) fn clear(&mut self) {
+        self.tiles.clear();
+        self.w = 0;
+        self.h = 0;
+    }
+
+    pub(super) fn reset_dims_if_changed(&mut self, w: usize, h: usize) {
+        if self.w != w || self.h != h {
+            self.clear();
+            self.w = w;
+            self.h = h;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocated_pixels(&self) -> usize {
+        self.tiles.len() * LIGHTNESS_TILE_PX
+    }
+
+    fn ensure_zero_tile(&mut self, tx: u32, ty: u32) -> &mut [Rgba] {
+        self.tiles
+            .entry((tx, ty))
+            .or_insert_with(|| vec![Rgba::TRANSPARENT; LIGHTNESS_TILE_PX].into_boxed_slice())
+            .as_mut()
+    }
+
+    fn ensure_tile_from_surface<S: ?Sized + Surface>(&mut self, tx: u32, ty: u32, surface: &S) {
+        if self.tiles.contains_key(&(tx, ty)) {
+            return;
+        }
+        let mut buf = vec![Rgba::TRANSPARENT; LIGHTNESS_TILE_PX].into_boxed_slice();
+        let x0 = tx as usize * LIGHTNESS_TILE;
+        let y0 = ty as usize * LIGHTNESS_TILE;
+        let x1 = (x0 + LIGHTNESS_TILE).min(self.w);
+        let y1 = (y0 + LIGHTNESS_TILE).min(self.h);
+        if x1 <= x0 || y1 <= y0 {
+            self.tiles.insert((tx, ty), buf);
+            return;
+        }
+        if let Some((rows, stride)) = surface.rows(y0, y1) {
+            let cols = x1 - x0;
+            for y in y0..y1 {
+                let r = y - y0;
+                let dst_start = r * LIGHTNESS_TILE;
+                let src_start = r * stride + x0;
+                buf[dst_start..dst_start + cols]
+                    .copy_from_slice(&rows[src_start..src_start + cols]);
+            }
+        } else {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    buf[(y - y0) * LIGHTNESS_TILE + (x - x0)] = surface.get(x, y);
+                }
+            }
+        }
+        self.tiles.insert((tx, ty), buf);
+    }
+
+    fn ensure_rect_from_surface<S: ?Sized + Surface>(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        surface: &S,
+    ) {
+        let cx0 = x0.clamp(0, self.w as i32);
+        let cy0 = y0.clamp(0, self.h as i32);
+        let cx1 = x1.clamp(0, self.w as i32);
+        let cy1 = y1.clamp(0, self.h as i32);
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let tx0 = (cx0 as usize) / LIGHTNESS_TILE;
+        let tx1 = (cx1 as usize - 1) / LIGHTNESS_TILE;
+        let ty0 = (cy0 as usize) / LIGHTNESS_TILE;
+        let ty1 = (cy1 as usize - 1) / LIGHTNESS_TILE;
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                self.ensure_tile_from_surface(tx as u32, ty as u32, surface);
+            }
+        }
+    }
+
+    fn get(&self, x: usize, y: usize) -> Rgba {
+        let (tx, ty) = ((x / LIGHTNESS_TILE) as u32, (y / LIGHTNESS_TILE) as u32);
+        let (lx, ly) = (x % LIGHTNESS_TILE, y % LIGHTNESS_TILE);
+        self.tiles
+            .get(&(tx, ty))
+            .map_or(Rgba::TRANSPARENT, |b| b[ly * LIGHTNESS_TILE + lx])
+    }
+
+    fn set(&mut self, x: usize, y: usize, c: Rgba) {
+        let (tx, ty) = ((x / LIGHTNESS_TILE) as u32, (y / LIGHTNESS_TILE) as u32);
+        let (lx, ly) = (x % LIGHTNESS_TILE, y % LIGHTNESS_TILE);
+        self.ensure_zero_tile(tx, ty)[ly * LIGHTNESS_TILE + lx] = c;
+    }
+}
+
+impl Surface for SparseTileSurface {
+    fn width(&self) -> usize {
+        self.w
+    }
+    fn height(&self) -> usize {
+        self.h
+    }
+    fn get(&self, x: usize, y: usize) -> Rgba {
+        SparseTileSurface::get(self, x, y)
+    }
+    fn set_pixel(&mut self, x: usize, y: usize, c: Rgba) {
+        self.set(x, y, c);
+    }
+}
+
 pub(super) struct LightnessScratch<'a> {
-    pub heightmap: &'a mut Vec<Rgba>,
-    pub color_only: &'a mut Vec<Rgba>,
+    pub heightmap: &'a mut SparseTileSurface,
+    pub color_only: &'a mut SparseTileSurface,
     pub last_pos: &'a mut Option<(f32, f32)>,
 }
 
@@ -993,25 +1122,6 @@ pub(super) fn paint_dab_dispatch<S: ?Sized + Surface>(
     } else {
         paint_krita_dab(params, surface, scratch.last_pos, x, y, pressure, ctx);
     }
-}
-
-struct SliceSurface<'a> {
-    data: &'a [Rgba],
-    w: usize,
-    h: usize,
-}
-
-impl Surface for SliceSurface<'_> {
-    fn width(&self) -> usize {
-        self.w
-    }
-    fn height(&self) -> usize {
-        self.h
-    }
-    fn get(&self, x: usize, y: usize) -> Rgba {
-        self.data[y * self.w + x]
-    }
-    fn set_pixel(&mut self, _x: usize, _y: usize, _c: Rgba) {}
 }
 
 /// `KisPaintThicknessOption::apply` (`KisPaintThicknessOption.cpp:21-25`):
@@ -1409,38 +1519,50 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
     }
     ctx.eff_buf[..mw * mh].fill(0.0);
 
-    let canvas_px = sw_u * sh_u;
-    // Lazy allocation ONLY here (never for AlphaMask brushes).
-    if heightmap_buf.len() != canvas_px {
-        heightmap_buf.clear();
-        heightmap_buf.resize(canvas_px, Rgba::TRANSPARENT);
-    }
-    if color_only_buf.len() != canvas_px {
-        color_only_buf.clear();
-        color_only_buf.resize(canvas_px, Rgba::TRANSPARENT);
-        for y in 0..sh_u {
-            for x in 0..sw_u {
-                color_only_buf[y * sw_u + x] = surface.get(x, y);
-            }
-        }
+    // Lazy sparse tile maps (empty `BTreeMap` allocates zero heap for AlphaMask).
+    heightmap_buf.reset_dims_if_changed(sw_u, sh_u);
+    color_only_buf.reset_dims_if_changed(sw_u, sh_u);
+    let dst_x1 = dst_left + mw as i32;
+    let dst_y1 = dst_top + mh as i32;
+    color_only_buf.ensure_rect_from_surface(dst_left, dst_top, dst_x1, dst_y1, surface);
+    if params.mode == SmudgeMode::Smearing {
+        color_only_buf.ensure_rect_from_surface(
+            src_left,
+            src_top,
+            src_left + mw as i32,
+            src_top + mh as i32,
+            surface,
+        );
     }
 
     let dulling_avg = if params.mode == SmudgeMode::Dulling {
         Some(if rates.dulling_rate_opacity == 0.0 {
             Rgba::TRANSPARENT
         } else {
-            let view = SliceSurface {
-                data: color_only_buf.as_slice(),
-                w: sw_u,
-                h: sh_u,
+            // Exact upper bound on `sample_dulling_color` blow-rect expansion
+            // (restart only grows `rad` by +0.05 up to `max_rad`, never past it).
+            let max_rad = if rate_params.use_new_engine {
+                1.0f32
+            } else {
+                3.0f32
             };
+            let max_dx = (0.5 * (max_rad - 1.0).max(0.0) * mw as f32).round() as i32;
+            let max_dy = (0.5 * (max_rad - 1.0).max(0.0) * mh as f32).round() as i32;
+            color_only_buf.ensure_rect_from_surface(
+                src_left - max_dx,
+                src_top - max_dy,
+                src_left + mw as i32 + max_dx,
+                src_top + mh as i32 + max_dy,
+                surface,
+            );
+            // Fix 2A: Lightness base rates are NewEngine (`rate_params.use_new_engine`).
             sample_dulling_color(
-                &view,
+                color_only_buf,
                 src_left,
                 src_top,
                 &mask,
                 eff_smudge_radius,
-                params.use_new_engine,
+                rate_params.use_new_engine,
             )
         })
     } else {
@@ -1477,23 +1599,31 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
             &row_params,
             blend_row,
             eff_row,
-            |px, py| color_only_buf[py as usize * sw_u + px as usize],
+            |px, py| color_only_buf.get(px as usize, py as usize),
         );
     }
-    // Step 3 blits onto `m_colorOnlyDevice` (`COMPOSITE_COPY`, opacity 1.0).
+    // Step 3 blits onto `m_colorOnlyDevice` (`COMPOSITE_COPY`, opacity 1.0) in
+    // sparse tiles — only active pixels touch (and therefore allocate) tiles.
     for my in 0..mh {
         let dpy = dst_top + my as i32;
         if dpy < 0 || dpy >= sh {
             continue;
         }
-        let row = &mut color_only_buf[(dpy as usize) * sw_u..(dpy as usize + 1) * sw_u];
-        composite_active_row(
-            &row_params,
-            comp_op,
-            &ctx.blend_buf[my * mw..(my + 1) * mw],
-            &ctx.eff_buf[my * mw..(my + 1) * mw],
-            row,
-        );
+        let mut step3_cache = MixCache::default();
+        for mx in 0..mw {
+            let eff = ctx.eff_buf[my * mw + mx];
+            if eff <= f32::EPSILON {
+                continue;
+            }
+            let dpx = dst_left + mx as i32;
+            if dpx < 0 || dpx >= sw {
+                continue;
+            }
+            let cur = color_only_buf.get(dpx as usize, dpy as usize);
+            let blend = ctx.blend_buf[my * mw + mx];
+            let out = step3_pixel(cur, blend, eff, comp_op, &row_params, &mut step3_cache);
+            color_only_buf.set(dpx as usize, dpy as usize, out);
+        }
     }
 
     // Heightmap OVER update + projection lightness modulation over dstRect.
@@ -1513,7 +1643,6 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
             if dpx < 0 || dpx >= sw {
                 continue;
             }
-            let idx = (dpy as usize) * sw_u + (dpx as usize);
             // Heightmap blit of m_origDab at brush_heightmap_opacity (`:169-170`).
             let sample_opt = crate::mask::sampled_tip_uv(
                 bmp_w,
@@ -1539,7 +1668,7 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
                     };
                     let ea = (src_a * brush_heightmap_opacity).clamp(0.0, 1.0);
                     if ea > 0.0 {
-                        let hp = heightmap_buf[idx];
+                        let hp = heightmap_buf.get(dpx as usize, dpy as usize);
                         let da = hp.a.clamp(0.0, 1.0);
                         let out_a = (ea + da * (1.0 - ea)).clamp(0.0, 1.0);
                         let out_r = if out_a > f32::EPSILON {
@@ -1547,19 +1676,27 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
                         } else {
                             0.5
                         };
-                        heightmap_buf[idx] = Rgba {
-                            r: out_r,
-                            g: out_r,
-                            b: out_r,
-                            a: out_a,
-                        };
+                        heightmap_buf.set(
+                            dpx as usize,
+                            dpy as usize,
+                            Rgba {
+                                r: out_r,
+                                g: out_r,
+                                b: out_r,
+                                a: out_a,
+                            },
+                        );
                     }
                 }
             }
             // Projection: modulate copy of color_only, write to projection
             // surface (never mutating color_only, `KisColorSmudgeStrategyLightness.cpp:175-196`).
-            let co = color_only_buf[idx];
-            let hp = heightmap_buf[idx];
+            // Skip untouched bbox corners where neither heightmap nor coverage changed.
+            let hp = heightmap_buf.get(dpx as usize, dpy as usize);
+            if hp.a <= f32::EPSILON && ctx.eff_buf[my * mw + mx] <= f32::EPSILON {
+                continue;
+            }
+            let co = color_only_buf.get(dpx as usize, dpy as usize);
             let out = modulate_lightness_by_gray(co, hp.r, hp.a, 1.0);
             surface.set_pixel(dpx as usize, dpy as usize, out);
         }
@@ -2498,5 +2635,174 @@ mod lightness_strategy_tests {
                 || (p.g - 0.5).abs() > 1e-4
                 || (p.b - 0.6).abs() > 1e-4));
         }
+    }
+}
+
+#[cfg(test)]
+mod sparse_lightness_tests {
+    use super::super::ColorSmudgeBrush;
+    use super::*;
+    use crate::tip::{BrushApplication, GrayTile, RgbaTile, SampledTip, TipKind};
+    use crate::Image;
+    use crate::Stabilization;
+    use std::sync::Arc;
+
+    fn sparse_test_brush(
+        size: f32,
+        mode: SmudgeMode,
+        color_rate: f32,
+        smudge_rate: f32,
+        smudge_radius: f32,
+    ) -> ColorSmudgeBrush {
+        let mut bytes = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                // Soft radial gray with slight variation around 0.5.
+                let dx = x as f32 - 7.5;
+                let dy = y as f32 - 7.5;
+                let d = (dx * dx + dy * dy).sqrt() / 8.0;
+                let g = ((0.45 + 0.25 * (1.0 - d)) * 255.0).clamp(0.0, 255.0) as u8;
+                bytes.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        let rgba = RgbaTile {
+            width: 16,
+            height: 16,
+            data: Arc::from(bytes),
+        };
+        let sampled = SampledTip {
+            bitmap: GrayTile::from_fn(16, 16, |_, _| 1.0),
+            color_bitmap: Some(rgba),
+            kind: TipKind::Image,
+            application: BrushApplication::LightnessMap,
+            auto_midpoint: false,
+            midpoint: 127,
+            ..SampledTip::default()
+        };
+        let base = crate::paintops::PixelBrushParams {
+            size,
+            spacing: 0.2,
+            opacity: 1.0,
+            color: Rgba::rgb(0.85, 0.25, 0.15),
+            brush_type: BrushType::Predefined,
+            sampled,
+            stabilization: Stabilization::off(),
+            ..crate::paintops::PixelBrushParams::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            mode,
+            smear_alpha: true,
+            smudge_rate,
+            color_rate,
+            smudge_radius,
+            opacity: 1.0,
+            ..ColorSmudgeParams::default()
+        };
+        ColorSmudgeBrush::new(params).with_base(Box::new(base))
+    }
+
+    #[test]
+    fn sparse_heightmap_uses_few_tiles_on_huge_canvas_and_frees_on_reset() {
+        let mut brush = sparse_test_brush(60.0, SmudgeMode::Smearing, 0.8, 0.5, 0.4);
+        let mut img = Image::new(2048, 2048, Rgba::rgb(0.5, 0.5, 0.5));
+        brush.dab(&mut img, 64.0, 64.0, 1.0);
+        brush.dab(&mut img, 65.0, 64.0, 1.0);
+        let alloc = brush.heightmap_buffer_len();
+        assert!(alloc > 0, "Lightness allocated some sparse tiles");
+        assert!(
+            alloc <= 4 * 128 * 128,
+            "60px dab on 2048x2048 must touch at most ~4 tiles, got {alloc} px allocated"
+        );
+        assert!(alloc < 2048 * 2048 / 32, "not full canvas");
+        crate::paintops::PaintOp::reset_stroke(&mut brush);
+        assert_eq!(
+            brush.heightmap_buffer_len(),
+            0,
+            "reset_stroke drops all tile boxes"
+        );
+    }
+
+    #[test]
+    fn dulling_lightness_on_sparse_surface_populates_blow_rect_and_paints() {
+        let mut brush = sparse_test_brush(80.0, SmudgeMode::Dulling, 0.3, 0.7, 1.0);
+        let mut img = Image::new(300, 300, Rgba::rgb(0.2, 0.4, 0.9));
+        // Pre-existing paint patch inside source blow area.
+        for y in 100..200 {
+            for x in 100..200 {
+                img.data[y * 300 + x] = Rgba::rgb(0.9, 0.8, 0.1);
+            }
+        }
+        let before = img.data.clone();
+        brush.dab(&mut img, 150.0, 150.0, 1.0);
+        brush.dab(&mut img, 165.0, 152.0, 1.0);
+        brush.dab(&mut img, 180.0, 154.0, 1.0);
+        let changed = img
+            .data
+            .iter()
+            .zip(&before)
+            .filter(|(a, b)| {
+                (a.r.to_bits(), a.g.to_bits(), a.b.to_bits(), a.a.to_bits())
+                    != (b.r.to_bits(), b.g.to_bits(), b.b.to_bits(), b.a.to_bits())
+            })
+            .count();
+        assert!(
+            changed > 0,
+            "Dulling Lightness changed pixels on sparse surface"
+        );
+        assert!(brush.heightmap_buffer_len() > 0);
+        assert!(
+            brush.heightmap_buffer_len() <= 4 * 128 * 128,
+            "sparse heightmap (<= 4 tiles), not dense canvas"
+        );
+    }
+
+    #[test]
+    fn untouched_bbox_corners_with_zero_heightmap_and_eff_stay_bit_exact() {
+        let mut brush = sparse_test_brush(60.0, SmudgeMode::Smearing, 0.8, 0.5, 0.4);
+        let sentinel = Rgba {
+            r: 0.312_5,
+            g: 0.723_4,
+            b: 0.441_1,
+            a: 0.638_8,
+        };
+        let mut img = Image::new(200, 200, sentinel);
+        let before = img.data.clone();
+        brush.dab(&mut img, 80.0, 80.0, 1.0);
+        brush.dab(&mut img, 100.0, 80.0, 1.0);
+        // With Overlay pt=1 and mask coverage m, every pixel with hp.a == 0 AND
+        // outside active tip must have been skipped and kept bit-identical.
+        let mut checked_zero = 0usize;
+        for y in 0..200 {
+            for x in 0..200 {
+                let hp_a = brush.state.heightmap_buf.get(x, y).a;
+                if hp_a <= f32::EPSILON {
+                    checked_zero += 1;
+                    let got = img.data[y * 200 + x];
+                    let want = before[y * 200 + x];
+                    // A pixel can be modified by color_only blit only where eff > 0;
+                    // untouched corners (far outside tip circle) must match exactly.
+                    if !(30..=170).contains(&x) || !(30..=130).contains(&y) {
+                        assert_eq!(
+                            (
+                                got.r.to_bits(),
+                                got.g.to_bits(),
+                                got.b.to_bits(),
+                                got.a.to_bits()
+                            ),
+                            (
+                                want.r.to_bits(),
+                                want.g.to_bits(),
+                                want.b.to_bits(),
+                                want.a.to_bits()
+                            ),
+                            "untouched corner ({x},{y}) changed"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked_zero > 0);
     }
 }
