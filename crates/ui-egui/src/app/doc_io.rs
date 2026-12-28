@@ -71,6 +71,7 @@ impl CritaApp {
             self.tools.background,
         ) {
             Ok(()) => {
+                self.pending_discard = None;
                 self.document_path = Some(path.to_path_buf());
                 self.document_dirty = false;
                 self.doc_io_status =
@@ -129,6 +130,7 @@ impl CritaApp {
         self.last_pos = None;
         self.last_input = None;
         self.document_dirty = false;
+        self.pending_discard = None;
         self.canvas_view = CanvasView::new(
             egui::Rect::NOTHING,
             Point::new(w as f64 * 0.5, h as f64 * 0.5),

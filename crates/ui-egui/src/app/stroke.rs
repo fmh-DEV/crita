@@ -60,6 +60,7 @@ impl CritaApp {
     }
 
     pub(crate) fn begin_stroke(&mut self, pos: (f32, f32), time_s: f64) {
+        self.pending_discard = None;
         self.sync_tools_color();
         // Start the incremental undo recorder for this stroke (no full-buffer
         // snapshot): the tiles this segment touches are backed up *before* they

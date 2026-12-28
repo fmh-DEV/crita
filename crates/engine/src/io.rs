@@ -181,6 +181,7 @@ fn encode_tile(img: &Image, tx: usize, ty: usize) -> Vec<u8> {
 }
 
 /// Saves `doc` atomically (write `path` + `.tmp`, then rename) with current colours.
+/// Saves `doc` atomically (write `path` + `.tmp`, then rename) with current colours.
 pub fn save_document(
     path: &Path,
     doc: &Document,
@@ -192,14 +193,12 @@ pub fn save_document(
     let tw = w.div_ceil(TILE as usize);
     let th = h.div_ceil(TILE as usize);
     let mut meta_out = Vec::with_capacity(doc.layers.len());
-    let mut non_empty_tiles: Vec<(u64, usize, usize, Vec<u8>)> = Vec::new();
     for layer in &doc.layers {
         let mut count = 0usize;
         for ty in 0..th {
             for tx in 0..tw {
                 if tile_is_non_empty(&layer.image, tx, ty) {
                     count += 1;
-                    non_empty_tiles.push((layer.id.0, tx, ty, encode_tile(&layer.image, tx, ty)));
                 }
             }
         }
@@ -229,7 +228,7 @@ pub fn save_document(
         .map_err(|e| DocumentIoError::Io(format!("manifest serialize: {e}")))?;
 
     let tmp_path = tmp_sibling_path(path);
-    let result = write_zip_atomic_inner(&tmp_path, &manifest_json, &non_empty_tiles);
+    let result = write_zip_streamed(&tmp_path, &manifest_json, doc);
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
@@ -250,10 +249,10 @@ fn tmp_sibling_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn write_zip_atomic_inner(
+fn write_zip_streamed(
     tmp_path: &Path,
     manifest_json: &[u8],
-    tiles: &[(u64, usize, usize, Vec<u8>)],
+    doc: &Document,
 ) -> Result<(), DocumentIoError> {
     let file = File::create(tmp_path)
         .map_err(|e| DocumentIoError::Io(format!("create {}: {e}", tmp_path.display())))?;
@@ -264,12 +263,24 @@ fn write_zip_atomic_inner(
         .map_err(|e| DocumentIoError::Io(e.to_string()))?;
     zip.write_all(manifest_json)
         .map_err(|e| DocumentIoError::Io(e.to_string()))?;
-    for (lid, tx, ty, payload) in tiles {
-        let name = format!("tiles/{lid}/{tx}_{ty}.bin");
-        zip.start_file(&name, opts)
-            .map_err(|e| DocumentIoError::Io(e.to_string()))?;
-        zip.write_all(payload)
-            .map_err(|e| DocumentIoError::Io(e.to_string()))?;
+
+    // Encode and write one tile at a time (peak extra RAM is a single tile
+    // payload, not a full uncompressed copy of all layers).
+    let tw = doc.width.div_ceil(TILE as usize);
+    let th = doc.height.div_ceil(TILE as usize);
+    for layer in &doc.layers {
+        for ty in 0..th {
+            for tx in 0..tw {
+                if tile_is_non_empty(&layer.image, tx, ty) {
+                    let name = format!("tiles/{}/{tx}_{ty}.bin", layer.id.0);
+                    zip.start_file(&name, opts)
+                        .map_err(|e| DocumentIoError::Io(e.to_string()))?;
+                    let payload = encode_tile(&layer.image, tx, ty);
+                    zip.write_all(&payload)
+                        .map_err(|e| DocumentIoError::Io(e.to_string()))?;
+                }
+            }
+        }
     }
     let mut finished = zip
         .finish()

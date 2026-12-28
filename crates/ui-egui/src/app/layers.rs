@@ -71,13 +71,18 @@ impl CritaApp {
     /// Applies a reversible layer tree edit to `document` and records it in
     /// the unified document `History` (with one full dirty-rect mirror pass).
     pub(crate) fn apply_layer_edit(&mut self, mut edit: crita_engine::LayerTreeEdit) {
+        // A new AddLayer layer is always transparent: display pixels don't
+        // change, so skip the full-canvas recomposition for that case.
+        let transparent_add = matches!(&edit, crita_engine::LayerTreeEdit::AddLayer { .. });
         edit.apply(&mut self.document);
         self.history.record_layer_edit(edit);
         self.live_stroke = None;
         self.stroke = None;
         self.stroke_recorder = None;
         self.stroke_points.clear();
-        self.recompose_display_full();
+        if !transparent_add {
+            self.recompose_display_full();
+        }
         self.document_dirty = true;
     }
 

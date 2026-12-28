@@ -161,7 +161,7 @@ impl History {
     /// Records an already-applied reversible layer tree edit. Consecutive
     /// `SetLayerOpacity` edits of the SAME `layer_id` at the stack top merge
     /// into one entry (`before` from first edit, `after` from latest).
-    pub fn record_layer_edit(&mut self, edit: LayerTreeEdit) -> u64 {
+    pub fn record_layer_edit(&mut self, edit: LayerTreeEdit) {
         if let LayerTreeEdit::SetLayerOpacity {
             layer_id, after, ..
         } = &edit
@@ -190,16 +190,14 @@ impl History {
                         // Keep cursor == entries.len() at stack top after pop.
                         self.cursor = self.entries.len();
                     }
-                    return self.next_id;
+                    return;
                 }
             }
         }
         self.cut_redo_branch();
-        self.next_id += 1;
         self.entries.push(Entry::Tree { edit });
         self.cursor = self.entries.len();
         self.trim_front();
-        self.next_id
     }
 
     pub fn update_paint(&mut self, id: u64, patch: Arc<TilePatch>) -> bool {

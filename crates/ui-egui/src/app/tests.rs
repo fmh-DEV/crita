@@ -1926,3 +1926,71 @@ mod net_zero_ui_tests {
         assert_eq!(app.canvas.data, after_stroke);
     }
 }
+
+#[cfg(test)]
+mod pending_discard_lifecycle_tests {
+    use crate::app::commands::AppCommand;
+    use crate::app::state::{CritaApp, Tool};
+    use crita_brush_engine::{Image, Rgba};
+
+    fn dirty_app_with_stroke() -> CritaApp {
+        let ctx = eframe::egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document = crita_engine::Document::new(160, 160, 300);
+        app.canvas = Image::new(160, 160, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        app.begin_stroke((20.0, 40.0), 0.0);
+        app.continue_stroke((120.0, 40.0), 50.0);
+        app.end_stroke(&eframe::egui::Context::default());
+        app
+    }
+
+    #[test]
+    fn save_clears_pending_discard_banner_and_add_layer_leaves_pixels_untouched() {
+        let path =
+            std::env::temp_dir().join(format!("crita_pending_clear_{}.crita", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut app = dirty_app_with_stroke();
+        assert!(app.document_dirty);
+
+        // Click New (creates pending prompt), then Save resolves dirty state:
+        app.dispatch(AppCommand::NewDocument);
+        assert!(app.pending_discard.is_some());
+        app.document_path = Some(path.clone());
+        app.dispatch(AppCommand::SaveDocument);
+        assert!(
+            app.pending_discard.is_none(),
+            "successful Save clears stale pending_discard prompt"
+        );
+        assert!(!app.document_dirty);
+        assert!(
+            app.history.can_undo(),
+            "pending prompt was not executed by Save"
+        );
+
+        // New pending prompt is cancelled when user starts drawing a new stroke.
+        app.document_dirty = true; // simulate unsaved edit made after Save
+        app.dispatch(AppCommand::NewDocument);
+        assert!(app.pending_discard.is_some());
+        app.begin_stroke((30.0, 90.0), 0.0);
+        app.end_stroke(&eframe::egui::Context::default());
+        assert!(
+            app.pending_discard.is_none(),
+            "new stroke cancels stale pending discard prompt"
+        );
+
+        // AddLayer is transparent: mirror pixels unchanged and comp recomposition skipped.
+        let pixels_before_add = app.canvas.data.clone();
+        app.dispatch(AppCommand::AddLayer);
+        assert_eq!(app.document.layers.len(), 2);
+        assert_eq!(
+            app.canvas.data, pixels_before_add,
+            "transparent AddLayer leaves display pixels unchanged"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
