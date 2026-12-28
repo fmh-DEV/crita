@@ -69,6 +69,13 @@ pub trait Surface {
         None
     }
 
+    /// A contiguous, immutable slice of rows `y0..y1` plus the row `stride` (in
+    /// pixels), for bulk/parallel reads without requiring `Self: Sync`. Default
+    /// `None`; `Image` returns its flat backing slice zero-copy.
+    fn rows(&self, _y0: usize, _y1: usize) -> Option<(&[Rgba], usize)> {
+        None
+    }
+
     /// A contiguous, mutable slice of rows `y0..y1` plus the row `stride` (in
     /// pixels), for bulk/parallel painting. Default `None`; `Image` returns its
     /// flat backing slice zero-copy.
@@ -279,6 +286,13 @@ impl Surface for Image {
         }
         let w = self.width;
         Some(&mut self.data[y * w..(y + 1) * w])
+    }
+    fn rows(&self, y0: usize, y1: usize) -> Option<(&[Rgba], usize)> {
+        if y0 >= y1 || y1 > self.height {
+            return None;
+        }
+        let w = self.width;
+        Some((&self.data[y0 * w..y1 * w], w))
     }
     fn rows_mut(&mut self, y0: usize, y1: usize) -> Option<(&mut [Rgba], usize)> {
         if y0 >= y1 || y1 > self.height {

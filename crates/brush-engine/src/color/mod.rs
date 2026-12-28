@@ -65,13 +65,18 @@ pub fn mix_colors(mode: ColorMixMode, a: [f32; 3], b: [f32; 3], t: f32) -> [f32;
 /// drifting toward red). When `a` and `b` are equal within `EPS`, the mix is the
 /// identity, so return `a` — breaking the feedback without changing distinct-
 /// pigment mixing. `None` already returns `a`, so it is unaffected.
+/// Stability dead-zone shared with precomputed mixers (1/128 ≈ 0.8%/channel).
+pub(crate) const STABLE_MIX_EPS: f32 = 1.0 / 128.0;
+
 pub fn mix_colors_stable(mode: ColorMixMode, a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     // 1/128 ≈ 0.8% per channel: below perception, above float noise.
-    const EPS: f32 = 1.0 / 128.0;
     if t <= 0.0 {
         return a;
     }
-    if (a[0] - b[0]).abs() <= EPS && (a[1] - b[1]).abs() <= EPS && (a[2] - b[2]).abs() <= EPS {
+    if (a[0] - b[0]).abs() <= STABLE_MIX_EPS
+        && (a[1] - b[1]).abs() <= STABLE_MIX_EPS
+        && (a[2] - b[2]).abs() <= STABLE_MIX_EPS
+    {
         return a;
     }
     mix_colors(mode, a, b, t)

@@ -97,44 +97,80 @@ const XYZ_RGB: [[f64; 3]; 3] = [
 /// Mistura de pigmento entre duas cores sRGB encodadas 0..1; `t` e a
 /// fracao de `b` (0 → `a`, 1 → `b`). Saida sRGB 0..1 (fora de gamut e
 /// clampada, como no `spectral.py`). Alpha nao participa.
+/// Precomputed 38-band reflectance, K/S ratios and CIE Y luminance for one
+/// constant sRGB color (bit-exact with calling `spectral_mix` repeatedly).
+#[derive(Clone, Copy, Debug)]
+pub struct SpectralColor {
+    srgb: [f32; 3],
+    ks: [f64; SIZE],
+    lum_y: f64,
+}
+
+impl SpectralColor {
+    #[inline]
+    pub fn from_srgb(srgb: [f32; 3]) -> Self {
+        let r = linear_to_reflectance(srgb_to_linear(srgb));
+        let lum_y = dot(&r, &CIE_CMF_Y);
+        let mut ks = [0.0f64; SIZE];
+        for i in 0..SIZE {
+            ks[i] = (1.0 - r[i]) * (1.0 - r[i]) / (2.0 * r[i]);
+        }
+        Self { srgb, ks, lum_y }
+    }
+
+    /// Mix `a` (variable dst) with `self` (precomputed src); `t` is fraction of `self`.
+    #[inline]
+    pub fn mix_dst(&self, a: [f32; 3], t: f32) -> [f32; 3] {
+        let t = f64::from(t.clamp(0.0, 1.0));
+        if t <= 0.0 {
+            return a;
+        }
+        if t >= 1.0 {
+            return self.srgb;
+        }
+
+        let r1 = linear_to_reflectance(srgb_to_linear(a));
+        let l1 = dot(&r1, &CIE_CMF_Y);
+        let t = linear_to_concentration(l1, self.lum_y, t);
+
+        let mut r = [0.0f64; SIZE];
+        for i in 0..SIZE {
+            let ks1 = (1.0 - r1[i]) * (1.0 - r1[i]) / (2.0 * r1[i]);
+            let ks = (1.0 - t) * ks1 + t * self.ks[i];
+            // inversa de K-M: R = 1 + K/S − sqrt(K/S² + 2·K/S)
+            r[i] = 1.0 + ks - (ks * ks + 2.0 * ks).sqrt();
+        }
+
+        let xyz = [
+            dot(&r, &CIE_CMF_X),
+            dot(&r, &CIE_CMF_Y),
+            dot(&r, &CIE_CMF_Z),
+        ];
+        let lin = [
+            dot(&XYZ_RGB[0], &xyz),
+            dot(&XYZ_RGB[1], &xyz),
+            dot(&XYZ_RGB[2], &xyz),
+        ];
+        [
+            compand(lin[0]).clamp(0.0, 1.0) as f32,
+            compand(lin[1]).clamp(0.0, 1.0) as f32,
+            compand(lin[2]).clamp(0.0, 1.0) as f32,
+        ]
+    }
+}
+
+/// Mistura de pigmento entre duas cores sRGB encodadas 0..1; `t` e a
+/// fracao de `b` (0 → `a`, 1 → `b`). Saida sRGB 0..1 (fora de gamut e
+/// clampada, como no `spectral.py`). Alpha nao participa.
 pub fn spectral_mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    let t = f64::from(t.clamp(0.0, 1.0));
-    if t <= 0.0 {
+    let t_clamped = t.clamp(0.0, 1.0);
+    if t_clamped <= 0.0 {
         return a;
     }
-    if t >= 1.0 {
+    if t_clamped >= 1.0 {
         return b;
     }
-
-    let r1 = linear_to_reflectance(srgb_to_linear(a));
-    let r2 = linear_to_reflectance(srgb_to_linear(b));
-    let l1 = dot(&r1, &CIE_CMF_Y);
-    let l2 = dot(&r2, &CIE_CMF_Y);
-    let t = linear_to_concentration(l1, l2, t);
-
-    let mut r = [0.0f64; SIZE];
-    for i in 0..SIZE {
-        let ks = (1.0 - t) * ((1.0 - r1[i]) * (1.0 - r1[i]) / (2.0 * r1[i]))
-            + t * ((1.0 - r2[i]) * (1.0 - r2[i]) / (2.0 * r2[i]));
-        // inversa de K-M: R = 1 + K/S − sqrt(K/S² + 2·K/S)
-        r[i] = 1.0 + ks - (ks * ks + 2.0 * ks).sqrt();
-    }
-
-    let xyz = [
-        dot(&r, &CIE_CMF_X),
-        dot(&r, &CIE_CMF_Y),
-        dot(&r, &CIE_CMF_Z),
-    ];
-    let lin = [
-        dot(&XYZ_RGB[0], &xyz),
-        dot(&XYZ_RGB[1], &xyz),
-        dot(&XYZ_RGB[2], &xyz),
-    ];
-    [
-        compand(lin[0]).clamp(0.0, 1.0) as f32,
-        compand(lin[1]).clamp(0.0, 1.0) as f32,
-        compand(lin[2]).clamp(0.0, 1.0) as f32,
-    ]
+    SpectralColor::from_srgb(b).mix_dst(a, t_clamped)
 }
 
 fn srgb_to_linear(srgb: [f32; 3]) -> [f64; 3] {
@@ -275,5 +311,40 @@ mod tests {
         let got = spectral_mix([0.5, 0.5, 0.5], [0.25, 0.25, 0.25], 0.5);
         close(got, [0.398169, 0.39813, 0.398134]);
         assert!((got[0] - got[1]).abs() < 1e-4 && (got[1] - got[2]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn spectral_color_mix_dst_is_bit_exact_with_spectral_mix() {
+        let cols = [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0],
+            [0.2, 0.45, 0.77],
+            [0.87, 0.13, 0.52],
+            [0.5, 0.5, 0.5],
+            [0.05, 0.9, 0.33],
+        ];
+        let ts = [0.0, 0.001, 0.125, 0.25, 0.5, 0.73, 0.999, 1.0];
+        for a in cols {
+            for b in cols {
+                let sp = super::SpectralColor::from_srgb(b);
+                for t in ts {
+                    let got = sp.mix_dst(a, t);
+                    let want = spectral_mix(a, b, t);
+                    for c in 0..3 {
+                        assert_eq!(
+                            got[c].to_bits(),
+                            want[c].to_bits(),
+                            "bit mismatch for a={a:?} b={b:?} t={t} channel {c}: got {} want {}",
+                            got[c],
+                            want[c]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -5,6 +5,10 @@ edition = "2021"
 description = "Refined egui/eframe GUI shell for Crita (CSP Studio Mode-style layout)"
 license = "GPL-3.0-or-later"
 
+[features]
+default = []
+parallel = ["crita-brush-engine/parallel"]
+
 [dependencies]
 crita-brush-engine = { path = "../brush-engine" }
 crita-input = { path = "../input" }

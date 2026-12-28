@@ -6,5 +6,5 @@ description = "Crita comics/manga drawing and painting application binary."
 license = "GPL-3.0-or-later"
 
 [dependencies]
-crita-ui-egui = { path = "../../crates/ui-egui" }
+crita-ui-egui = { path = "../../crates/ui-egui", features = ["parallel"] }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }

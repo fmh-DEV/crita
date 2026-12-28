@@ -4,9 +4,12 @@
 //! `smear_alpha` (COPY/OVER), `SmudgeRadius` blow-rect sampling, and optional
 //! K-M / PBM ink mixing.
 
-use crate::color::{mix_colors_stable, ColorMixMode};
+use crate::color::spectral::SpectralColor;
+use crate::color::{mix_colors_stable, ColorMixMode, STABLE_MIX_EPS};
 use crate::composite::BrushCompositeOp;
 use crate::mask::AutoBrushMask;
+#[cfg(feature = "parallel")]
+use crate::mask::PARALLEL_PIXEL_THRESHOLD;
 use crate::paintops::pixel::dynamics::{
     apply_texture, dynamics, stroke_texture_offset, texture_pattern_value_at,
 };
@@ -14,6 +17,8 @@ use crate::paintops::{CutoffPolicy, PixelBrushParams, Texture};
 use crate::sensors::{SensorInput, StrokeMetrics};
 use crate::surface::{Rgba, Surface};
 use crate::tip::BrushType;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 use super::params::{ColorSmudgeCurves, ColorSmudgeParams, SmudgeMode};
 
@@ -84,6 +89,7 @@ fn blend_rgb(mode: ColorMixMode, dst: [f32; 3], src: [f32; 3], t: f32) -> [f32; 
 /// straight alpha; avoids dark halos when blending against transparent pixels.
 /// K-M/PBM mixing (`mix_mode`) blends the two opaque colours before the alpha
 /// maths, so `None` stays bit-identical to the plain premultiplied COPY.
+#[cfg(test)]
 #[inline]
 fn composite_copy(dst: Rgba, src: Rgba, opacity: f32, mix_mode: ColorMixMode) -> Rgba {
     let t = opacity.clamp(0.0, 1.0);
@@ -118,6 +124,7 @@ fn composite_copy(dst: Rgba, src: Rgba, opacity: f32, mix_mode: ColorMixMode) ->
 }
 
 /// `COMPOSITE_OVER` in straight alpha, with optional K-M/PBM colour mixing.
+#[cfg(test)]
 #[inline]
 fn composite_over(dst: Rgba, src: Rgba, opacity: f32, mix_mode: ColorMixMode) -> Rgba {
     let sa = (src.a * opacity).clamp(0.0, 1.0);
@@ -142,6 +149,318 @@ fn composite_over(dst: Rgba, src: Rgba, opacity: f32, mix_mode: ColorMixMode) ->
             b: (src.b * sa + dst.b * da) / out_a,
             a: out_a,
         }
+    }
+}
+
+/// Per-row 1-slot memo for active colour mixing (keyed by exact f32 bits).
+/// Only used for active modes (`Spectral`/`Pbm`); `None` delegates straight to
+/// `blend_rgb` so literal lerp math is never touched.
+#[derive(Clone, Copy, Default)]
+struct MixCache {
+    valid: bool,
+    dst: [u32; 3],
+    src: [u32; 3],
+    t: u32,
+    out: [f32; 3],
+}
+
+impl MixCache {
+    #[inline]
+    fn mix(
+        &mut self,
+        mode: ColorMixMode,
+        dst: [f32; 3],
+        src: [f32; 3],
+        t: f32,
+        pre: Option<&SpectralColor>,
+    ) -> [f32; 3] {
+        if !mode.is_active() {
+            return blend_rgb(mode, dst, src, t);
+        }
+        if t <= 0.0 {
+            return dst;
+        }
+        if (dst[0] - src[0]).abs() <= STABLE_MIX_EPS
+            && (dst[1] - src[1]).abs() <= STABLE_MIX_EPS
+            && (dst[2] - src[2]).abs() <= STABLE_MIX_EPS
+        {
+            return dst;
+        }
+        let db = [dst[0].to_bits(), dst[1].to_bits(), dst[2].to_bits()];
+        let sb = [src[0].to_bits(), src[1].to_bits(), src[2].to_bits()];
+        let tb = t.to_bits();
+        if self.valid && self.dst == db && self.src == sb && self.t == tb {
+            return self.out;
+        }
+        let out = match (mode, pre) {
+            (ColorMixMode::Spectral, Some(sp)) => sp.mix_dst(dst, t),
+            _ => mix_colors_stable(mode, dst, src, t),
+        };
+        self.valid = true;
+        self.dst = db;
+        self.src = sb;
+        self.t = tb;
+        self.out = out;
+        out
+    }
+}
+
+#[inline]
+fn composite_copy_cached(
+    dst: Rgba,
+    src: Rgba,
+    opacity: f32,
+    mix_mode: ColorMixMode,
+    pre: Option<&SpectralColor>,
+    cache: &mut MixCache,
+) -> Rgba {
+    let t = opacity.clamp(0.0, 1.0);
+    let da = dst.a * (1.0 - t);
+    let sa = src.a * t;
+    let out_a = da + sa;
+    if out_a <= f32::EPSILON {
+        return Rgba::TRANSPARENT;
+    }
+    if mix_mode.is_active() && dst.a > f32::EPSILON && src.a > f32::EPSILON {
+        let mix_t = (sa / out_a).clamp(0.0, 1.0);
+        let rgb = cache.mix(
+            mix_mode,
+            [dst.r, dst.g, dst.b],
+            [src.r, src.g, src.b],
+            mix_t,
+            pre,
+        );
+        Rgba {
+            r: rgb[0],
+            g: rgb[1],
+            b: rgb[2],
+            a: out_a,
+        }
+    } else {
+        Rgba {
+            r: (dst.r * da + src.r * sa) / out_a,
+            g: (dst.g * da + src.g * sa) / out_a,
+            b: (dst.b * da + src.b * sa) / out_a,
+            a: out_a,
+        }
+    }
+}
+
+#[inline]
+fn composite_over_cached(
+    dst: Rgba,
+    src: Rgba,
+    opacity: f32,
+    mix_mode: ColorMixMode,
+    pre: Option<&SpectralColor>,
+    cache: &mut MixCache,
+) -> Rgba {
+    let sa = (src.a * opacity).clamp(0.0, 1.0);
+    let out_a = sa + dst.a * (1.0 - sa);
+    if out_a <= f32::EPSILON {
+        return Rgba::TRANSPARENT;
+    }
+    if mix_mode.is_active() && dst.a > f32::EPSILON {
+        let t = (sa / out_a).clamp(0.0, 1.0);
+        let rgb = cache.mix(
+            mix_mode,
+            [dst.r, dst.g, dst.b],
+            [src.r, src.g, src.b],
+            t,
+            pre,
+        );
+        Rgba {
+            r: rgb[0],
+            g: rgb[1],
+            b: rgb[2],
+            a: out_a,
+        }
+    } else {
+        let da = dst.a * (1.0 - sa);
+        Rgba {
+            r: (src.r * sa + dst.r * da) / out_a,
+            g: (src.g * sa + dst.g * da) / out_a,
+            b: (src.b * sa + dst.b * da) / out_a,
+            a: out_a,
+        }
+    }
+}
+
+/// Copy-only parameters shared by per-row Step 1+2 and Step 3 workers.
+#[derive(Clone, Copy)]
+struct DabRowParams {
+    mw: usize,
+    sw: i32,
+    sh: i32,
+    dst_left: i32,
+    dst_top: i32,
+    src_left: i32,
+    src_top: i32,
+    erasing: bool,
+    cr_on: bool,
+    mode: SmudgeMode,
+    mix_mode: ColorMixMode,
+    color: Rgba,
+    dulling_avg: Option<Rgba>,
+    rates: SmudgeRates,
+    color_spec: Option<SpectralColor>,
+    dull_spec: Option<SpectralColor>,
+}
+
+/// Step 1 + Step 2 for one mask row `my`: evaluates coverage/texture into
+/// `eff_row` and blended dab colours into `blend_row`. Local 1-slot caches only.
+fn fill_active_row(
+    my: usize,
+    mask: &AutoBrushMask,
+    tex: Option<&(&Texture, f32, (f32, f32))>,
+    p: &DabRowParams,
+    blend_row: &mut [Rgba],
+    eff_row: &mut [f32],
+    get_px: impl Fn(i32, i32) -> Rgba,
+) {
+    eff_row.fill(0.0);
+    let mut step1_cache = MixCache::default();
+    let mut step2_cache = MixCache::default();
+    for mx in 0..p.mw {
+        let dpx = p.dst_left + mx as i32;
+        let dpy = p.dst_top + my as i32;
+        if dpx < 0 || dpy < 0 || dpx >= p.sw || dpy >= p.sh {
+            continue;
+        }
+        let mut m = mask.at(mx, my);
+        if m <= 0.0 {
+            continue;
+        }
+        if let Some(&tex_tuple) = tex {
+            let (texture, strength, delta) = tex_tuple;
+            let t = texture_pattern_value_at(texture, dpx as f32, dpy as f32, delta);
+            let t = texture.adjust(t, p.erasing);
+            if texture.cutoff_policy == CutoffPolicy::CutoffBrush
+                && (t < texture.cutoff_lo() || t > texture.cutoff_hi())
+            {
+                continue;
+            }
+            m = apply_texture(texture, m, t, strength);
+            if m <= 0.0 {
+                continue;
+            }
+        }
+        let eff = (m * p.rates.final_opacity).clamp(0.0, 1.0);
+        if eff <= f32::EPSILON {
+            continue;
+        }
+        eff_row[mx] = eff;
+
+        let dst = get_px(dpx, dpy);
+        let mut blended = match p.mode {
+            SmudgeMode::Smearing => {
+                let spx = p.src_left + mx as i32;
+                let spy = p.src_top + my as i32;
+                let src = if spx >= 0 && spy >= 0 && spx < p.sw && spy < p.sh {
+                    get_px(spx, spy)
+                } else {
+                    Rgba::TRANSPARENT
+                };
+                if p.rates.smear_copy {
+                    composite_copy_cached(
+                        dst,
+                        src,
+                        p.rates.smear_rate_opacity,
+                        p.mix_mode,
+                        None,
+                        &mut step1_cache,
+                    )
+                } else {
+                    composite_over_cached(
+                        dst,
+                        src,
+                        p.rates.smear_rate_opacity,
+                        p.mix_mode,
+                        None,
+                        &mut step1_cache,
+                    )
+                }
+            }
+            SmudgeMode::Dulling => {
+                let avg = p.dulling_avg.unwrap_or(Rgba::TRANSPARENT);
+                composite_over_cached(
+                    dst,
+                    avg,
+                    p.rates.dulling_rate_opacity,
+                    p.mix_mode,
+                    p.dull_spec.as_ref(),
+                    &mut step1_cache,
+                )
+            }
+        };
+        if p.cr_on {
+            blended = composite_over_cached(
+                blended,
+                p.color,
+                p.rates.color_rate_opacity,
+                p.mix_mode,
+                p.color_spec.as_ref(),
+                &mut step2_cache,
+            );
+        }
+        blend_row[mx] = blended;
+    }
+}
+
+/// One pixel of Step 3 final blit.
+#[inline]
+fn step3_pixel(
+    cur: Rgba,
+    blend: Rgba,
+    eff: f32,
+    comp_op: Option<BrushCompositeOp>,
+    p: &DabRowParams,
+    cache: &mut MixCache,
+) -> Rgba {
+    match comp_op {
+        Some(op) if op != BrushCompositeOp::Normal => {
+            if op == BrushCompositeOp::Erase {
+                Rgba {
+                    r: cur.r,
+                    g: cur.g,
+                    b: cur.b,
+                    a: (cur.a * (1.0 - eff)).clamp(0.0, 1.0),
+                }
+            } else {
+                crate::blend::blend_pixel_with_op(op, cur, blend, eff)
+            }
+        }
+        _ => {
+            if p.rates.final_copy {
+                composite_copy_cached(cur, blend, eff, p.mix_mode, None, cache)
+            } else {
+                composite_over_cached(cur, blend, eff, p.mix_mode, None, cache)
+            }
+        }
+    }
+}
+
+/// Step 3 final masked blit for one row whose pixels are inside canvas bounds.
+fn composite_active_row(
+    p: &DabRowParams,
+    comp_op: Option<BrushCompositeOp>,
+    blend_row: &[Rgba],
+    eff_row: &[f32],
+    dst_row: &mut [Rgba],
+) {
+    let mut step3_cache = MixCache::default();
+    for mx in 0..p.mw {
+        let eff = eff_row[mx];
+        if eff <= f32::EPSILON {
+            continue;
+        }
+        let dpx = p.dst_left + mx as i32;
+        if dpx < 0 || dpx >= p.sw {
+            continue;
+        }
+        let cur = dst_row[dpx as usize];
+        let blend = blend_row[mx];
+        dst_row[dpx as usize] = step3_pixel(cur, blend, eff, comp_op, p, &mut step3_cache);
     }
 }
 
@@ -460,109 +779,177 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
         None
     };
 
-    // ---- Fused Step 1 + Step 2 (active pixels only) ----
-    for my in 0..mh {
-        for mx in 0..mw {
-            let dpx = dst_left + mx as i32;
-            let dpy = dst_top + my as i32;
-            if dpx < 0 || dpy < 0 || dpx >= sw || dpy >= sh {
-                continue;
-            }
-            let mut m = mask.at(mx, my);
-            if m <= 0.0 {
-                continue;
-            }
-            if let Some((texture, strength, delta)) = tex {
-                let t = texture_pattern_value_at(texture, dpx as f32, dpy as f32, delta);
-                let t = texture.adjust(t, erasing);
-                if texture.cutoff_policy == CutoffPolicy::CutoffBrush
-                    && (t < texture.cutoff_lo() || t > texture.cutoff_hi())
-                {
-                    continue;
-                }
-                m = apply_texture(texture, m, t, strength);
-                if m <= 0.0 {
-                    continue;
-                }
-            }
-            let eff = (m * rates.final_opacity).clamp(0.0, 1.0);
-            if eff <= f32::EPSILON {
-                continue;
-            }
-            let idx = my * mw + mx;
-            ctx.eff_buf[idx] = eff;
+    // Precompute constant-colour spectral data once per dab (only for Spectral).
+    let color_spec = if cr_on && params.color_mix_mode == ColorMixMode::Spectral {
+        Some(SpectralColor::from_srgb([
+            params.color.r,
+            params.color.g,
+            params.color.b,
+        ]))
+    } else {
+        None
+    };
+    let dull_spec = if params.mode == SmudgeMode::Dulling
+        && params.color_mix_mode == ColorMixMode::Spectral
+        && rates.dulling_rate_opacity > 0.0
+    {
+        dulling_avg.map(|c| SpectralColor::from_srgb([c.r, c.g, c.b]))
+    } else {
+        None
+    };
+    let row_params = DabRowParams {
+        mw,
+        sw,
+        sh,
+        dst_left,
+        dst_top,
+        src_left,
+        src_top,
+        erasing,
+        cr_on,
+        mode: params.mode,
+        mix_mode: params.color_mix_mode,
+        color: params.color,
+        dulling_avg,
+        rates,
+        color_spec,
+        dull_spec,
+    };
 
-            let dst = surface.get(dpx as usize, dpy as usize);
-            let mut blended = match params.mode {
-                SmudgeMode::Smearing => {
-                    let spx = src_left + mx as i32;
-                    let spy = src_top + my as i32;
-                    let src = if spx >= 0 && spy >= 0 && spx < sw && spy < sh {
-                        surface.get(spx as usize, spy as usize)
-                    } else {
-                        Rgba::TRANSPARENT
-                    };
-                    if rates.smear_copy {
-                        composite_copy(dst, src, rates.smear_rate_opacity, params.color_mix_mode)
-                    } else {
-                        composite_over(dst, src, rates.smear_rate_opacity, params.color_mix_mode)
-                    }
-                }
-                SmudgeMode::Dulling => {
-                    let avg = dulling_avg.unwrap_or(Rgba::TRANSPARENT);
-                    composite_over(dst, avg, rates.dulling_rate_opacity, params.color_mix_mode)
-                }
-            };
-            if cr_on {
-                blended = composite_over(
-                    blended,
-                    params.color,
-                    rates.color_rate_opacity,
-                    params.color_mix_mode,
+    #[cfg(feature = "parallel")]
+    let use_par =
+        params.color_mix_mode.is_active() && mw.saturating_mul(mh) >= PARALLEL_PIXEL_THRESHOLD;
+
+    // ---- Fused Step 1 + Step 2 (active pixels only) ----
+    // Scoped so the immutable `surface` slice borrow ends before Step 3's
+    // `surface.rows_mut` call.
+    {
+        #[cfg(feature = "parallel")]
+        let (row_y0, row_y1) = if params.mode == SmudgeMode::Dulling {
+            (
+                dst_top.max(0) as usize,
+                (dst_top + mh as i32).min(sh) as usize,
+            )
+        } else {
+            (
+                dst_top.min(src_top).max(0) as usize,
+                (dst_top + mh as i32).max(src_top + mh as i32).min(sh) as usize,
+            )
+        };
+
+        #[cfg(feature = "parallel")]
+        let mut ran_parallel = false;
+        #[cfg(feature = "parallel")]
+        if use_par && row_y0 < row_y1 {
+            if let Some((src_rows, stride)) = surface.rows(row_y0, row_y1) {
+                ctx.blend_buf[..mw * mh]
+                    .par_chunks_mut(mw)
+                    .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
+                    .enumerate()
+                    .for_each(|(my, (blend_row, eff_row))| {
+                        fill_active_row(
+                            my,
+                            &mask,
+                            tex.as_ref(),
+                            &row_params,
+                            blend_row,
+                            eff_row,
+                            |px, py| {
+                                debug_assert!(px >= 0 && px < sw && py >= 0 && py < sh);
+                                debug_assert!(py >= row_y0 as i32 && py < row_y1 as i32);
+                                src_rows[(py as usize - row_y0) * stride + px as usize]
+                            },
+                        );
+                    });
+                ran_parallel = true;
+            }
+        }
+
+        #[cfg(feature = "parallel")]
+        let do_serial = !ran_parallel;
+        #[cfg(not(feature = "parallel"))]
+        let do_serial = true;
+
+        if do_serial {
+            for my in 0..mh {
+                let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
+                let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
+                fill_active_row(
+                    my,
+                    &mask,
+                    tex.as_ref(),
+                    &row_params,
+                    blend_row,
+                    eff_row,
+                    |px, py| surface.get(px as usize, py as usize),
                 );
             }
-            ctx.blend_buf[idx] = blended;
         }
     }
 
     // ---- Step 3: final masked blit onto the surface ----
-    // Per-brush composite op (Krita `CompositeOp`): `Normal` keeps the verbatim
-    // CS4a blit; any other mode blends `cur` with the dab through the shared
-    // `blend_pixel_with_op` (and `Erase` is destination-out, like `pixel/dab.rs`).
-    for my in 0..mh {
-        for mx in 0..mw {
-            let idx = my * mw + mx;
-            let eff = ctx.eff_buf[idx];
-            if eff <= f32::EPSILON {
-                continue;
+    let dst_y0 = dst_top.max(0) as usize;
+    let dst_y1 = (dst_top + mh as i32).min(sh) as usize;
+    if dst_y0 < dst_y1 {
+        let my_start = (dst_y0 as i32 - dst_top) as usize;
+        let row_count = dst_y1 - dst_y0;
+
+        #[cfg(feature = "parallel")]
+        let mut ran_parallel = false;
+        #[cfg(feature = "parallel")]
+        if use_par {
+            let b_start = my_start * mw;
+            let b_end = (my_start + row_count) * mw;
+            let b_slice = &ctx.blend_buf[b_start..b_end];
+            let e_slice = &ctx.eff_buf[b_start..b_end];
+            if let Some((dst_rows, stride)) = surface.rows_mut(dst_y0, dst_y1) {
+                dst_rows
+                    .par_chunks_mut(stride)
+                    .zip(b_slice.par_chunks(mw))
+                    .zip(e_slice.par_chunks(mw))
+                    .for_each(|((dst_row, blend_row), eff_row)| {
+                        composite_active_row(&row_params, comp_op, blend_row, eff_row, dst_row);
+                    });
+                ran_parallel = true;
             }
-            let dpx = dst_left + mx as i32;
-            let dpy = dst_top + my as i32;
-            let cur = surface.get(dpx as usize, dpy as usize);
-            let blend = ctx.blend_buf[idx];
-            let out = match comp_op {
-                Some(op) if op != BrushCompositeOp::Normal => {
-                    if op == BrushCompositeOp::Erase {
-                        // Destination-out: keep the colour, shrink the alpha.
-                        Rgba {
-                            r: cur.r,
-                            g: cur.g,
-                            b: cur.b,
-                            a: (cur.a * (1.0 - eff)).clamp(0.0, 1.0),
+        }
+
+        #[cfg(feature = "parallel")]
+        let do_serial = !ran_parallel;
+        #[cfg(not(feature = "parallel"))]
+        let do_serial = true;
+
+        if do_serial {
+            if let Some((dst_rows, stride)) = surface.rows_mut(dst_y0, dst_y1) {
+                for r in 0..row_count {
+                    let dst_row = &mut dst_rows[r * stride..(r + 1) * stride];
+                    let my = my_start + r;
+                    let blend_row = &ctx.blend_buf[my * mw..(my + 1) * mw];
+                    let eff_row = &ctx.eff_buf[my * mw..(my + 1) * mw];
+                    composite_active_row(&row_params, comp_op, blend_row, eff_row, dst_row);
+                }
+            } else {
+                for r in 0..row_count {
+                    let my = my_start + r;
+                    let dpy = (dst_y0 + r) as i32;
+                    let mut step3_cache = MixCache::default();
+                    for mx in 0..mw {
+                        let eff = ctx.eff_buf[my * mw + mx];
+                        if eff <= f32::EPSILON {
+                            continue;
                         }
-                    } else {
-                        crate::blend::blend_pixel_with_op(op, cur, blend, eff)
+                        let dpx = dst_left + mx as i32;
+                        if dpx < 0 || dpy < 0 || dpx >= sw || dpy >= sh {
+                            continue;
+                        }
+                        let cur = surface.get(dpx as usize, dpy as usize);
+                        let blend = ctx.blend_buf[my * mw + mx];
+                        let out =
+                            step3_pixel(cur, blend, eff, comp_op, &row_params, &mut step3_cache);
+                        surface.set_pixel(dpx as usize, dpy as usize, out);
                     }
                 }
-                _ => {
-                    if rates.final_copy {
-                        composite_copy(cur, blend, eff, params.color_mix_mode)
-                    } else {
-                        composite_over(cur, blend, eff, params.color_mix_mode)
-                    }
-                }
-            };
-            surface.set_pixel(dpx as usize, dpy as usize, out);
+            }
         }
     }
 
@@ -1056,5 +1443,217 @@ mod fusion_oracle_tests {
             }
         }
         assert_eq!(configs, 108, "all 108 configurations tested");
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod parallel_parity_tests {
+    use super::*;
+    use crate::surface::Image;
+
+    /// Wraps `Image` with `rows`/`rows_mut` left as default `None` so every
+    /// dab runs the exact serial fallback (non-contiguous surface path).
+    pub(super) struct SerialSurface(pub Image);
+
+    impl Surface for SerialSurface {
+        fn width(&self) -> usize {
+            self.0.width
+        }
+        fn height(&self) -> usize {
+            self.0.height
+        }
+        fn get(&self, x: usize, y: usize) -> Rgba {
+            self.0.get(x, y)
+        }
+        fn set_pixel(&mut self, x: usize, y: usize, c: Rgba) {
+            self.0.set_pixel(x, y, c);
+        }
+    }
+
+    fn copy_image(src: &Image) -> Image {
+        let mut out = Image::new(src.width, src.height, Rgba::TRANSPARENT);
+        out.data.copy_from_slice(&src.data);
+        out
+    }
+
+    fn noisy_canvas(w: usize, h: usize) -> Image {
+        let mut img = Image::new(w, h, Rgba::TRANSPARENT);
+        for y in 0..h {
+            for x in 0..w {
+                let hsh = ((x * 73856093) ^ (y * 19349663)) as u32;
+                let r = (hsh % 256) as f32 / 255.0;
+                let g = ((hsh >> 8) % 256) as f32 / 255.0;
+                let b = ((hsh >> 16) % 256) as f32 / 255.0;
+                let a = match hsh % 7 {
+                    0 => 0.0,
+                    1 => 0.35,
+                    _ => 0.4 + 0.6 * ((hsh >> 24) as f32 / 255.0),
+                };
+                img.data[y * w + x] = Rgba { r, g, b, a };
+            }
+        }
+        img
+    }
+
+    fn run_stroke<S: Surface>(
+        surface: &mut S,
+        params: &ColorSmudgeParams,
+        base: &PixelBrushParams,
+        points: &[(f32, f32)],
+    ) -> Vec<Rgba> {
+        let mut metrics = StrokeMetrics::new(42);
+        let mut last_pos = None;
+        let mut dab_index = 0u32;
+        let mut mask_buf = Vec::new();
+        let mut blend_buf = Vec::new();
+        let mut eff_buf = Vec::new();
+        let mut tex_offset = None;
+        for &(x, y) in points {
+            let pen = crate::PenSample::mouse(x, y);
+            let input = metrics.register_dab(&pen);
+            let mut ctx = KritaDabCtx {
+                base: Some(base),
+                curves: None,
+                input,
+                metrics: &mut metrics,
+                dab_index: &mut dab_index,
+                mask_buf: &mut mask_buf,
+                blend_buf: &mut blend_buf,
+                eff_buf: &mut eff_buf,
+                tex_offset: &mut tex_offset,
+            };
+            paint_krita_dab(params, surface, &mut last_pos, x, y, 1.0, &mut ctx);
+        }
+        surface_rows(surface)
+    }
+
+    fn surface_rows(s: &dyn Surface) -> Vec<Rgba> {
+        let (w, h) = (s.width(), s.height());
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                out.push(s.get(x, y));
+            }
+        }
+        out
+    }
+
+    fn assert_pixels_bits_eq(got: &[Rgba], want: &[Rgba], label: &str) {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(
+                g.r.to_bits() == w.r.to_bits()
+                    && g.g.to_bits() == w.g.to_bits()
+                    && g.b.to_bits() == w.b.to_bits()
+                    && g.a.to_bits() == w.a.to_bits(),
+                "{label}: pixel {i} bit mismatch: got ({}, {}, {}, {}) want ({}, {}, {}, {})",
+                g.r,
+                g.g,
+                g.b,
+                g.a,
+                w.r,
+                w.g,
+                w.b,
+                w.a
+            );
+        }
+    }
+
+    fn check_combo(params: &ColorSmudgeParams, comp_op: BrushCompositeOp, noisy: bool) {
+        let (w, h) = (280usize, 260usize);
+        let canvas = if noisy {
+            noisy_canvas(w, h)
+        } else {
+            Image::new(w, h, Rgba::rgb(0.92, 0.91, 0.9))
+        };
+        let mut b = PixelBrushParams {
+            size: 240.0,
+            opacity: 1.0,
+            composite_op: comp_op,
+            ..PixelBrushParams::default()
+        };
+        b.size_option.is_checked = false;
+        let points = [
+            (8.0, 10.0),
+            (34.0, 24.0),
+            (w as f32 - 12.0, 16.0),
+            (w as f32 - 20.0, h as f32 - 18.0),
+        ];
+
+        let ser_canvas = copy_image(&canvas);
+        let mut par_img = canvas;
+        let got = run_stroke(&mut par_img, params, &b, &points);
+        let mut ser_surface = SerialSurface(ser_canvas);
+        let want = run_stroke(&mut ser_surface, params, &b, &points);
+        assert_pixels_bits_eq(
+            &got,
+            &want,
+            &format!(
+                "noisy={noisy} mode={:?} mix={:?} new={} sr_op={} smear_alpha={} cr={} op={comp_op:?}",
+                params.mode, params.color_mix_mode, params.use_new_engine, params.smudge_rate, params.smear_alpha, params.color_rate
+            ),
+        );
+    }
+
+    #[test]
+    fn parallel_rows_match_serial_fallback_bit_exact_full_matrix() {
+        // Sanity: Image exposes contiguous rows, SerialSurface opts out.
+        let mut probe = Image::new(16, 16, Rgba::rgb(0.5, 0.5, 0.5));
+        assert!(probe.rows(1, 5).is_some());
+        assert!(probe.rows_mut(1, 5).is_some());
+        assert!(probe.rows(5, 5).is_none());
+
+        let mut count = 0usize;
+        for mode in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
+            for mix_mode in [ColorMixMode::Spectral, ColorMixMode::Pbm] {
+                for use_new_engine in [false, true] {
+                    for smear_alpha in [false, true] {
+                        for color_rate in [0.0, 0.5] {
+                            for comp_op in [BrushCompositeOp::Normal, BrushCompositeOp::Erase] {
+                                let params = ColorSmudgeParams {
+                                    krita_engine: true,
+                                    mode,
+                                    color_mix_mode: mix_mode,
+                                    use_new_engine,
+                                    smear_alpha,
+                                    smudge_rate: 0.65,
+                                    color_rate,
+                                    smudge_radius: 0.4,
+                                    color: Rgba::rgb(0.12, 0.28, 0.9),
+                                    ..ColorSmudgeParams::default()
+                                };
+                                // Noisy canvas + clipped dab edges for every combination.
+                                check_combo(&params, comp_op, true);
+                                count += 1;
+                                // Flat canvas across the same parameter space (subset
+                                // balancing runtime: every other combination).
+                                if count.is_multiple_of(4) {
+                                    check_combo(&params, comp_op, false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Also verify ColorMixMode::None stays exact with cached/parallel plumbing.
+        for mode in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
+            for use_new_engine in [false, true] {
+                for comp_op in [BrushCompositeOp::Normal, BrushCompositeOp::Erase] {
+                    let params = ColorSmudgeParams {
+                        krita_engine: true,
+                        mode,
+                        color_mix_mode: ColorMixMode::None,
+                        use_new_engine,
+                        smudge_rate: 0.7,
+                        color_rate: 0.5,
+                        color: Rgba::rgb(0.9, 0.2, 0.1),
+                        ..ColorSmudgeParams::default()
+                    };
+                    check_combo(&params, comp_op, true);
+                    check_combo(&params, comp_op, false);
+                }
+            }
+        }
     }
 }
