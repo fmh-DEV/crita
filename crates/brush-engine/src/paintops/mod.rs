@@ -23,7 +23,9 @@ pub mod shared;
 use crate::pen::PenSample;
 use crate::surface::Surface;
 
-pub use colorsmudge::{ColorSmudgeBrush, ColorSmudgeCurves, ColorSmudgeParams, SmudgeMode};
+pub use colorsmudge::{
+    ColorSmudgeBrush, ColorSmudgeCurves, ColorSmudgeParams, PaintThicknessMode, SmudgeMode,
+};
 pub use pixel::{
     Airbrush, AutoMix, ColorDynamics, PaintingMode, PixelBrush, PixelBrushParams, PrecisionMode,
     SourceMode, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,

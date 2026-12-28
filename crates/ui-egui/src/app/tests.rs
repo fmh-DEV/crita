@@ -857,10 +857,10 @@ mod command_tests {
     fn colorsmudge_strategy_fallback_notice_and_pure_blender_hint() {
         use super::super::tool_settings::{is_pure_blender, strategy_fallback_notice};
         let raw = vec![
-            "colorsmudge strategy LightnessMap (KisColorSmudgeStrategyLightness) not ported; using Mask/MaskLegacy fallback".to_owned(),
+            "colorsmudge strategy ColorImage/IMAGESTAMP (KisColorSmudgeStrategyStamp) not ported; using Mask/MaskLegacy fallback".to_owned(),
         ];
         let notice = strategy_fallback_notice(&raw).expect("fallback notice");
-        assert!(notice.contains("LightnessMap"), "{notice}");
+        assert!(notice.contains("ColorImage"), "{notice}");
         assert!(strategy_fallback_notice(&["MaskedBrush".to_owned()]).is_none());
 
         let mut app = make();

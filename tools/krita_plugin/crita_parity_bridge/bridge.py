@@ -156,6 +156,9 @@ class Bridge:
     # -- endpoint implementations (run on main thread) -----------------------
     def _health(self):
         inst = Krita.instance()
+        # Warning: `resources("preset")` returns in-memory presets whose `scale`
+        # may be dirty if the user moved the GUI Size slider (m_dirtyPresetsEnabled).
+        # Reference captures must use a freshly restarted Krita session.
         presets = inst.resources("preset")
         # `has_paint_line`: probe a throwaway doc's layer method availability.
         has_pl = True

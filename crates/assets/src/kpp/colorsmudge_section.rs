@@ -7,7 +7,7 @@
 //! `KisColorSmudgeOp`'s constructor (`plugins/paintops/colorsmudge/kis_colorsmudgeop.cpp:81-110`)
 //! picks one of four strategies from `brushApplication` and `useNewEngine`:
 //!
-//! - `LIGHTNESSMAP` → `KisColorSmudgeStrategyLightness` (heightmap-based; **not ported**).
+//! - `LIGHTNESSMAP` → `KisColorSmudgeStrategyLightness` (heightmap-based; **ported** in `krita.rs`).
 //! - `useNewEngine && ALPHAMASK` → `KisColorSmudgeStrategyMask` (ported in `krita.rs`).
 //! - `IMAGESTAMP` (ColorImage) or `GRADIENTMAP` → `KisColorSmudgeStrategyStamp`
 //!   (**not ported**).
@@ -17,7 +17,7 @@
 //! Presets with an unported strategy fall back to the Mask/MaskLegacy path and
 //! are reported explicitly in `KppImportReport::unsupported_fields`.
 //!
-//! # PaintThickness (Krita 6.0.2.1, proven from source; not mapped)
+//! # PaintThickness (Krita 6.0.2.1, mapped)
 //!
 //! Paths under `plugins/paintops/` (`libpaintop` and `colorsmudge` subdirs):
 //!
@@ -53,11 +53,14 @@
 //!   and `modulateLightnessByGrayBrush` still run — porting `PaintThickness` alone
 //!   would not change a single pixel on this preset.
 //!
-//! `PaintThickness*` / `PressurePaintThickness` keys stay in `unmapped_keys`
-//! because their only consumer (`StrategyLightness`) is not ported in v0.1
-//! (see `docs/decisions/ADR-0027-colorsmudge-v0-1-scope.md`).
+//! `PaintThickness*` / `PressurePaintThickness` keys are mapped below into
+//! `ColorSmudgeParams::paint_thickness`/`paint_thickness_mode` and
+//! `ColorSmudgeCurves::paint_thickness` (with curve strength normalized to 1.0
+//! so the scalar `PaintThicknessValue` is applied once in `krita.rs`).
 
-use crita_brush_engine::{ColorSmudgeCurves, ColorSmudgeParams, PixelBrushParams, SmudgeMode};
+use crita_brush_engine::{
+    ColorSmudgeCurves, ColorSmudgeParams, PaintThicknessMode, PixelBrushParams, SmudgeMode,
+};
 
 use super::{KppImportReport, PresetParams};
 
@@ -173,22 +176,46 @@ pub(super) fn map_colorsmudge(
             .push("smudge radius gated off (PressureSmudgeRadius=false -> 0.0)".to_owned());
     }
 
-    // ---- pressure/sensor curves for the three smudge-specific options ------
+    // PaintThickness scalar + mode (KisPaintThicknessOptionData.cpp:13-20:
+    // 0 = RESERVED -> OVERLAY, 1 = OVERWRITE, 2 = OVERLAY).
+    if let Some(v) = px.f32("PaintThicknessValue") {
+        let clamped = v.clamp(0.0, 1.0);
+        cs.paint_thickness = clamped;
+        report
+            .mapped_fields
+            .push(format!("paint thickness: {clamped:.3}"));
+    }
+    if let Some(raw) = px.get("PaintThicknessThicknessMode") {
+        cs.paint_thickness_mode = match raw.trim() {
+            "1" => PaintThicknessMode::Overwrite,
+            _ => PaintThicknessMode::Overlay,
+        };
+        report.mapped_fields.push(format!(
+            "paint thickness mode: {:?}",
+            cs.paint_thickness_mode
+        ));
+    }
+
+    // ---- pressure/sensor curves for the four smudge-specific options --------
     // Krita `kis_colorsmudgeop.cpp:172,197-199`: each option is
     // `isChecked ? params.scalar * sizeLikeValue : fallback`. The scalars live
     // in `ColorSmudgeParams`, so the curve's own strength is forced to 1.0 here
-    // (avoids a double multiplication).
+    // (avoids a double multiplication). PaintThickness's own gate (`m_useCurve`
+    // on `PaintThicknessUseCurve`) is mapped by `map_curve_option_params_into`
+    // into `opt.use_curve` (`KisCurveOption.cpp:106`).
     let mut curves = ColorSmudgeCurves::default();
     for (opt_name, slot) in [
         ("SmudgeRate", 0usize),
         ("ColorRate", 1),
         ("SmudgeRadius", 2),
+        ("PaintThickness", 3),
     ] {
         let explicit_on = px.bool(&format!("Pressure{opt_name}"));
         let opt = match slot {
             0 => &mut curves.smudge_rate,
             1 => &mut curves.color_rate,
-            _ => &mut curves.smudge_radius,
+            2 => &mut curves.smudge_radius,
+            _ => &mut curves.paint_thickness,
         };
         if let Some(on) = explicit_on {
             opt.is_checked = on;

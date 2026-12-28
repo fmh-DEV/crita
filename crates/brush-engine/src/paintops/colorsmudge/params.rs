@@ -12,6 +12,7 @@ pub struct ColorSmudgeCurves {
     pub smudge_rate: crate::sensors::CurveOption,
     pub color_rate: crate::sensors::CurveOption,
     pub smudge_radius: crate::sensors::CurveOption,
+    pub paint_thickness: crate::sensors::CurveOption,
 }
 
 impl Default for ColorSmudgeCurves {
@@ -22,6 +23,12 @@ impl Default for ColorSmudgeCurves {
             smudge_rate: crate::sensors::CurveOption::new("SmudgeRate"),
             color_rate: crate::sensors::CurveOption::new("ColorRate"),
             smudge_radius: crate::sensors::CurveOption::new("SmudgeRadius"),
+            paint_thickness: {
+                let mut c = crate::sensors::CurveOption::new("PaintThickness");
+                c.strength = 1.0;
+                c.is_checked = false;
+                c
+            },
         }
     }
 }
@@ -34,6 +41,17 @@ pub enum SmudgeMode {
     Smearing,
     /// `SmudgeRateMode = 1` (average the sampled ink, then deposit).
     Dulling,
+}
+
+/// `PaintThicknessThicknessMode` (`KisPaintThicknessOptionData.h:21-25` and
+/// `KisPaintThicknessOptionData.cpp:13-20`). `0 = RESERVED` maps to `Overlay`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PaintThicknessMode {
+    /// `PaintThicknessThicknessMode = 1` (`overlayAdjustment = 1.0`).
+    Overwrite,
+    /// `PaintThicknessThicknessMode = 2` (or `0 = RESERVED`, Krita default).
+    #[default]
+    Overlay,
 }
 
 /// Color Smudge parameters.
@@ -71,6 +89,10 @@ pub struct ColorSmudgeParams {
     /// Ink mixing mode (`None` = literal Krita linear lerp; `Spectral` = K-M
     /// 38 bands; `Pbm` = Pigment-Based Mixing).
     pub color_mix_mode: ColorMixMode,
+    /// `PaintThicknessValue` (`0.0..=1.0`), default `1.0`.
+    pub paint_thickness: f32,
+    /// `PaintThicknessThicknessMode` (default `Overlay`).
+    pub paint_thickness_mode: PaintThicknessMode,
 }
 
 impl Default for ColorSmudgeParams {
@@ -93,6 +115,8 @@ impl Default for ColorSmudgeParams {
             color_rate: 0.4,
             smudge_radius: 1.0,
             color_mix_mode: ColorMixMode::None,
+            paint_thickness: 1.0,
+            paint_thickness_mode: PaintThicknessMode::Overlay,
         }
     }
 }

@@ -66,9 +66,7 @@ pub(crate) fn map_brush_definition(
     // coercion, like Krita's `brush->brushApplication()`.
     if colorsmudge_main_tip {
         let fallback_msg = match application {
-            BrushApplication::LightnessMap => Some(
-                "colorsmudge strategy LightnessMap (KisColorSmudgeStrategyLightness) not ported; using Mask/MaskLegacy fallback",
-            ),
+            BrushApplication::LightnessMap => None,
             BrushApplication::ColorImage => Some(
                 "colorsmudge strategy ColorImage/IMAGESTAMP (KisColorSmudgeStrategyStamp) not ported; using Mask/MaskLegacy fallback",
             ),

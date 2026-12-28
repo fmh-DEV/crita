@@ -31,16 +31,21 @@ Reading the Krita 6.0.2.1 source showed why: `KisColorSmudgeOp`'s constructor
 evaluates to `1.0` (identity) — implementing it alone would not change that
 preset's pixels.
 
-A second gap is pipe-tip (`.gih`) size. In `memileo 01` (`scale="0.5"`, cells
-200×140, `BrushVersion="2"`, no `brush_size` param), Krita's `view.brushSize()`
-is deterministically **216.01** and the painted thickness ~**202 px**, regardless
-of interleaved presets (proven with 7 sequential bridge renders). Crita computes
-`p.size = max(w,h) * scale = 100` and paints ~95 px diameter. The exact Krita
-`KoCanvasResource::Size` / `BrushesPipe` size formula was not closed in a bounded
-pass, and ADR-0020 forbids guessing a formula without a golden test. Separately,
-Krita's legacy `BrushVersion="1"` multiplies `scale` by `2.0`
-(`libs/brush/kis_predefined_brush_factory.cpp:109-111`), which Crita's importer
-does not model.
+Pipe-tip (`.gih`) sizing and legacy scale are now CLOSED:
+- Krita's legacy `BrushVersion="1"` (including omitted `BrushVersion`, which
+  defaults to `"1"` in `element.attribute("BrushVersion", "1")`) multiplies `scale`
+  by `2.0` (`libs/brush/kis_predefined_brush_factory.cpp:106-110`) — ported in
+  `0d70ae3` / `3d2caf7`.
+- `.gih` diameter formula `max(w, h) * scale` is exact (`KisScalingSizeBrush::userEffectiveSize`,
+  `libs/brush/kis_scaling_size_brush.cpp:26-29`): `0.0 px` error on 6 `.gih` presets
+  (`memileo 01` = `100.0`, `memileo 09` = `196.0`, `memileo 02` = `115.999947`,
+  `memileo 03` = `114.0`, `memileo 04` = `99.999984`, `memileo 05` = `35.000002`).
+  Earlier `216.01` / `266.78932` readings came from **dirty in-memory presets** in a
+  long-lived Krita session: moving the GUI Size slider calls `setPaintOpSize` whose
+  `BrushWriter` rewrites `scale` in `preset->settings()` `brush_definition` in RAM
+  (`kis_brush_based_paintop_settings.cpp:45-58,190-195`), and
+  `KisPaintopBox::resourceSelected` does not reload dirty in-memory presets from
+  disk. Clearing them with a fresh Krita restart restored exact `max(w,h)*scale`.
 
 ## Decision
 
@@ -49,6 +54,15 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
 **In scope (ported and parity-tested):**
 - `StrategyMask` (`useNewEngine=true`) and `StrategyMaskLegacy`
   (`useNewEngine=false`) via `krita_engine = true` for `ALPHAMASK` tips.
+- `StrategyLightness` (`brushApplication = LightnessMap`) via heightmap stroke
+  state + `PaintThickness` (ported after v0.1; `KisColorSmudgeStrategyLightness.cpp`
+  math in `krita.rs`).
+  Measured against clean-session Krita on 500x320 single-line fg-blue strokes
+  (Crita BEFORE = Mask fallback, AFTER = StrategyLightness): `memileo 01` full-canvas
+  RGB MAE 0.00998 -> 0.01241 (coverage ratio 0.9994 -> 0.9811), `memileo 09` 0.02421 ->
+  0.02686 (0.9610 -> 0.9619), `memileo 05` 0.00294 -> 0.00391 (1.0302 -> 1.0306). Visual
+  impasto relief and slab shape are now rendered; remaining pixelwise gap is tracked
+  for follow-up without magic constants (ADR-0020).
 - Smearing and Dulling modes, `SmearAlpha` COPY/OVER, `SmudgeRate`, `ColorRate`,
   `SmudgeRadius` (with version normalization and `Pressure*` checkbox gating)
   and their sensor curves, `Texture` masking on final blit (`apply_texture`),
@@ -60,16 +74,13 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   stays `false` to preserve that golden — switching the struct default is a v0.2
   cleanup.
 
-**Out of scope in v0.1 (known, documented limitations):**
-- `KisColorSmudgeStrategyLightness` (presets with `brushApplication="2"`,
-  e.g. `memileo 01`) and `KisColorSmudgeStrategyStamp` (`brushApplication="1"`
-  or `"3"`). They currently render through the Mask/MaskLegacy path and do NOT
-  match Krita's pixel output.
-- `PaintThickness` (keys stay in `unmapped_keys`) and `OverlayMode`.
+**Out of scope (remaining known, documented limitations):**
+- `KisColorSmudgeStrategyStamp` (`brushApplication="1"` `IMAGESTAMP`/`ColorImage` or
+  `brushApplication="3"` `GRADIENTMAP`). Those still render through Mask/MaskLegacy
+  with an explicit fallback warning.
+- `OverlayMode` (`KisColorSmudgeStrategyBase` overlay mode flag).
 - Texture modes `TexturingMode::Lightness` / `Gradient` in ColorSmudge (color
   recolouring is modeled only by Pixel Brush; `apply_texture` masks alpha only).
-- Exact pipe `.gih` `scale` / controller `brushSize` resolution (the
-  `memileo 01` 216.01 case) and `BrushVersion="1"` `scale × 2` legacy conversion.
 
 **Honest reporting and verification gate:**
 - The `.kpp` importer reports unported smudge strategies (with the fallback

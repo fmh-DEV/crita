@@ -3543,18 +3543,23 @@ fn colorsmudge_maps_pressure_curves_without_double_strength() {
 }
 
 #[test]
-fn paint_thickness_keys_are_reported_not_silently_mapped() {
-    // PaintThickness is not mapped (its only consumer in Krita 6.0.2.1 is
-    // KisColorSmudgeStrategyLightness, which Crita v0.1 does not port). Pin all
-    // the keys a real preset writes so none are silently dropped from the audit.
+fn paint_thickness_keys_are_mapped_to_params_and_curves() {
+    use crita_brush_engine::PaintThicknessMode;
     let xml = r#"<Preset paintopid="colorsmudge" name="PT">
-        <param name="PaintThicknessValue" type="float">1</param>
+        <param name="PaintThicknessValue" type="float">0.8</param>
         <param name="PaintThicknessThicknessMode" type="int">2</param>
         <param name="PressurePaintThickness" type="bool">true</param>
         <param name="PaintThicknessUseCurve" type="bool">false</param>
     </Preset>"#;
     let mut cat = Catalog::default();
-    let (_, rep) = map_preset_xml(xml, &mut cat, Some("PT")).unwrap();
+    let (preset, rep) = map_preset_xml_typed(xml, &mut cat, Some("PT")).unwrap();
+    let ImportedPreset::ColorSmudge { params, curves, .. } = preset else {
+        panic!("expected ColorSmudge preset");
+    };
+    assert!((params.paint_thickness - 0.8).abs() < 1e-5);
+    assert_eq!(params.paint_thickness_mode, PaintThicknessMode::Overlay);
+    assert!(curves.paint_thickness.is_checked);
+    assert!(!curves.paint_thickness.use_curve);
     for key in [
         "PaintThicknessValue",
         "PaintThicknessThicknessMode",
@@ -3562,11 +3567,79 @@ fn paint_thickness_keys_are_reported_not_silently_mapped() {
         "PaintThicknessUseCurve",
     ] {
         assert!(
-            rep.unmapped_keys.iter().any(|k| k == key),
-            "{key} must stay unmapped (Lightness strategy not ported): {:?}",
+            !rep.unmapped_keys.iter().any(|k| k == key),
+            "{key} must be mapped (not in unmapped_keys): {:?}",
             rep.unmapped_keys
         );
     }
+
+    for (raw_mode, want) in [
+        ("1", PaintThicknessMode::Overwrite),
+        ("0", PaintThicknessMode::Overlay),
+    ] {
+        let x = format!(
+            r#"<Preset paintopid="colorsmudge" name="PT"><param name="PaintThicknessThicknessMode" type="int">{raw_mode}</param></Preset>"#
+        );
+        let (p, _) = map_preset_xml_typed(&x, &mut cat, Some("PT")).unwrap();
+        let ImportedPreset::ColorSmudge { params, .. } = p else {
+            panic!("cs")
+        };
+        assert_eq!(params.paint_thickness_mode, want);
+    }
+
+    let use_curve_xml = r#"<Preset paintopid="colorsmudge" name="PTC">
+        <param name="PaintThicknessValue" type="float">0.75</param>
+        <param name="PressurePaintThickness" type="bool">true</param>
+        <param name="PaintThicknessUseCurve" type="bool">false</param>
+        <param name="PaintThicknessSensor" type="string"><![CDATA[<!DOCTYPE params> <params id="pressure"> <curve>0,0;1,0;</curve> </params>]]></param>
+    </Preset>"#;
+    let (p_off, _) = map_preset_xml_typed(use_curve_xml, &mut cat, Some("PTC")).unwrap();
+    let ImportedPreset::ColorSmudge {
+        params: p_a,
+        curves: c_a,
+        ..
+    } = p_off
+    else {
+        panic!("cs")
+    };
+    assert!(!c_a.paint_thickness.use_curve);
+    let mut m_a = crita_brush_engine::StrokeMetrics::new(1);
+    let pen = crita_brush_engine::PenSample::mouse(0.0, 0.0);
+    let inp_a = m_a.register_dab(&pen);
+    let mult_a = c_a.paint_thickness.size_like_value(&inp_a, &m_a, true) as f32;
+    assert!(
+        (p_a.paint_thickness * mult_a - 0.75).abs() < 1e-4,
+        "sensor skipped -> 0.75, got {}",
+        p_a.paint_thickness * mult_a
+    );
+
+    let use_curve_on = use_curve_xml.replace(
+        r#""PaintThicknessUseCurve" type="bool">false"#,
+        r#""PaintThicknessUseCurve" type="bool">true"#,
+    );
+    let (p_on, _) = map_preset_xml_typed(&use_curve_on, &mut cat, Some("PTC")).unwrap();
+    let ImportedPreset::ColorSmudge { curves: c_b, .. } = p_on else {
+        panic!("cs")
+    };
+    assert!(c_b.paint_thickness.use_curve);
+    let mut m_b = crita_brush_engine::StrokeMetrics::new(1);
+    let inp_b = m_b.register_dab(&pen);
+    let mult_b = c_b.paint_thickness.size_like_value(&inp_b, &m_b, true) as f32;
+    assert!(
+        mult_b < 0.01,
+        "sensor evaluated at use_curve=true -> ~0, got {mult_b}"
+    );
+
+    let unchecked_xml = use_curve_xml.replace(
+        r#""PressurePaintThickness" type="bool">true"#,
+        r#""PressurePaintThickness" type="bool">false"#,
+    );
+    let (p_un, _) = map_preset_xml_typed(&unchecked_xml, &mut cat, Some("PTC")).unwrap();
+    let ImportedPreset::ColorSmudge { curves: c_c, .. } = p_un else {
+        panic!("cs")
+    };
+    assert!(!c_c.paint_thickness.is_checked);
+    assert!(c_c.paint_thickness.sensors.is_empty());
 }
 
 #[test]
@@ -3581,7 +3654,6 @@ fn colorsmudge_strategy_fallback_is_explicit_and_non_pixel_warning_removed() {
     let mut cat = Catalog::default();
 
     for (app, needle) in [
-        ("2", "KisColorSmudgeStrategyLightness"),
         ("1", "KisColorSmudgeStrategyStamp"),
         ("3", "KisColorSmudgeStrategyStamp"),
     ] {
@@ -3601,6 +3673,18 @@ fn colorsmudge_strategy_fallback_is_explicit_and_non_pixel_warning_removed() {
             rep.unsupported_fields
         );
     }
+
+    // LightnessMap (2) is ported by StrategyLightness: no strategy warning.
+    let (p2, r2) = map_preset_xml_typed(&make("colorsmudge", "2"), &mut cat, Some("S")).unwrap();
+    assert_eq!(p2.engine_id(), "colorsmudge");
+    assert!(
+        !r2.unsupported_fields
+            .iter()
+            .any(|f| f.contains("KisColorSmudgeStrategyLightness")
+                || f.contains("colorsmudge strategy")),
+        "brushApplication=2 must not report unported strategy: {:?}",
+        r2.unsupported_fields
+    );
 
     // ALPHAMASK (0) is ported by Mask/MaskLegacy: no strategy warning, no non-pixel.
     let (_, ok_rep) = map_preset_xml_typed(&make("colorsmudge", "0"), &mut cat, Some("S")).unwrap();

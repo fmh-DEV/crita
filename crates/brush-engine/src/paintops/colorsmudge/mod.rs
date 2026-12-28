@@ -5,7 +5,7 @@
 pub mod krita;
 mod params;
 
-pub use params::{ColorSmudgeCurves, ColorSmudgeParams, SmudgeMode};
+pub use params::{ColorSmudgeCurves, ColorSmudgeParams, PaintThicknessMode, SmudgeMode};
 
 use crate::blend::mix;
 use crate::mask::AutoBrushMask;
@@ -41,6 +41,12 @@ struct ColorSmudgeState {
     /// Per-stroke texture offset (Krita: `isRandomOffsetX/Y`), drawn once on
     /// the first dab of the stroke when `base.texture` is active.
     tex_offset: Option<(f32, f32)>,
+    /// Lazy heightmap and color-only buffers for `StrategyLightness`
+    /// (`KisColorSmudgeStrategyLightness` interstroke devices). Both start as
+    /// empty `Vec::new()` and are ONLY allocated when a LightnessMap brush runs;
+    /// `AlphaMask` brushes keep zero length forever.
+    heightmap_buf: Vec<Rgba>,
+    color_only_buf: Vec<Rgba>,
 }
 
 impl Default for ColorSmudgeState {
@@ -56,6 +62,8 @@ impl Default for ColorSmudgeState {
             mask_buf: Vec::new(),
             eff_buf: Vec::new(),
             tex_offset: None,
+            heightmap_buf: Vec::new(),
+            color_only_buf: Vec::new(),
         }
     }
 }
@@ -71,6 +79,8 @@ impl ColorSmudgeState {
         self.mask_buf.clear();
         self.eff_buf.clear();
         self.tex_offset = None;
+        self.heightmap_buf.clear();
+        self.color_only_buf.clear();
     }
 }
 
@@ -113,6 +123,11 @@ impl ColorSmudgeBrush {
     pub fn with_curves(mut self, curves: Box<ColorSmudgeCurves>) -> Self {
         self.curves = Some(curves);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heightmap_buffer_len(&self) -> usize {
+        self.state.heightmap_buf.len()
     }
 
     fn step(params: &ColorSmudgeParams, pressure: f32) -> f32 {
@@ -192,6 +207,8 @@ impl ColorSmudgeBrush {
                 mask_buf,
                 eff_buf,
                 tex_offset,
+                heightmap_buf,
+                color_only_buf,
                 ..
             } = &mut self.state;
             let input = metrics.register_dab(&sample);
@@ -206,7 +223,20 @@ impl ColorSmudgeBrush {
                 eff_buf: &mut *eff_buf,
                 tex_offset: &mut *tex_offset,
             };
-            krita::paint_krita_dab(&self.params, surface, last_pos, x, y, pressure, &mut ctx);
+            let mut scratch = krita::LightnessScratch {
+                heightmap: heightmap_buf,
+                color_only: color_only_buf,
+                last_pos,
+            };
+            krita::paint_dab_dispatch(
+                &self.params,
+                surface,
+                x,
+                y,
+                pressure,
+                &mut ctx,
+                &mut scratch,
+            );
         } else {
             Self::dab_inner(
                 &self.params,
@@ -259,6 +289,8 @@ impl PaintOp for ColorSmudgeBrush {
                 mask_buf,
                 eff_buf,
                 tex_offset,
+                heightmap_buf,
+                color_only_buf,
                 ..
             } = &mut self.state;
             stroke.line_to(step, x, y, |dx, dy| {
@@ -295,7 +327,20 @@ impl PaintOp for ColorSmudgeBrush {
                     eff_buf: &mut *eff_buf,
                     tex_offset: &mut *tex_offset,
                 };
-                krita::paint_krita_dab(&params, surface, last_pos, dx, dy, dab_pressure, &mut ctx);
+                let mut scratch = krita::LightnessScratch {
+                    heightmap: heightmap_buf,
+                    color_only: color_only_buf,
+                    last_pos,
+                };
+                krita::paint_dab_dispatch(
+                    &params,
+                    surface,
+                    dx,
+                    dy,
+                    dab_pressure,
+                    &mut ctx,
+                    &mut scratch,
+                );
             });
         } else {
             let ColorSmudgeState {

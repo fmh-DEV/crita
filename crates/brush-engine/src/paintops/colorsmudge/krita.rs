@@ -959,6 +959,617 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     *ctx.dab_index = ctx.dab_index.wrapping_add(1);
 }
 
+// ---------------------------------------------------------------------------
+// StrategyLightness (`KisColorSmudgeStrategyLightness`, v6.0.2.1) + PaintThickness
+// ---------------------------------------------------------------------------
+
+use super::params::PaintThicknessMode;
+
+/// Lazy scratch references threaded through for `StrategyLightness` only
+/// (zero allocation unless a LightnessMap brush actually paints).
+pub(super) struct LightnessScratch<'a> {
+    pub heightmap: &'a mut Vec<Rgba>,
+    pub color_only: &'a mut Vec<Rgba>,
+    pub last_pos: &'a mut Option<(f32, f32)>,
+}
+
+/// Routes ColorSmudge dabs to StrategyLightness only for `LightnessMap` tips;
+/// every other tip goes straight to `paint_krita_dab` (AlphaMask untouched).
+pub(super) fn paint_dab_dispatch<S: ?Sized + Surface>(
+    params: &ColorSmudgeParams,
+    surface: &mut S,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    ctx: &mut KritaDabCtx<'_>,
+    scratch: &mut LightnessScratch<'_>,
+) {
+    let is_lightness = ctx
+        .base
+        .map(|b| b.sampled.effective_application() == crate::tip::BrushApplication::LightnessMap)
+        .unwrap_or(false);
+    if is_lightness {
+        paint_lightness_dab(params, surface, x, y, pressure, ctx, scratch);
+    } else {
+        paint_krita_dab(params, surface, scratch.last_pos, x, y, pressure, ctx);
+    }
+}
+
+struct SliceSurface<'a> {
+    data: &'a [Rgba],
+    w: usize,
+    h: usize,
+}
+
+impl Surface for SliceSurface<'_> {
+    fn width(&self) -> usize {
+        self.w
+    }
+    fn height(&self) -> usize {
+        self.h
+    }
+    fn get(&self, x: usize, y: usize) -> Rgba {
+        self.data[y * self.w + x]
+    }
+    fn set_pixel(&mut self, _x: usize, _y: usize, _c: Rgba) {}
+}
+
+/// `KisPaintThicknessOption::apply` (`KisPaintThicknessOption.cpp:21-25`):
+/// `if (!isChecked()) return 1.0; return computeSizeLikeValue(info);`.
+/// Plus strategy thicknessMode selection in `KisColorSmudgeOp::paintAt`
+/// (`kis_colorsmudgeop.cpp:80-85`): unchecked option passes `OVERWRITE` to the
+/// strategy; checked passes `mode` (`RESERVED` already coerced to `Overlay`).
+fn eval_paint_thickness(
+    params: &ColorSmudgeParams,
+    curves: Option<&ColorSmudgeCurves>,
+    input: &SensorInput,
+    metrics: &StrokeMetrics,
+) -> (f32, PaintThicknessMode) {
+    match curves {
+        Some(c) => {
+            let on = c.paint_thickness.is_checked;
+            let v = if on {
+                (params.paint_thickness
+                    * c.paint_thickness.size_like_value(input, metrics, true) as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let mode = if on {
+                params.paint_thickness_mode
+            } else {
+                PaintThicknessMode::Overwrite
+            };
+            (v, mode)
+        }
+        None => (
+            params.paint_thickness.clamp(0.0, 1.0),
+            params.paint_thickness_mode,
+        ),
+    }
+}
+
+/// `KisAlgebra2D::lerp(a, b, t)` + `overlayAdjustment` (`KisColorSmudgeStrategyLightness.cpp:165-169`):
+/// `overlaySmearRate = smudgeRateValue - 0.01` (verbatim, unclamped here);
+/// `OVERWRITE` -> `1.0`, `OVERLAY` -> `lerp(overlaySmearRate, 1.0, paintThickness)`;
+/// `brushHeightmapOpacity = opacity * overlayAdjustment` (`setOpacityF` clamps 0..1).
+fn overlay_heightmap_opacity(
+    mode: PaintThicknessMode,
+    smudge_rate_value: f32,
+    paint_thickness: f32,
+    opacity: f32,
+) -> f32 {
+    let overlay_smear_rate = f64::from(smudge_rate_value) - 0.01;
+    let overlay_adj = if mode == PaintThicknessMode::Overwrite {
+        1.0
+    } else {
+        overlay_smear_rate + (1.0 - overlay_smear_rate) * f64::from(paint_thickness)
+    };
+    (f64::from(opacity) * overlay_adj).clamp(0.0, 1.0) as f32
+}
+
+/// `modulateLightnessByGrayBrushRGB` (`KoColorSpacePreserveLightnessUtils.h:86-110`)
+/// called with `strength = 1.0` from `KisColorSmudgeStrategyLightness.cpp:186-190`.
+/// Unlike `color::apply_lightness_map`, this includes `qAlpha(brush)` in the
+/// `brushMaskL` weight and does NOT clamp `brushMaskL` before the quadratic
+/// (`qBound(0, ...)` applies only to `finalLightness`). Destination alpha is
+/// preserved (Krita leaves alpha write commented out at lines 111-112 of header).
+#[inline]
+fn modulate_lightness_by_gray(dst: Rgba, brush_r: f32, brush_a: f32, strength: f32) -> Rgba {
+    let src_l = crate::color::get_lightness_hsl([dst.r, dst.g, dst.b]);
+    let brush_mask_l = (brush_r - 0.5) * strength * brush_a + 0.5;
+    let b = 4.0 * src_l - 1.0;
+    let a = 1.0 - b;
+    let final_l = (a * brush_mask_l * brush_mask_l + b * brush_mask_l).clamp(0.0, 1.0);
+    let rgb = crate::color::set_lightness_hsl([dst.r, dst.g, dst.b], final_l);
+    Rgba {
+        r: rgb[0],
+        g: rgb[1],
+        b: rgb[2],
+        a: dst.a,
+    }
+}
+
+#[inline]
+fn q_gray(r: u32, g: u32, b: u32) -> i32 {
+    // Qt `qGray(QRgb)` = `(11*r + 16*g + 5*b) / 32` integer.
+    ((11 * r + 16 * g + 5 * b) / 32) as i32
+}
+
+#[inline]
+fn qt_fuzzy_compare(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-12 * a.abs().min(b.abs())
+}
+
+#[inline]
+fn qt_fuzzy_is_null(v: f64) -> bool {
+    v.abs() <= 1e-12
+}
+
+/// Precomputed piecewise-linear lightness curve from
+/// `KisColorfulBrush::brushTipImage` (`KisColorfulBrush.cpp:80-113`).
+struct TipLightnessCurve {
+    active: bool,
+    mid_x: f64,
+    lo_a: f64,
+    lo_b: f64,
+    hi_a: f64,
+    hi_b: f64,
+}
+
+impl TipLightnessCurve {
+    fn new(mid_x: f64, brightness: f32, contrast: f32) -> Self {
+        let b_adj = f64::from(brightness);
+        let c_adj = f64::from(contrast);
+        let half = 127.0f64;
+        let unit = 255.0f64;
+        let active =
+            (mid_x - 127.0).abs() > 0.1 || !qt_fuzzy_is_null(b_adj) || !qt_fuzzy_is_null(c_adj);
+        // KoColorSpaceMaths<float>::blend(a, b, alpha) = (a - b) * alpha + b.
+        let mid_y = if b_adj > 0.0 {
+            (unit - half) * b_adj + half
+        } else {
+            (0.0 - half) * (-b_adj) + half
+        };
+        let (mut lo_a, mut lo_b, mut hi_a, mut hi_b) = (0.0, 0.0, 0.0, unit);
+        if !qt_fuzzy_compare(c_adj, 1.0) {
+            let den_c = 1.0 - c_adj;
+            if c_adj > 0.0 && mid_x.abs() > 1e-9 && den_c.abs() > 1e-9 {
+                lo_a = mid_y / den_c / mid_x;
+                hi_a = (unit - mid_y) / den_c / (unit - mid_x);
+            } else if c_adj <= 0.0 && mid_x.abs() > 1e-9 {
+                lo_a = mid_y * (1.0 + c_adj) / mid_x;
+                hi_a = (unit - mid_y) * (1.0 + c_adj) / (unit - mid_x);
+            }
+            if (unit - mid_x).abs() < 1e-9 {
+                hi_a = 0.0;
+            }
+            lo_b = mid_y - mid_x * lo_a;
+            hi_b = mid_y - mid_x * hi_a;
+        }
+        Self {
+            active,
+            mid_x,
+            lo_a,
+            lo_b,
+            hi_a,
+            hi_b,
+        }
+    }
+
+    fn apply(&self, v: i32) -> i32 {
+        if !self.active {
+            return v;
+        }
+        let vf = f64::from(v);
+        if vf >= self.mid_x {
+            (self.hi_a * vf + self.hi_b).round().clamp(0.0, 255.0) as i32
+        } else {
+            (self.lo_a * vf + self.lo_b).round().clamp(0.0, 255.0) as i32
+        }
+    }
+}
+
+/// `estimateImageAverage` (`KisColorfulBrush.cpp:22-44`): alpha-weighted mean
+/// of `qRound(qGray * alpha / 255)` in 0..255 units, or manual `midpoint` (u8).
+fn estimate_midpoint_u8(color: Option<&crate::tip::RgbaTile>, auto: bool, manual: u8) -> f64 {
+    if !auto {
+        return f64::from(manual);
+    }
+    let Some(t) = color else {
+        return f64::from(manual);
+    };
+    let mut lsum = 0u64;
+    let mut asum = 0u64;
+    for px in t.data.as_chunks::<4>().0.iter() {
+        let g = q_gray(u32::from(px[0]), u32::from(px[1]), u32::from(px[2])) as u64;
+        let a = u64::from(px[3]);
+        lsum += (g * a + 127) / 255;
+        asum += a;
+    }
+    if asum == 0 {
+        0.0
+    } else {
+        255.0 * (lsum as f64) / (asum as f64)
+    }
+}
+
+/// Bilinear sample (UV convention matching `mask::bilinear`: `u*w - 0.5`) of
+/// the ALREADY-curve-adjusted tip gray and tip alpha (`KisColorfulBrush` builds
+/// pyramid from adjusted `brushTipImage()`, then `createImage` scales it).
+fn sample_adjusted_tip_gray(
+    color: Option<&crate::tip::RgbaTile>,
+    u: f32,
+    v: f32,
+    curve: &TipLightnessCurve,
+) -> Option<(f32, f32)> {
+    let t = color?;
+    let (w, h) = (t.width as usize, t.height as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let x = (u * w as f32 - 0.5).clamp(0.0, w as f32 - 1.0);
+    let y = (v * h as f32 - 0.5).clamp(0.0, h as f32 - 1.0);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let tex = |tx: usize, ty: usize| -> (f32, f32) {
+        let i = (ty * w + tx) * 4;
+        let d = &t.data;
+        let gr = q_gray(u32::from(d[i]), u32::from(d[i + 1]), u32::from(d[i + 2]));
+        (curve.apply(gr) as f32 / 255.0, f32::from(d[i + 3]) / 255.0)
+    };
+    let (g00, a00) = tex(x0, y0);
+    let (g10, a10) = tex(x1, y0);
+    let (g01, a01) = tex(x0, y1);
+    let (g11, a11) = tex(x1, y1);
+    let top_g = g00 * (1.0 - fx) + g10 * fx;
+    let bot_g = g01 * (1.0 - fx) + g11 * fx;
+    let top_a = a00 * (1.0 - fx) + a10 * fx;
+    let bot_a = a01 * (1.0 - fx) + a11 * fx;
+    Some((
+        top_g * (1.0 - fy) + bot_g * fy,
+        top_a * (1.0 - fy) + bot_a * fy,
+    ))
+}
+
+/// `updateMask` gray rescale when `paintThickness < 1.0`
+/// (`KisColorSmudgeStrategyLightness.cpp:107-130`): u8 multiply around 127 via
+/// `KoColorSpaceMaths<quint8>::multiply` (`UINT8_MULT`, `KoIntegerMaths.h:66`).
+#[inline]
+fn rescale_paint_thickness(v: i32, paint_thickness: f32) -> i32 {
+    if paint_thickness >= 1.0 {
+        return v.clamp(0, 255);
+    }
+    let den = ((paint_thickness as f64) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let delta = v - 127;
+    let mag = delta.unsigned_abs().min(255);
+    let c = mag * den + 0x80;
+    let m = ((c >> 8) + c) >> 8;
+    let signed = if delta >= 0 { m as i32 } else { -(m as i32) };
+    (signed + 127).clamp(0, 255)
+}
+
+/// LightnessMap strategy (`KisColorSmudgeStrategyLightness.cpp`) over lazy
+/// `color_only` + `heightmap` stroke buffers.
+/// - `blendBrush` part uses `DabColoringStrategyMask` (`KisColorSmudgeStrategyBase.cpp:19-64`)
+///   with `m_finalPainter` `COMPOSITE_COPY` (`KisColorSmudgeStrategyLightness.cpp:75`)
+///   and base/NewEngine rates (`KisColorSmudgeStrategyBase.cpp:146-180`).
+/// - `m_heightmapDevice` accumulates `m_origDab` with `COMPOSITE_OVER` at
+///   `brushHeightmapOpacity` (`KisColorSmudgeStrategyLightness.cpp:95,169-171`).
+/// - Projection lightness modulated from unmodulated `color_only` by the
+///   cumulative heightmap (`:175-196`); `color_only` itself is not modified.
+fn paint_lightness_dab<S: ?Sized + Surface>(
+    params: &ColorSmudgeParams,
+    surface: &mut S,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    ctx: &mut KritaDabCtx<'_>,
+    scratch: &mut LightnessScratch<'_>,
+) {
+    let last_pos = &mut *scratch.last_pos;
+    let heightmap_buf = &mut *scratch.heightmap;
+    let color_only_buf = &mut *scratch.color_only;
+    let Some(b) = ctx.base else {
+        paint_krita_dab(params, surface, last_pos, x, y, pressure, ctx);
+        return;
+    };
+    let mut tex: Option<(&Texture, f32, (f32, f32))> = None;
+    let (cx, cy, opacity, radius, geom, gih_frame, mask) = {
+        let dyn_ = dynamics(b, &ctx.input, &mut *ctx.metrics);
+        let (cx, cy) = (x + dyn_.scatter.0, y + dyn_.scatter.1);
+        if last_pos.is_none() {
+            *last_pos = Some((cx, cy));
+            return;
+        }
+        if b.texture.enabled && dyn_.texture_strength > 0.0 {
+            let delta = *ctx
+                .tex_offset
+                .get_or_insert_with(|| stroke_texture_offset(&b.texture, 0));
+            tex = Some((&b.texture, dyn_.texture_strength, delta));
+        }
+        let radius = (b.size * dyn_.size * 0.5).max(0.5);
+        let mask = match b.brush_type {
+            BrushType::Auto => AutoBrushMask::with_tip_into(
+                &mut *ctx.mask_buf,
+                radius,
+                &dyn_.geometry,
+                &b.tip,
+                dyn_.tip_seed,
+                [0.0, 0.0],
+            ),
+            BrushType::Predefined | BrushType::Text => {
+                if b.sampled.has_multiple_frames() {
+                    let frame = b.sampled.frame_at(dyn_.gih_frame);
+                    AutoBrushMask::from_sampled_tile_into(
+                        &mut *ctx.mask_buf,
+                        radius,
+                        &dyn_.geometry,
+                        &b.sampled,
+                        frame,
+                        [0.0, 0.0],
+                    )
+                } else {
+                    AutoBrushMask::from_sampled_into(
+                        &mut *ctx.mask_buf,
+                        radius,
+                        &dyn_.geometry,
+                        &b.sampled,
+                        [0.0, 0.0],
+                    )
+                }
+            }
+        };
+        (
+            cx,
+            cy,
+            params.opacity * dyn_.opacity,
+            radius,
+            dyn_.geometry,
+            dyn_.gih_frame,
+            mask,
+        )
+    };
+
+    let (lx, ly) = match *last_pos {
+        Some(p) => p,
+        None => return,
+    };
+    let mw = mask.width;
+    let mh = mask.height;
+    let dst_left = (cx - mask.extent_x).floor() as i32;
+    let dst_top = (cy - mask.extent_y).floor() as i32;
+    let off_x = (lx - cx).round() as i32;
+    let off_y = (ly - cy).round() as i32;
+    let src_left = dst_left + off_x;
+    let src_top = dst_top + off_y;
+
+    let sw = surface.width() as i32;
+    let sh = surface.height() as i32;
+    if sw <= 0 || sh <= 0 || mw == 0 || mh == 0 {
+        *ctx.mask_buf = mask.into_data();
+        return;
+    }
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+
+    // Curve rates identical to paint_krita_dab's interpolation; rates themselves
+    // are base/NewEngine (`KisColorSmudgeStrategyBase.cpp:146-180`).
+    let (eff_smudge_rate, eff_color_rate, eff_smudge_radius) = match ctx.curves {
+        Some(c) => {
+            let sr = if c.smudge_rate.is_checked {
+                (params.smudge_rate
+                    * c.smudge_rate.size_like_value(&ctx.input, ctx.metrics, true) as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let cr = if c.color_rate.is_checked {
+                (params.color_rate
+                    * c.color_rate.size_like_value(&ctx.input, ctx.metrics, true) as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let max_rad = if params.use_new_engine { 1.0 } else { 3.0 };
+            let rad = if c.smudge_radius.is_checked {
+                (params.smudge_radius
+                    * c.smudge_radius
+                        .size_like_value(&ctx.input, ctx.metrics, true)
+                        as f32)
+                    .clamp(0.0, max_rad)
+            } else {
+                0.0
+            };
+            (sr, cr, rad)
+        }
+        None => (params.smudge_rate, params.color_rate, params.smudge_radius),
+    };
+    let mut rate_params = *params;
+    rate_params.use_new_engine = true;
+    let rates = compute_rates(&rate_params, opacity, eff_smudge_rate, eff_color_rate);
+    let cr_on = rates.color_rate_opacity > f32::EPSILON;
+    let comp_op = ctx.base.map(|b| b.composite_op);
+    let erasing = comp_op == Some(BrushCompositeOp::Erase);
+
+    let (pt_val, thickness_mode) =
+        eval_paint_thickness(params, ctx.curves, &ctx.input, ctx.metrics);
+    let brush_heightmap_opacity =
+        overlay_heightmap_opacity(thickness_mode, eff_smudge_rate, pt_val, opacity);
+
+    if ctx.blend_buf.len() != mw * mh {
+        ctx.blend_buf.resize(mw * mh, Rgba::TRANSPARENT);
+    }
+    if ctx.eff_buf.len() < mw * mh {
+        ctx.eff_buf.resize(mw * mh, 0.0);
+    }
+    ctx.eff_buf[..mw * mh].fill(0.0);
+
+    let canvas_px = sw_u * sh_u;
+    // Lazy allocation ONLY here (never for AlphaMask brushes).
+    if heightmap_buf.len() != canvas_px {
+        heightmap_buf.clear();
+        heightmap_buf.resize(canvas_px, Rgba::TRANSPARENT);
+    }
+    if color_only_buf.len() != canvas_px {
+        color_only_buf.clear();
+        color_only_buf.resize(canvas_px, Rgba::TRANSPARENT);
+        for y in 0..sh_u {
+            for x in 0..sw_u {
+                color_only_buf[y * sw_u + x] = surface.get(x, y);
+            }
+        }
+    }
+
+    let dulling_avg = if params.mode == SmudgeMode::Dulling {
+        Some(if rates.dulling_rate_opacity == 0.0 {
+            Rgba::TRANSPARENT
+        } else {
+            let view = SliceSurface {
+                data: color_only_buf.as_slice(),
+                w: sw_u,
+                h: sh_u,
+            };
+            sample_dulling_color(
+                &view,
+                src_left,
+                src_top,
+                &mask,
+                eff_smudge_radius,
+                params.use_new_engine,
+            )
+        })
+    } else {
+        None
+    };
+
+    let row_params = DabRowParams {
+        mw,
+        sw,
+        sh,
+        dst_left,
+        dst_top,
+        src_left,
+        src_top,
+        erasing,
+        cr_on,
+        mode: params.mode,
+        mix_mode: params.color_mix_mode,
+        color: params.color,
+        dulling_avg,
+        rates,
+        color_spec: None,
+        dull_spec: None,
+    };
+
+    // Step 1 + Step 2 into `blend_buf` reading unmodulated `color_only`.
+    for my in 0..mh {
+        let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
+        let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
+        fill_active_row(
+            my,
+            &mask,
+            tex.as_ref(),
+            &row_params,
+            blend_row,
+            eff_row,
+            |px, py| color_only_buf[py as usize * sw_u + px as usize],
+        );
+    }
+    // Step 3 blits onto `m_colorOnlyDevice` (`COMPOSITE_COPY`, opacity 1.0).
+    for my in 0..mh {
+        let dpy = dst_top + my as i32;
+        if dpy < 0 || dpy >= sh {
+            continue;
+        }
+        let row = &mut color_only_buf[(dpy as usize) * sw_u..(dpy as usize + 1) * sw_u];
+        composite_active_row(
+            &row_params,
+            comp_op,
+            &ctx.blend_buf[my * mw..(my + 1) * mw],
+            &ctx.eff_buf[my * mw..(my + 1) * mw],
+            row,
+        );
+    }
+
+    // Heightmap OVER update + projection lightness modulation over dstRect.
+    let tip_color = b.sampled.color_frame_at(gih_frame);
+    let mid_x = estimate_midpoint_u8(tip_color, b.sampled.auto_midpoint, b.sampled.midpoint);
+    let curve = TipLightnessCurve::new(mid_x, b.sampled.brightness, b.sampled.contrast);
+    let bmp_w = tip_color.map(|t| t.width).unwrap_or(0);
+    let bmp_h = tip_color.map(|t| t.height).unwrap_or(0);
+
+    for my in 0..mh {
+        let dpy = dst_top + my as i32;
+        if dpy < 0 || dpy >= sh {
+            continue;
+        }
+        for mx in 0..mw {
+            let dpx = dst_left + mx as i32;
+            if dpx < 0 || dpx >= sw {
+                continue;
+            }
+            let idx = (dpy as usize) * sw_u + (dpx as usize);
+            // Heightmap blit of m_origDab at brush_heightmap_opacity (`:169-170`).
+            let sample_opt = crate::mask::sampled_tip_uv(
+                bmp_w,
+                bmp_h,
+                radius,
+                &geom,
+                mw,
+                mh,
+                [0.0, 0.0],
+                mx,
+                my,
+            )
+            .and_then(|(u, v)| sample_adjusted_tip_gray(tip_color, u, v, &curve));
+            if let Some((g_lin, a_lin)) = sample_opt {
+                if g_lin.is_finite() && a_lin.is_finite() {
+                    let v_i = (g_lin * 255.0).round() as i32;
+                    let h_l = rescale_paint_thickness(v_i, pt_val) as f32 / 255.0;
+                    // Texture mask also scales heightmap alpha (postProcessDab).
+                    let src_a = if tex.is_some() {
+                        ctx.eff_buf[my * mw + mx]
+                    } else {
+                        a_lin
+                    };
+                    let ea = (src_a * brush_heightmap_opacity).clamp(0.0, 1.0);
+                    if ea > 0.0 {
+                        let hp = heightmap_buf[idx];
+                        let da = hp.a.clamp(0.0, 1.0);
+                        let out_a = (ea + da * (1.0 - ea)).clamp(0.0, 1.0);
+                        let out_r = if out_a > f32::EPSILON {
+                            ((h_l * ea + hp.r * da * (1.0 - ea)) / out_a).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        heightmap_buf[idx] = Rgba {
+                            r: out_r,
+                            g: out_r,
+                            b: out_r,
+                            a: out_a,
+                        };
+                    }
+                }
+            }
+            // Projection: modulate copy of color_only, write to projection
+            // surface (never mutating color_only, `KisColorSmudgeStrategyLightness.cpp:175-196`).
+            let co = color_only_buf[idx];
+            let hp = heightmap_buf[idx];
+            let out = modulate_lightness_by_gray(co, hp.r, hp.a, 1.0);
+            surface.set_pixel(dpx as usize, dpy as usize, out);
+        }
+    }
+
+    *ctx.mask_buf = mask.into_data();
+    *last_pos = Some((cx, cy));
+    *ctx.dab_index = ctx.dab_index.wrapping_add(1);
+}
+
 #[cfg(test)]
 mod fusion_oracle_tests {
     use super::*;
@@ -1654,6 +2265,238 @@ mod parallel_parity_tests {
                     check_combo(&params, comp_op, false);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lightness_strategy_tests {
+    use super::*;
+    use crate::paintops::{ColorSmudgeBrush, PaintOp};
+    use crate::pen::PenSample;
+    use crate::tip::{BrushApplication, GrayTile, RgbaTile, SampledTip, TipKind};
+    use crate::Stabilization;
+    use std::sync::Arc;
+
+    fn make_lightness_brush(
+        gray_u8: u8,
+        pt: f32,
+        pt_mode: PaintThicknessMode,
+        paint_op_app: BrushApplication,
+    ) -> ColorSmudgeBrush {
+        let mut bytes = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..16 * 16 {
+            bytes.extend_from_slice(&[gray_u8, gray_u8, gray_u8, 255]);
+        }
+        let rgba = RgbaTile {
+            width: 16,
+            height: 16,
+            data: Arc::from(bytes),
+        };
+        let sampled = SampledTip {
+            bitmap: GrayTile::from_fn(16, 16, |_, _| 1.0),
+            color_bitmap: Some(rgba),
+            kind: TipKind::Image,
+            application: paint_op_app,
+            auto_midpoint: false,
+            midpoint: 127,
+            brightness: 0.0,
+            contrast: 0.0,
+            ..SampledTip::default()
+        };
+        let base = crate::paintops::PixelBrushParams {
+            size: 32.0,
+            spacing: 0.2,
+            opacity: 1.0,
+            color: Rgba::rgb(0.8, 0.2, 0.2),
+            brush_type: BrushType::Predefined,
+            sampled,
+            stabilization: Stabilization::off(),
+            ..crate::paintops::PixelBrushParams::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            mode: SmudgeMode::Smearing,
+            smear_alpha: true,
+            smudge_rate: 0.5,
+            color_rate: 0.8,
+            opacity: 1.0,
+            paint_thickness: pt,
+            paint_thickness_mode: pt_mode,
+            ..ColorSmudgeParams::default()
+        };
+        ColorSmudgeBrush::new(params).with_base(Box::new(base))
+    }
+
+    fn run_stroke(brush: &mut ColorSmudgeBrush, pts: &[(f32, f32)]) -> crate::Image {
+        let mut img = crate::Image::new(200, 120, Rgba::rgb(0.4, 0.5, 0.6));
+        for &(x, y) in pts {
+            brush.line_to(
+                &mut img,
+                &PenSample {
+                    pos: (x, y),
+                    pressure: 1.0,
+                    ..PenSample::mouse(x, y)
+                },
+            );
+        }
+        img
+    }
+
+    #[test]
+    fn neutral_gray_modulation_preserves_hsl_lightness() {
+        let src = Rgba::rgb(0.8, 0.2, 0.2);
+        let l0 = crate::color::get_lightness_hsl([src.r, src.g, src.b]);
+        // Exact 0.5 heightmap gray is exact identity.
+        let out_half = modulate_lightness_by_gray(src, 0.5, 1.0, 1.0);
+        assert!(
+            (crate::color::get_lightness_hsl([out_half.r, out_half.g, out_half.b]) - l0).abs()
+                < 1e-5
+        );
+        // 127/255 ≈ 0.498 is within 0.01 lightness of identity.
+        let out_127 = modulate_lightness_by_gray(src, 127.0 / 255.0, 1.0, 1.0);
+        assert!(
+            (crate::color::get_lightness_hsl([out_127.r, out_127.g, out_127.b]) - l0).abs() < 0.01
+        );
+    }
+
+    #[test]
+    fn high_and_low_gray_tips_brighten_and_darken_stroke() {
+        let pts = [(50.0, 60.0), (70.0, 60.0), (90.0, 60.0), (110.0, 60.0)];
+        let mut hi = make_lightness_brush(
+            250,
+            1.0,
+            PaintThicknessMode::Overlay,
+            BrushApplication::LightnessMap,
+        );
+        let mut lo = make_lightness_brush(
+            5,
+            1.0,
+            PaintThicknessMode::Overlay,
+            BrushApplication::LightnessMap,
+        );
+        let hi_img = run_stroke(&mut hi, &pts);
+        let lo_img = run_stroke(&mut lo, &pts);
+        // Sample stroke interior away from edge and outside initial dab anchor.
+        let hi_px = hi_img.get(95, 60);
+        let lo_px = lo_img.get(95, 60);
+        let hi_l = crate::color::get_lightness_hsl([hi_px.r, hi_px.g, hi_px.b]);
+        let lo_l = crate::color::get_lightness_hsl([lo_px.r, lo_px.g, lo_px.b]);
+        assert!(
+            hi_l > lo_l + 0.05,
+            "light heightmap should brighten vs dark: hi_l={hi_l} lo_l={lo_l}"
+        );
+    }
+
+    #[test]
+    fn paint_thickness_modes_and_values_affect_overlay_adjustment_and_output() {
+        // Exact formula checks (KisColorSmudgeStrategyLightness.cpp:165-169):
+        assert_eq!(
+            overlay_heightmap_opacity(PaintThicknessMode::Overwrite, 0.5, 0.25, 1.0),
+            1.0
+        );
+        let want_lerp = (0.5 - 0.01) + (1.0 - (0.5 - 0.01)) * 0.25;
+        assert!(
+            (overlay_heightmap_opacity(PaintThicknessMode::Overlay, 0.5, 0.25, 1.0)
+                - want_lerp as f32)
+                .abs()
+                < 1e-5
+        );
+
+        let pts = [(40.0, 60.0), (65.0, 60.0), (90.0, 60.0), (115.0, 60.0)];
+        let mut ov_full = make_lightness_brush(
+            230,
+            1.0,
+            PaintThicknessMode::Overlay,
+            BrushApplication::LightnessMap,
+        );
+        let mut ov_thin = make_lightness_brush(
+            230,
+            0.25,
+            PaintThicknessMode::Overlay,
+            BrushApplication::LightnessMap,
+        );
+        let mut ow_full = make_lightness_brush(
+            230,
+            1.0,
+            PaintThicknessMode::Overwrite,
+            BrushApplication::LightnessMap,
+        );
+        let a = run_stroke(&mut ov_full, &pts).get(95, 60);
+        let b = run_stroke(&mut ov_thin, &pts).get(95, 60);
+        let c = run_stroke(&mut ow_full, &pts).get(95, 60);
+        assert!(
+            (a.r - b.r).abs() + (a.g - b.g).abs() > 1e-3,
+            "Overlay pt 0.25 differs from 1.0"
+        );
+        assert!(
+            (a.r - c.r).abs() + (a.g - c.g).abs() > 1e-4 || (b.r - c.r).abs() > 1e-4,
+            "mode changes output"
+        );
+    }
+
+    #[test]
+    fn alpha_mask_never_allocates_heightmap_buffer() {
+        let mut brush = make_lightness_brush(
+            128,
+            1.0,
+            PaintThicknessMode::Overlay,
+            BrushApplication::AlphaMask,
+        );
+        assert_eq!(brush.heightmap_buffer_len(), 0);
+        run_stroke(&mut brush, &[(40.0, 50.0), (80.0, 50.0), (120.0, 50.0)]);
+        assert_eq!(
+            brush.heightmap_buffer_len(),
+            0,
+            "AlphaMask never allocates heightmap"
+        );
+
+        let mut lbrush = make_lightness_brush(
+            220,
+            1.0,
+            PaintThicknessMode::Overlay,
+            BrushApplication::LightnessMap,
+        );
+        run_stroke(&mut lbrush, &[(40.0, 50.0), (80.0, 50.0)]);
+        assert!(
+            lbrush.heightmap_buffer_len() > 0,
+            "Lightness allocates lazy heightmap"
+        );
+        lbrush.reset_stroke();
+        assert_eq!(
+            lbrush.heightmap_buffer_len(),
+            0,
+            "reset_stroke clears lazy buffers"
+        );
+    }
+
+    #[test]
+    fn lightness_clipped_edge_dabs_do_not_panic_and_modify_canvas() {
+        for start in [
+            (3.0, 4.0),
+            (-10.0, -5.0),
+            (195.0, 2.0),
+            (192.0, 115.0),
+            (205.0, 125.0),
+        ] {
+            let mut brush = make_lightness_brush(
+                240,
+                0.6,
+                PaintThicknessMode::Overlay,
+                BrushApplication::LightnessMap,
+            );
+            let img = run_stroke(
+                &mut brush,
+                &[
+                    start,
+                    (start.0 + 12.0, start.1 + 3.0),
+                    (start.0 + 24.0, start.1 + 5.0),
+                ],
+            );
+            assert!(img.data.iter().any(|p| (p.r - 0.4).abs() > 1e-4
+                || (p.g - 0.5).abs() > 1e-4
+                || (p.b - 0.6).abs() > 1e-4));
         }
     }
 }
