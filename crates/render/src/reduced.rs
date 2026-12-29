@@ -14,7 +14,11 @@
 //! premultiplied space keeps anti-aliased/transparent edges from darkening or
 //! desaturating when the result is composited over white.
 
-use crita_brush_engine::{Image, Rgba, Surface};
+#[cfg(test)]
+use crita_brush_engine::Surface;
+use crita_brush_engine::{Image, Rgba};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 /// A half-open pixel rectangle, `[x0, x1) × [y0, y1)`, in canvas pixels.
 /// `x0 > x1` or `y0 > y1` is empty. Signed so a region may extend past the
@@ -89,6 +93,44 @@ pub fn snap_to_cells(rect: PixelRect, origin: PixelRect, factor: u32) -> PixelRe
 /// Pixels outside `image` count as transparent, so a region that reaches past
 /// the document gets the expected empty margin. The result is straight-alpha
 /// RGBA; the averaging itself is premultiplied.
+fn reduce_row(image: &Image, region: PixelRect, f: i32, ty: i32, dst: &mut [Rgba]) {
+    let (iw, ih) = (image.width as i32, image.height as i32);
+    let out_w = dst.len() as i32;
+    let cy0 = region.y0 + ty * f;
+    let sy0 = cy0.max(region.y0);
+    let sy1 = (cy0 + f).min(region.y1);
+    for tx in 0..out_w {
+        let cx0 = region.x0 + tx * f;
+        let sx0 = cx0.max(region.x0);
+        let sx1 = (cx0 + f).min(region.x1);
+        let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for sy in sy0..sy1 {
+            for sx in sx0..sx1 {
+                // Pixels outside the image are transparent but still part of
+                // the region: they are counted, not skipped.
+                let p = if sx >= 0 && sy >= 0 && sx < iw && sy < ih {
+                    image.data[sy as usize * image.width + sx as usize]
+                } else {
+                    Rgba::TRANSPARENT
+                };
+                r += p.r * p.a;
+                g += p.g * p.a;
+                b += p.b * p.a;
+                a += p.a;
+            }
+        }
+        let count = ((sx1 - sx0).max(0) * (sy1 - sy0).max(0)) as f32;
+        let inv = if count > 0.0 { 1.0 / count } else { 0.0 };
+        let a = a * inv;
+        let (r, g, b) = if a > 1e-8 {
+            (r * inv / a, g * inv / a, b * inv / a)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        dst[tx as usize] = Rgba { r, g, b, a };
+    }
+}
+
 pub fn reduce_by_factor(image: &Image, region: PixelRect, factor: u32) -> Image {
     let f = factor.max(1) as i32;
     if region.is_empty() {
@@ -97,41 +139,19 @@ pub fn reduce_by_factor(image: &Image, region: PixelRect, factor: u32) -> Image 
     let out_w = ((region.width() + f - 1) / f) as usize;
     let out_h = ((region.height() + f - 1) / f) as usize;
     let mut out = Image::new(out_w, out_h, Rgba::TRANSPARENT);
-    let (iw, ih) = (image.width() as i32, image.height() as i32);
+
+    #[cfg(feature = "parallel")]
+    if out_w * out_h >= 65_536 && out_h > 1 {
+        out.data
+            .par_chunks_mut(out_w)
+            .enumerate()
+            .for_each(|(ty, row)| reduce_row(image, region, f, ty as i32, row));
+        return out;
+    }
+
     for ty in 0..out_h as i32 {
-        let cy0 = region.y0 + ty * f;
-        let sy0 = cy0.max(region.y0);
-        let sy1 = (cy0 + f).min(region.y1);
-        for tx in 0..out_w as i32 {
-            let cx0 = region.x0 + tx * f;
-            let sx0 = cx0.max(region.x0);
-            let sx1 = (cx0 + f).min(region.x1);
-            let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    // Pixels outside the image are transparent but still part
-                    // of the region: they are counted, not skipped.
-                    let p = if sx >= 0 && sy >= 0 && sx < iw && sy < ih {
-                        image.get(sx as usize, sy as usize)
-                    } else {
-                        Rgba::TRANSPARENT
-                    };
-                    r += p.r * p.a;
-                    g += p.g * p.a;
-                    b += p.b * p.a;
-                    a += p.a;
-                }
-            }
-            let count = ((sx1 - sx0).max(0) * (sy1 - sy0).max(0)) as f32;
-            let inv = if count > 0.0 { 1.0 / count } else { 0.0 };
-            let a = a * inv;
-            let (r, g, b) = if a > 1e-8 {
-                (r * inv / a, g * inv / a, b * inv / a)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            out.set_pixel(tx as usize, ty as usize, Rgba { r, g, b, a });
-        }
+        let row = &mut out.data[ty as usize * out_w..(ty as usize + 1) * out_w];
+        reduce_row(image, region, f, ty, row);
     }
     out
 }
@@ -274,5 +294,46 @@ mod tests {
             PixelRect::new(0, 0, 4, 4)
         );
         assert!(snap_to_cells(PixelRect::new(20, 20, 22, 22), origin, 4).is_empty());
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_reduce_by_factor_matches_reduce_row_bit_exact_on_odd_and_outside_regions() {
+        let mut img = Image::new(1024, 1024, Rgba::TRANSPARENT);
+        for y in 0..1024 {
+            for x in 0..1024 {
+                img.data[y * 1024 + x] = Rgba {
+                    r: ((x * 13 + y * 7) % 255) as f32 / 255.0,
+                    g: ((x * 3 + y * 11) % 255) as f32 / 255.0,
+                    b: ((x ^ y) % 255) as f32 / 255.0,
+                    a: (((x * y) % 251) as f32) / 255.0,
+                };
+            }
+        }
+        for (region, factor) in [
+            (PixelRect::new(-33, -21, 1067, 1031), 2u32), // ~550*527 > 65_536, outside image + odd dims
+            (PixelRect::new(17, 23, 1045, 987), 4u32),    // outside right/bottom + odd cells
+            (PixelRect::new(5, 7, 105, 95), 3u32),        // small serial path check
+        ] {
+            let out = reduce_by_factor(&img, region, factor);
+            let ow = out.width;
+            let oh = out.height;
+            let mut expected = Image::new(ow, oh, Rgba::TRANSPARENT);
+            for ty in 0..oh as i32 {
+                reduce_row(
+                    &img,
+                    region,
+                    factor as i32,
+                    ty,
+                    &mut expected.data[ty as usize * ow..(ty as usize + 1) * ow],
+                );
+            }
+            for (a, b) in out.data.iter().zip(&expected.data) {
+                assert_eq!(a.r.to_bits(), b.r.to_bits());
+                assert_eq!(a.g.to_bits(), b.g.to_bits());
+                assert_eq!(a.b.to_bits(), b.b.to_bits());
+                assert_eq!(a.a.to_bits(), b.a.to_bits());
+            }
+        }
     }
 }

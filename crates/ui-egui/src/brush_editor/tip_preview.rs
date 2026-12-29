@@ -204,7 +204,8 @@ pub(crate) fn rasterize_text(text: &str, px: f32) -> Option<GrayTile> {
 
 /// Finds a system font file to rasterise the Text tab. Tries a few well-known
 /// paths per OS; the first that reads wins.
-fn load_system_font() -> Option<Vec<u8>> {
+fn load_system_font() -> Option<&'static [u8]> {
+    static FONT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
     const CANDIDATES: &[&str] = &[
         "/System/Library/Fonts/Supplemental/Arial.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
@@ -214,7 +215,8 @@ fn load_system_font() -> Option<Vec<u8>> {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
     ];
-    CANDIDATES.iter().find_map(|p| std::fs::read(p).ok())
+    FONT.get_or_init(|| CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()))
+        .as_deref()
 }
 
 pub(crate) fn brush_tip_preview(tip: &BrushTip) -> egui::ColorImage {

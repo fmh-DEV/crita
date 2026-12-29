@@ -607,6 +607,7 @@ mod craft_tree_tests {
         let mut h = egui_kittest::Harness::builder()
             .allow_missing_glyphs()
             .with_accessibility_check(false)
+            .with_max_steps(16)
             .with_size(eframe::egui::vec2(380.0, 1500.0))
             .with_context_setup(install_runtime)
             .build_ui_state(

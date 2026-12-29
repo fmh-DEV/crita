@@ -190,7 +190,7 @@ struct EntriesKey {
 
 /// Max new thumbnails decoded from disk per frame (the rest load next frame,
 /// which `request_repaint`s).
-const THUMB_BUDGET: u32 = 6;
+const THUMB_BUDGET: u32 = 2;
 
 impl Default for AssetManagerState {
     fn default() -> Self {

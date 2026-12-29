@@ -111,10 +111,12 @@ pub struct BrushAssets {
     /// skips re-inflating 27–75 MB XML text chunks and re-parsing roxmltree on
     /// every preset switch (bitmaps inside stay `Arc`-shared).
     preset_cache: PresetCache,
+    user_meta_dirty_since: Option<std::time::Instant>,
 }
 
 type PresetKey = (PathBuf, u64, u64);
 
+const USER_META_FLUSH_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_CACHED_PRESETS: usize = 8;
 const MAX_PRESET_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
@@ -313,6 +315,7 @@ impl BrushAssets {
             internal_root: None,
             generation: 0,
             preset_cache: PresetCache::default(),
+            user_meta_dirty_since: None,
         }
     }
 
@@ -459,6 +462,29 @@ impl BrushAssets {
     pub fn save_user_meta(&self) {
         if let Err(e) = self.catalog.user_meta().save(&self.data.user_meta_path()) {
             eprintln!("brush assets: could not save user_meta: {e}");
+        }
+    }
+
+    fn mark_user_meta_dirty(&mut self) {
+        if self.user_meta_dirty_since.is_none() {
+            self.user_meta_dirty_since = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Flushes deferred `user_meta` immediately and clears the dirty timer.
+    pub fn flush_user_meta(&mut self) {
+        self.user_meta_dirty_since = None;
+        self.save_user_meta();
+    }
+
+    /// Per-frame debounce flush (`USER_META_FLUSH_DELAY`): writes at most once
+    /// after 2 s of deferred `apply_kpp`/`mark_used` activity instead of on
+    /// every preset click.
+    pub fn flush_user_meta_if_due(&mut self) {
+        if let Some(since) = self.user_meta_dirty_since {
+            if since.elapsed() >= USER_META_FLUSH_DELAY {
+                self.flush_user_meta();
+            }
         }
     }
 
@@ -667,7 +693,7 @@ impl BrushAssets {
                 hit.is_compatible = is_compatible;
                 if is_compatible {
                     self.catalog.mark_used(id, now_unix());
-                    self.save_user_meta();
+                    self.mark_user_meta_dirty();
                 }
                 return Ok(hit);
             }
@@ -676,7 +702,7 @@ impl BrushAssets {
             Ok((preset, report)) => {
                 if is_compatible {
                     self.catalog.mark_used(id, now_unix());
-                    self.save_user_meta();
+                    self.mark_user_meta_dirty();
                 }
                 // Typed dispatch (ADR-0002): a Color Smudge preset installs both
                 // its smudge params and the decoded base brush (tip/texture).
@@ -719,7 +745,7 @@ impl BrushAssets {
     /// Marks an asset used (updates the "recent" ordering) and persists.
     pub fn mark_used(&mut self, id: &AssetId) {
         self.catalog.mark_used(id, now_unix());
-        self.save_user_meta();
+        self.mark_user_meta_dirty();
         self.bump();
     }
 
@@ -909,6 +935,14 @@ fn resource_roots(bases: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+impl Drop for BrushAssets {
+    fn drop(&mut self) {
+        if self.user_meta_dirty_since.is_some() {
+            self.save_user_meta();
+        }
+    }
 }
 
 impl Default for BrushAssets {
@@ -1192,6 +1226,84 @@ mod tests {
                 .any(|e| e.name == "ink"),
             "tip do pack reaparece após restart"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mark_used_and_apply_kpp_defer_user_meta_save_until_flush() {
+        let root = temp("deferred_user_meta");
+        let tips = root.join("tips");
+        let presets = root.join("paintoppresets");
+        std::fs::create_dir_all(&tips).unwrap();
+        std::fs::create_dir_all(&presets).unwrap();
+        write_png(
+            &tips.join("cache_tip.png"),
+            4,
+            4,
+            &[
+                0, 64, 128, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            ],
+        );
+        let xml = r#"<Preset name="CachePreset" paintopid="paintbrush">
+            <param name="brush_definition" type="string"><![CDATA[<Brush type="png_brush" filename="cache_tip.png" spacing="0.1" scale="1"/>]]></param>
+        </Preset>"#;
+        let kpp_path = presets.join("cache_preset.kpp");
+        {
+            let file = std::fs::File::create(&kpp_path).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 4, 4);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.add_text_chunk("preset".to_string(), xml.to_string())
+                .unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[128u8; 16]).unwrap();
+        }
+        let data = crita_assets::DataDir::at(root.join("data"));
+        let meta_path = data.user_meta_path();
+        let mut assets = BrushAssets::with_data_dir(data);
+        assets.scan_external_dir(&tips, "tips");
+        assets.scan_external_dir(&presets, "presets");
+        let entry = assets
+            .list(AssetKind::BrushPreset, "", None)
+            .into_iter()
+            .find(|e| e.paintop_id.as_deref() == Some("paintbrush"))
+            .expect("preset indexed");
+
+        assert!(!meta_path.exists(), "no user_meta written on scan");
+        assets.mark_used(&entry.id);
+        assert!(
+            assets.user_meta_dirty_since.is_some(),
+            "mark_used marks dirty timer"
+        );
+        assert!(
+            !meta_path.exists(),
+            "mark_used must NOT write user_meta synchronously"
+        );
+
+        let applied = assets.apply_kpp(&entry.id, "defaultbrush").unwrap();
+        assert!(applied.is_compatible);
+        assert!(assets.user_meta_dirty_since.is_some());
+        assert!(
+            !meta_path.exists(),
+            "apply_kpp cache-hit/miss must defer write"
+        );
+
+        // Debounce delay not elapsed yet -> still nothing on disk.
+        assets.flush_user_meta_if_due();
+        assert!(assets.user_meta_dirty_since.is_some() && !meta_path.exists());
+
+        // Backdated timer -> flush_user_meta_if_due writes once and clears flag.
+        assets.user_meta_dirty_since = Some(std::time::Instant::now() - USER_META_FLUSH_DELAY);
+        assets.flush_user_meta_if_due();
+        assert!(assets.user_meta_dirty_since.is_none() && meta_path.exists());
+
+        // Subsequent apply_kpp (cache hit branch also marks dirty) defers again and explicit flush writes.
+        let _ = assets.apply_kpp(&entry.id, "defaultbrush").unwrap();
+        assert!(assets.user_meta_dirty_since.is_some());
+        assets.flush_user_meta();
+        assert!(assets.user_meta_dirty_since.is_none());
+
+        drop(assets);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

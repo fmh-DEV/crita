@@ -237,15 +237,14 @@ impl CritaApp {
 
         ui.separator();
 
-        // Keep cache bounded to live layer ids.
-        let live_ids: std::collections::HashSet<crita_engine::LayerId> =
-            self.document.layers.iter().map(|l| l.id).collect();
+        // Keep cache bounded to live layer ids (no per-frame HashSet alloc).
+        let layers = &self.document.layers;
         self.layers_ui
             .thumb_cache
-            .retain(|id, _| live_ids.contains(id));
+            .retain(|id, _| layers.iter().any(|l| l.id == *id));
         self.layers_ui
             .thumb_revs
-            .retain(|id, _| live_ids.contains(id));
+            .retain(|id, _| layers.iter().any(|l| l.id == *id));
 
         // Display top-to-bottom (topmost layer first), while `doc.layers`
         // remains bottom-to-top for compositing.

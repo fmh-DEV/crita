@@ -26,13 +26,17 @@ pub fn prefilter_padded_region(image: &Image, padded: PixelRect, window: u32) ->
         return Image::new(1, 1, Rgba::TRANSPARENT);
     }
     let (pw, ph) = (p.width() as usize, p.height() as usize);
-    let mut sub = Image::new(pw, ph, Rgba::TRANSPARENT);
+    let mut data = Vec::with_capacity(pw * ph);
     for y in 0..ph {
         let sy = p.y0 as usize + y;
         let src_start = sy * image.width + p.x0 as usize;
-        let dst_start = y * pw;
-        sub.data[dst_start..dst_start + pw].copy_from_slice(&image.data[src_start..src_start + pw]);
+        data.extend_from_slice(&image.data[src_start..src_start + pw]);
     }
+    let mut sub = Image {
+        width: pw,
+        height: ph,
+        data,
+    };
     box_blur_premultiplied(&mut sub, window);
     sub
 }
@@ -40,20 +44,13 @@ pub fn prefilter_padded_region(image: &Image, padded: PixelRect, window: u32) ->
 /// Separable box blur of `image` by `window` (clamped to `>=1`), done **in
 /// place** in premultiplied space with edges clamped. Keeps dimensions (a
 /// low-pass prefilter, not a downsample), with only `O(max(w, h)*COL_TILE)`
-/// scratch buffers (reused across blocks).
+/// scratch buffers (reused across blocks; premultiply fused into horizontal pass).
 pub fn box_blur_premultiplied(image: &mut Image, window: u32) {
     let r = (window.max(1) as i32 / 2).max(1);
     let (w, h) = (image.width, image.height);
     if w == 0 || h == 0 {
         return;
     }
-    // To premultiplied, in place.
-    for px in image.data.iter_mut() {
-        px.r *= px.a;
-        px.g *= px.a;
-        px.b *= px.a;
-    }
-
     // Horizontal pass: row-major prefix sums, one row at a time. Disjoint rows
     // via `par_chunks_mut` when `parallel` (per-worker prefix/line scratch).
     #[cfg(feature = "parallel")]
@@ -65,7 +62,12 @@ pub fn box_blur_premultiplied(image: &mut Image, window: u32) {
                 for x in 0..w {
                     let p = row[x];
                     let prev = prefix[x];
-                    prefix[x + 1] = [prev[0] + p.r, prev[1] + p.g, prev[2] + p.b, prev[3] + p.a];
+                    prefix[x + 1] = [
+                        prev[0] + p.r * p.a,
+                        prev[1] + p.g * p.a,
+                        prev[2] + p.b * p.a,
+                        prev[3] + p.a,
+                    ];
                 }
                 for (x, slot) in line.iter_mut().enumerate().take(w) {
                     let lo = (x as i32 - r).max(0) as usize;
@@ -102,7 +104,7 @@ pub fn box_blur_premultiplied(image: &mut Image, window: u32) {
     #[cfg(feature = "parallel")]
     if w * h >= PARALLEL_BLUR_MIN_PIXELS && w > 1 {
         let rows: Vec<&mut [Rgba]> = image.data.chunks_exact_mut(w).collect();
-        vertical_blur_parallel(rows, r);
+        vertical_blur_parallel(rows, r, rayon::current_num_threads().max(1));
     } else {
         vertical_blur_serial(image, w, h, r);
     }
@@ -122,7 +124,12 @@ fn horizontal_blur_serial(data: &mut [Rgba], w: usize, h: usize, r: i32) {
         for x in 0..w {
             let p = data[row_base + x];
             let prev = prefix[x];
-            prefix[x + 1] = [prev[0] + p.r, prev[1] + p.g, prev[2] + p.b, prev[3] + p.a];
+            prefix[x + 1] = [
+                prev[0] + p.r * p.a,
+                prev[1] + p.g * p.a,
+                prev[2] + p.b * p.a,
+                prev[3] + p.a,
+            ];
         }
         for (x, slot) in line.iter_mut().enumerate().take(w) {
             let lo = (x as i32 - r).max(0) as usize;
@@ -209,19 +216,24 @@ struct ParallelTileScratch {
 }
 
 #[cfg(feature = "parallel")]
-fn vertical_tile_block(rows: &mut [&mut [Rgba]], r: i32, s: &mut ParallelTileScratch) {
+fn vertical_tile_block_range(
+    rows: &mut [&mut [Rgba]],
+    tx0: usize,
+    tw: usize,
+    r: i32,
+    s: &mut ParallelTileScratch,
+) {
     let h = rows.len();
-    if h == 0 || rows[0].is_empty() {
+    if h == 0 || tw == 0 {
         return;
     }
-    let tw = rows[0].len();
     s.prefix.resize((h + 1) * tw, [0.0; 4]);
     s.acc[..tw].fill([0.0; 4]);
     s.prefix[..tw].fill([0.0; 4]);
     for (y, row) in rows.iter().enumerate() {
         let next_base = (y + 1) * tw;
         for (dx, slot) in s.prefix[next_base..next_base + tw].iter_mut().enumerate() {
-            let p = row[dx];
+            let p = row[tx0 + dx];
             let prev = s.acc[dx];
             let next = [prev[0] + p.r, prev[1] + p.g, prev[2] + p.b, prev[3] + p.a];
             s.acc[dx] = next;
@@ -242,7 +254,7 @@ fn vertical_tile_block(rows: &mut [&mut [Rgba]], r: i32, s: &mut ParallelTileScr
                 (a[3] - b[3]) / n,
             ];
         }
-        for (dx, dst) in row[..tw].iter_mut().enumerate() {
+        for (dx, dst) in row[tx0..tx0 + tw].iter_mut().enumerate() {
             let a = s.line[dx];
             let alpha = a[3];
             let (rr, gg, bb) = if alpha > 1e-8 {
@@ -261,18 +273,21 @@ fn vertical_tile_block(rows: &mut [&mut [Rgba]], r: i32, s: &mut ParallelTileScr
 }
 
 #[cfg(feature = "parallel")]
-fn vertical_blur_parallel(mut rows: Vec<&mut [Rgba]>, r: i32) {
+fn vertical_blur_parallel(mut rows: Vec<&mut [Rgba]>, r: i32, max_leaves: usize) {
     if rows.is_empty() || rows[0].is_empty() {
         return;
     }
     let row_w = rows[0].len();
-    if row_w <= COL_TILE {
+    if max_leaves <= 1 || row_w <= COL_TILE {
         let mut s = ParallelTileScratch {
             prefix: Vec::new(),
             line: [[0.0; 4]; COL_TILE],
             acc: [[0.0; 4]; COL_TILE],
         };
-        vertical_tile_block(&mut rows, r, &mut s);
+        for tx0 in (0..row_w).step_by(COL_TILE) {
+            let tw = COL_TILE.min(row_w - tx0);
+            vertical_tile_block_range(&mut rows, tx0, tw, r, &mut s);
+        }
         return;
     }
     let mid = row_w / 2;
@@ -283,9 +298,11 @@ fn vertical_blur_parallel(mut rows: Vec<&mut [Rgba]>, r: i32) {
         left.push(l);
         right.push(rt);
     }
+    let l_leaves = max_leaves / 2;
+    let r_leaves = max_leaves - max_leaves / 2;
     rayon::join(
-        || vertical_blur_parallel(left, r),
-        || vertical_blur_parallel(right, r),
+        || vertical_blur_parallel(left, r, l_leaves),
+        || vertical_blur_parallel(right, r, r_leaves),
     );
 }
 

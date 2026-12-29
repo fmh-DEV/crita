@@ -160,6 +160,7 @@ pub struct BrushEditor {
     /// GrayTile/dense tip compares by `Arc` pointer, so this is cheap and
     /// allocation-free — no giant `format!` per frame).
     preview_params: Option<PixelBrushParams>,
+    preview_last_build: Option<std::time::Instant>,
     fade_link: bool,
     soft_drag: Option<usize>,
     /// True while `tip_ui` renders the Masked Brush's secondary tip with
@@ -335,6 +336,7 @@ impl Default for BrushEditor {
             selected_sensor: SensorId::Pressure,
             preview: None,
             preview_params: None,
+            preview_last_build: None,
             fade_link: true,
             soft_drag: None,
             tip_size_locked: false,
@@ -380,7 +382,7 @@ impl Default for BrushEditor {
             texture_name: String::new(),
             texture_summary_tex: None,
             texture_subtab: TextureSubtab::default(),
-            gallery_budget: 6,
+            gallery_budget: 2,
             gallery_thumbs: std::collections::HashMap::new(),
         }
     }
@@ -519,7 +521,7 @@ impl BrushEditor {
 
     pub fn show(&mut self, ui: &mut egui::Ui, preview: &PixelBrushParams) {
         // Reset the per-frame gallery thumbnail budget.
-        self.gallery_budget = 6;
+        self.gallery_budget = 2;
         // Keep the Painting Mode lock in sync with the Masked Brush state.
         self.sync_painting_mode_lock();
         ui.add_space(4.0);
@@ -841,7 +843,28 @@ impl BrushEditor {
     }
 
     fn preview(&mut self, ui: &mut egui::Ui, params: &PixelBrushParams) {
-        if self.preview.is_none() || self.preview_params.as_ref() != Some(params) {
+        const PREVIEW_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+        let dirty = self.preview.is_none() || self.preview_params.as_ref() != Some(params);
+        let should_build = if !dirty {
+            false
+        } else if self.preview.is_none() {
+            true
+        } else {
+            match self.preview_last_build {
+                None => true,
+                Some(t) => {
+                    let elapsed = t.elapsed();
+                    if elapsed >= PREVIEW_MIN_INTERVAL {
+                        true
+                    } else {
+                        ui.ctx()
+                            .request_repaint_after(PREVIEW_MIN_INTERVAL - elapsed);
+                        false
+                    }
+                }
+            }
+        };
+        if should_build {
             let (w, h) = (300usize, 84usize);
             let mut p = params.clone();
             // Preview: sem coleta do canvas (o canvas do preview é vazio e o
@@ -879,6 +902,7 @@ impl BrushEditor {
                 }
             }
             self.preview_params = Some(params.clone());
+            self.preview_last_build = Some(std::time::Instant::now());
         }
         ui.label("preview: pressure 10% → 100%");
         if let Some(tex) = &self.preview {

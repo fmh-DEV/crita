@@ -774,6 +774,7 @@ impl CritaApp {
     }
 
     pub(crate) fn tick_stats(&mut self, ctx: &egui::Context) {
+        self.brush_editor.assets.flush_user_meta_if_due();
         // Runs once per frame from dock end-of-frame: track active frame
         // intervals (excluding the 500 ms idle timer repaints) and drain the
         // `RasterSource::read` counters accumulated since the last tick.
