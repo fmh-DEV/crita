@@ -280,6 +280,20 @@ impl PaintOp for ColorSmudgeBrush {
             let seg_dy = y - seg_start.1;
             let seg_len = seg_dx.hypot(seg_dy);
             let prev_sample = self.state.metrics.last_sample().unwrap_or(*sample);
+            // Krita `KisBrushBasedPaintOp::effectiveSpacing` uses the rotated tip
+            // AABB (`characteristicSize`) × `spacing` — anisotropic when
+            // `Spacing/Isotropic` is off. Probe `dynamics` on a cloned `metrics`
+            // so the live RNG/sensor accumulators are never advanced twice.
+            let aniso_step = base.map(|b| {
+                if crate::paintops::pixel::dynamics::distance_spacing_enabled(&b.airbrush) {
+                    let mut peek = self.state.metrics.clone();
+                    let input = peek.register_dab(sample);
+                    let dyn_ = crate::paintops::pixel::dynamics::dynamics(b, &input, &mut peek);
+                    crate::paintops::pixel::dynamics::spacing_for(b, &dyn_, &input, &peek)
+                } else {
+                    (1.0e9, 1.0e9)
+                }
+            });
             let ColorSmudgeState {
                 stroke,
                 last_pos,
@@ -293,7 +307,7 @@ impl PaintOp for ColorSmudgeBrush {
                 color_only_buf,
                 ..
             } = &mut self.state;
-            stroke.line_to(step, x, y, |dx, dy| {
+            let mut paint_dab_at = |dx: f32, dy: f32| {
                 let t = if seg_len > 1e-6 {
                     ((dx - seg_start.0).hypot(dy - seg_start.1) / seg_len).clamp(0.0, 1.0)
                 } else {
@@ -341,7 +355,11 @@ impl PaintOp for ColorSmudgeBrush {
                     &mut ctx,
                     &mut scratch,
                 );
-            });
+            };
+            match aniso_step {
+                Some((sx, sy)) => stroke.line_to_aniso(sx, sy, x, y, &mut paint_dab_at),
+                None => stroke.line_to(step, x, y, &mut paint_dab_at),
+            }
         } else {
             let ColorSmudgeState {
                 stroke,
@@ -1035,5 +1053,100 @@ mod cs_curve_tests {
         let (cr, cr_op) = eval_color_rate(&params, &curves);
         assert_eq!(cr, 0.0);
         assert_eq!(cr_op, 0.0);
+    }
+
+    fn aniso_test_brush(
+        size: f32,
+        bw: u32,
+        bh: u32,
+        spacing: f32,
+        angle: f32,
+        isotropic: bool,
+    ) -> ColorSmudgeBrush {
+        let sampled = crate::tip::SampledTip {
+            bitmap: crate::tip::GrayTile::from_fn(bw, bh, |_, _| 1.0),
+            kind: crate::tip::TipKind::Image,
+            ..crate::tip::SampledTip::default()
+        };
+        let mut base = crate::paintops::PixelBrushParams {
+            size,
+            spacing,
+            brush_type: crate::tip::BrushType::Predefined,
+            sampled,
+            isotropic_spacing: isotropic,
+            ..crate::paintops::PixelBrushParams::default()
+        };
+        base.tip.angle = angle;
+        base.tip.ratio = 1.0;
+        base.tip.auto_spacing = false;
+        let cs = ColorSmudgeParams {
+            krita_engine: true,
+            size,
+            spacing,
+            ..ColorSmudgeParams::default()
+        };
+        ColorSmudgeBrush::new(cs).with_base(Box::new(base))
+    }
+
+    #[test]
+    fn m01_rotated_tip_spacing_is_anisotropic_horizontal_vs_vertical() {
+        let angle = 4.712_39f32; // <Brush angle="4.71239"> (270 deg)
+        let mut b = aniso_test_brush(100.0, 200, 140, 0.06, angle, false);
+        let mut img = crate::surface::Image::new(500, 400, Rgba::rgb(1.0, 1.0, 1.0));
+        b.reset_stroke();
+        b.line_to(&mut img, &PenSample::mouse(150.0, 160.0));
+        b.line_to(&mut img, &PenSample::mouse(350.0, 160.0));
+        let h_dabs = b.state.dab_index;
+        assert!(
+            (44..=50).contains(&h_dabs),
+            "expected ~47 horizontal dabs, got {h_dabs}"
+        );
+
+        let mut b2 = aniso_test_brush(100.0, 200, 140, 0.06, angle, false);
+        let mut img2 = crate::surface::Image::new(500, 400, Rgba::rgb(1.0, 1.0, 1.0));
+        b2.reset_stroke();
+        b2.line_to(&mut img2, &PenSample::mouse(160.0, 150.0));
+        b2.line_to(&mut img2, &PenSample::mouse(160.0, 350.0));
+        let v_dabs = b2.state.dab_index;
+        assert!(
+            (31..=36).contains(&v_dabs),
+            "expected ~33 vertical dabs, got {v_dabs}"
+        );
+        assert!(
+            h_dabs > v_dabs + 10,
+            "horizontal uses narrow 4.2px axis ({h_dabs} vs {v_dabs})"
+        );
+    }
+
+    #[test]
+    fn m09_rotated_tip_short_segment_fires_one_painted_dab() {
+        let angle = 4.712_39f32;
+        let mut b = aniso_test_brush(196.0, 196, 124, 0.24, angle, false);
+        let mut img = crate::surface::Image::new(500, 320, Rgba::rgb(1.0, 1.0, 1.0));
+        b.reset_stroke();
+        b.line_to(&mut img, &PenSample::mouse(150.0, 160.0));
+        b.line_to(&mut img, &PenSample::mouse(197.0, 160.0));
+        assert_eq!(
+            b.state.dab_index, 1,
+            "47px segment > 29.76px step must paint 1 dab"
+        );
+    }
+
+    #[test]
+    fn isotropic_spacing_flag_keeps_axes_equal_counts() {
+        let angle = 4.712_39f32;
+        let mut b = aniso_test_brush(100.0, 200, 140, 0.06, angle, true);
+        let mut img = crate::surface::Image::new(500, 400, Rgba::rgb(1.0, 1.0, 1.0));
+        b.reset_stroke();
+        b.line_to(&mut img, &PenSample::mouse(150.0, 160.0));
+        b.line_to(&mut img, &PenSample::mouse(350.0, 160.0));
+        let h_dabs = b.state.dab_index;
+
+        let mut b2 = aniso_test_brush(100.0, 200, 140, 0.06, angle, true);
+        let mut img2 = crate::surface::Image::new(500, 400, Rgba::rgb(1.0, 1.0, 1.0));
+        b2.reset_stroke();
+        b2.line_to(&mut img2, &PenSample::mouse(160.0, 150.0));
+        b2.line_to(&mut img2, &PenSample::mouse(160.0, 350.0));
+        assert_eq!(b2.state.dab_index, h_dabs);
     }
 }

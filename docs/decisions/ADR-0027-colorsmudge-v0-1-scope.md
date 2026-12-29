@@ -176,3 +176,51 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   deferred to a dedicated spacing task. Also `memileo 01` `.gih` has `sel1:random`
   (`rank1:5`), whose random sub-tip sequence uses Krita's `KisRandomSource` (not
   bit-identical to Crita's RNG).
+
+## Follow-up (2026-12-29): anisotropic rotated-AABB spacing wired into ColorSmudge
+
+- **Closed:** anisotropic rotated-AABB dab spacing (the remaining out-of-scope
+  spacing gap identified in the previous follow-up). `ColorSmudgeBrush::line_to`
+  (`colorsmudge/mod.rs`) now reuses `pixel::dynamics::dynamics` + `spacing_for`
+  (which calls `effective_spacing_px_ratio_rot`, the same rotated-AABB
+  `characteristicSize` used by `PixelBrush`) on a **cloned `metrics` probe** (zero
+  extra RNG/sensor accumulation on the live stroke) and steps with
+  `StrokeState::line_to_aniso` whenever `params.krita_engine` and `tip_base` are
+  present (all Krita strategies: Mask/MaskLegacy and Lightness). `base.is_none()`
+  and legacy `krita_engine == false` keep `StrokeState::line_to` (golden
+  `tests/golden/stroke.ppm` untouched). Airbrush distance-spacing override still
+  disables distance dabs via `distance_spacing_enabled`. Isotropic spacing
+  (`step_x == step_y` or `isotropic_spacing = true`) delegates inside
+  `line_to_aniso` to `line_to`.
+- Effective horizontal steps verified: `memileo 01` (`100×70` at angle
+  `4.71239` rad) steps at **`4.2 px`** horizontally (`6.0 px` vertically) instead
+  of `6.0 px` everywhere (~47 painted dabs on a 200 px horizontal stroke vs 33 on a
+  200 px vertical stroke); `memileo 09` (`196×124` at `4.71239` rad) steps at
+  **`29.76 px`** horizontally (`47.04 px` vertically), firing 1 painted dab on
+  `(150,160)->(197,160)` instead of 0.
+- **Official 57-case `krita_parity` strict gate:** 57 pass / 0 fail with the full
+  scope applied to all `krita_engine` brushes with `tip_base` (AlphaMask
+  `cs_new_smearing` 0.0019 MAE, `cs_new_dulling` 0.0117, `cs_textured` 0.0015,
+  `cs_legacy_smearing` 0.0009, `cs_legacy_dulling` 0.0001 — all `pass`).
+- **Live parity numbers** (freshly restarted Krita `6.0.2.1`, `/render` `brush_size`
+  `100.0` / `196.0` / `35.000002`, `500×320`, white bg, fg `(30,80,220)`, pressure 1.0;
+  MAE RGB on 8-bit PNG and whole-canvas mean per-channel `|255-p|/255` `cov_ratio`,
+  BEFORE = `ce5a136` and AFTER measured against the **same** Krita PNGs from that
+  session — `m01` has a `sel1:random` `.gih` rank so Krita's own random draws vary
+  between fresh strokes/sessions):
+  - Full line `(150,160)->(350,160)` MAE / `cov_ratio` (BEFORE → AFTER):
+    - `memileo 01`: `0.00820 → 0.00409` (`0.8942 → 1.0027`); core `(240..260,150..170)`
+      Rec.709 lum `K=0.4333, C=0.5033 → K=0.4333, C=0.4258`.
+    - `memileo 09`: `0.02935 → 0.02050` (`0.9489 → 1.0179`).
+    - `memileo 05`: `0.00232 → 0.00232` (`1.0354 → 1.0411`, near-square `74×72` tip).
+  - `memileo 01` `N = 1, 2, 5, 10, 20, 33` (`x1 = 150 + 6N`) MAE (BEFORE → AFTER):
+    N=1 `0.00084 → 0.00070`, N=2 `0.00106 → 0.00080`, N=5 `0.00205 → 0.00171`,
+    N=10 `0.00348 → 0.00204` (`cov` `0.7920 → 0.9835`), N=20 `0.00660 → 0.00286`
+    (`cov` `0.8386 → 0.9779`), N=33 `0.01001 → 0.00493` (`cov` `0.8606 → 0.9650`).
+  - `memileo 09` micro-ramp: N=1 `(150→197)` `0.03756 → 0.01222` (`cov` `0.0000 → 1.0281`);
+    N=2 `0.02023 → 0.02280` (`cov` `0.7018 → 1.3095`, incremental frame overlap
+    phase shift); N=3 `0.03630 → 0.01726`; N=5 `0.03753 → 0.02130`.
+- Remaining out-of-scope ColorSmudge items are now only: `StrategyStamp`
+  (`ColorImage`/`IMAGESTAMP`/`GRADIENTMAP`), `OverlayMode`, and ColorSmudge
+  `TexturingMode::Lightness`/`Gradient` recolouring (plus Krita's `KisRandomSource`
+  exact PRNG draw sequence on `sel1:random` `.gih` ranks).

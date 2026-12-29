@@ -498,9 +498,11 @@ mod colorsmudge_engine_tests {
             ..ToolState::default()
         };
         st.brush.size = 20.0;
-        // Dense spacing so the 1 px move emits exactly one painted dab (the
-        // stroke's first dab only anchors, Krita `m_firstRun`).
-        st.brush.spacing = 0.02;
+        // Scalar step 20*0.03 = 0.6 px: above Krita's 0.5 px min floor and below
+        // 1 px so the 1 px move emits exactly one painted dab (the first dab only
+        // anchors, `m_firstRun`). `useAutoSpacing = 0` so auto-spacing doesn't apply.
+        st.brush.tip.auto_spacing = false;
+        st.brush.spacing = 0.03;
         st.brush.color_mix_mode = ColorMixMode::Pbm;
 
         let mut op = st.build_paint_op(1.0);
