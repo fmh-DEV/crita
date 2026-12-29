@@ -14,7 +14,8 @@ pub struct AssetMetadata {
     pub name: String,
     pub kind: AssetKind,
     /// The bitmap container (`.gbr`/`.gih`/`.pat`/`.png`); `Png` for `.kpp`
-    /// (a `.kpp` is a PNG carrying the preset XML).
+    /// (a PNG carrying preset XML) and for non-bitmap `.ggr` gradients (use
+    /// `kind` / `source`, never decode pixels from `format` for those).
     pub format: AssetFormat,
     /// Pixel width/height for bitmap kinds (0 for metadata-only kinds).
     pub width: u32,

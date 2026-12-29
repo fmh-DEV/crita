@@ -961,6 +961,67 @@ mod command_tests {
     }
 
     #[test]
+    fn asset_manager_gradient_binds_to_brush_and_presets_stay_untouched() {
+        let mut root = std::env::temp_dir();
+        root.push(format!("crita_app_grad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gradients");
+        std::fs::create_dir_all(&gdir).unwrap();
+        std::fs::write(
+            gdir.join("grad_one.ggr"),
+            b"GIMP Gradient\nName: One\n1\n0.0 0.3 1.0 0.1 0.2 0.9 1.0 0.8 0.1 0.3 1.0 0 0 0 0\n",
+        )
+        .unwrap();
+        let mut assets = crate::brush_assets::BrushAssets::with_data_dir(
+            crita_assets::DataDir::at(root.join("data")),
+        );
+        assets.scan_external_dir(&gdir, "g");
+        let entry = assets
+            .list(crita_assets::AssetKind::Gradient, "", None)
+            .into_iter()
+            .next()
+            .expect("indexed gradient");
+
+        let mut app = make();
+        assert!(
+            app.tools.brush.gradient.is_none(),
+            "fresh brush has no gradient"
+        );
+        app.brush_editor.assets = assets;
+        let mut apply = crate::asset_manager::AssetApply::None;
+        crate::asset_manager::apply_asset(
+            &entry.id,
+            &mut app.brush_editor.assets,
+            &mut app.asset_manager,
+            &mut apply,
+            "defaultbrush",
+        );
+        assert!(matches!(
+            apply,
+            crate::asset_manager::AssetApply::Applied { .. }
+        ));
+        app.apply_asset_to_brush(&entry.id);
+        let grad = app
+            .brush_editor
+            .opts
+            .gradient
+            .clone()
+            .expect("gradient bound on draft");
+        assert!(grad.stops.len() == 3);
+        // Dock end-of-frame commit (`set_brush`).
+        app.tools.set_brush(app.brush_editor.opts.clone());
+        assert_eq!(app.tools.brush.gradient.as_ref(), Some(&grad));
+        assert!(app.tools.physical_brush_params(1.0).gradient.is_some());
+
+        // Applying a preset (which carries `gradient: None` from `.kpp`) replaces
+        // the draft gradient rather than leaking the previous selection.
+        app.brush_editor.opts = crita_brush_engine::PixelBrushParams::default();
+        app.tools.set_brush(app.brush_editor.opts.clone());
+        assert!(app.tools.brush.gradient.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn select_tool_sets_the_active_tool() {
         let mut app = make();
         assert_eq!(app.tool, Tool::Brush);

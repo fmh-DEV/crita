@@ -3542,6 +3542,50 @@ mod stamp_strategy_tests {
     }
 
     #[test]
+    fn gradient_map_missing_gradient_matches_explicit_qt_red_bit_for_bit() {
+        // `kis_brush.cpp:631-636`: missing `d->cachedGradient` sets `color` to
+        // solid `Qt::red` (`gradientOpacity = 1`). With `b.gradient == None` our
+        // port takes that branch; it must match an opaque red gradient exactly
+        // for both cr > 0 and cr == 0 (where `eff_out` stays unscaled).
+        for cr in [0.0, 1.0] {
+            let (w, h, rgba) = halves_tip([40, 90, 180, 255], [220, 40, 30, 255]);
+            let red = Rgba::rgb(1.0, 0.0, 0.0);
+            let mut b_none = make_stamp_brush(
+                BrushApplication::GradientMap,
+                w,
+                h,
+                rgba.clone(),
+                1.0,
+                0.5,
+                cr,
+                None,
+            );
+            let mut b_red = make_stamp_brush(
+                BrushApplication::GradientMap,
+                w,
+                h,
+                rgba,
+                1.0,
+                0.5,
+                cr,
+                Some(ColorGradient::two_stop(red, red)),
+            );
+            assert!(b_none.params.krita_engine);
+            let mut img_none = Image::new(200, 200, Rgba::rgb(0.9, 0.85, 0.8));
+            let mut img_red = Image::new(200, 200, Rgba::rgb(0.9, 0.85, 0.8));
+            b_none.dab(&mut img_none, 100.0, 100.0, 1.0);
+            b_none.dab(&mut img_none, 108.0, 100.0, 1.0);
+            b_red.dab(&mut img_red, 100.0, 100.0, 1.0);
+            b_red.dab(&mut img_red, 108.0, 100.0, 1.0);
+            assert_eq!(img_none.data, img_red.data, "cr={cr} Qt::red fallback");
+            if cr > 0.0 {
+                let p = img_none.get(100, 100);
+                assert!(p.r > 0.9 && p.g < 0.2 && p.b < 0.2, "red stamp pixel {p:?}");
+            }
+        }
+    }
+
+    #[test]
     fn color_image_zero_color_rate_smears_without_stamp_color() {
         // Magenta stamp tip, yellow->blue source shift on canvas: smearing mixes
         // yellow/blue, never magenta.

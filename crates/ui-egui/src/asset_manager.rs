@@ -943,7 +943,7 @@ pub(crate) fn apply_asset(
             assets.mark_used(id);
             *apply = AssetApply::Applied { id: id.clone() };
         }
-        AssetKind::PaperTexture | AssetKind::Pattern => {
+        AssetKind::PaperTexture | AssetKind::Pattern | AssetKind::Gradient => {
             assets.mark_used(id);
             *apply = AssetApply::Applied { id: id.clone() };
         }

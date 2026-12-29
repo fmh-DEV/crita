@@ -50,6 +50,7 @@
 //! corrupt asset instead of unwrapping.
 
 pub mod format;
+pub mod gradient;
 
 pub mod bundle;
 pub mod kpp;
@@ -76,6 +77,7 @@ pub use bundle::{
 pub use cache::TipCache;
 pub use catalog::{AssetFilter, Catalog, ScanReport, ScanRoot};
 pub use format::{AssetFormat, DecodedImage, FormatError};
+pub use gradient::{load_ggr, parse_ggr};
 pub use id::AssetId;
 pub use kind::{AssetKind, AssetOrigin, BrushAssetKind};
 pub use kpp::{

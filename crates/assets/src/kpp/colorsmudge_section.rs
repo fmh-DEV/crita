@@ -10,12 +10,14 @@
 //! - `LIGHTNESSMAP` → `KisColorSmudgeStrategyLightness` (heightmap-based; **ported** in `krita.rs`).
 //! - `useNewEngine && ALPHAMASK` → `KisColorSmudgeStrategyMask` (ported in `krita.rs`).
 //! - `IMAGESTAMP` (ColorImage) or `GRADIENTMAP` → `KisColorSmudgeStrategyStamp`
-//!   (**not ported**).
+//!   (ported in `krita.rs` via `paint_stamp_dab`).
 //! - otherwise (`ALPHAMASK` with `useNewEngine=false`) →
 //!   `KisColorSmudgeStrategyMaskLegacy` (ported in `krita.rs` via `use_new_engine`).
 //!
-//! Presets with an unported strategy fall back to the Mask/MaskLegacy path and
-//! are reported explicitly in `KppImportReport::unsupported_fields`.
+//! All four strategies are ported; `.kpp` tip gradients are never a preset key
+//! (`kis_brush.cpp:437-450`) — `GradientMap` uses the canvas `CurrentGradient`
+//! (`kis_brush_option.cpp:50-58`), falling back to `Qt::red` when `gradient` is
+//! `None` (`kis_brush.cpp:631-636`).
 //!
 //! # PaintThickness (Krita 6.0.2.1, mapped)
 //!

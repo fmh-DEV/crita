@@ -303,3 +303,84 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   Only genuinely unported ColorSmudge items remain out of scope: `OverlayMode`,
   `TexturingMode::Lightness`/`Gradient` recolouring, and exact Krita
   `KisRandomSource` draw order on `.gih` `sel1:random` ranks.
+
+## Follow-up (2026-12-29): `GradientMap` end-to-end (`.ggr` parser + `CurrentGradient` binding)
+
+- **`.kpp` gradient binding (source-verified at `06190602`):** `.kpp` does **not**
+  store a tip gradient name. `KisBrush::toXML` / `predefinedBrushToXML` writes only
+  `type`, `filename`, `md5sum`, `spacing`, `useAutoSpacing`, `autoSpacingCoeff`,
+  `angle`, `scale`, `brushApplication` (`libs/brush/kis_brush.cpp:437-445`,
+  `KisBrush::toXML` `:448-450`), and `KisPredefinedBrushFactory::createBrushModelImpl`
+  (`libs/brush/kis_predefined_brush_factory.cpp:75-148`) reads no gradient key.
+  Instead `KisBrushOptionProperties::readOptionSettingResourceImpl`
+  (`plugins/paintops/libpaintop/kis_brush_option.cpp:50-58`) binds
+  `KoCanvasResource::CurrentGradient` via `cloneAndBakeVariableColors` +
+  `m_brush->setGradient(gradient)` when `m_brush->applyingGradient()`
+  (`brushApplication == GRADIENTMAP`, `kis_brush.cpp:308-311`). The `m_gradientOption`
+  of `KisColorSmudgeOp` (`kis_colorsmudgeop.cpp:208`, `KisGradientOption.cpp:20-25`)
+  is a different thing: it remaps **`paintColor`** via the active gradient for
+  colour-source dynamics, and `StrategyStamp` ignores `paintColor` in Step 2
+  (`DabColoringStrategyStamp::blendInColorRate` `Q_UNUSED(paintColor)`,
+  `KisColorSmudgeStrategyBase.cpp:76`).
+- **Parser + binding implemented:**
+  - `crates/assets/src/gradient.rs` (`parse_ggr` / `load_ggr`) parses GIMP
+    `.ggr` into `ColorGradient` with no `unwrap`/panic on malformed input:
+    exact 3-stop piecewise-linear representation for `INTERP_LINEAR` + `RGB`
+    segments (preserves `middleOffset` via the `colorT = 0.5` kink from
+    `LinearInterpolationStrategy::calcValueAt`, `KoSegmentGradient.cpp:748-770`),
+    constructor offset/middle clamping (`:355-381`), 64+64 subdivisions around
+    `middleOffset` for curved/sine/sphere (`:792-860`) or HSV-interpolated
+    segments (`:662-735`), u16 channel quantization (`:152-162`), and segment
+    validity check `0..=4` interp / `0..=2` color interp (`:609-614`,
+    `KoSegmentGradient.h:24-36`). All **18** `.ggr` files installed in this
+    machine's Krita `gradients/` folder parse cleanly (`0` failures).
+  - `Catalog` now indexes loose `.ggr` files in `scan_external` / `index_file`
+    as `AssetKind::Gradient` (previously `.ggr` failed the `AssetFormat`
+    bitmap gate and `Gradients` category never listed loose `.ggr` files).
+    `BrushAssets::load_gradient` decodes on selection (`load_ggr`), and gradient
+    thumbnails render a cached colour-ramp square instead of repeatedly trying
+    the bitmap tip cache.
+  - Asset Manager Apply on a `Gradient` asset binds it to
+    `brush_editor.opts.gradient` -> dock `tools.set_brush` ->
+    `ToolState::brush.gradient` -> `physical_brush_params` (shared by Pixel and
+    ColorSmudge `with_base`), which is Crita's `CurrentGradient` binding for
+    `params.gradient`. Presets are never altered by import: `.kpp` imports leave
+    `gradient: None`, applying a preset resets any previous gradient, and
+    `b.gradient == None` keeps Krita's `Qt::red` fallback (`kis_brush.cpp:631-636`)
+    — pinned bit-for-bit by unit test
+    `gradient_map_missing_gradient_matches_explicit_qt_red_bit_for_bit`.
+- **Live parity re-measurement** (clean restarted Krita `6.0.2.1` (`0619060`)
+  session driven through the parity bridge with a typed `/harness` job that
+  forces preset re-selection via an interleaved preset — verified Krita renders
+  of the same fixture are bit-identical (`MAE = 0.0`) across repeats and restarts;
+  self-authored `.kpp` fixtures loaded normally from `paintoppresets/` and
+  restored afterwards without touching original files or preset XML in RAM).
+  Fixture geometry: `500×320`, white bg, fg `(30,80,220)`, stroke
+  `(150,160)->(350,160)`, pressure `1.0`, tip `test pure grad.gbr` (`SK3.bundle`,
+  `258×148`, `BrushVersion="2"`, `scale = 96/258` so Krita `view.brushSize()` is
+  `96.000000` and Crita `base.size` is `96.0`). `MAE RGB` is whole-canvas mean
+  per-channel absolute difference / 255; `cov_ratio` is whole-canvas mean
+  per-channel `|255-p|/255` ratio Crita/Krita (same definitions as the Stamp
+  follow-up table above).
+
+  | `stamp_grad_G` variant / measurement | MAE RGB | `cov_ratio` |
+  |---|---|---|
+  | Old `f0196f3` (pre-`505c655`, harness `BG-Krita2` stops injected into `phys.gradient`, ADR line 291) | 0.04440 | 0.8526 |
+  | Re-measured `87a22ef` (post-`505c655`) with naive 2-stop `BG-Krita2` stops (midpoint omitted) | 0.00308 | 0.9464 |
+  | Re-measured `87a22ef` bare import (`b.gradient == None` → `Qt::red`) vs Krita whose active `CurrentGradient` is `BG-Krita2` | 0.03984 | 1.3676 |
+  | Re-measured `87a22ef` with `BG-Krita2` midpoint stop at `0.266667` injected | 0.00100 | 1.0066 |
+  | **This commit:** `BG-Krita2.ggr` parsed by `parse_ggr` into `base.gradient`, Krita `CurrentGradient = BG-Krita2.ggr` | **0.000996** | **1.0066** |
+  | **This commit:** `stamp_grad_G2` (Dulling `cr=0.8`, `sr=0.6`, `brushApplication="3"`) with parser `BG-Krita2.ggr` | **0.001353** | **1.0106** |
+  | **This commit:** curved/sine `zz_crita_tmp_curved.ggr` (3 segments: linear mid `0.30`; curved type 1 on `0.4..0.7` mid `0.55`; sine type 2 on `0.7..1.0` mid `0.85`) via parser, Krita `CurrentGradient` same `.ggr` | **0.001916** | **1.0034** |
+
+  `505c655` already fixed the GradientMap lightness source (`qGray` of curved
+  `brushTipImage` via `TipLightnessCurve` + `sample_adjusted_tip_gray`) and
+  `m_maskDab` alpha `gc.a` when `color_rate == 0` — re-measurement confirms MAE
+  drops **~44.6×** (`0.04440 → 0.000996`) once the real `BG-Krita2.ggr` midpoint
+  is parsed. Remaining ~0.001–0.002 residual is Krita's `KoCachedGradient`
+  256-entry nearest-index cache (`KoCachedGradient.h:35-42,60-65`, `cachedAt` at
+  `int(t*255+0.5)`) and RGBA16 `mixColorsOp` integer weights vs f32 stop sampling;
+  no Stamp rate/blit divergence. The `Qt::red` fallback row is not expected to
+  match a Krita session with a `CurrentGradient` set (that is the no-gradient
+  fallback only).
+

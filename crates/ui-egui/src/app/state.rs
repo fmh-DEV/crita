@@ -1105,6 +1105,11 @@ impl CritaApp {
         id: &crita_assets::AssetId,
     ) {
         match kind {
+            crita_assets::AssetKind::Gradient => {
+                if let Some(grad) = self.brush_editor.assets.load_gradient(id) {
+                    self.brush_editor.opts.gradient = Some(grad);
+                }
+            }
             crita_assets::AssetKind::Pattern
             | crita_assets::AssetKind::PaperTexture
             | crita_assets::AssetKind::Tone => {
@@ -1129,12 +1134,26 @@ impl CritaApp {
     }
 
     /// Applies an asset id from the Asset Manager to the active brush: a tip
-    /// becomes the sampled tip, a texture becomes the texture bitmap.
-    fn apply_asset_to_brush(&mut self, id: &crita_assets::AssetId) {
+    /// becomes the sampled tip, a texture becomes the texture bitmap, a
+    /// `.ggr` gradient becomes `PixelBrushParams::gradient` (Krita `CurrentGradient`
+    /// binding for `GradientMap` / gradient texturing; `.kpp` presets never
+    /// store a gradient name — `kis_brush_option.cpp:50-58`).
+    pub(crate) fn apply_asset_to_brush(&mut self, id: &crita_assets::AssetId) {
         let Some(entry) = self.brush_editor.assets.entry(id) else {
             return;
         };
         match entry.kind {
+            crita_assets::AssetKind::Gradient => {
+                if let Some(grad) = self.brush_editor.assets.load_gradient(id) {
+                    self.brush_editor.opts.gradient = Some(grad);
+                    let name = entry.name.clone();
+                    self.asset_manager
+                        .set_status(format!("Gradient applied: {name}"));
+                } else {
+                    self.asset_manager
+                        .set_status(format!("Could not load gradient '{}'", entry.name));
+                }
+            }
             crita_assets::AssetKind::BrushTip => {
                 let spacing = self.brush_editor.assets.suggested_spacing(id);
                 let name = entry.name.clone();

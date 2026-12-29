@@ -637,6 +637,17 @@ impl BrushAssets {
         Some(prepared.bitmap.clone())
     }
 
+    /// Loads a `.ggr` gradient asset into the engine's `ColorGradient`
+    /// (`KoAbstractGradient`). Pure file read + parse on selection (no dab-time
+    /// I/O); `None` when the asset is missing, not a gradient, or malformed.
+    pub fn load_gradient(&self, id: &AssetId) -> Option<crita_brush_engine::ColorGradient> {
+        let meta = self.catalog.get(id)?;
+        if meta.kind != AssetKind::Gradient {
+            return None;
+        }
+        crita_assets::load_ggr(&meta.source)
+    }
+
     pub fn thumbnail(&mut self, id: &AssetId, side: u32) -> Option<Thumbnail> {
         if let Some(t) = self.thumb_cache.get(id, side) {
             return Some(t);
@@ -649,6 +660,32 @@ impl BrushAssets {
         if kind == AssetKind::BrushPreset {
             let bytes = std::fs::read(&source).ok()?;
             let t = crita_assets::thumbnail_from_kpp_bytes(&bytes, side)?;
+            self.thumb_cache.put(id, &t);
+            return Some(t);
+        }
+        if kind == AssetKind::Gradient {
+            let g = self.load_gradient(id)?;
+            let n = side.max(1) as usize;
+            let mut rgba = vec![0u8; n * n * 4];
+            for x in 0..n {
+                let t = if n > 1 {
+                    x as f32 / (n - 1) as f32
+                } else {
+                    0.0
+                };
+                let c = g.sample(t);
+                let px = [
+                    (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+                for y in 0..n {
+                    let o = (y * n + x) * 4;
+                    rgba[o..o + 4].copy_from_slice(&px);
+                }
+            }
+            let t = crita_assets::Thumbnail { side, rgba };
             self.thumb_cache.put(id, &t);
             return Some(t);
         }
@@ -1152,6 +1189,45 @@ mod tests {
             .load_sampled(&AssetId::from_raw("nope"), BrushApplication::AlphaMask)
             .is_none());
         let _ = std::fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn load_gradient_parses_ggr_and_rejects_invalid_or_non_gradient() {
+        let root = temp("gradients");
+        let gdir = root.join("gradients");
+        std::fs::create_dir_all(&gdir).unwrap();
+        std::fs::write(
+            gdir.join("bg.ggr"),
+            b"GIMP Gradient\nName: TestBG\n1\n0.0 0.25 1.0 1 1 1 1 0 0 1 1 0 0 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(gdir.join("broken.ggr"), b"NOT GIMP\n").unwrap();
+        let mut assets = BrushAssets::with_data_dir(crita_assets::DataDir::at(root.join("data")));
+        assets.scan_external_dir(&gdir, "test");
+        let grads = assets.list(AssetKind::Gradient, "", None);
+        assert_eq!(grads.len(), 2, "both .ggr indexed as Gradient");
+        let ok_id = grads
+            .iter()
+            .find(|e| e.name.contains("bg"))
+            .map(|e| &e.id)
+            .expect("bg entry");
+        let bad_id = grads
+            .iter()
+            .find(|e| e.name.contains("broken"))
+            .map(|e| &e.id)
+            .expect("broken entry");
+        let g = assets.load_gradient(ok_id).expect("valid .ggr loads");
+        assert_eq!(g.stops.len(), 3, "linear segment with midpoint -> 3 stops");
+        assert!((g.stops[1].pos - 0.25).abs() < 1e-6);
+        assert!(
+            assets.thumbnail(ok_id, 16).is_some(),
+            "gradient ramp thumbnail"
+        );
+        assert!(assets.load_gradient(bad_id).is_none());
+        assert!(assets
+            .load_gradient(&AssetId::from_raw("missing"))
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

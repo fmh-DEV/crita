@@ -300,6 +300,21 @@ impl Catalog {
                     }
                     continue;
                 }
+                if ext == "ggr" {
+                    match self.index_file(
+                        &path,
+                        Some(AssetKind::Gradient),
+                        &lib,
+                        std::slice::from_ref(&root.tag),
+                    ) {
+                        Ok(()) => report.added += 1,
+                        Err(reason) => {
+                            report.skipped += 1;
+                            report.errors.push((path, reason));
+                        }
+                    }
+                    continue;
+                }
                 let Some(format) = AssetFormat::from_extension(&path) else {
                     continue;
                 };
@@ -356,8 +371,12 @@ impl Catalog {
         let name = stem(path);
         // A `.kpp` is a PNG container, so it indexes via the PNG header reader
         // (only the dims are read here; the preset XML is parsed on apply).
-        let is_kpp = ext_lower(path).as_deref() == Some("kpp");
-        let format = if is_kpp {
+        // `.ggr` is a text gradient (non-bitmap): indexed with `kind = Gradient`
+        // and no pixel dimensions; decoded lazily by `load_ggr` on selection.
+        let ext = ext_lower(path).unwrap_or_default();
+        let is_kpp = ext == "kpp";
+        let is_ggr = ext == "ggr";
+        let format = if is_kpp || is_ggr {
             AssetFormat::Png
         } else {
             AssetFormat::from_extension(path).ok_or_else(|| "unknown format".to_string())?
@@ -365,13 +384,15 @@ impl Catalog {
         let kind = kind_hint.unwrap_or_else(|| {
             if is_kpp {
                 AssetKind::BrushPreset
+            } else if is_ggr {
+                AssetKind::Gradient
             } else {
                 AssetKind::for_format(format)
             }
         });
         let (width, height, spacing_raw) = if kind.is_bitmap() {
             format::read_dimensions(path, &bytes).map_err(|e| e.to_string())?
-        } else if format == AssetFormat::Png {
+        } else if is_kpp && format == AssetFormat::Png {
             // `.kpp` (PNG container): header dims only, no XML parse.
             format::read_dimensions(path, &bytes).unwrap_or((0, 0, 1.0))
         } else {
