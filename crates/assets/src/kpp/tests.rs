@@ -3866,3 +3866,50 @@ fn standalone_kpp_uses_embedded_tip_and_texture_when_catalog_empty() {
         other => panic!("expected ColorSmudge, got {other:?}"),
     }
 }
+
+#[test]
+fn colorsmudge_merged_paint_maps_overlay_mode_without_warnings() {
+    let mut cat = Catalog::default();
+    for (raw, want) in [("true", true), ("false", false)] {
+        let xml = format!(
+            r#"<Preset name="CSOverlay" paintopid="colorsmudge">
+                <param name="MergedPaint" type="string">{raw}</param>
+                <param name="SmudgeRateUseNewEngine" type="string">true</param>
+                <param name="SmudgeRateMode" type="string">0</param>
+            </Preset>"#
+        );
+        let (preset, report) = map_preset_xml_typed(&xml, &mut cat, None).unwrap();
+        let ImportedPreset::ColorSmudge { params, .. } = preset else {
+            panic!("expected ColorSmudge preset");
+        };
+        assert_eq!(params.overlay_mode, want, "MergedPaint={raw}");
+        assert!(
+            report
+                .mapped_fields
+                .iter()
+                .any(|f| f == &format!("smudge overlay mode: {want}")),
+            "mapped_fields records overlay mode: {:?}",
+            report.mapped_fields
+        );
+        assert!(
+            !report.unmapped_keys.iter().any(|k| k == "MergedPaint"),
+            "MergedPaint key consumed"
+        );
+        assert!(
+            report.unsupported_fields.is_empty(),
+            "{:?}",
+            report.unsupported_fields
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    // Default when omitted is false (`KisSmudgeOverlayModeOptionData.h:21`).
+    let xml_default = r#"<Preset name="CSNoMerged" paintopid="colorsmudge">
+        <param name="SmudgeRateUseNewEngine" type="string">true</param>
+    </Preset>"#;
+    let (preset, _) = map_preset_xml_typed(xml_default, &mut cat, None).unwrap();
+    let ImportedPreset::ColorSmudge { params, .. } = preset else {
+        panic!("expected ColorSmudge preset");
+    };
+    assert!(!params.overlay_mode);
+}

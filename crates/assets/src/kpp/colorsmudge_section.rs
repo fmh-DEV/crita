@@ -198,6 +198,18 @@ pub(super) fn map_colorsmudge(
         ));
     }
 
+    // MergedPaint: OverlayMode checkbox. Krita `KisSmudgeOverlayModeOptionData::read`
+    // (`plugins/paintops/colorsmudge/KisSmudgeOverlayModeOptionData.cpp:14`) reads
+    // `setting->getBool("MergedPaint", false)` (default false at `.h:21`). It is
+    // passed to Mask/MaskLegacy/Stamp (`WithOverlay`) at `kis_colorsmudgeop.cpp:93-110`
+    // and ignored by `StrategyLightness` (`:87-90`).
+    if let Some(on) = px.bool("MergedPaint") {
+        cs.overlay_mode = on;
+        report
+            .mapped_fields
+            .push(format!("smudge overlay mode: {on}"));
+    }
+
     // ---- pressure/sensor curves for the four smudge-specific options --------
     // Krita `kis_colorsmudgeop.cpp:172,197-199`: each option is
     // `isChecked ? params.scalar * sizeLikeValue : fallback`. The scalars live

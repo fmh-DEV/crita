@@ -15,7 +15,7 @@ use crate::paintops::pixel::dynamics::{
 };
 use crate::paintops::{CutoffPolicy, PixelBrushParams, Texture};
 use crate::sensors::{SensorInput, StrokeMetrics};
-use crate::surface::{Rgba, Surface};
+use crate::surface::{Image, Rgba, Surface};
 use crate::tip::BrushType;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -464,6 +464,61 @@ fn composite_active_row(
     }
 }
 
+/// Step 3 final masked blit for a whole target surface (serial `rows_mut` +
+/// fallback). Used to mirror Step 3 into the projection overlay in
+/// `OverlayMode`, matching Krita's second `m_overlayPainter` in `dstPainters`
+/// (`KisColorSmudgeStrategyWithOverlay.cpp:62-70`, `KisColorSmudgeStrategyBase.cpp:251-260`).
+fn step3_blit_serial<S: ?Sized + Surface>(
+    target: &mut S,
+    p: &DabRowParams,
+    comp_op: Option<BrushCompositeOp>,
+    blend_buf: &[Rgba],
+    eff_buf: &[f32],
+    mh: usize,
+) {
+    let sw = target.width() as i32;
+    let sh = target.height() as i32;
+    let mw = p.mw;
+    let dst_left = p.dst_left;
+    let dst_top = p.dst_top;
+    let dst_y0 = dst_top.max(0) as usize;
+    let dst_y1 = (dst_top + mh as i32).min(sh).max(0) as usize;
+    if dst_y0 >= dst_y1 || sw <= 0 {
+        return;
+    }
+    let my_start = (dst_y0 as i32 - dst_top) as usize;
+    let row_count = dst_y1 - dst_y0;
+    if let Some((dst_rows, stride)) = target.rows_mut(dst_y0, dst_y1) {
+        for r in 0..row_count {
+            let dst_row = &mut dst_rows[r * stride..(r + 1) * stride];
+            let my = my_start + r;
+            let blend_row = &blend_buf[my * mw..(my + 1) * mw];
+            let eff_row = &eff_buf[my * mw..(my + 1) * mw];
+            composite_active_row(p, comp_op, blend_row, eff_row, dst_row);
+        }
+    } else {
+        for r in 0..row_count {
+            let my = my_start + r;
+            let dpy = (dst_y0 + r) as i32;
+            let mut step3_cache = MixCache::default();
+            for mx in 0..mw {
+                let eff = eff_buf[my * mw + mx];
+                if eff <= f32::EPSILON {
+                    continue;
+                }
+                let dpx = dst_left + mx as i32;
+                if dpx < 0 || dpy < 0 || dpx >= sw || dpy >= sh {
+                    continue;
+                }
+                let cur = target.get(dpx as usize, dpy as usize);
+                let blend = blend_buf[my * mw + mx];
+                let out = step3_pixel(cur, blend, eff, comp_op, p, &mut step3_cache);
+                target.set_pixel(dpx as usize, dpy as usize, out);
+            }
+        }
+    }
+}
+
 /// Weighted / averaged ink sampling for Dulling. Mirrors
 /// `KisColorSmudgeSampleUtils::sampleColor` blow-rect (`:152-156`) and the
 /// weighted (`WeightedSampleWrapper`) vs averaged (`AveragedSampleWrapper`)
@@ -593,6 +648,10 @@ pub(super) struct KritaDabCtx<'a> {
     pub(super) eff_buf: &'a mut Vec<f32>,
     /// Per-stroke texture offset (drawn once when `base.texture` is active).
     pub(super) tex_offset: &'a mut Option<(f32, f32)>,
+    /// Optional per-stroke projection overlay device for `OverlayMode`
+    /// (`MergedPaint`): seeded from the image projection snapshot by
+    /// `ColorSmudgeBrush` only when `params.overlay_mode` is true.
+    pub(super) overlay_buf: Option<&'a mut Image>,
 }
 
 /// One Color Smudge dab, faithful to `KisColorSmudgeOp::paintAt`: the first dab
@@ -762,9 +821,28 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     // When `dulling_rate_opacity == 0.0`, `composite_over`'s `sa` is exactly
     // 0.0: `avg.r/g/b` never contribute (`avg * 0.0 == 0.0`, and active mix with
     // `t == 0.0` returns `dst` early in `mix_colors_stable`), so skip the scan.
+    // OverlayMode source device is `image->projection()` overlay
+    // (`KisColorSmudgeStrategyWithOverlay.cpp:26-33`, `KisColorSmudgeSource.cpp:56-59`).
+    // When `overlay_mode == false`, `overlay` is `None` and every branch below
+    // takes the exact pre-existing layer/surface path with zero extra work.
+    let overlay = if params.overlay_mode {
+        ctx.overlay_buf.as_deref_mut()
+    } else {
+        None
+    };
     let dulling_avg = if params.mode == SmudgeMode::Dulling {
         Some(if rates.dulling_rate_opacity == 0.0 {
             Rgba::TRANSPARENT
+        } else if let Some(ob) = overlay.as_deref() {
+            // `sampleDullingColor` samples `srcSampleDevice` (`StrategyBase.cpp:192-196`).
+            sample_dulling_color(
+                ob,
+                src_left,
+                src_top,
+                &mask,
+                eff_smudge_radius,
+                params.use_new_engine,
+            )
         } else {
             sample_dulling_color(
                 surface,
@@ -842,6 +920,8 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
         #[cfg(feature = "parallel")]
         if use_par && row_y0 < row_y1 {
             if let Some((src_rows, stride)) = surface.rows(row_y0, row_y1) {
+                let ov_rows: Option<(&[Rgba], usize)> =
+                    overlay.as_deref().and_then(|ob| ob.rows(row_y0, row_y1));
                 ctx.blend_buf[..mw * mh]
                     .par_chunks_mut(mw)
                     .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
@@ -857,7 +937,11 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                             |px, py| {
                                 debug_assert!(px >= 0 && px < sw && py >= 0 && py < sh);
                                 debug_assert!(py >= row_y0 as i32 && py < row_y1 as i32);
-                                src_rows[(py as usize - row_y0) * stride + px as usize]
+                                if let Some((ovr, ovs)) = ov_rows {
+                                    ovr[(py as usize - row_y0) * ovs + px as usize]
+                                } else {
+                                    src_rows[(py as usize - row_y0) * stride + px as usize]
+                                }
                             },
                         );
                     });
@@ -871,6 +955,10 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
         let do_serial = true;
 
         if do_serial {
+            // `blendInBackgroundWithSmearing`/`WithDulling` initialize `dst` via
+            // `src->readBytes(dst->data(), dstRect)` (`StrategyBase.cpp:271,295`),
+            // so in OverlayMode BOTH `dst` and smear `src` come from projection.
+            let ov_ro: Option<&Image> = overlay.as_deref();
             for my in 0..mh {
                 let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
                 let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
@@ -881,7 +969,13 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                     &row_params,
                     blend_row,
                     eff_row,
-                    |px, py| surface.get(px as usize, py as usize),
+                    |px, py| {
+                        if let Some(ob) = ov_ro {
+                            ob.get(px as usize, py as usize)
+                        } else {
+                            surface.get(px as usize, py as usize)
+                        }
+                    },
                 );
             }
         }
@@ -951,6 +1045,14 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                 }
             }
         }
+    }
+
+    // `WithOverlay::finalPainters` also blits Step 3 into `m_imageOverlayDevice`
+    // (`KisColorSmudgeStrategyWithOverlay.cpp:52-69,88-104`) so intra-stroke
+    // projection reads accumulate this stroke's dabs; layer itself was written
+    // above and `image->projection()` is never overwritten out-of-band.
+    if let Some(ob) = overlay {
+        step3_blit_serial(ob, &row_params, comp_op, ctx.blend_buf, ctx.eff_buf, mh);
     }
 
     // Reclaim the mask scratch for the next dab (zero re-allocation).
@@ -1929,9 +2031,16 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
     // `sampleDullingColor` uses `WeightedSampleWrapper` (`StrategyBase.cpp:172-181`).
     // Skip sampling when `dulling_rate_opacity == 0.0` (composite opacity 0 is a
     // no-op on `blend`; Step 2 stamp color still applies per `:240-246`).
+    let overlay = if params.overlay_mode {
+        ctx.overlay_buf.as_deref_mut()
+    } else {
+        None
+    };
     let dulling_avg = if params.mode == SmudgeMode::Dulling {
         Some(if rates.dulling_rate_opacity == 0.0 {
             Rgba::TRANSPARENT
+        } else if let Some(ob) = overlay.as_deref() {
+            sample_dulling_color(ob, src_left, src_top, &mask, eff_smudge_radius, true)
         } else {
             sample_dulling_color(surface, src_left, src_top, &mask, eff_smudge_radius, true)
         })
@@ -1959,6 +2068,7 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
     };
 
     // Step 1 into `blend_buf` (+ `eff` = `m_maskDab` alpha incl. Texture/cutoff).
+    let ov_ro: Option<&Image> = overlay.as_deref();
     for my in 0..mh {
         let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
         let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
@@ -1969,7 +2079,13 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
             &step1_params,
             blend_row,
             eff_row,
-            |px, py| surface.get(px as usize, py as usize),
+            |px, py| {
+                if let Some(ob) = ov_ro {
+                    ob.get(px as usize, py as usize)
+                } else {
+                    surface.get(px as usize, py as usize)
+                }
+            },
         );
     }
 
@@ -2190,6 +2306,11 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
                 }
             }
         }
+    }
+
+    // OverlayMode Step 3 mirror into projection overlay (`m_overlayPainter`).
+    if let Some(ob) = overlay {
+        step3_blit_serial(ob, &step1_params, comp_op, ctx.blend_buf, ctx.eff_buf, mh);
     }
 
     *ctx.mask_buf = mask.into_data();
@@ -2637,6 +2758,7 @@ mod fusion_oracle_tests {
                                     blend_buf: &mut blend_new,
                                     eff_buf: &mut eff_new,
                                     tex_offset: &mut tex_off_new,
+                                    overlay_buf: None,
                                 };
                                 paint_krita_dab(
                                     &params,
@@ -2658,6 +2780,7 @@ mod fusion_oracle_tests {
                                     blend_buf: &mut dummy_blend_ref,
                                     eff_buf: &mut dummy_eff_ref,
                                     tex_offset: &mut tex_off_ref,
+                                    overlay_buf: None,
                                 };
                                 reference_dab_three_pass(
                                     &params,
@@ -2759,6 +2882,7 @@ mod parallel_parity_tests {
                 blend_buf: &mut blend_buf,
                 eff_buf: &mut eff_buf,
                 tex_offset: &mut tex_offset,
+                overlay_buf: None,
             };
             paint_krita_dab(params, surface, &mut last_pos, x, y, 1.0, &mut ctx);
         }
@@ -3777,6 +3901,7 @@ mod stamp_strategy_tests {
                     blend_buf: &mut blend_buf,
                     eff_buf: &mut eff_buf,
                     tex_offset: &mut tex_offset,
+                    overlay_buf: None,
                 };
                 super::paint_stamp_dab(
                     &params,
@@ -3857,5 +3982,229 @@ mod stamp_strategy_tests {
             px_bits_eq_close(p, gc, 0.04),
             "qGray gradient index: got {p:?}, want ~{gc:?} (not HSL L=0.5)"
         );
+    }
+}
+
+#[cfg(test)]
+mod overlay_mode_tests {
+    use super::super::{ColorSmudgeBrush, ColorSmudgeParams, SmudgeMode};
+    use super::*;
+    use crate::tip::{BrushApplication, GrayTile, RgbaTile, SampledTip, TipKind};
+    use crate::Image;
+    use std::sync::Arc;
+
+    fn copy_check(p: ColorSmudgeParams) -> ColorSmudgeParams {
+        let moved = p;
+        let _ = p; // ColorSmudgeParams remains `Copy` with `overlay_mode: bool`.
+        moved
+    }
+
+    fn make_cs_brush(
+        app: BrushApplication,
+        new_engine: bool,
+        mode: SmudgeMode,
+        sr: f32,
+        cr: f32,
+        overlay_mode: bool,
+        proj: Option<Image>,
+    ) -> ColorSmudgeBrush {
+        let w = 32u32;
+        let h = 32u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&[200, 30, 40, 255]);
+        }
+        let sampled = SampledTip {
+            bitmap: GrayTile::from_fn(w, h, |_, _| 1.0),
+            color_bitmap: Some(RgbaTile {
+                width: w,
+                height: h,
+                data: Arc::from(rgba),
+            }),
+            kind: TipKind::Image,
+            application: app,
+            ..SampledTip::default()
+        };
+        let base = crate::paintops::PixelBrushParams {
+            size: 40.0,
+            spacing: 0.25,
+            opacity: 1.0,
+            color: Rgba::rgb(0.05, 0.2, 0.95),
+            brush_type: BrushType::Predefined,
+            sampled,
+            ..crate::paintops::PixelBrushParams::default()
+        };
+        let params = copy_check(ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: new_engine,
+            mode,
+            smear_alpha: true,
+            smudge_rate: sr,
+            max_smudge_rate: sr,
+            color_rate: cr,
+            opacity: 1.0,
+            overlay_mode,
+            ..ColorSmudgeParams::default()
+        });
+        let b = ColorSmudgeBrush::new(params).with_base(Box::new(base));
+        match proj {
+            Some(img) => b.with_overlay_source(img),
+            None => b,
+        }
+    }
+
+    /// Transparent active layer over an opaque red bottom layer; initial
+    /// projection = bottom layer pixels. Stroke moves right by 4 dabs.
+    fn run_stroke(
+        app: BrushApplication,
+        new_engine: bool,
+        mode: SmudgeMode,
+        overlay: bool,
+        attach_proj_even_if_off: bool,
+    ) -> Image {
+        let (w, h) = (200usize, 200usize);
+        let mut top = Image::new(w, h, Rgba::TRANSPARENT);
+        let bottom = Image::new(w, h, Rgba::rgb(0.85, 0.12, 0.08));
+        let mut proj = Image::new(w, h, Rgba::TRANSPARENT);
+        for y in 0..h {
+            for x in 0..w {
+                proj.set_pixel(x, y, bottom.get(x, y));
+            }
+        }
+        let proj_arg = if overlay || attach_proj_even_if_off {
+            Some(proj)
+        } else {
+            None
+        };
+        let mut b = make_cs_brush(app, new_engine, mode, 0.8, 0.0, overlay, proj_arg);
+        for x in [70.0, 86.0, 102.0, 118.0] {
+            b.dab(&mut top, x, 100.0, 1.0);
+        }
+        top
+    }
+
+    #[test]
+    fn smearing_overlay_drags_bottom_color_into_transparent_top_layer() {
+        for new_engine in [true, false] {
+            let off = run_stroke(
+                BrushApplication::AlphaMask,
+                new_engine,
+                SmudgeMode::Smearing,
+                false,
+                false,
+            );
+            let off_with_src = run_stroke(
+                BrushApplication::AlphaMask,
+                new_engine,
+                SmudgeMode::Smearing,
+                false,
+                true,
+            );
+            assert_eq!(
+                off.data, off_with_src.data,
+                "overlay_mode=false must ignore overlay_source"
+            );
+            assert!(
+                off.data.iter().all(|p| p.a <= 1e-6),
+                "with MergedPaint=false and color_rate=0 nothing smears off an empty layer"
+            );
+
+            let on = run_stroke(
+                BrushApplication::AlphaMask,
+                new_engine,
+                SmudgeMode::Smearing,
+                true,
+                false,
+            );
+            let dragged: Vec<&Rgba> = on.data.iter().filter(|p| p.a > 0.05).collect();
+            assert!(
+                !dragged.is_empty(),
+                "MergedPaint=true smears lower-layer ink onto top layer"
+            );
+            assert!(
+                dragged.iter().any(|p| p.r > 0.5 && p.r > p.b * 2.0),
+                "dragged pixels carry bottom-layer red, got e.g. {:?}",
+                dragged.first()
+            );
+        }
+    }
+
+    #[test]
+    fn dulling_overlay_samples_dulling_color_from_projection() {
+        for new_engine in [true, false] {
+            let off = run_stroke(
+                BrushApplication::AlphaMask,
+                new_engine,
+                SmudgeMode::Dulling,
+                false,
+                false,
+            );
+            assert!(
+                off.data.iter().all(|p| p.a <= 1e-6),
+                "Legacy/New Mask dulling off smears layer only"
+            );
+            let on = run_stroke(
+                BrushApplication::AlphaMask,
+                new_engine,
+                SmudgeMode::Dulling,
+                true,
+                false,
+            );
+            assert!(
+                on.data.iter().any(|p| p.a > 0.05 && p.r > 0.4 && p.r > p.b * 2.0),
+                "Dulling MergedPaint=true samples bottom color from projection (new_engine={new_engine})"
+            );
+        }
+    }
+
+    #[test]
+    fn stamp_smearing_overlay_reads_projection_source() {
+        let off = run_stroke(
+            BrushApplication::ColorImage,
+            true,
+            SmudgeMode::Smearing,
+            false,
+            false,
+        );
+        assert!(off.data.iter().all(|p| p.a <= 1e-6));
+        let on = run_stroke(
+            BrushApplication::ColorImage,
+            true,
+            SmudgeMode::Smearing,
+            true,
+            false,
+        );
+        assert!(
+            on.data.iter().any(|p| p.a > 0.05 && p.r > 0.4),
+            "StrategyStamp (WithOverlay) MergedPaint=true smears from projection"
+        );
+    }
+
+    #[test]
+    fn lightness_strategy_ignores_overlay_mode_like_krita() {
+        let app = BrushApplication::LightnessMap;
+        let (w, h) = (200usize, 200usize);
+        let mut a = Image::new(w, h, Rgba::rgb(0.5, 0.55, 0.6));
+        let mut b_img = Image::new(w, h, Rgba::rgb(0.5, 0.55, 0.6));
+        // Non-uniform grey stroke so Lightness smearing has something to move.
+        for y in 70..130 {
+            for x in 40..100 {
+                let c = Rgba::rgb(0.9, 0.9, 0.9);
+                a.set_pixel(x, y, c);
+                b_img.set_pixel(x, y, c);
+            }
+        }
+        let proj = Image::new(w, h, Rgba::rgb(0.95, 0.1, 0.1));
+        let mut b_off = make_cs_brush(app, true, SmudgeMode::Smearing, 0.7, 0.4, false, None);
+        let mut b_on = make_cs_brush(app, true, SmudgeMode::Smearing, 0.7, 0.4, true, Some(proj));
+        for x in [120.0, 130.0, 140.0] {
+            b_off.dab(&mut a, x, 100.0, 1.0);
+            b_on.dab(&mut b_img, x, 100.0, 1.0);
+        }
+        assert_eq!(
+            a.data, b_img.data,
+            "StrategyLightness does not receive useOverlayMode in Krita"
+        );
+        let _ = copy_check(ColorSmudgeParams::default());
     }
 }

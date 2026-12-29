@@ -605,9 +605,34 @@ impl CritaApp {
                     curves.smudge_rate.is_checked = false;
                 }
             }
-            return tools.build_paint_op(1.0);
+            let overlay_proj = self.overlay_projection_snapshot_for(&tools);
+            return tools.build_paint_op_with_overlay(1.0, overlay_proj);
         }
-        self.tools.build_paint_op(1.0)
+        let overlay_proj = self.overlay_projection_snapshot_for(&self.tools);
+        self.tools.build_paint_op_with_overlay(1.0, overlay_proj)
+    }
+
+    /// Snapshots `self.canvas` (the composited layer projection mirror) ONLY
+    /// when the active brush is a Krita-engine ColorSmudge with `OverlayMode`
+    /// (`MergedPaint`) enabled (`KisColorSmudgeStrategyWithOverlay.cpp:26-33`
+    /// reads `image->projection()`). `None` — zero clone/allocation — otherwise.
+    pub(crate) fn overlay_projection_snapshot_for(
+        &self,
+        tools: &crita_engine::ToolState,
+    ) -> Option<crita_brush_engine::Image> {
+        if tools.engine_id == "colorsmudge"
+            && tools
+                .colorsmudge
+                .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
+        {
+            Some(crita_brush_engine::Image {
+                width: self.canvas.width,
+                height: self.canvas.height,
+                data: self.canvas.data.clone(),
+            })
+        } else {
+            None
+        }
     }
 
     /// The brush exactly as the canvas paints with it: physical size,

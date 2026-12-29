@@ -1022,6 +1022,57 @@ mod command_tests {
     }
 
     #[test]
+    fn current_brush_attaches_canvas_projection_only_when_overlay_mode_on() {
+        use crita_brush_engine::{Image, Rgba};
+        let mut app = make();
+        app.tools.engine_id = "colorsmudge".to_owned();
+        let cs = crita_brush_engine::ColorSmudgeParams {
+            krita_engine: true,
+            overlay_mode: true,
+            mode: crita_brush_engine::SmudgeMode::Smearing,
+            smear_alpha: true,
+            smudge_rate: 0.9,
+            color_rate: 0.0,
+            opacity: 1.0,
+            ..crita_brush_engine::ColorSmudgeParams::default()
+        };
+        app.tools.colorsmudge = Some(cs);
+        // Put a strong red marker in the display projection mirror (`self.canvas`)
+        // that is NOT on the active layer: if `current_brush` passes `canvas` as
+        // the overlay source, ColorSmudge smearing with `color_rate = 0` pulls
+        // that red onto a fresh transparent surface.
+        for px in &mut app.canvas.data {
+            *px = Rgba::rgb(0.9, 0.1, 0.05);
+        }
+
+        assert!(app.overlay_projection_snapshot_for(&app.tools).is_some());
+        let mut off_cs = cs;
+        off_cs.overlay_mode = false;
+        app.tools.colorsmudge = Some(off_cs);
+        assert!(
+            app.overlay_projection_snapshot_for(&app.tools).is_none(),
+            "no snapshot when overlay_mode is false"
+        );
+
+        // With overlay_mode ON, build via current_brush and dab on empty surface.
+        app.tools.colorsmudge = Some(cs);
+        let mut op = app.current_brush();
+        let mut target = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
+        op.line_to(
+            &mut target,
+            &crita_brush_engine::PenSample::mouse(60.0, 60.0),
+        );
+        op.line_to(
+            &mut target,
+            &crita_brush_engine::PenSample::mouse(110.0, 60.0),
+        );
+        assert!(
+            target.data.iter().any(|p| p.a > 0.01 && p.r > p.b * 1.5),
+            "projection from canvas reaches ColorSmudgeBrush"
+        );
+    }
+
+    #[test]
     fn select_tool_sets_the_active_tool() {
         let mut app = make();
         assert_eq!(app.tool, Tool::Brush);
@@ -1370,7 +1421,6 @@ mod incremental_undo_tests {
 
         assert_eq!(app.canvas.data, pristine, "undo restaura tudo");
         assert_eq!(app.canvas.get(w - 3, h - 3), corner, "canto intacto");
-        let _ = (w, h);
     }
 }
 

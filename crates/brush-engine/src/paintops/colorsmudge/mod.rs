@@ -11,7 +11,7 @@ use crate::blend::mix;
 use crate::mask::AutoBrushMask;
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
-use crate::surface::{Rgba, Surface};
+use crate::surface::{Image, Rgba, Surface};
 
 /// Registry entry for this engine (ADR-0006).
 pub const FACTORY: PaintOpFactory = PaintOpFactory {
@@ -47,6 +47,10 @@ struct ColorSmudgeState {
     /// `reset_stroke` drops every box immediately.
     heightmap_buf: krita::SparseTileSurface,
     color_only_buf: krita::SparseTileSurface,
+    /// Projection overlay scratch for `OverlayMode` (`m_imageOverlayDevice`):
+    /// seeded from the caller's projection snapshot only when `overlay_mode`
+    /// is true, so non-overlay brushes allocate zero bytes here.
+    overlay_buf: Option<Image>,
 }
 
 impl Default for ColorSmudgeState {
@@ -64,6 +68,7 @@ impl Default for ColorSmudgeState {
             tex_offset: None,
             heightmap_buf: krita::SparseTileSurface::default(),
             color_only_buf: krita::SparseTileSurface::default(),
+            overlay_buf: None,
         }
     }
 }
@@ -81,6 +86,7 @@ impl ColorSmudgeState {
         self.tex_offset = None;
         self.heightmap_buf.clear();
         self.color_only_buf.clear();
+        self.overlay_buf = None;
     }
 }
 
@@ -95,6 +101,9 @@ pub struct ColorSmudgeBrush {
     /// `SmudgeRate*`/`ColorRate*`/`SmudgeRadius*`). `None` = the scalars apply
     /// verbatim (the manual sliders path).
     curves: Option<Box<ColorSmudgeCurves>>,
+    /// Projection snapshot supplied by the caller for `OverlayMode` strokes
+    /// (`image->projection()`). Consumed once into `state.overlay_buf`.
+    overlay_source: Option<Image>,
 }
 
 impl ColorSmudgeBrush {
@@ -104,6 +113,7 @@ impl ColorSmudgeBrush {
             state: ColorSmudgeState::default(),
             tip_base: None,
             curves: None,
+            overlay_source: None,
         }
     }
 
@@ -123,6 +133,20 @@ impl ColorSmudgeBrush {
     pub fn with_curves(mut self, curves: Box<ColorSmudgeCurves>) -> Self {
         self.curves = Some(curves);
         self
+    }
+
+    /// Supplies the image projection snapshot (`image->projection()`) used by
+    /// `OverlayMode` (`MergedPaint`) as its source device
+    /// (`KisColorSmudgeStrategyWithOverlay.cpp:26-33`). Consumed on the next
+    /// stroke's first dab when `params.overlay_mode` is true; ignored otherwise.
+    pub fn with_overlay_source(mut self, projection: Image) -> Self {
+        self.set_overlay_source(Some(projection));
+        self
+    }
+
+    pub fn set_overlay_source(&mut self, projection: Option<Image>) {
+        self.overlay_source = projection;
+        self.state.overlay_buf = None;
     }
 
     #[cfg(test)]
@@ -195,6 +219,9 @@ impl ColorSmudgeBrush {
     /// Stamps one dab at `(x, y)`: legacy deposit or the faithful Krita core.
     pub fn dab<S: ?Sized + Surface>(&mut self, surface: &mut S, x: f32, y: f32, pressure: f32) {
         if self.params.krita_engine {
+            if self.params.overlay_mode && self.state.overlay_buf.is_none() {
+                self.state.overlay_buf = self.overlay_source.take();
+            }
             let sample = PenSample {
                 pressure,
                 ..PenSample::mouse(x, y)
@@ -209,6 +236,7 @@ impl ColorSmudgeBrush {
                 tex_offset,
                 heightmap_buf,
                 color_only_buf,
+                overlay_buf,
                 ..
             } = &mut self.state;
             let input = metrics.register_dab(&sample);
@@ -222,6 +250,7 @@ impl ColorSmudgeBrush {
                 blend_buf: &mut *blend_buf,
                 eff_buf: &mut *eff_buf,
                 tex_offset: &mut *tex_offset,
+                overlay_buf: overlay_buf.as_mut(),
             };
             let mut scratch = krita::LightnessScratch {
                 heightmap: heightmap_buf,
@@ -267,6 +296,9 @@ impl PaintOp for ColorSmudgeBrush {
         let step = Self::step(&params, pressure);
         let (x, y) = sample.pos;
         if params.krita_engine {
+            if params.overlay_mode && self.state.overlay_buf.is_none() {
+                self.state.overlay_buf = self.overlay_source.take();
+            }
             let base = self.tip_base.as_deref();
             let curves = self.curves.as_deref();
             // Krita `KisPaintInformation::mix`: pressure (and tilt) are
@@ -305,6 +337,7 @@ impl PaintOp for ColorSmudgeBrush {
                 tex_offset,
                 heightmap_buf,
                 color_only_buf,
+                overlay_buf,
                 ..
             } = &mut self.state;
             let mut paint_dab_at = |dx: f32, dy: f32| {
@@ -340,6 +373,7 @@ impl PaintOp for ColorSmudgeBrush {
                     blend_buf: &mut *blend_buf,
                     eff_buf: &mut *eff_buf,
                     tex_offset: &mut *tex_offset,
+                    overlay_buf: overlay_buf.as_mut(),
                 };
                 let mut scratch = krita::LightnessScratch {
                     heightmap: heightmap_buf,

@@ -196,6 +196,18 @@ impl ToolState {
     /// ADR-0006). Non-`defaultbrush` engines use their factory; the Pixel
     /// engine uses [`physical_brush_params`](Self::physical_brush_params).
     pub fn build_paint_op(&self, dpi_scale: f32) -> Box<dyn PaintOp> {
+        self.build_paint_op_with_overlay(dpi_scale, None)
+    }
+
+    /// `build_paint_op` with an optional snapshot of the composited projection
+    /// (`image->projection()`) for ColorSmudge `OverlayMode` (`MergedPaint`).
+    /// The projection is attached only when `overlay_mode` is true, so normal
+    /// strokes pay zero snapshot/clone cost.
+    pub fn build_paint_op_with_overlay(
+        &self,
+        dpi_scale: f32,
+        overlay_projection: Option<crita_brush_engine::Image>,
+    ) -> Box<dyn PaintOp> {
         if self.engine_id == "colorsmudge" {
             // Krita `KisColorSmudgeOp`: the smudge-specific params come from the
             // preset (`colorsmudge`), while size/opacity/spacing/colour/mix and
@@ -214,6 +226,11 @@ impl ToolState {
             let mut brush = ColorSmudgeBrush::new(cs).with_base(Box::new(phys));
             if let Some(curves) = self.colorsmudge_curves.clone() {
                 brush = brush.with_curves(curves);
+            }
+            if cs.overlay_mode {
+                if let Some(proj) = overlay_projection {
+                    brush = brush.with_overlay_source(proj);
+                }
             }
             return Box::new(brush);
         }

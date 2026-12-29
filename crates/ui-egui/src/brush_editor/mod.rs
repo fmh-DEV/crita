@@ -513,6 +513,13 @@ impl BrushEditor {
                 }
             });
         }
+        ui.horizontal(|ui| {
+            changed |= crate::widgets::checkbox_sm(
+                ui,
+                &mut self.colorsmudge.overlay_mode,
+                t("Overlay mode"),
+            );
+        });
         if changed {
             self.colorsmudge.krita_engine = true;
             self.colorsmudge_dirty = true;

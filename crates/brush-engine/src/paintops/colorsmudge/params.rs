@@ -93,6 +93,11 @@ pub struct ColorSmudgeParams {
     pub paint_thickness: f32,
     /// `PaintThicknessThicknessMode` (default `Overlay`).
     pub paint_thickness_mode: PaintThicknessMode,
+    /// `MergedPaint` (`KisSmudgeOverlayModeOptionData`, default `false`,
+    /// `KisSmudgeOverlayModeOptionData.cpp:14` / `.h:21`): OverlayMode reads smear
+    /// sources from the image projection (`WithOverlay`); ignored by
+    /// `StrategyLightness` (`kis_colorsmudgeop.cpp:87-90`).
+    pub overlay_mode: bool,
 }
 
 impl Default for ColorSmudgeParams {
@@ -117,6 +122,7 @@ impl Default for ColorSmudgeParams {
             color_mix_mode: ColorMixMode::None,
             paint_thickness: 1.0,
             paint_thickness_mode: PaintThicknessMode::Overlay,
+            overlay_mode: false,
         }
     }
 }

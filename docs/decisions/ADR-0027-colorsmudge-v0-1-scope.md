@@ -68,6 +68,9 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   ported 2026-12-29 — see the final follow-up below): colored stamp RGBA (or
   gradient-mapped tip) blended at `color_rate_opacity` and final masked blit;
   zero strategy-fallback warnings.
+- `OverlayMode` (`MergedPaint` key; `KisColorSmudgeStrategyWithOverlay` for
+  Mask/MaskLegacy and Stamp — see the dedicated follow-up below; `StrategyLightness`
+  ignores it exactly as in Krita).
 - Smearing and Dulling modes, `SmearAlpha` COPY/OVER, `SmudgeRate`, `ColorRate`,
   `SmudgeRadius` (with version normalization and `Pressure*` checkbox gating)
   and their sensor curves, `Texture` masking on final blit (`apply_texture`),
@@ -80,9 +83,9 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   cleanup.
 
 **Out of scope (remaining known, documented limitations):**
-- `OverlayMode` (`KisColorSmudgeStrategyBase` overlay mode flag).
 - Texture modes `TexturingMode::Lightness` / `Gradient` in ColorSmudge (color
   recolouring is modeled only by Pixel Brush; `apply_texture` masks alpha only).
+  (See the OverlayMode follow-up below for `OverlayMode`/`MergedPaint`, now ported.)
 
 **Honest reporting and verification gate:**
 - The `.kpp` importer reports unported smudge strategies (with the fallback
@@ -222,9 +225,10 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   - `memileo 09` micro-ramp: N=1 `(150→197)` `0.03756 → 0.01222` (`cov` `0.0000 → 1.0281`);
     N=2 `0.02023 → 0.02280` (`cov` `0.7018 → 1.3095`, incremental frame overlap
     phase shift); N=3 `0.03630 → 0.01726`; N=5 `0.03753 → 0.02130`.
-- (Updated 2026-12-29: `StrategyStamp` is now ported — see next section.)
-  Remaining out-of-scope ColorSmudge items are only `OverlayMode` and ColorSmudge
-  `TexturingMode::Lightness`/`Gradient` recolouring (plus Krita's `KisRandomSource`
+- (Updated 2026-12-29: `StrategyStamp` is now ported — see next section. Later
+  updates below also close `GradientMap` `.ggr` binding and `OverlayMode`.)
+  Remaining out-of-scope ColorSmudge items at that point were `OverlayMode` and
+  ColorSmudge `TexturingMode::Lightness`/`Gradient` (plus Krita's `KisRandomSource`
   exact PRNG draw sequence on `sel1:random` `.gih` ranks).
 
 ## Follow-up (2026-12-29): `KisColorSmudgeStrategyStamp` ported
@@ -383,4 +387,107 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   no Stamp rate/blit divergence. The `Qt::red` fallback row is not expected to
   match a Krita session with a `CurrentGradient` set (that is the no-gradient
   fallback only).
+
+## Follow-up (2026-12-29): `OverlayMode` (`MergedPaint` / `KisColorSmudgeStrategyWithOverlay`)
+
+- **Key and default (source-verified at Krita `06190602`):** the `.kpp` key is
+  **`MergedPaint`** — NOT `OverlayMode`: `KisSmudgeOverlayModeOptionData::read`
+  (`plugins/paintops/colorsmudge/KisSmudgeOverlayModeOptionData.cpp:12-16`) does
+  `isChecked = setting->getBool("MergedPaint", false)` and `write` sets
+  `"MergedPaint"` (`:18-21`); default is `isChecked {false}`
+  (`KisSmudgeOverlayModeOptionData.h:21`). Krita's own test sets `"MergedPaint" = true`
+  (`plugins/paintops/colorsmudge/tests/KisColorsmudgeOpTest.cpp:66`). Krita's option
+  widget label is `"Overlay Mode"` (`KisSmudgeOverlayModeOptionWidget.cpp:38`);
+  its tooltip states it paints on the current layer but uses all visible layers
+  for smudge input (`:44-48`).
+- **Which strategies use it:** `KisColorSmudgeOp` reads `m_overlayModeData`
+  (`kis_colorsmudgeop.cpp:67-68,77`) and passes `useOverlayMode` to
+  `StrategyMask` (`:91-97`), `StrategyStamp` (`:98-104`) and `StrategyMaskLegacy`
+  (`:105-110`), all of which inherit `WithOverlay`. `StrategyLightness` is
+  constructed **without** `image`/`useOverlayMode` (`:87-90`) and explicitly reads
+  from the colour layer, not the projection
+  (`KisColorSmudgeStrategyLightness.cpp:68`), so `MergedPaint` is a no-op for
+  `LightnessMap` — ported identically (`paint_lightness_dab` untouched, pinned by
+  a bit-equality unit test).
+- **Exact read/write topology in `WithOverlay`:**
+  - OFF: `m_sourceWrapperDevice` is `KisColorSmudgeSourcePaintDevice` over
+    `m_layerOverlayDevice` (active layer; `KisColorSmudgeStrategyWithOverlay.cpp:30-33`,
+    `KisColorSmudgeSource.cpp:21-33`) and `finalPainters()` has only `m_finalPainter`
+    (`:62-65`).
+  - ON (`useOverlayMode && image`): `m_imageOverlayDevice` wraps
+    `image->projection()` and `m_sourceWrapperDevice` becomes
+    `KisColorSmudgeSourceImage` (`:26-29`) whose `readBytes` reads the projection
+    overlay (`KisColorSmudgeSource.cpp:56-59`). `finalPainters()` returns **both**
+    `m_finalPainter` (layer overlay) and `m_overlayPainter` (projection overlay)
+    (`:52-70`), and `m_layerOverlayDevice->writeRects` commits layer overlay back
+    to the active layer (`:106`) — `image->projection()` itself is not written
+    out-of-band, only its overlay device accumulates this stroke's Step 3 blits.
+  - Inside `blendBrush` (`KisColorSmudgeStrategyBase.cpp:184-262`), all `src`
+    consumers go through `srcSampleDevice` (`m_sourceWrapperDevice`): Dulling
+    average `sampleDullingColor` (`:192-196`), Smearing background `dst` init
+    `src->readBytes(dst->data(), dstRect)` (`:271`) and smear `srcRect` (`:277`),
+    Dulling background `dst` init (`:295`). So with `MergedPaint=true` **both**
+    `dst` background and smear/dulling source come from projection (not only `src`):
+    Krita's `src->readBytes(dst->data(), dstRect)` proves `dst` is seeded from
+    `srcSampleDevice`. Step 2 `colorRateOpacity` / `blendInColorRate`
+    (`:240-246`, Stamp per-pixel `m_origDab` `:70-86`) and `finalPainterOpacity` /
+    `finalCompositeOp` (`:140-152`) are unchanged; Step 3 (`bltFixedWithFixedSelection`
+    `:249-260`) runs once per painter in `dstPainters`. `SmearAlpha` still selects
+    `smearCompositeOp` COPY vs OVER (`:135-138`); `final_copy` is unchanged by
+    overlay.
+- **Crita implementation:**
+  - `ColorSmudgeParams.overlay_mode: bool` (default `false`; `ColorSmudgeParams`
+    remains `Copy` — verified in test).
+  - `ColorSmudgeBrush` takes an optional projection snapshot via
+    `with_overlay_source` / `set_overlay_source`, consumed (`take()`) lazily on
+    the first dab of a stroke into `state.overlay_buf` (`m_imageOverlayDevice`
+    overlay accumulator). `overlay_mode == false` never allocates or touches
+    `overlay_buf` (`None` throughout); unit test asserts bit-identical layer
+    pixels with vs without an attached source when `overlay_mode == false`.
+  - In `paint_krita_dab` (Mask & MaskLegacy) and `paint_stamp_dab` (Stamp),
+    `overlay_buf` (when active) supplies `dulling_avg` sampling and the
+    `fill_active_row` `get_px` reads (covering both `dst` background and smear
+    `src`), and Step 3 runs on `surface` (unchanged existing code) plus
+    `step3_blit_serial` on `overlay_buf` for the second painter
+    (`m_overlayPainter`). Parallel Step 1/2 path in `paint_krita_dab` also reads
+    overlay rows when active.
+  - Importer maps `MergedPaint` via `px.bool` into `cs.overlay_mode`, records
+    `"smudge overlay mode: <bool>"` in `mapped_fields`, consumes the key (no
+    `unmapped_keys` entry) and emits zero warnings (`kpp/tests.rs` test covers
+    `true`, `false` and omitted default).
+  - UI: `Overlay mode` checkbox in `color_smudge_ui` (sets `colorsmudge_dirty` so
+    the existing `flush_brush_editor_colorsmudge` commits to
+    `ToolState::colorsmudge`). `ToolState::build_paint_op_with_overlay` attaches
+    the projection only when `overlay_mode` is true; `CritaApp::current_brush`
+    snapshots `self.canvas` (the `composite_layers_rect` layer-projection mirror)
+    **only** for `engine_id == "colorsmudge"` with `cs.overlay_mode && cs.krita_engine`
+    — zero snapshot/allocation otherwise.
+- **Live parity measurement (Krita `6.0.2.1` `0619060`, bridge `/harness` on
+  clean disk-loaded presets with forced preset re-selection):** `500×320`, 2
+  paint layers. Bottom layer opaque white with three opaque colour bars:
+  red `(220,40,40)` at `x=80..200`, green `(40,190,70)` at `x=200..320`, blue
+  `(40,80,220)` at `x=320..440`, all over `y=80..240`. Top (active/painted) layer
+  **transparent**. Stroke `(100,160)→(420,160)` at pressure `1.0`, `auto_brush`
+  circle tip diameter `96.0`, spacing `0.1`. Metrics: full projection MAE RGB vs
+  Krita's exported projection, `cov_ratio` (`|255-p|/255` mean ratio Crita/Krita),
+  and active-layer-only MAE RGB (Krita layer pixels read via `pixelData`,
+  straight-alpha RGBA over white vs Crita layer over white). BEFORE is Crita at
+  `87a22ef` code path (OverlayMode ignored; same Krita reference PNGs from the
+  current session).
+
+  | Preset pair (strategy / mode) | Crita OFF MAE (before → after) | Krita ON: Crita BEFORE MAE (proj / layer) | Krita ON: Crita AFTER MAE (proj / layer) | AFTER `cov_ratio` |
+  |---|---|---|---|---|
+  | Mask Smearing (`sr=0.8`, `cr=0.6`) | `0.00043` → `0.00043` (Krita ON-vs-OFF delta `0.00294`) | `0.00324` / `0.00345` | **0.00057** / **0.00068** | 0.9987 |
+  | Mask Dulling (`sr=0.7`, `cr=0.5`) | `0.00473` → `0.00473` | `0.00595` / `0.01017` | **0.00081** / **0.00098** | 0.9996 |
+  | MaskLegacy Smearing (`sr=0.7`, `cr=0.5`) | `0.00041` → `0.00041` | `0.01471` / `0.02816` | **0.00155** / **0.00164** | 0.9957 |
+  | Stamp `ColorImage` Smearing (`sr=0.6`, `cr=0.7`) | `0.00126` → `0.00126` | `0.00172` / `0.00353` | **0.00126** / **0.00133** | 0.9969 |
+  | Stamp `ColorImage` Dulling (`sr=0.6`, `cr=0.7`) | `0.00261` → `0.00261` | `0.00320` / `0.00459` | **0.00255** / **0.00263** | 0.9977 |
+
+  Transparent-top-layer alpha behaviour matches Krita's masked final blit: mean
+  layer alpha for ON is Krita `0.226` vs Crita AFTER `0.226` (Mask Smearing),
+  `0.226` vs `0.226` (Mask Dulling), and `0.220` vs `0.220` (MaskLegacy Smearing),
+  whereas Crita BEFORE left mean layer alpha at its OFF values (`0.212`, `0.212`,
+  `0.157`). Remaining ~0.0006–0.0026 MAE is multi-dab f32 vs RGBA16 precision and
+  dab-bound rounding; non-overlay OFF pixels are unchanged (all unit goldens and
+  AlphaMask/Lightness/ColorImage tests green).
 
