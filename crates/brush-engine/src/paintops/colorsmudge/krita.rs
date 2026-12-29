@@ -1976,6 +1976,25 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
     // Step 2: `DabColoringStrategyStamp::blendInColorRate` (`StrategyBase.cpp:70-86`)
     // composites per-pixel `m_origDab` onto `blend` at `colorRateOpacity` (`cr^2*op`).
     // Skipping `eff == 0` pixels is exact: Step 3 masks by the same `m_maskDab`.
+    // GradientMap tip lightness uses Krita's `KisColorfulBrush::brushTipImage`
+    // `qGray` + `TipLightnessCurve` (`KisColorfulBrush.cpp:80-120`, curve applied to
+    // `qGray` in u8 units) and `gradientvalue = qGray(mask)/255`
+    // (`kis_brush.cpp:648-651`) — NOT HSL lightness + `SampledTip::adjust`.
+    // Built only for GradientMap (`ColorImage` pays nothing).
+    let grad_curve = if app == crate::tip::BrushApplication::GradientMap {
+        let tc = b.sampled.color_frame_at(gih_frame);
+        let mid = estimate_midpoint_u8(tc, b.sampled.auto_midpoint, b.sampled.midpoint);
+        Some((
+            TipLightnessCurve::new(mid, b.sampled.brightness, b.sampled.contrast),
+            tc,
+        ))
+    } else {
+        None
+    };
+
+    // Step 2: `DabColoringStrategyStamp::blendInColorRate` (`StrategyBase.cpp:70-86`)
+    // composites per-pixel `m_origDab` onto `blend` at `colorRateOpacity` (`cr^2*op`).
+    // Skipping `eff == 0` pixels is exact: Step 3 masks by the same `m_maskDab`.
     if cr_on {
         let tip_color = b.sampled.color_frame_at(gih_frame);
         let (bmp_w, bmp_h) = tip_color
@@ -2003,74 +2022,133 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
                     // Outside UV: `m_origDab` alpha is 0, so Step 2 is a no-op.
                     continue;
                 };
-                let (stamp_rgba, eff_out) = match tip_color {
-                    Some(tile) => {
-                        let [tr, tg, tb, ta] = tile.sample_bilinear(u, v);
-                        if app == crate::tip::BrushApplication::ColorImage {
-                            // Raw stamp RGB; alpha `ta` applied once by
-                            // `composite_over` (`sa = ta * color_rate_opacity`).
+                if app == crate::tip::BrushApplication::ColorImage {
+                    let stamp_rgba = match tip_color {
+                        Some(tile) => {
+                            let [tr, tg, tb, ta] = tile.sample_bilinear(u, v);
+                            Rgba {
+                                r: tr,
+                                g: tg,
+                                b: tb,
+                                a: ta,
+                            }
+                        }
+                        None => params.color,
+                    };
+                    if stamp_rgba.a > f32::EPSILON {
+                        let cur_blend = ctx.blend_buf[idx];
+                        ctx.blend_buf[idx] = composite_over_cached(
+                            cur_blend,
+                            stamp_rgba,
+                            rates.color_rate_opacity,
+                            params.color_mix_mode,
+                            None,
+                            &mut step2_cache,
+                        );
+                    }
+                } else {
+                    let Some((curve, tip_tc)) = grad_curve.as_ref() else {
+                        continue;
+                    };
+                    let Some(tile) = tip_tc else {
+                        // Missing frame: fall back to `params.color` (no panic).
+                        let cur_blend = ctx.blend_buf[idx];
+                        ctx.blend_buf[idx] = composite_over_cached(
+                            cur_blend,
+                            params.color,
+                            rates.color_rate_opacity,
+                            params.color_mix_mode,
+                            None,
+                            &mut step2_cache,
+                        );
+                        continue;
+                    };
+                    let Some((g_lin, ta)) = sample_adjusted_tip_gray(Some(tile), u, v, curve)
+                    else {
+                        continue;
+                    };
+                    // `kis_brush.cpp:649-657`: `gradientvalue` = curved tip gray
+                    // (`qGray` of curved `brushTipImage`), `m_origDab` alpha is
+                    // `gc.a * maskOpacity` and `m_maskDab` = that alpha
+                    // (`KisColorSmudgeStrategyStamp.cpp:47`).
+                    let (stamp_a, eff_out) = match b.gradient.as_ref() {
+                        Some(grad) => {
+                            let gc = grad.sample(g_lin);
+                            let gc_a = gc.a.clamp(0.0, 1.0);
                             (
                                 Rgba {
-                                    r: tr,
-                                    g: tg,
-                                    b: tb,
+                                    r: gc.r,
+                                    g: gc.g,
+                                    b: gc.b,
+                                    a: (gc_a * ta).clamp(0.0, 1.0),
+                                },
+                                (eff * gc_a).clamp(0.0, 1.0),
+                            )
+                        }
+                        None => {
+                            // Krita missing-gradient fallback is solid `Qt::red`
+                            // (`kis_brush.cpp:631-636`), so `gradientOpacity = 1`.
+                            (
+                                Rgba {
+                                    r: 1.0,
+                                    g: 0.0,
+                                    b: 0.0,
                                     a: ta,
                                 },
                                 eff,
                             )
-                        } else {
-                            // GradientMap: `kis_brush.cpp:644-662` — adjusted tip
-                            // lightness indexes the gradient; `m_origDab` alpha
-                            // is `gc.a * ta` (and `m_maskDab` = that alpha).
-                            let l = b
-                                .sampled
-                                .adjust(crate::color::get_lightness_hsl([tr, tg, tb]));
-                            match b.gradient.as_ref() {
-                                Some(grad) => {
-                                    let gc = grad.sample(l);
-                                    let gc_a = gc.a.clamp(0.0, 1.0);
-                                    (
-                                        Rgba {
-                                            r: gc.r,
-                                            g: gc.g,
-                                            b: gc.b,
-                                            a: (gc_a * ta).clamp(0.0, 1.0),
-                                        },
-                                        (eff * gc_a).clamp(0.0, 1.0),
-                                    )
-                                }
-                                None => {
-                                    // Krita missing-gradient fallback is solid
-                                    // `Qt::red` (`kis_brush.cpp:631-636`).
-                                    (
-                                        Rgba {
-                                            r: 1.0,
-                                            g: 0.0,
-                                            b: 0.0,
-                                            a: ta,
-                                        },
-                                        eff,
-                                    )
-                                }
-                            }
                         }
+                    };
+                    ctx.eff_buf[idx] = eff_out;
+                    if stamp_a.a > f32::EPSILON {
+                        let cur_blend = ctx.blend_buf[idx];
+                        ctx.blend_buf[idx] = composite_over_cached(
+                            cur_blend,
+                            stamp_a,
+                            rates.color_rate_opacity,
+                            params.color_mix_mode,
+                            None,
+                            &mut step2_cache,
+                        );
                     }
-                    None => {
-                        // Missing frame: fall back to `params.color` (no panic).
-                        (params.color, eff)
+                }
+            }
+        }
+    } else if app == crate::tip::BrushApplication::GradientMap {
+        // Fix 1A: `m_maskDab = copyOpacityU8(m_origDab)` is built in `updateMask`
+        // BEFORE `paintDab` and is independent of `colorRateOpacity`
+        // (`KisColorSmudgeStrategyStamp.cpp:43-47`, `kis_brush.cpp:656-657`).
+        // So GradientMap's `m_maskDab` alpha still carries `gc.a` when
+        // `color_rate == 0` (`!cr_on`). Only mask coverage changes here; Step 2
+        // colour blending stays skipped. `b.gradient == None` uses `Qt::red`
+        // (`gradientOpacity = 1`) so `eff` is unchanged.
+        if let (Some(grad), Some((curve, Some(tile)))) = (b.gradient.as_ref(), grad_curve.as_ref())
+        {
+            let (bmp_w, bmp_h) = (tile.width, tile.height);
+            for my in 0..mh {
+                for mx in 0..mw {
+                    let idx = my * mw + mx;
+                    let eff = ctx.eff_buf[idx];
+                    if eff <= f32::EPSILON {
+                        continue;
                     }
-                };
-                ctx.eff_buf[idx] = eff_out;
-                if stamp_rgba.a > f32::EPSILON {
-                    let cur_blend = ctx.blend_buf[idx];
-                    ctx.blend_buf[idx] = composite_over_cached(
-                        cur_blend,
-                        stamp_rgba,
-                        rates.color_rate_opacity,
-                        params.color_mix_mode,
-                        None,
-                        &mut step2_cache,
-                    );
+                    let Some((u, v)) = crate::mask::sampled_tip_uv(
+                        bmp_w,
+                        bmp_h,
+                        radius,
+                        &geom,
+                        mw,
+                        mh,
+                        [0.0, 0.0],
+                        mx,
+                        my,
+                    ) else {
+                        continue;
+                    };
+                    if let Some((g_lin, _)) = sample_adjusted_tip_gray(Some(*tile), u, v, curve) {
+                        let gc_a = grad.sample(g_lin).a.clamp(0.0, 1.0);
+                        ctx.eff_buf[idx] = (eff * gc_a).clamp(0.0, 1.0);
+                    }
                 }
             }
         }
@@ -3578,5 +3656,162 @@ mod stamp_strategy_tests {
             "dulling rate 0 skips smudge avg but keeps Step 2 stamp: {p:?}"
         );
         assert_eq!(b.heightmap_buffer_len(), 0);
+    }
+
+    #[test]
+    fn gradient_map_mask_dab_alpha_scales_by_gc_a_even_when_color_rate_zero() {
+        // Direct `paint_stamp_dab` call so we inspect `ctx.eff_buf` (m_maskDab) exactly.
+        let (w, h, rgba) = halves_tip([60, 60, 60, 255], [200, 200, 200, 255]);
+        let b1 = make_stamp_brush(
+            BrushApplication::GradientMap,
+            w,
+            h,
+            rgba.clone(),
+            1.0,
+            0.0,
+            0.0, // color_rate = 0 -> cr_on false
+            Some(ColorGradient::two_stop(
+                Rgba {
+                    r: 0.2,
+                    g: 0.3,
+                    b: 0.4,
+                    a: 1.0,
+                },
+                Rgba {
+                    r: 0.6,
+                    g: 0.7,
+                    b: 0.8,
+                    a: 1.0,
+                },
+            )),
+        );
+        let b2 = make_stamp_brush(
+            BrushApplication::GradientMap,
+            w,
+            h,
+            rgba,
+            1.0,
+            0.0,
+            0.0,
+            Some(ColorGradient::two_stop(
+                Rgba {
+                    r: 0.2,
+                    g: 0.3,
+                    b: 0.4,
+                    a: 0.5,
+                },
+                Rgba {
+                    r: 0.6,
+                    g: 0.7,
+                    b: 0.8,
+                    a: 0.5,
+                },
+            )),
+        );
+        // Run two dabs at same point on a test surface and compare eff_buf via helper.
+        fn eff_after_two_dabs(brush: &ColorSmudgeBrush) -> Vec<f32> {
+            let base = brush.tip_base.as_deref().unwrap();
+            let params = brush.params;
+            let mut metrics = crate::sensors::StrokeMetrics::new(0);
+            let mut last_pos = None;
+            let mut dab_index = 0u32;
+            let mut mask_buf = Vec::new();
+            let mut blend_buf = Vec::new();
+            let mut eff_buf = Vec::new();
+            let mut tex_offset = None;
+            let mut s_img = crate::Image::new(200, 200, Rgba::rgb(0.4, 0.6, 0.2));
+            let mut out_eff = Vec::new();
+            for i in 0..2usize {
+                let input = metrics.register_dab(&crate::PenSample::mouse(100.0, 100.0));
+                let mut ctx = super::KritaDabCtx {
+                    base: Some(base),
+                    curves: None,
+                    input,
+                    metrics: &mut metrics,
+                    dab_index: &mut dab_index,
+                    mask_buf: &mut mask_buf,
+                    blend_buf: &mut blend_buf,
+                    eff_buf: &mut eff_buf,
+                    tex_offset: &mut tex_offset,
+                };
+                super::paint_stamp_dab(
+                    &params,
+                    &mut s_img,
+                    100.0,
+                    100.0,
+                    1.0,
+                    &mut ctx,
+                    &mut last_pos,
+                );
+                if i == 1 {
+                    out_eff = eff_buf.clone();
+                }
+            }
+            out_eff
+        }
+        let e1 = eff_after_two_dabs(&b1);
+        let e2 = eff_after_two_dabs(&b2);
+        assert_eq!(e1.len(), e2.len());
+        let mut n = 0usize;
+        for (a, b) in e1.iter().zip(&e2) {
+            if *a > 0.05 {
+                n += 1;
+                assert!(
+                    (*a - 2.0 * *b).abs() < 1e-4,
+                    "gc.a=0.5 halves m_maskDab even at color_rate=0: {a} vs {b}"
+                );
+            }
+        }
+        assert!(n > 100, "non-empty active mask checked ({n})");
+        assert_eq!(b1.heightmap_buffer_len(), 0);
+    }
+
+    #[test]
+    fn gradient_map_uses_qgray_tip_lightness_curve_not_hsl_adjust() {
+        // Pure red tip: HSL lightness L = (1+0)/2 = 0.5, qGray = (11*255)/32 = 87 -> 87/255 = 0.341.
+        let mut rgba = Vec::new();
+        for _ in 0..32 * 32 {
+            rgba.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        let mut b = make_stamp_brush(
+            BrushApplication::ColorImage, // temporarily override below
+            32,
+            32,
+            rgba,
+            1.0,
+            0.0,
+            1.0,
+            Some(ColorGradient::two_stop(
+                Rgba::rgb(0.1, 0.2, 0.8),
+                Rgba::rgb(0.9, 0.5, 0.1),
+            )),
+        );
+        {
+            let base = b.tip_base.as_deref_mut().unwrap();
+            base.sampled.application = BrushApplication::GradientMap;
+            base.sampled.auto_midpoint = false;
+            base.sampled.midpoint = 127;
+            base.sampled.brightness = 0.0;
+            base.sampled.contrast = 0.0;
+        }
+        let mut img = Image::new(200, 200, Rgba::rgb(1.0, 1.0, 1.0));
+        b.dab(&mut img, 100.0, 100.0, 1.0);
+        b.dab(&mut img, 100.0, 100.0, 1.0);
+        let p = img.get(100, 100);
+        // Expected lightness from qGray = 87/255 (neutral curve since mid_x = 127, b=c=0).
+        let q = (11u32 * 255) / 32;
+        let l = f64::from(q) / 255.0;
+        let gc = b
+            .tip_base
+            .as_ref()
+            .unwrap()
+            .gradient
+            .as_ref()
+            .unwrap()
+            .sample(l as f32);
+        assert!(
+            px_bits_eq_close(p, gc, 0.04),
+            "qGray gradient index: got {p:?}, want ~{gc:?} (not HSL L=0.5)"
+        );
     }
 }
