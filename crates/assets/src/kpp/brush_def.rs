@@ -5,7 +5,7 @@ pub(crate) fn map_brush_definition(
     catalog: &mut Catalog,
     p: &mut PixelBrushParams,
     report: &mut KppImportReport,
-    colorsmudge_main_tip: bool,
+    _colorsmudge_main_tip: bool,
     preset_doc: Option<&roxmltree::Document<'_>>,
 ) {
     // Krita prefixes the brush XML with a `<!DOCTYPE Brush>` — roxmltree
@@ -57,30 +57,11 @@ pub(crate) fn map_brush_definition(
 
     let application = map_brush_application(&brush);
     // Krita `KisColorSmudgeOp` picks one of four strategies from
-    // `m_brush->brushApplication()` (`kis_colorsmudgeop.cpp:81-110`, v6.0.2.1).
-    // Crita v0.1 only models Mask (`use_new_engine=true`) and MaskLegacy
-    // (`use_new_engine=false`); LightnessMap and ImageStamp/GradientMap need
-    // strategies with their own math and fall back to our Mask path. Report the
-    // fallback explicitly so the brush never applies silently with different
-    // physics. Read the XML attribute before `SampledTip::effective_application`
-    // coercion, like Krita's `brush->brushApplication()`.
-    if colorsmudge_main_tip {
-        let fallback_msg = match application {
-            BrushApplication::LightnessMap => None,
-            BrushApplication::ColorImage => Some(
-                "colorsmudge strategy ColorImage/IMAGESTAMP (KisColorSmudgeStrategyStamp) not ported; using Mask/MaskLegacy fallback",
-            ),
-            BrushApplication::GradientMap => Some(
-                "colorsmudge strategy GradientMap (KisColorSmudgeStrategyStamp) not ported; using Mask/MaskLegacy fallback",
-            ),
-            BrushApplication::AlphaMask => None,
-        };
-        if let Some(msg) = fallback_msg {
-            if !report.unsupported_fields.iter().any(|f| f == msg) {
-                report.unsupported_fields.push(msg.to_owned());
-            }
-        }
-    }
+    // `m_brush->brushApplication()` (`kis_colorsmudgeop.cpp:81-110`, v6.0.2.1):
+    // Mask, MaskLegacy, LightnessMap and StrategyStamp (ColorImage/GradientMap)
+    // are all ported — none falls back to another strategy. Read the XML
+    // attribute before `SampledTip::effective_application` coercion, like
+    // Krita's `brush->brushApplication()`.
 
     if predefined {
         // Krita's predefined size = `scale` × the tip's NATURAL diameter (max of

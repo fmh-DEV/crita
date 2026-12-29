@@ -1102,8 +1102,9 @@ pub(super) struct LightnessScratch<'a> {
     pub last_pos: &'a mut Option<(f32, f32)>,
 }
 
-/// Routes ColorSmudge dabs to StrategyLightness only for `LightnessMap` tips;
-/// every other tip goes straight to `paint_krita_dab` (AlphaMask untouched).
+/// Routes ColorSmudge dabs to the strategy selected in
+/// `kis_colorsmudgeop.cpp:81-110` (`StrategyLightness` for LightnessMap,
+/// `StrategyStamp` for IMAGESTAMP/GRADIENTMAP, `paint_krita_dab` for AlphaMask).
 pub(super) fn paint_dab_dispatch<S: ?Sized + Surface>(
     params: &ColorSmudgeParams,
     surface: &mut S,
@@ -1113,14 +1114,18 @@ pub(super) fn paint_dab_dispatch<S: ?Sized + Surface>(
     ctx: &mut KritaDabCtx<'_>,
     scratch: &mut LightnessScratch<'_>,
 ) {
-    let is_lightness = ctx
+    let app = ctx
         .base
-        .map(|b| b.sampled.effective_application() == crate::tip::BrushApplication::LightnessMap)
-        .unwrap_or(false);
-    if is_lightness {
-        paint_lightness_dab(params, surface, x, y, pressure, ctx, scratch);
-    } else {
-        paint_krita_dab(params, surface, scratch.last_pos, x, y, pressure, ctx);
+        .map(|b| b.sampled.effective_application())
+        .unwrap_or(crate::tip::BrushApplication::AlphaMask);
+    match app {
+        crate::tip::BrushApplication::LightnessMap => {
+            paint_lightness_dab(params, surface, x, y, pressure, ctx, scratch);
+        }
+        crate::tip::BrushApplication::ColorImage | crate::tip::BrushApplication::GradientMap => {
+            paint_stamp_dab(params, surface, x, y, pressure, ctx, scratch.last_pos);
+        }
+        _ => paint_krita_dab(params, surface, scratch.last_pos, x, y, pressure, ctx),
     }
 }
 
@@ -1746,6 +1751,366 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
             let co = color_only_buf.get(dpx as usize, dpy as usize);
             let out = modulate_lightness_by_gray(co, hp.r, hp.a, 1.0);
             surface.set_pixel(dpx as usize, dpy as usize, out);
+        }
+    }
+
+    *ctx.mask_buf = mask.into_data();
+    *last_pos = Some((cx, cy));
+    *ctx.dab_index = ctx.dab_index.wrapping_add(1);
+}
+
+// ---------------------------------------------------------------------------
+// StrategyStamp (`KisColorSmudgeStrategyStamp` + `WithOverlay` + `StrategyBase`)
+// ---------------------------------------------------------------------------
+
+/// `KisColorSmudgeStrategyStamp` (`brushApplication` `IMAGESTAMP=1` or
+/// `GRADIENTMAP=3`, `kis_colorsmudgeop.cpp:98-104` — independent of
+/// `useNewEngine`).
+///
+/// Verified against Krita v6.0.2.1 (`06190602`):
+/// - `updateMask` (`KisColorSmudgeStrategyStamp.cpp:26-49`): `m_origDab` is the
+///   colored stamp dab (`paintDevice` for `IMAGESTAMP` via `KisDabCacheUtils.cpp:51-54`,
+///   or gradient-mapped tip for `GRADIENTMAP` via `kis_brush.cpp:644-662`) and
+///   `m_maskDab` is `copyOpacityU8(m_origDab)` (stamp alpha only). `paintColor`
+///   (`params.color`) is `Q_UNUSED` in `DabColoringStrategyStamp::blendInColorRate`
+///   (`KisColorSmudgeStrategyBase.cpp:76`).
+/// - Rates: `StrategyStamp` overrides none (`KisColorSmudgeStrategyStamp.cpp:14-50`),
+///   so base NewEngine rates apply (`KisColorSmudgeStrategyBase.cpp:135-170`:
+///   `smear_copy = smear_alpha`, `final_copy = true`, `final_opacity = 1.0`,
+///   `smear_rate_opacity = sr*op`, `dulling_rate_opacity = 0.8*sr*op`,
+///   `color_rate_opacity = cr^2*op`).
+/// - `paintDab` inherited from `WithOverlay` (`KisColorSmudgeStrategyWithOverlay.cpp:72-109`)
+///   calls non-fused `blendBrush` (`supportsFusedDullingBlending() = false`,
+///   `KisColorSmudgeStrategyBase.cpp:88-91`): Step 1 background smear/dulling ->
+///   Step 2 per-pixel `m_origDab` composited via `m_colorRateOp` at `colorRateOpacity`
+///   (`:70-86,240-246`) -> Step 3 `m_finalPainter` (`COMPOSITE_COPY`, opacity 1.0)
+///   through `m_maskDab` selection (`:251-258`, `:140-152`). No interstroke
+///   heightmap or color-only buffers are allocated.
+fn paint_stamp_dab<S: ?Sized + Surface>(
+    params: &ColorSmudgeParams,
+    surface: &mut S,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    ctx: &mut KritaDabCtx<'_>,
+    last_pos: &mut Option<(f32, f32)>,
+) {
+    let Some(b) = ctx.base else {
+        paint_krita_dab(params, surface, last_pos, x, y, pressure, ctx);
+        return;
+    };
+    let app = b.sampled.effective_application();
+    let mut tex: Option<(&Texture, f32, (f32, f32))> = None;
+    let (cx, cy, opacity, radius, geom, gih_frame, mask) = {
+        let dyn_ = dynamics(b, &ctx.input, &mut *ctx.metrics);
+        let (cx, cy) = (x + dyn_.scatter.0, y + dyn_.scatter.1);
+        if last_pos.is_none() {
+            // First dab only anchors (`m_firstRun`, `kis_colorsmudgeop.cpp:196-199`).
+            *last_pos = Some((cx, cy));
+            return;
+        }
+        if b.texture.enabled && dyn_.texture_strength > 0.0 {
+            let delta = *ctx
+                .tex_offset
+                .get_or_insert_with(|| stroke_texture_offset(&b.texture, 0));
+            tex = Some((&b.texture, dyn_.texture_strength, delta));
+        }
+        let radius = (b.size * dyn_.size * 0.5).max(0.5);
+        let gih_frame = lightness_krita_gih_frame(&b.sampled, dyn_.gih_frame, &ctx.input);
+        let mask = match b.brush_type {
+            BrushType::Auto => AutoBrushMask::with_tip_into(
+                &mut *ctx.mask_buf,
+                radius,
+                &dyn_.geometry,
+                &b.tip,
+                dyn_.tip_seed,
+                [0.0, 0.0],
+            ),
+            BrushType::Predefined | BrushType::Text => {
+                if b.sampled.has_multiple_frames() {
+                    let frame = b.sampled.frame_at(gih_frame);
+                    AutoBrushMask::from_sampled_tile_into(
+                        &mut *ctx.mask_buf,
+                        radius,
+                        &dyn_.geometry,
+                        &b.sampled,
+                        frame,
+                        [0.0, 0.0],
+                    )
+                } else {
+                    AutoBrushMask::from_sampled_into(
+                        &mut *ctx.mask_buf,
+                        radius,
+                        &dyn_.geometry,
+                        &b.sampled,
+                        [0.0, 0.0],
+                    )
+                }
+            }
+        };
+        (
+            cx,
+            cy,
+            params.opacity * dyn_.opacity,
+            radius,
+            dyn_.geometry,
+            gih_frame,
+            mask,
+        )
+    };
+
+    let (lx, ly) = match *last_pos {
+        Some(p) => p,
+        None => return,
+    };
+    let mw = mask.width;
+    let mh = mask.height;
+    let dst_left = (cx - mask.extent_x).floor() as i32;
+    let dst_top = (cy - mask.extent_y).floor() as i32;
+    let off_x = (lx - cx).round() as i32;
+    let off_y = (ly - cy).round() as i32;
+    let src_left = dst_left + off_x;
+    let src_top = dst_top + off_y;
+
+    let sw = surface.width() as i32;
+    let sh = surface.height() as i32;
+    if sw <= 0 || sh <= 0 || mw == 0 || mh == 0 {
+        *ctx.mask_buf = mask.into_data();
+        *last_pos = Some((cx, cy));
+        return;
+    }
+
+    // `kis_colorsmudgeop.cpp:201-202` curve gating (Pressure* flags), identical
+    // to the other strategies; base/NewEngine rates per `StrategyBase.cpp:154-170`.
+    let (eff_smudge_rate, eff_color_rate, eff_smudge_radius) = match ctx.curves {
+        Some(c) => {
+            let sr = if c.smudge_rate.is_checked {
+                (params.smudge_rate
+                    * c.smudge_rate.size_like_value(&ctx.input, ctx.metrics, true) as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let cr = if c.color_rate.is_checked {
+                (params.color_rate
+                    * c.color_rate.size_like_value(&ctx.input, ctx.metrics, true) as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let rad = if c.smudge_radius.is_checked {
+                (params.smudge_radius
+                    * c.smudge_radius
+                        .size_like_value(&ctx.input, ctx.metrics, true)
+                        as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (sr, cr, rad)
+        }
+        None => (params.smudge_rate, params.color_rate, params.smudge_radius),
+    };
+    let mut rate_params = *params;
+    rate_params.use_new_engine = true;
+    let rates = compute_rates(&rate_params, opacity, eff_smudge_rate, eff_color_rate);
+    let cr_on = rates.color_rate_opacity > f32::EPSILON;
+    let comp_op = Some(b.composite_op);
+    let erasing = comp_op == Some(BrushCompositeOp::Erase);
+
+    if ctx.blend_buf.len() != mw * mh {
+        ctx.blend_buf.resize(mw * mh, Rgba::TRANSPARENT);
+    }
+    if ctx.eff_buf.len() < mw * mh {
+        ctx.eff_buf.resize(mw * mh, 0.0);
+    }
+    ctx.eff_buf[..mw * mh].fill(0.0);
+
+    // `sampleDullingColor` uses `WeightedSampleWrapper` (`StrategyBase.cpp:172-181`).
+    // Skip sampling when `dulling_rate_opacity == 0.0` (composite opacity 0 is a
+    // no-op on `blend`; Step 2 stamp color still applies per `:240-246`).
+    let dulling_avg = if params.mode == SmudgeMode::Dulling {
+        Some(if rates.dulling_rate_opacity == 0.0 {
+            Rgba::TRANSPARENT
+        } else {
+            sample_dulling_color(surface, src_left, src_top, &mask, eff_smudge_radius, true)
+        })
+    } else {
+        None
+    };
+
+    let step1_params = DabRowParams {
+        mw,
+        sw,
+        sh,
+        dst_left,
+        dst_top,
+        src_left,
+        src_top,
+        erasing,
+        cr_on: false,
+        mode: params.mode,
+        mix_mode: params.color_mix_mode,
+        color: params.color,
+        dulling_avg,
+        rates,
+        color_spec: None,
+        dull_spec: None,
+    };
+
+    // Step 1 into `blend_buf` (+ `eff` = `m_maskDab` alpha incl. Texture/cutoff).
+    for my in 0..mh {
+        let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
+        let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
+        fill_active_row(
+            my,
+            &mask,
+            tex.as_ref(),
+            &step1_params,
+            blend_row,
+            eff_row,
+            |px, py| surface.get(px as usize, py as usize),
+        );
+    }
+
+    // Step 2: `DabColoringStrategyStamp::blendInColorRate` (`StrategyBase.cpp:70-86`)
+    // composites per-pixel `m_origDab` onto `blend` at `colorRateOpacity` (`cr^2*op`).
+    // Skipping `eff == 0` pixels is exact: Step 3 masks by the same `m_maskDab`.
+    if cr_on {
+        let tip_color = b.sampled.color_frame_at(gih_frame);
+        let (bmp_w, bmp_h) = tip_color
+            .map(|t| (t.width, t.height))
+            .unwrap_or((b.sampled.bitmap.width, b.sampled.bitmap.height));
+        for my in 0..mh {
+            let mut step2_cache = MixCache::default();
+            for mx in 0..mw {
+                let idx = my * mw + mx;
+                let eff = ctx.eff_buf[idx];
+                if eff <= f32::EPSILON {
+                    continue;
+                }
+                let Some((u, v)) = crate::mask::sampled_tip_uv(
+                    bmp_w,
+                    bmp_h,
+                    radius,
+                    &geom,
+                    mw,
+                    mh,
+                    [0.0, 0.0],
+                    mx,
+                    my,
+                ) else {
+                    // Outside UV: `m_origDab` alpha is 0, so Step 2 is a no-op.
+                    continue;
+                };
+                let (stamp_rgba, eff_out) = match tip_color {
+                    Some(tile) => {
+                        let [tr, tg, tb, ta] = tile.sample_bilinear(u, v);
+                        if app == crate::tip::BrushApplication::ColorImage {
+                            // Raw stamp RGB; alpha `ta` applied once by
+                            // `composite_over` (`sa = ta * color_rate_opacity`).
+                            (
+                                Rgba {
+                                    r: tr,
+                                    g: tg,
+                                    b: tb,
+                                    a: ta,
+                                },
+                                eff,
+                            )
+                        } else {
+                            // GradientMap: `kis_brush.cpp:644-662` — adjusted tip
+                            // lightness indexes the gradient; `m_origDab` alpha
+                            // is `gc.a * ta` (and `m_maskDab` = that alpha).
+                            let l = b
+                                .sampled
+                                .adjust(crate::color::get_lightness_hsl([tr, tg, tb]));
+                            match b.gradient.as_ref() {
+                                Some(grad) => {
+                                    let gc = grad.sample(l);
+                                    let gc_a = gc.a.clamp(0.0, 1.0);
+                                    (
+                                        Rgba {
+                                            r: gc.r,
+                                            g: gc.g,
+                                            b: gc.b,
+                                            a: (gc_a * ta).clamp(0.0, 1.0),
+                                        },
+                                        (eff * gc_a).clamp(0.0, 1.0),
+                                    )
+                                }
+                                None => {
+                                    // Krita missing-gradient fallback is solid
+                                    // `Qt::red` (`kis_brush.cpp:631-636`).
+                                    (
+                                        Rgba {
+                                            r: 1.0,
+                                            g: 0.0,
+                                            b: 0.0,
+                                            a: ta,
+                                        },
+                                        eff,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        // Missing frame: fall back to `params.color` (no panic).
+                        (params.color, eff)
+                    }
+                };
+                ctx.eff_buf[idx] = eff_out;
+                if stamp_rgba.a > f32::EPSILON {
+                    let cur_blend = ctx.blend_buf[idx];
+                    ctx.blend_buf[idx] = composite_over_cached(
+                        cur_blend,
+                        stamp_rgba,
+                        rates.color_rate_opacity,
+                        params.color_mix_mode,
+                        None,
+                        &mut step2_cache,
+                    );
+                }
+            }
+        }
+    }
+
+    // Step 3: `m_finalPainter` `COMPOSITE_COPY` at opacity 1.0 via `m_maskDab`.
+    let dst_y0 = dst_top.max(0) as usize;
+    let dst_y1 = (dst_top + mh as i32).min(sh) as usize;
+    if dst_y0 < dst_y1 {
+        let my_start = (dst_y0 as i32 - dst_top) as usize;
+        let row_count = dst_y1 - dst_y0;
+        if let Some((dst_rows, stride)) = surface.rows_mut(dst_y0, dst_y1) {
+            for r in 0..row_count {
+                let dst_row = &mut dst_rows[r * stride..(r + 1) * stride];
+                let my = my_start + r;
+                let blend_row = &ctx.blend_buf[my * mw..(my + 1) * mw];
+                let eff_row = &ctx.eff_buf[my * mw..(my + 1) * mw];
+                composite_active_row(&step1_params, comp_op, blend_row, eff_row, dst_row);
+            }
+        } else {
+            for r in 0..row_count {
+                let my = my_start + r;
+                let dpy = (dst_y0 + r) as i32;
+                let mut step3_cache = MixCache::default();
+                for mx in 0..mw {
+                    let eff = ctx.eff_buf[my * mw + mx];
+                    if eff <= f32::EPSILON {
+                        continue;
+                    }
+                    let dpx = dst_left + mx as i32;
+                    if dpx < 0 || dpy < 0 || dpx >= sw || dpy >= sh {
+                        continue;
+                    }
+                    let cur = surface.get(dpx as usize, dpy as usize);
+                    let blend = ctx.blend_buf[my * mw + mx];
+                    let out =
+                        step3_pixel(cur, blend, eff, comp_op, &step1_params, &mut step3_cache);
+                    surface.set_pixel(dpx as usize, dpy as usize, out);
+                }
+            }
         }
     }
 
@@ -2918,5 +3283,300 @@ mod lightness_gih_selection_tests {
         };
         let inp = sensor_input(0.5, 0.0);
         assert_eq!(lightness_krita_gih_frame(&sampled, 2, &inp), 2);
+    }
+}
+
+#[cfg(test)]
+mod stamp_strategy_tests {
+    use super::super::ColorSmudgeBrush;
+    use super::*;
+    use crate::color::ColorGradient;
+    use crate::paintops::colorsmudge::params::ColorSmudgeParams;
+    use crate::tip::{BrushApplication, GrayTile, RgbaTile, SampledTip, TipKind};
+    use crate::Image;
+    use std::sync::Arc;
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_stamp_brush(
+        app: BrushApplication,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        alpha_val: f32,
+        smudge_rate: f32,
+        color_rate: f32,
+        gradient: Option<ColorGradient>,
+    ) -> ColorSmudgeBrush {
+        let color_bitmap = RgbaTile {
+            width: w,
+            height: h,
+            data: Arc::from(rgba),
+        };
+        let sampled = SampledTip {
+            bitmap: GrayTile::from_fn(w, h, move |_, _| alpha_val),
+            color_bitmap: Some(color_bitmap),
+            kind: TipKind::Image,
+            application: app,
+            auto_midpoint: false,
+            midpoint: 127,
+            ..SampledTip::default()
+        };
+        let base = crate::paintops::PixelBrushParams {
+            size: w.max(h) as f32,
+            spacing: 0.5,
+            opacity: 1.0,
+            color: Rgba::rgb(0.0, 0.0, 1.0),
+            brush_type: BrushType::Predefined,
+            sampled,
+            gradient,
+            ..crate::paintops::PixelBrushParams::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            mode: SmudgeMode::Smearing,
+            smear_alpha: true,
+            smudge_rate,
+            color_rate,
+            opacity: 1.0,
+            size: w.max(h) as f32,
+            color: Rgba::rgb(0.0, 0.0, 1.0),
+            ..ColorSmudgeParams::default()
+        };
+        ColorSmudgeBrush::new(params).with_base(Box::new(base))
+    }
+
+    fn halves_tip(left: [u8; 4], right: [u8; 4]) -> (u32, u32, Vec<u8>) {
+        let (w, h) = (32u32, 32u32);
+        let mut v = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let px = if x < 16 { left } else { right };
+                v.extend_from_slice(&px);
+            }
+        }
+        (w, h, v)
+    }
+
+    fn px_bits_eq_close(a: Rgba, b: Rgba, tol: f32) -> bool {
+        (a.r - b.r).abs() < tol && (a.g - b.g).abs() < tol && (a.b - b.b).abs() < tol
+    }
+
+    #[test]
+    fn color_image_deposits_stamp_halves_not_fg_and_no_alpha_square_rgb() {
+        let (w, h, rgba) = halves_tip([220, 30, 20, 255], [20, 210, 40, 255]);
+        let mut b = make_stamp_brush(
+            BrushApplication::ColorImage,
+            w,
+            h,
+            rgba,
+            1.0,
+            0.0,
+            1.0,
+            None,
+        );
+        let mut img = Image::new(200, 200, Rgba::rgb(1.0, 1.0, 1.0));
+        // Anchor + paint at same center so smear source == destination.
+        b.dab(&mut img, 100.0, 100.0, 1.0);
+        b.dab(&mut img, 100.0, 100.0, 1.0);
+        let left = img.get(92, 100);
+        let right = img.get(108, 100);
+        assert!(
+            left.r > 0.65 && left.r > left.g * 2.0 && left.b < 0.3,
+            "left stamp red, got {left:?}"
+        );
+        assert!(
+            right.g > 0.65 && right.g > right.r * 2.0,
+            "right stamp green, got {right:?}"
+        );
+
+        // Uniform alpha = 0.5 tip on white canvas with smudge=0, color_rate=1:
+        // Step 2 OVER mixes straight RGB (no premultiply of rgb by ta):
+        // blend = lerp(1, c, 0.5), then Step 3 blit via mask m ~ 0.5.
+        let uniform_c = [204, 51, 102, 128]; // (0.8, 0.2, 0.4) * 255, alpha 128/255 = 0.50196
+        let rgba2 = uniform_c.to_vec().repeat(32 * 32);
+        let mut b2 = make_stamp_brush(
+            BrushApplication::ColorImage,
+            32,
+            32,
+            rgba2,
+            0.5,
+            0.0,
+            1.0,
+            None,
+        );
+        let mut img2 = Image::new(200, 200, Rgba::rgb(1.0, 1.0, 1.0));
+        b2.dab(&mut img2, 100.0, 100.0, 1.0);
+        b2.dab(&mut img2, 100.0, 100.0, 1.0);
+        let p = img2.get(100, 100);
+        let ta = 128.0f32 / 255.0;
+        let m = 0.5f32;
+        // Expected blend (straight src.rgb, sa = ta * cr_op where cr_op = 1):
+        let bl = [
+            1.0 + (0.8 - 1.0) * ta,
+            1.0 + (0.2 - 1.0) * ta,
+            1.0 + (0.4 - 1.0) * ta,
+        ];
+        let exp = Rgba {
+            r: 1.0 + (bl[0] - 1.0) * m,
+            g: 1.0 + (bl[1] - 1.0) * m,
+            b: 1.0 + (bl[2] - 1.0) * m,
+            a: 1.0,
+        };
+        assert!(
+            px_bits_eq_close(p, exp, 0.04),
+            "alpha applied once per stage (no squared RGB / alpha^3 bug): got {p:?}, want ~{exp:?}"
+        );
+        assert_eq!(b.heightmap_buffer_len(), 0);
+        assert_eq!(b2.heightmap_buffer_len(), 0);
+    }
+
+    #[test]
+    fn gradient_map_maps_dark_to_start_and_bright_to_end() {
+        let (w, h, rgba) = halves_tip([0, 0, 0, 255], [255, 255, 255, 255]);
+        let start_c = Rgba::rgb(0.1, 0.8, 0.9);
+        let end_c = Rgba::rgb(0.9, 0.4, 0.05);
+        let grad = ColorGradient::two_stop(start_c, end_c);
+        let mut b = make_stamp_brush(
+            BrushApplication::GradientMap,
+            w,
+            h,
+            rgba,
+            1.0,
+            0.0,
+            1.0,
+            Some(grad),
+        );
+        let mut img = Image::new(200, 200, Rgba::rgb(1.0, 1.0, 1.0));
+        b.dab(&mut img, 100.0, 100.0, 1.0);
+        b.dab(&mut img, 100.0, 100.0, 1.0);
+        let left = img.get(92, 100);
+        let right = img.get(108, 100);
+        assert!(
+            px_bits_eq_close(left, start_c, 0.05),
+            "dark->start: got {left:?}, want {start_c:?}"
+        );
+        assert!(
+            px_bits_eq_close(right, end_c, 0.05),
+            "bright->end: got {right:?}, want {end_c:?}"
+        );
+        assert_eq!(b.heightmap_buffer_len(), 0);
+    }
+
+    #[test]
+    fn color_image_zero_color_rate_smears_without_stamp_color() {
+        // Magenta stamp tip, yellow->blue source shift on canvas: smearing mixes
+        // yellow/blue, never magenta.
+        let (w, h, rgba) = halves_tip([255, 0, 255, 255], [255, 0, 255, 255]);
+        let mut b = make_stamp_brush(
+            BrushApplication::ColorImage,
+            w,
+            h,
+            rgba,
+            1.0,
+            1.0, // smudge_rate = 1
+            0.0, // color_rate = 0
+            None,
+        );
+        let mut img = Image::new(200, 200, Rgba::rgb(0.0, 0.0, 1.0));
+        for y in 50..150 {
+            for x in 10..112 {
+                img.data[y * 200 + x] = Rgba::rgb(1.0, 1.0, 0.0); // yellow patch
+            }
+        }
+        let before = img.data.clone();
+        b.dab(&mut img, 80.0, 100.0, 1.0);
+        b.dab(&mut img, 120.0, 100.0, 1.0); // move right -> pulls from left yellow
+        let changed = img
+            .data
+            .iter()
+            .zip(&before)
+            .filter(|(a, c)| (a.r - c.r).abs() + (a.g - c.g).abs() + (a.b - c.b).abs() > 1e-4)
+            .count();
+        assert!(changed > 0, "smearing still ran with color_rate=0");
+        for p in &img.data {
+            let is_magenta_stamp = p.r > 0.8 && p.b > 0.8 && p.g < 0.2;
+            assert!(
+                !is_magenta_stamp,
+                "stamp color must not be deposited at color_rate=0"
+            );
+        }
+        assert_eq!(b.heightmap_buffer_len(), 0);
+    }
+
+    #[test]
+    fn gradient_map_none_gradient_fallback_no_panic() {
+        let (w, h, rgba) = halves_tip([60, 60, 60, 255], [200, 200, 200, 255]);
+        let mut b = make_stamp_brush(
+            BrushApplication::GradientMap,
+            w,
+            h,
+            rgba,
+            1.0,
+            0.0,
+            1.0,
+            None,
+        );
+        let mut img = Image::new(200, 200, Rgba::rgb(1.0, 1.0, 1.0));
+        b.dab(&mut img, 100.0, 100.0, 1.0);
+        b.dab(&mut img, 100.0, 100.0, 1.0);
+        let p = img.get(100, 100);
+        assert!(
+            p.r > p.g + 0.1 && p.r > p.b + 0.1,
+            "Krita missing-gradient red fallback, got {p:?}"
+        );
+        assert_eq!(b.heightmap_buffer_len(), 0);
+    }
+
+    #[test]
+    fn stamp_clipped_canvas_edges_and_empty_color_tile_do_not_panic() {
+        let (w, h, rgba) = halves_tip([255, 120, 0, 200], [0, 180, 200, 200]);
+        let mut b = make_stamp_brush(
+            BrushApplication::ColorImage,
+            w,
+            h,
+            rgba,
+            1.0,
+            0.7,
+            0.8,
+            None,
+        );
+        let mut img = Image::new(64, 64, Rgba::rgb(0.3, 0.3, 0.3));
+        for &(x, y) in &[
+            (-20.0, -20.0),
+            (0.0, 0.0),
+            (63.0, 63.0),
+            (80.0, 70.0),
+            (5.0, -8.0),
+            (-3.0, 30.0),
+        ] {
+            b.dab(&mut img, x, y, 1.0);
+        }
+        assert_eq!(b.heightmap_buffer_len(), 0);
+    }
+
+    #[test]
+    fn stamp_dulling_with_zero_dulling_rate_still_applies_stamp_color() {
+        let (w, h, rgba) = halves_tip([10, 230, 40, 255], [10, 230, 40, 255]);
+        let mut b = make_stamp_brush(
+            BrushApplication::ColorImage,
+            w,
+            h,
+            rgba,
+            1.0,
+            0.0, // smudge_rate = 0 -> dulling_rate_opacity = 0
+            1.0, // color_rate = 1 -> stamp still applies
+            None,
+        );
+        b.params.mode = SmudgeMode::Dulling;
+        let mut img = Image::new(200, 200, Rgba::rgb(0.2, 0.2, 0.9));
+        b.dab(&mut img, 100.0, 100.0, 1.0);
+        b.dab(&mut img, 100.0, 100.0, 1.0);
+        let p = img.get(100, 100);
+        assert!(
+            p.g > 0.6,
+            "dulling rate 0 skips smudge avg but keeps Step 2 stamp: {p:?}"
+        );
+        assert_eq!(b.heightmap_buffer_len(), 0);
     }
 }

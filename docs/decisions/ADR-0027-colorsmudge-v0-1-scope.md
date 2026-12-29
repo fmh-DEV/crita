@@ -63,6 +63,11 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   0.02686 (0.9610 -> 0.9619), `memileo 05` 0.00294 -> 0.00391 (1.0302 -> 1.0306). Visual
   impasto relief and slab shape are now rendered; remaining pixelwise gap is tracked
   for follow-up without magic constants (ADR-0020).
+- `StrategyStamp` (`brushApplication = ColorImage` / `IMAGESTAMP` and
+  `GradientMap` / `GRADIENTMAP`, `KisColorSmudgeStrategyStamp` via `WithOverlay`,
+  ported 2026-12-29 — see the final follow-up below): colored stamp RGBA (or
+  gradient-mapped tip) blended at `color_rate_opacity` and final masked blit;
+  zero strategy-fallback warnings.
 - Smearing and Dulling modes, `SmearAlpha` COPY/OVER, `SmudgeRate`, `ColorRate`,
   `SmudgeRadius` (with version normalization and `Pressure*` checkbox gating)
   and their sensor curves, `Texture` masking on final blit (`apply_texture`),
@@ -75,9 +80,6 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   cleanup.
 
 **Out of scope (remaining known, documented limitations):**
-- `KisColorSmudgeStrategyStamp` (`brushApplication="1"` `IMAGESTAMP`/`ColorImage` or
-  `brushApplication="3"` `GRADIENTMAP`). Those still render through Mask/MaskLegacy
-  with an explicit fallback warning.
 - `OverlayMode` (`KisColorSmudgeStrategyBase` overlay mode flag).
 - Texture modes `TexturingMode::Lightness` / `Gradient` in ColorSmudge (color
   recolouring is modeled only by Pixel Brush; `apply_texture` masks alpha only).
@@ -220,7 +222,84 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   - `memileo 09` micro-ramp: N=1 `(150→197)` `0.03756 → 0.01222` (`cov` `0.0000 → 1.0281`);
     N=2 `0.02023 → 0.02280` (`cov` `0.7018 → 1.3095`, incremental frame overlap
     phase shift); N=3 `0.03630 → 0.01726`; N=5 `0.03753 → 0.02130`.
-- Remaining out-of-scope ColorSmudge items are now only: `StrategyStamp`
-  (`ColorImage`/`IMAGESTAMP`/`GRADIENTMAP`), `OverlayMode`, and ColorSmudge
+- (Updated 2026-12-29: `StrategyStamp` is now ported — see next section.)
+  Remaining out-of-scope ColorSmudge items are only `OverlayMode` and ColorSmudge
   `TexturingMode::Lightness`/`Gradient` recolouring (plus Krita's `KisRandomSource`
   exact PRNG draw sequence on `sel1:random` `.gih` ranks).
+
+## Follow-up (2026-12-29): `KisColorSmudgeStrategyStamp` ported
+
+- **Verified source math (Krita v6.0.2.1 `06190602`):**
+  - Dispatch: `IMAGESTAMP` (1) and `GRADIENTMAP` (3) always build
+    `KisColorSmudgeStrategyStamp` regardless of `useNewEngine`
+    (`kis_colorsmudgeop.cpp:98-104`; enum values in `libs/brush/kis_brush.h:38-43`).
+    `paint_dab_dispatch` now routes `ColorImage`/`GradientMap` to
+    `paint_stamp_dab`, `LightnessMap` to `paint_lightness_dab` (untouched) and
+    everything else to `paint_krita_dab` (untouched).
+  - `updateMask` (`KisColorSmudgeStrategyStamp.cpp:26-49`): `m_maskDab` =
+    `copyOpacityU8(m_origDab)` (stamp alpha only). For `IMAGESTAMP`, `paintDevice`
+    gives raw tip RGBA (`KisDabCacheUtils.cpp:51-54`, `kis_brush.cpp:693-711` — tip
+    alpha folded only into mask/coverage, straight RGB into Step 2). For
+    `GRADIENTMAP`, `applyGradient` (`kis_brush.cpp:644-662`) maps adjusted tip
+    lightness (`b.sampled.adjust(get_lightness_hsl(...))`) through `b.gradient`
+    (`gc.rgb`, `m_origDab` alpha = `gc.a * ta`), and `lightnessStrength` is unused
+    in that branch. Missing gradient fallback in Krita is `Qt::red`
+    (`kis_brush.cpp:631-636`); missing `color_frame_at` falls back to `params.color`.
+    Multi-frame `.gih` hoses reuse `lightness_krita_gih_frame` (`selectPre`
+    Angular/Pressure).
+  - Rates: `StrategyStamp` overrides none (`KisColorSmudgeStrategyStamp.cpp:14-50`),
+    so base NewEngine rates apply (`KisColorSmudgeStrategyBase.cpp:135-170`:
+    `smear_copy = smear_alpha`, `final_copy = true`, `final_opacity = 1.0`,
+    `smear_rate_opacity = sr·op`, `dulling_rate_opacity = 0.8·sr·op`,
+    `color_rate_opacity = cr²·op`). `paintDab` comes from `WithOverlay`
+    (`KisColorSmudgeStrategyWithOverlay.cpp:72-109`) and calls non-fused
+    `blendBrush` (`supportsFusedDullingBlending() = false`,
+    `KisColorSmudgeStrategyBase.cpp:88-91`): Step 1 Smearing/Dulling (Dulling avg
+    skipped when `dulling_rate_opacity == 0.0`, Step 1 identity there) → Step 2 if
+    `color_rate_opacity > 0` blends **per-pixel `m_origDab`** (`paintColor`
+    `Q_UNUSED`, `:76`) via `composite_over_cached` at `color_rate_opacity` with
+    local per-row `MixCache` (`pre = None`; outside UV / zero-alpha stamp texel is
+    a no-op, never `params.color`) → Step 3 `m_finalPainter` `COMPOSITE_COPY` at
+    opacity 1.0 through `m_maskDab` (`composite_active_row` / `step3_pixel`).
+    Texture alpha masking and `CutoffPolicy::CutoffBrush` are shared via
+    `fill_active_row`. Zero interstroke `heightmap`/`color_only` allocation
+    (`heightmap_buffer_len() == 0` asserted after stamp strokes).
+- **Importer (`crates/assets`):** all four `BrushApplication` values now emit NO
+  `KisColorSmudgeStrategy*`/`colorsmudge strategy` fallback warning and NO generic
+  `non-pixel` warning (`brush_def.rs`, test in `kpp/tests.rs`). UI helper
+  `strategy_fallback_notice` test untouched. Note from `legacyBrushApplication`
+  (`kis_predefined_brush_factory.cpp:161-166`): legacy `ColorAsMask="0"` presets
+  whose tip lacks colour (`hasColorAndTransparency()` false, e.g. BPP-2 `.gbr`
+  `Bristles_wet` / `i) Wet Bristles`) actually run `ALPHAMASK` in Krita too — they
+  are AlphaMask cases, not Stamp, and also no longer emit a spurious Stamp warning.
+- **Live parity measurement (freshly restarted Krita 6.0.2.1 session):** the
+  environment had no pre-installed `brushApplication="1"`/`"3"` preset with a
+  colour tip, so three self-authored `.kpp` fixtures (embedded/external `.gbr`
+  BPP-4 tips, `brushApplication="1"` Smearing, `brushApplication="1"` Dulling and
+  `brushApplication="3"` GradientMap, size `96.0` in both Krita `/render`
+  `brush_size` and Crita) were temporarily loaded via three existing DB folder
+  slots and rendered by real Krita on `500×320`, white bg, fg `(30,80,220)`,
+  `(150,160)->(350,160)` (all three slots restored byte-for-byte with original
+  `md5sum`s afterwards, tips removed). MAE RGB and whole-canvas mean per-channel
+  `|255-p|/255` `cov_ratio` measured against the **same** Krita PNGs (BEFORE =
+  `ca4cdb1` Mask fallback dispatch; AFTER = `paint_stamp_dab`):
+
+  | Fixture (application / mode) | BEFORE MAE | AFTER MAE | BEFORE `cov_ratio` | AFTER `cov_ratio` |
+  |---|---|---|---|---|
+  | `stamp_color_A` (`ColorImage` / Smearing, `cr=0.7`, `sr=0.6`) | 0.03372 | **0.00329** | 0.7121 | **0.9879** |
+  | `stamp_color_B` (`ColorImage` / Dulling, `cr=0.8`, `sr=0.7`) | 0.04419 | **0.01695** | 0.8909 | **0.9735** |
+  | `stamp_grad_G` (`GradientMap` / Smearing, `cr=1.0`, `sr=0.5`, harness `BG-Krita2` stops) | 0.02035 | 0.04440 | 1.1880 | 0.8526 |
+
+  Both `ColorImage` strokes drop MAE sharply (10.2× and 2.6×) with `cov_ratio`
+  near 1.0 and mean canvas RGB within ~0.3–5/255 of Krita. For `stamp_grad_G`,
+  `.kpp` import leaves `b.gradient = None` (no preset gradient bound in the
+  importer, so bare import uses the Krita `Qt::red` missing-gradient fallback);
+  injecting Krita's default `CurrentGradient` (`BG-Krita2.ggr`: white →
+  `(0.418,0.415,0.480)`, midpoint `0.2667`) into `phys.gradient` in the harness
+  gave the AFTER row — remaining G residual comes from `CurrentGradient` binding
+  and tip-lightness sampling differences (`get_lightness_hsl` + `adjust` vs
+  Krita's `qGray` on curved `brushTipImage`), not from Stamp blit/rates. `GradientMap`
+  exact start/end and fallback math is pinned by unit tests (`stamp_strategy_tests`).
+  Only genuinely unported ColorSmudge items remain out of scope: `OverlayMode`,
+  `TexturingMode::Lightness`/`Gradient` recolouring, and exact Krita
+  `KisRandomSource` draw order on `.gih` `sel1:random` ranks.

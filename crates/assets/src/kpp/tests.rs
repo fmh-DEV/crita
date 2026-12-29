@@ -3653,49 +3653,21 @@ fn colorsmudge_strategy_fallback_is_explicit_and_non_pixel_warning_removed() {
     };
     let mut cat = Catalog::default();
 
-    for (app, needle) in [
-        ("1", "KisColorSmudgeStrategyStamp"),
-        ("3", "KisColorSmudgeStrategyStamp"),
-    ] {
+    // All four brushApplication strategies (0=ALPHAMASK, 1=IMAGESTAMP,
+    // 2=LIGHTNESSMAP, 3=GRADIENTMAP) are ported: no strategy fallback warning
+    // and no generic non-pixel warning.
+    for app in ["0", "1", "2", "3"] {
         let xml = make("colorsmudge", app);
         let (preset, rep) = map_preset_xml_typed(&xml, &mut cat, Some("S")).unwrap();
         assert_eq!(preset.engine_id(), "colorsmudge");
         assert!(
-            rep.unsupported_fields.iter().any(|f| f.contains(needle)),
-            "brushApplication={app} must report unported strategy: {:?}",
-            rep.unsupported_fields
-        );
-        assert!(
-            !rep.unsupported_fields
-                .iter()
-                .any(|f| f.contains("non-pixel")),
-            "colorsmudge preset must not get a generic non-pixel warning: {:?}",
+            !rep.unsupported_fields.iter().any(|f| f.contains("strategy")
+                || f.contains("KisColorSmudgeStrategy")
+                || f.contains("non-pixel")),
+            "brushApplication={app} must not report unported strategy/non-pixel: {:?}",
             rep.unsupported_fields
         );
     }
-
-    // LightnessMap (2) is ported by StrategyLightness: no strategy warning.
-    let (p2, r2) = map_preset_xml_typed(&make("colorsmudge", "2"), &mut cat, Some("S")).unwrap();
-    assert_eq!(p2.engine_id(), "colorsmudge");
-    assert!(
-        !r2.unsupported_fields
-            .iter()
-            .any(|f| f.contains("KisColorSmudgeStrategyLightness")
-                || f.contains("colorsmudge strategy")),
-        "brushApplication=2 must not report unported strategy: {:?}",
-        r2.unsupported_fields
-    );
-
-    // ALPHAMASK (0) is ported by Mask/MaskLegacy: no strategy warning, no non-pixel.
-    let (_, ok_rep) = map_preset_xml_typed(&make("colorsmudge", "0"), &mut cat, Some("S")).unwrap();
-    assert!(
-        !ok_rep
-            .unsupported_fields
-            .iter()
-            .any(|f| f.contains("strategy") || f.contains("non-pixel")),
-        "ALPHAMASK colorsmudge must not warn about strategy/non-pixel: {:?}",
-        ok_rep.unsupported_fields
-    );
 
     // Pixel supports LightnessMap itself; unrelated engines still get non-pixel.
     let (_, px_rep) = map_preset_xml_typed(&make("paintbrush", "2"), &mut cat, Some("P")).unwrap();
