@@ -1363,6 +1363,52 @@ fn rescale_paint_thickness(v: i32, paint_thickness: f32) -> i32 {
     (signed + 127).clamp(0, 255)
 }
 
+/// Krita `.gih` per-rank selection for StrategyLightness (`KisImageBrushesPipe`):
+/// `selectPre` Angular adds `M_PI_2 + M_PI_4` and Pressure uses `p*(rank-1)+0.5`
+/// (`libs/brush/kis_imagepipe_brush.cpp:41-55`), strides from `KisPipeBrushParasite`
+/// (`libs/brush/kis_pipebrush_parasite.cpp:104-122`). Random/Incremental cells keep
+/// the already-drawn values from `chosen` (zero extra RNG draws).
+fn lightness_krita_gih_frame(
+    sampled: &crate::tip::SampledTip,
+    chosen: u32,
+    input: &crate::sensors::SensorInput,
+) -> u32 {
+    let Some(hose) = sampled.hose.as_ref() else {
+        return chosen;
+    };
+    if !sampled.has_multiple_frames() {
+        return chosen;
+    }
+    let d = hose.dim.clamp(1, 3) as usize;
+    let mut strides = [1u32; 3];
+    let mut s = 1u32;
+    for i in (0..d).rev() {
+        strides[i] = s;
+        s = s.saturating_mul(hose.ranks[i].max(1));
+    }
+    let mut flat = 0u32;
+    for i in 0..d {
+        let count = hose.ranks[i].max(1);
+        let mut cell = (chosen / strides[i]) % count;
+        cell = match hose.modes[i] {
+            crate::tip::GihMode::Angular => {
+                let a = (input.drawing_angle
+                    + std::f64::consts::FRAC_PI_2
+                    + std::f64::consts::FRAC_PI_4)
+                    .rem_euclid(std::f64::consts::TAU);
+                ((a / std::f64::consts::TAU * f64::from(count)) as u32).min(count - 1)
+            }
+            crate::tip::GihMode::Pressure => {
+                let pr = f64::from(input.sample.pressure.clamp(0.0, 1.0));
+                ((pr * f64::from(count - 1) + 0.5) as u32).min(count - 1)
+            }
+            _ => cell,
+        };
+        flat += cell * strides[i];
+    }
+    flat.min(s.saturating_sub(1))
+}
+
 /// LightnessMap strategy (`KisColorSmudgeStrategyLightness.cpp`) over lazy
 /// `color_only` + `heightmap` stroke buffers.
 /// - `blendBrush` part uses `DabColoringStrategyMask` (`KisColorSmudgeStrategyBase.cpp:19-64`)
@@ -1391,6 +1437,7 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
     let mut tex: Option<(&Texture, f32, (f32, f32))> = None;
     let (cx, cy, opacity, radius, geom, gih_frame, mask) = {
         let dyn_ = dynamics(b, &ctx.input, &mut *ctx.metrics);
+        let gih_frame = lightness_krita_gih_frame(&b.sampled, dyn_.gih_frame, &ctx.input);
         let (cx, cy) = (x + dyn_.scatter.0, y + dyn_.scatter.1);
         if last_pos.is_none() {
             *last_pos = Some((cx, cy));
@@ -1414,7 +1461,7 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
             ),
             BrushType::Predefined | BrushType::Text => {
                 if b.sampled.has_multiple_frames() {
-                    let frame = b.sampled.frame_at(dyn_.gih_frame);
+                    let frame = b.sampled.frame_at(gih_frame);
                     AutoBrushMask::from_sampled_tile_into(
                         &mut *ctx.mask_buf,
                         radius,
@@ -1440,7 +1487,7 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
             params.opacity * dyn_.opacity,
             radius,
             dyn_.geometry,
-            dyn_.gih_frame,
+            gih_frame,
             mask,
         )
     };
@@ -2804,5 +2851,72 @@ mod sparse_lightness_tests {
             }
         }
         assert!(checked_zero > 0);
+    }
+}
+
+#[cfg(test)]
+mod lightness_gih_selection_tests {
+    use super::lightness_krita_gih_frame;
+    use crate::sensors::{SensorInput, StrokeMetrics};
+    use crate::tip::{GihHose, GihMode, GrayTile, SampledTip};
+    use crate::PenSample;
+
+    fn sensor_input(pressure: f32, angle: f64) -> SensorInput {
+        let mut m = StrokeMetrics::new(0);
+        let s = PenSample {
+            pos: (10.0, 10.0),
+            pressure,
+            ..PenSample::mouse(10.0, 10.0)
+        };
+        let mut inp: SensorInput = m.register_dab(&s);
+        inp.drawing_angle = angle;
+        inp
+    }
+
+    #[test]
+    fn angular_and_pressure_cells_match_krita_select_pre_without_extra_rng() {
+        // memileo 01 hose: rank0:18 angular, rank1:5 random, rank2:3 pressure.
+        let sampled = SampledTip {
+            frames: std::sync::Arc::from(vec![GrayTile::dot(); 269]),
+            hose: Some(GihHose {
+                modes: [GihMode::Angular, GihMode::Random, GihMode::Pressure],
+                ranks: [18, 5, 3],
+                dim: 3,
+                counter: 0,
+            }),
+            ..SampledTip::default()
+        };
+        assert!(sampled.has_multiple_frames());
+
+        // Pre-chosen cells (c0=0, c1=3 random draw, c2=0) -> flat = 0*15 + 3*3 + 0 = 9.
+        let chosen = 9;
+        let inp = sensor_input(1.0, 0.0);
+        let got = lightness_krita_gih_frame(&sampled, chosen, &inp);
+        // Krita selectPre: Angular angle = 0 + M_PI_2 + M_PI_4 = 3*PI/4 -> 3/8*18 = 6.75 -> 6;
+        // Pressure p=1.0 rank=3 -> int(1.0*(3-1)+0.5) = 2; Random cell c1=3 preserved:
+        // flat = 6*(5*3) + 3*3 + 2 = 90 + 9 + 2 = 101.
+        assert_eq!(got, 101);
+
+        // Non-horizontal direction exercises drawingAngle offset: angle = -3*PI/4 -> +3*PI/4 = 0 -> cell 0.
+        let inp_neg = sensor_input(0.2, -std::f64::consts::PI * 0.75);
+        // Chosen with c0=8, c1=2, c2=1 -> flat = 8*15 + 2*3 + 1 = 127.
+        let chosen2 = 8 * 15 + 2 * 3 + 1;
+        // Expected: Angular angle = 0 -> c0=0; Random c1=2 preserved; Pressure p=0.2 rank=3 -> int(0.4+0.5)=0.
+        let want2 = 2 * 3;
+        assert_eq!(
+            lightness_krita_gih_frame(&sampled, chosen2, &inp_neg),
+            want2
+        );
+    }
+
+    #[test]
+    fn non_hose_tip_keeps_chosen_frame() {
+        let sampled = SampledTip {
+            frames: std::sync::Arc::from(vec![GrayTile::dot(); 3]),
+            hose: None,
+            ..SampledTip::default()
+        };
+        let inp = sensor_input(0.5, 0.0);
+        assert_eq!(lightness_krita_gih_frame(&sampled, 2, &inp), 2);
     }
 }

@@ -106,3 +106,73 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   sizing are well-bounded v0.2 items, each starting from Krita source citations
   and golden parity cases. This frees the next development block for the document
   backbone (layers, unified undo/redo, save/open) per ADR-0024/ADR-0025.
+
+## Follow-up (2026-12-28): StrategyLightness multi-dab `.gih` cell selection
+
+- **Single-pixel / `modulate_lightness_by_gray` check:** on the first painted dab of
+  `memileo 01` (`(250,160)->(256,160)`), pixel `(250,160)` has
+  `color_only = [0.93082, 0.94620, 0.98924, 1.0]` (exact `cr²·op` lerp of white with
+  fg `(30,80,220)` at `cr = 0.28`), `heightmap = (r=134/255=0.52549, a=1.0)` and
+  projection `[0.97287, 0.97890, 0.99578]`. The formula in
+  `KoColorSpacePreserveLightnessUtils.h:99-112` (`modulateLightnessByGrayBrushRGB`)
+  matches `krita.rs`; earlier `co 0.9667 -> proj 0.9705` brightening was comparing
+  nonlinear `f(mean(r), mean(a))` against `mean(f(r,a))`, plus pixels with `r > 0.5`.
+  `compute_rates` also matches `KisColorSmudgeStrategyBase.cpp:146-170` (`cr²·op`,
+  `sr·op`, `final_opacity=1`, `COMPOSITE_COPY`), with `m01` effective `sr = 0.9007`
+  at pressure 1.0 from its `SmudgeRatecommonCurve` (`PressureSmudgeRate = true`).
+- **Proven mismatch fixed in `paint_lightness_dab` (`krita.rs` only):** for `.gih`
+  hoses (`KisImageBrushesPipe`), Krita's `selectPre` (`libs/brush/kis_imagepipe_brush.cpp:43-52`)
+  computes Angular cell `int(normalizeAngle(drawingAngle + M_PI_2 + M_PI_4) / (2π) * rank)`
+  and Pressure cell `int(pressure * (rank - 1) + 0.5)` (`kis_pipebrush_parasite.cpp:104-122`
+  strides). Shared `tip.rs` `rank_cell` used `drawing_angle` without the `+3π/4`
+  offset (`cell 0` instead of `cell 6` on horizontal `+x` strokes, `rank = 18`) and
+  `int(p * rank)` for Pressure. `paint_lightness_dab` now decomposes the already-chosen
+  `dyn_.gih_frame` into per-rank cells (preserving the `Random` draw and consuming no
+  extra RNG) and corrects only `Angular`/`Pressure` cells for its mask and heightmap
+  (`tip_color`) — `AlphaMask`/`paint_krita_dab`, Pixel `tip.rs` and `pixel/dab.rs`
+  untouched. Regression test: `lightness_gih_selection_tests`.
+- **Re-measured numbers** (clean Krita `6.0.2.1` session, `/render` `brush_size`
+  `100.0`/`196.0`/`35.0`, `500×320`, white bg, fg `(30,80,220)`, `pressure = 1.0`;
+  `cov_ratio` = whole-canvas mean per-channel `|255-p|/255` ratio Crita/Krita — note
+  the different cov formula from the v0.1.0 table above, so compare BEFORE vs AFTER
+  below with each other):
+  - Full line `(150,160)->(350,160)` MAE RGB / `cov_ratio` (BEFORE → AFTER):
+    - `memileo 01`: `0.01147 → 0.00852` (`0.8751 → 0.8845`)
+    - `memileo 09`: `0.03000 → 0.02813` (`0.9062 → 0.9078`)
+    - `memileo 05`: `0.00372 → 0.00223` (`1.0028 → 1.0160`)
+  - Dab-step ramp `x1 = 150 + 6·N` MAE RGB on `memileo 01` (BEFORE → AFTER):
+    N=1 `0.00126 → 0.00081` (`cov` `0.9858 → 1.0437`), N=2 `0.00168 → 0.00092`,
+    N=5 `0.00279 → 0.00194`, N=10 `0.00451 → 0.00334`, N=20 `0.00835 → 0.00652`,
+    N=33 `0.01069 → 0.00751`. `memileo 09` (`N=1,2,3,5`): `0.03705 → 0.03705` (N=1),
+    `0.02224 → 0.02143`, `0.03817 → 0.03718`, `0.04562 → 0.04381`.
+- **Remaining multi-dab gap — proven dab placement/spacing difference (not yet
+  patched here, outside allowed fix files):** Krita's `effectiveSpacing`
+  (`KisBrushBasedPaintOp::effectiveSpacing`, `kis_brush_based_paintop.cpp:186-194`;
+  `KisPaintOpPluginUtils::effectiveSpacing`, `kis_paintop_plugin_utils.h:60-67`;
+  `KisPaintOpUtils::effectiveSpacing`, `kis_paintop_utils.cpp:18-44`) with
+  `Spacing/Isotropic = false` uses anisotropic `QPointF(metric.width(), metric.height())
+  * m_brush->spacing()` where `metric` is the **rotated** characteristic bbox
+  (`KisBrush::characteristicSize`, `kis_brush.cpp:477-485`). For `<Brush angle="4.71239">`
+  (270°) horizontal stroke:
+  - `memileo 01` (`200×140` `.gih` cell × `scale 0.5` → `100×70` → rotated `70×100`)
+    horizontal step is `70 × 0.06 = 4.2 px` (NOT `100 × 0.06 = 6.0 px`).
+  - `memileo 09` (`196×124` cell × `scale 1` → rotated `124×196`) horizontal step is
+    `124 × 0.24 = 29.76 px` (NOT `196 × 0.24 = 47.04 px`).
+  Additionally Krita's fresh `KisDistanceInformation` starts with `spacing = (0,0)`
+  clamped to `MIN_DISTANCE_SPACING = 0.5` (`kis_distance_information.cpp:21,464`) and
+  `paintLine` (`KisPaintOpUtils::paintLine`, `kis_paintop_utils.h:64-85`) fires its
+  first `paintAt` at `pi1 + 0.5 px` (the `m_firstRun` anchor skipped from painting in
+  `kis_colorsmudgeop.cpp:196-199`), then `paintAt`s at `sp_x` intervals via
+  `getNextPointPositionAnisotropic` (`kis_distance_information.cpp:492-555`).
+  Consequences measured: on `memileo 09` `(150,160)->(197,160)` Crita paints **0**
+  painted dabs (`dist 47.0 < step 47.04`) where Krita paints 1 dab at `x ≈ 180.26`;
+  on `memileo 01` `(150,160)->(350,160)` Krita's spacing implies ~47 painted dabs vs
+  Crita's 33. Causal check (read-only): feeding Crita's `paint_lightness_dab` via
+  `brush.dab` with Krita's simulated `paintAt` positions (`m01` step 4.2 px after
+  `150.5` anchor, `m09` step 29.76 px after `150.5` anchor) drops `memileo 01`
+  full-line MAE to `0.00398` (`cov_ratio = 0.9926`) and core pixel `(250,160)` to
+  `(53,98,224)` vs Krita `[58,99,221]`. Fixing dab placement requires changing
+  `ColorSmudgeBrush::step`/`line_to` (`colorsmudge/mod.rs`, shared with `AlphaMask`),
+  deferred to a dedicated spacing task. Also `memileo 01` `.gih` has `sel1:random`
+  (`rank1:5`), whose random sub-tip sequence uses Krita's `KisRandomSource` (not
+  bit-identical to Crita's RNG).
