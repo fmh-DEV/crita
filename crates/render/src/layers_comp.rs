@@ -67,10 +67,12 @@ pub fn composite_layers(layers: &[LayerView<'_>], width: usize, height: usize) -
     out
 }
 
-/// Above this region area the compositor splits rows into disjoint bands on
-/// scoped threads (large layer-panel/full-canvas passes). Stroke dirty rects
-/// stay on the serial loop so small per-frame updates pay zero spawn cost.
+/// Above this region area (with `parallel`) the compositor splits rows into
+/// disjoint bands on the shared global rayon pool (no OS thread spawn per pass).
+/// Stroke dirty rects stay on the serial loop below `PARALLEL_MIN_PIXELS`.
+#[cfg(feature = "parallel")]
 const PARALLEL_MIN_PIXELS: usize = 262_144;
+#[cfg(feature = "parallel")]
 const MAX_PARALLEL_THREADS: usize = 8;
 
 fn composite_rows(
@@ -107,24 +109,23 @@ pub fn composite_layers_rect(layers: &[LayerView<'_>], out: &mut Image, region: 
     let sub = &mut out.data[base..base + slice_h * w];
     let mut row_refs: Vec<&mut [Rgba]> = sub.chunks_exact_mut(w).collect();
     let total_px = (x1 - x0).saturating_mul(slice_h);
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(MAX_PARALLEL_THREADS)
-        .min(slice_h);
-    if total_px < PARALLEL_MIN_PIXELS || threads <= 1 {
-        composite_rows(layers, &mut row_refs, y0, x0, x1);
-        return;
-    }
-    let band_rows = slice_h.div_ceil(threads);
-    std::thread::scope(|s| {
-        for (b, chunk) in row_refs.chunks_mut(band_rows).enumerate() {
-            let y_start = y0 + b * band_rows;
-            s.spawn(move || {
-                composite_rows(layers, chunk, y_start, x0, x1);
-            });
+    #[cfg(feature = "parallel")]
+    {
+        if total_px >= PARALLEL_MIN_PIXELS && slice_h > 1 {
+            use rayon::prelude::*;
+            let band_rows = slice_h.div_ceil(MAX_PARALLEL_THREADS).max(1);
+            row_refs
+                .par_chunks_mut(band_rows)
+                .enumerate()
+                .for_each(|(b, chunk)| {
+                    let y_start = y0 + b * band_rows;
+                    composite_rows(layers, chunk, y_start, x0, x1);
+                });
+            return;
         }
-    });
+    }
+    let _ = total_px;
+    composite_rows(layers, &mut row_refs, y0, x0, x1);
 }
 
 #[cfg(test)]

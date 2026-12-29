@@ -15,6 +15,8 @@ mod reduced;
 pub use reduced::{reduce_by_factor, snap_to_cells, PixelRect};
 mod layers_comp;
 pub use layers_comp::{composite_layers, composite_layers_rect, LayerBlend, LayerView};
+mod prefilter;
+pub use prefilter::{box_blur_premultiplied, prefilter_padded_region};
 
 pub struct Layer {
     pub image: Image,

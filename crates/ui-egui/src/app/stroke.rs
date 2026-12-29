@@ -59,6 +59,23 @@ impl CritaApp {
         self.tools.transparent_erase = self.color_ctx.no_color();
     }
 
+    fn mark_stroke_dirty(&mut self, rect: DirtyRect) {
+        if self.defer_stroke_recompose {
+            self.pending_stroke_dirty =
+                Some(self.pending_stroke_dirty.map_or(rect, |d| d.union(rect)));
+            self.layers_ui.mark_thumb_dirty(self.document.active);
+        } else {
+            self.recompose_display_dirty(rect);
+            self.layers_ui.mark_thumb_dirty(self.document.active);
+        }
+    }
+
+    pub(crate) fn flush_stroke_dirty(&mut self) {
+        if let Some(rect) = self.pending_stroke_dirty.take() {
+            self.recompose_display_dirty(rect);
+        }
+    }
+
     pub(crate) fn begin_stroke(&mut self, pos: (f32, f32), time_s: f64) {
         if self.document.active_layer().locked {
             self.doc_io.status = Some(crate::i18n::t("Layer is locked"));
@@ -119,8 +136,7 @@ impl CritaApp {
         self.last_input = Some((pos.0, pos.1, time_ms));
         self.last_pos = Some(pos);
         if let Some(rect) = dirty {
-            self.recompose_display_dirty(rect);
-            self.layers_ui.mark_thumb_dirty(self.document.active);
+            self.mark_stroke_dirty(rect);
         }
     }
 
@@ -172,8 +188,7 @@ impl CritaApp {
         self.last_input = Some((pos.0, pos.1, time_ms));
         self.last_pos = Some(pos);
         if let Some(rect) = dirty {
-            self.recompose_display_dirty(rect);
-            self.layers_ui.mark_thumb_dirty(self.document.active);
+            self.mark_stroke_dirty(rect);
         }
     }
 
@@ -198,8 +213,7 @@ impl CritaApp {
             });
         }
         if let Some(rect) = dirty {
-            self.recompose_display_dirty(rect);
-            self.layers_ui.mark_thumb_dirty(self.document.active);
+            self.mark_stroke_dirty(rect);
         }
         if !self.stroke_points.is_empty() {
             let points = std::mem::take(&mut self.stroke_points);
@@ -208,7 +222,6 @@ impl CritaApp {
             let patch =
                 recorder.and_then(|r| r.finish_patch(&self.document.layers[layer_idx].image));
             if let Some(patch) = patch {
-                let bounds = patch.bounds();
                 let live = LiveStroke::new(patch.clone(), points).with_layer_id(layer_id);
                 match self.history.record_paint(layer_id, patch) {
                     Some(id) => {
@@ -217,7 +230,9 @@ impl CritaApp {
                     }
                     None => self.live_stroke = None,
                 }
-                self.recompose_display_rect(bounds);
+                // Os dirty rects de begin_stroke/continue_stroke/finish_with já
+                // cobrem todos os dabs pintados; não recompor a bounding box
+                // inteira de tiles (em traço diagonal vira quase o canvas todo).
                 self.layers_ui.mark_thumb_dirty(layer_id);
             } else {
                 self.live_stroke = None;

@@ -5,5 +5,10 @@ edition = "2021"
 description = "CPU reference compositor (oracle). The wgpu compositor will implement the same contract later."
 license = "GPL-3.0-or-later"
 
+[features]
+default = []
+parallel = ["dep:rayon"]
+
 [dependencies]
 crita-brush-engine = { path = "../brush-engine" }
+rayon = { version = "1", optional = true }

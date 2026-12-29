@@ -440,9 +440,9 @@ impl TileCapture {
         let mut keys = Vec::with_capacity(self.tiles.len());
         let mut before = Vec::with_capacity(self.tiles.len());
         let mut after = Vec::with_capacity(self.tiles.len());
-        for (&k, tile) in &self.tiles {
+        for (k, tile) in self.tiles {
             keys.push(k);
-            before.push(Some(tile.clone()));
+            before.push(Some(tile));
             after.push(Some(Tile::read_from(img, k, self.tw)));
         }
         Some(Arc::new(TilePatch {

@@ -240,36 +240,43 @@ impl<'a> CanvasSource<'a> {
             self.read_direct(region, out);
             return;
         }
-        let reduced = if self.prefilter > 1 && factor <= 1 {
-            prefilter_region(self.image, region, self.prefilter)
-        } else {
-            reduce_by_factor(self.image, region, factor)
-        };
+        if self.prefilter > 1 && factor <= 1 {
+            self.read_prefiltered(region, out);
+            return;
+        }
+        let reduced = reduce_by_factor(self.image, region, factor);
         let mut pixels = Vec::with_capacity(reduced.width * reduced.height);
         for px in &reduced.data {
             pixels.push(over_white(*px));
         }
         *out = egui::ColorImage::new([reduced.width, reduced.height], pixels);
     }
+
+    fn read_prefiltered(&self, region: RenderPixelRect, out: &mut egui::ColorImage) {
+        *out = prefilter_to_color_image(self.image, region, self.prefilter);
+    }
 }
 
-/// Area-averages `region` of `image` over a `window`-wide box, reading a
-/// margin of real neighbours outside `region` and cropping it back. The
-/// margin makes a texel near a damage rect's edge average the same pixels a
-/// full-texture pass would, so incremental updates leave no seam.
-fn prefilter_region(image: &Image, region: RenderPixelRect, window: u32) -> Image {
+/// Writes `region` prefiltered by `window` straight into an egui `ColorImage`
+/// (`over_white` per pixel, `Color32::WHITE` outside the document — identical to
+/// `read_direct`'s outside pixels, which is `over_white(TRANSPARENT)`). Allocates
+/// only the padded source crop `sub` (blurred in `crita-render` at dev `opt-level
+/// = 3`) and the final `Color32` pixel buffer — no intermediate full `Image` and
+/// no `sub -> out` full-image copy.
+fn prefilter_to_color_image(
+    image: &Image,
+    region: RenderPixelRect,
+    window: u32,
+) -> egui::ColorImage {
     let radius = (window.max(1) as i32 / 2).max(1);
     let (iw, ih) = (image.width as i32, image.height as i32);
     let (w, h) = (region.width() as usize, region.height() as usize);
-    // The source must fill the whole requested region (out = region/factor),
-    // writing what it has and transparency elsewhere; `region` may legally
-    // reach past the document (`Extent::Region`/`Tiled`), so never read past
-    // `image`. Copy the on-image part, blur it in place, then crop it back,
-    // leaving out-of-image texels transparent.
-    let mut out = Image::new(w.max(1), h.max(1), Rgba::TRANSPARENT);
     let inside = region.intersect(RenderPixelRect::new(0, 0, iw, ih));
     if inside.is_empty() || iw == 0 || ih == 0 {
-        return out;
+        return egui::ColorImage::new(
+            [w.max(1), h.max(1)],
+            vec![egui::Color32::WHITE; w.max(1) * h.max(1)],
+        );
     }
     let padded = RenderPixelRect::new(
         (inside.x0 - radius).max(0),
@@ -277,20 +284,8 @@ fn prefilter_region(image: &Image, region: RenderPixelRect, window: u32) -> Imag
         (inside.x1 + radius).min(iw),
         (inside.y1 + radius).min(ih),
     );
-    if padded.is_empty() {
-        return out;
-    }
-    let (pw, ph) = (padded.width() as usize, padded.height() as usize);
-    // Crop `padded` out of `image` with row-slice copies (no per-pixel get).
-    let mut sub = Image::new(pw, ph, Rgba::TRANSPARENT);
-    for y in 0..ph {
-        let sy = padded.y0 as usize + y;
-        let src_start = sy * iw as usize + padded.x0 as usize;
-        let dst_start = y * pw;
-        sub.data[dst_start..dst_start + pw].copy_from_slice(&image.data[src_start..src_start + pw]);
-    }
-    box_blur_premultiplied(&mut sub, window);
-    // Crop `inside` back into the requested region (offset within `out`).
+    let sub = crita_render::prefilter_padded_region(image, padded, window);
+    let mut pixels = vec![egui::Color32::WHITE; w.max(1) * h.max(1)];
     let (ox, oy) = (
         (inside.x0 - region.x0) as usize,
         (inside.y0 - region.y0) as usize,
@@ -300,103 +295,14 @@ fn prefilter_region(image: &Image, region: RenderPixelRect, window: u32) -> Imag
         (inside.x0 - padded.x0) as usize,
         (inside.y0 - padded.y0) as usize,
     );
-    // Crop `inside` back into the requested region with row-slice copies.
     for y in 0..ih2 {
-        let src = (sy + y) * pw + sx;
+        let src = (sy + y) * sub.width + sx;
         let dst = (oy + y) * w.max(1) + ox;
-        out.data[dst..dst + iw2].copy_from_slice(&sub.data[src..src + iw2]);
-    }
-    out
-}
-
-/// Separable box blur of `image` by `window` (clamped to `>=1`), done **in
-/// place** in premultiplied space with edges clamped. Keeps the dimensions
-/// (a low-pass prefilter, not a downsample), so the craft quad/UV math is
-/// unchanged. Works in place with only O(max(w, h)) scratch, so a full-document
-/// pass allocates a few KB instead of several full-image temporaries.
-fn box_blur_premultiplied(image: &mut Image, window: u32) {
-    let r = ((window.max(1) as i32) / 2).max(1);
-    let (w, h) = (image.width, image.height);
-    if w == 0 || h == 0 {
-        return;
-    }
-    let at = |x: usize, y: usize| y * w + x;
-    // To premultiplied, in place.
-    for px in image.data.iter_mut() {
-        px.r *= px.a;
-        px.g *= px.a;
-        px.b *= px.a;
-    }
-    // Scratch: a prefix sum plus a line buffer, sized to the longer side.
-    let n_max = w.max(h) + 1;
-    let mut prefix = vec![[0.0f32; 4]; n_max];
-    let mut line = vec![[0.0f32; 4]; n_max];
-    // Horizontal pass, one row at a time (write to `line`, then copy back).
-    for y in 0..h {
-        prefix[0] = [0.0; 4];
-        for x in 0..w {
-            let p = image.data[at(x, y)];
-            let prev = prefix[x];
-            prefix[x + 1] = [prev[0] + p.r, prev[1] + p.g, prev[2] + p.b, prev[3] + p.a];
-        }
-        for (x, slot) in line.iter_mut().enumerate().take(w) {
-            let lo = (x as i32 - r).max(0) as usize;
-            let hi = ((x as i32 + r) as usize).min(w - 1);
-            let n = (hi - lo + 1) as f32;
-            let (a, b) = (prefix[hi + 1], prefix[lo]);
-            *slot = [
-                (a[0] - b[0]) / n,
-                (a[1] - b[1]) / n,
-                (a[2] - b[2]) / n,
-                (a[3] - b[3]) / n,
-            ];
-        }
-        for x in 0..w {
-            let v = line[x];
-            image.data[at(x, y)] = Rgba {
-                r: v[0],
-                g: v[1],
-                b: v[2],
-                a: v[3],
-            };
+        for (i, px) in sub.data[src..src + iw2].iter().enumerate() {
+            pixels[dst + i] = over_white(*px);
         }
     }
-    // Vertical pass, one column at a time.
-    for x in 0..w {
-        prefix[0] = [0.0; 4];
-        for y in 0..h {
-            let p = image.data[at(x, y)];
-            let prev = prefix[y];
-            prefix[y + 1] = [prev[0] + p.r, prev[1] + p.g, prev[2] + p.b, prev[3] + p.a];
-        }
-        for (y, slot) in line.iter_mut().enumerate().take(h) {
-            let lo = (y as i32 - r).max(0) as usize;
-            let hi = ((y as i32 + r) as usize).min(h - 1);
-            let n = (hi - lo + 1) as f32;
-            let (a, b) = (prefix[hi + 1], prefix[lo]);
-            *slot = [
-                (a[0] - b[0]) / n,
-                (a[1] - b[1]) / n,
-                (a[2] - b[2]) / n,
-                (a[3] - b[3]) / n,
-            ];
-        }
-        for y in 0..h {
-            let acc = line[y];
-            let alpha = acc[3];
-            let (rr, gg, bb) = if alpha > 1e-8 {
-                (acc[0] / alpha, acc[1] / alpha, acc[2] / alpha)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            image.data[at(x, y)] = Rgba {
-                r: rr,
-                g: gg,
-                b: bb,
-                a: alpha,
-            };
-        }
-    }
+    egui::ColorImage::new([w.max(1), h.max(1)], pixels)
 }
 
 /// Canvas pixels composited over white for display — makes flow build-up
@@ -735,6 +641,87 @@ mod detail_ppp_tests {
             // 200% → 2.0
             let zoom2 = CanvasView::points_per_unit(2.0, ppp);
             assert!((zoom2 * f64::from(ppp) - 2.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn prefilter_to_color_image_partially_outside_matches_naive_reference() {
+        use super::*;
+        let (iw, ih) = (24usize, 20usize);
+        let mut img = Image::new(iw, ih, Rgba::TRANSPARENT);
+        for y in 0..ih {
+            for x in 0..iw {
+                let v = ((x * 7 + y * 13) % 23) as f32 / 23.0;
+                img.data[y * iw + x] = Rgba {
+                    r: v,
+                    g: 0.7 - v * 0.3,
+                    b: 0.4,
+                    a: 0.55 + 0.4 * v,
+                };
+            }
+        }
+        for region in [
+            RenderPixelRect::new(-6, -5, 18, 16),
+            RenderPixelRect::new(14, 12, 30, 26),
+            RenderPixelRect::new(-20, -20, -2, -2),
+            RenderPixelRect::new(3, 3, 19, 15),
+        ] {
+            for window in [1u32, 2, 4, 8] {
+                let got = prefilter_to_color_image(&img, region, window);
+                let r = (window.max(1) as i32 / 2).max(1);
+                let (rw, rh) = (region.width() as usize, region.height() as usize);
+                assert_eq!(got.size, [rw.max(1), rh.max(1)]);
+                let mut max_diff = 0u8;
+                for y in 0..rh {
+                    for x in 0..rw {
+                        let gx = region.x0 + x as i32;
+                        let gy = region.y0 + y as i32;
+                        let c = got.pixels[y * rw + x];
+                        if gx < 0 || gy < 0 || gx >= iw as i32 || gy >= ih as i32 {
+                            assert_eq!(c, egui::Color32::WHITE);
+                            continue;
+                        }
+                        // Naive reference: box average of premultiplied pixels over clamped window
+                        // on `padded` (`inside` prefilter equals full-image blur inside `inside`
+                        // because `padded` includes `radius` margin and clamps edges identically).
+                        let (mut sr, mut sg, mut sb, mut sa, mut cnt) =
+                            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for yy in (gy - r).max(0)..=(gy + r).min(ih as i32 - 1) {
+                            for xx in (gx - r).max(0)..=(gx + r).min(iw as i32 - 1) {
+                                let p = img.data[yy as usize * iw + xx as usize];
+                                sr += p.r * p.a;
+                                sg += p.g * p.a;
+                                sb += p.b * p.a;
+                                sa += p.a;
+                                cnt += 1.0;
+                            }
+                        }
+                        let (ma, ar, ag, ab) = (sa / cnt, sr / cnt, sg / cnt, sb / cnt);
+                        let refc = if ma > 1e-8 {
+                            over_white(Rgba {
+                                r: ar / ma,
+                                g: ag / ma,
+                                b: ab / ma,
+                                a: ma,
+                            })
+                        } else {
+                            over_white(Rgba {
+                                r: 0.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: ma,
+                            })
+                        };
+                        for (a, b) in [(c.r(), refc.r()), (c.g(), refc.g()), (c.b(), refc.b())] {
+                            max_diff = max_diff.max(a.abs_diff(b));
+                        }
+                    }
+                }
+                assert!(
+                    max_diff <= 1,
+                    "region={region:?} window={window} max u8 diff={max_diff}"
+                );
+            }
         }
     }
 }

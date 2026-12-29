@@ -2825,3 +2825,162 @@ mod edge_case_review_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod stroke_coalesce_tests {
+    use super::prelude::*;
+    use crate::app::state::CritaApp;
+
+    fn make() -> CritaApp {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        CritaApp::with_decision(&cc, crate::window::decide())
+    }
+
+    fn draft(size: f32) -> crita_brush_engine::PixelBrushParams {
+        let mut d = crita_brush_engine::PixelBrushParams {
+            size,
+            spacing: 0.25,
+            opacity: 0.85,
+            stabilization: Stabilization::off(),
+            ..crita_brush_engine::PixelBrushParams::default()
+        };
+        d.size_option.is_checked = false;
+        d.flow_option.is_checked = false;
+        d.flow_option.strength = 0.9;
+        d
+    }
+
+    fn assert_canvas_bits_eq(a: &Image, b: &Image, label: &str) {
+        assert_eq!(a.data.len(), b.data.len(), "{label} len");
+        for (i, (x, y)) in a.data.iter().zip(b.data.iter()).enumerate() {
+            assert_eq!(
+                (x.r.to_bits(), x.g.to_bits(), x.b.to_bits(), x.a.to_bits()),
+                (y.r.to_bits(), y.g.to_bits(), y.b.to_bits(), y.a.to_bits()),
+                "{label} pixel {i} differs"
+            );
+        }
+    }
+
+    fn full_reference(app: &CritaApp) -> Image {
+        let views: Vec<crita_render::LayerView<'_>> = app
+            .document
+            .layers
+            .iter()
+            .map(|l| crita_render::LayerView {
+                image: &l.image,
+                opacity: l.opacity,
+                visible: l.visible,
+                blend: match l.blend_mode {
+                    crita_engine::LayerBlendMode::Normal => crita_render::LayerBlend::Normal,
+                    crita_engine::LayerBlendMode::Multiply => crita_render::LayerBlend::Multiply,
+                    crita_engine::LayerBlendMode::Screen => crita_render::LayerBlend::Screen,
+                    crita_engine::LayerBlendMode::Overlay => crita_render::LayerBlend::Overlay,
+                    crita_engine::LayerBlendMode::Darken => crita_render::LayerBlend::Darken,
+                    crita_engine::LayerBlendMode::Lighten => crita_render::LayerBlend::Lighten,
+                },
+            })
+            .collect();
+        let (w, h) = (app.canvas.width, app.canvas.height);
+        let mut ref_img = Image::new(w, h, Rgba::TRANSPARENT);
+        crita_render::composite_layers_rect(
+            &views,
+            &mut ref_img,
+            crita_render::PixelRect::new(0, 0, w as i32, h as i32),
+        );
+        ref_img
+    }
+
+    #[test]
+    fn deferred_stroke_recompose_coalesces_per_frame_and_matches_immediate() {
+        let mut imm = make();
+        let mut def = make();
+        let d = draft(100.0);
+        imm.tools.set_brush(d.clone());
+        imm.brush_editor.opts = d.clone();
+        def.tools.set_brush(d.clone());
+        def.brush_editor.opts = d;
+
+        imm.begin_stroke((200.0, 200.0), 0.0);
+        def.begin_stroke((200.0, 200.0), 0.0);
+        def.defer_stroke_recompose = true;
+
+        for frame in 0..3u32 {
+            let rev_before = def.canvas_damage.revision();
+            for k in 0..4u32 {
+                let i = (frame * 4 + k + 1) as f32;
+                let pos = (200.0 + i * 45.0, 200.0 + i * 33.0);
+                imm.continue_stroke(pos, 0.016 * i as f64);
+                def.continue_stroke(pos, 0.016 * i as f64);
+            }
+            assert_eq!(
+                def.canvas_damage.revision(),
+                rev_before,
+                "no intermediate recomposition inside frame {frame} (defer active)"
+            );
+            assert!(
+                def.pending_stroke_dirty.is_some(),
+                "dirty union accumulated"
+            );
+            assert!(
+                def.pending_stroke_dirty.unwrap().min[0] < def.pending_stroke_dirty.unwrap().max[0]
+            );
+
+            def.flush_stroke_dirty();
+            assert_eq!(
+                def.canvas_damage.revision(),
+                rev_before + 1,
+                "exactly one recomposition/damage revision per flushed frame"
+            );
+            assert!(def.pending_stroke_dirty.is_none());
+        }
+
+        // Also test end_stroke under defer + final flush.
+        def.end_stroke(&egui::Context::default());
+        imm.end_stroke(&egui::Context::default());
+        def.flush_stroke_dirty();
+        assert!(def.pending_stroke_dirty.is_none());
+        assert_canvas_bits_eq(&def.canvas, &imm.canvas, "deferred union vs immediate");
+        assert_canvas_bits_eq(&def.canvas, &full_reference(&def), "deferred vs full doc");
+    }
+
+    #[test]
+    fn end_stroke_without_bounds_recompose_is_full_doc_exact_with_rotation_and_scatter() {
+        for mode in 0..2u32 {
+            let mut app = make();
+            let mut d = draft(96.0);
+            d.tip.ratio = 0.45;
+            d.tip.angle = if mode == 0 { 0.85 } else { 1.3 };
+            if mode == 1 {
+                d.scatter_option.is_checked = true;
+                d.scatter_option.strength = 1.2;
+                d.scatter_x = true;
+                d.scatter_y = true;
+            }
+            app.tools.set_brush(d.clone());
+            app.brush_editor.opts = d;
+            let ctx = egui::Context::default();
+            let pts = [
+                (180.0f32, 220.0f32),
+                (350.0, 420.0),
+                (560.0, 610.0),
+                (780.0, 420.0),
+                (1020.0, 260.0),
+            ];
+            app.begin_stroke(pts[0], 0.0);
+            let mut t = 0.016f64;
+            for seg in 0..pts.len() - 1 {
+                for step in 1..=7u32 {
+                    let u = step as f32 / 7.0;
+                    let x = pts[seg].0 + (pts[seg + 1].0 - pts[seg].0) * u;
+                    let y = pts[seg].1 + (pts[seg + 1].1 - pts[seg].1) * u;
+                    app.continue_stroke((x, y), t);
+                    t += 0.016;
+                }
+            }
+            app.end_stroke(&ctx);
+            let ref_full = full_reference(&app);
+            assert_canvas_bits_eq(&app.canvas, &ref_full, &format!("end_stroke mode={mode}"));
+        }
+    }
+}

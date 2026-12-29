@@ -189,6 +189,11 @@ pub struct CritaApp {
     /// view minifies, so a bilinear-minified sample reads an area average
     /// instead of a single texel and the AA ramp survives. `1` = off.
     pub(crate) prefilter: u32,
+    /// When true (inside `canvas_body`'s `ToolHost::run`), stroke dirty rects
+    /// are unioned here and recomposed once per frame instead of once per
+    /// pointer-move event. Standalone test calls keep immediate recomposition.
+    pub(crate) defer_stroke_recompose: bool,
+    pub(crate) pending_stroke_dirty: Option<DirtyRect>,
     /// Active stroke: path filter + paint op (created per stroke, like Krita).
     pub(crate) stroke: Option<StrokeSession>,
     /// Wall-clock instant of the last Airbrush tick, for the per-frame `dt`
@@ -382,6 +387,8 @@ impl CritaApp {
             canvas_view,
             canvas_damage: CanvasDamage::new(),
             prefilter: 1,
+            defer_stroke_recompose: false,
+            pending_stroke_dirty: None,
             stroke: None,
             airbrush_clock: None,
             last_input: None,
@@ -1267,11 +1274,14 @@ impl CritaApp {
                 .pasteboard(PasteboardColor::Default);
             let _ = canvas.show_at(ui, rect, |ui, body| {
                 if let Some(pass) = tool_pass(&body.env) {
+                    app.defer_stroke_recompose = true;
                     let mut tool = BrushTool {
                         app,
                         ctx: ctx.clone(),
                     };
                     let _ = ToolHost::new().run(ui, &pass, &mut tool);
+                    app.defer_stroke_recompose = false;
+                    app.flush_stroke_dirty();
                 }
                 // Airbrush timer: while the stroke is active, feed the elapsed
                 // frame time to the engine, which emits the time-based dabs

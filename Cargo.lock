@@ -1993,6 +1993,7 @@ name = "crita-render"
 version = "0.1.0"
 dependencies = [
  "crita-brush-engine",
+ "rayon",
 ]
 
 [[package]]

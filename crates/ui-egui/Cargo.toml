@@ -7,7 +7,7 @@ license = "GPL-3.0-or-later"
 
 [features]
 default = []
-parallel = ["crita-brush-engine/parallel"]
+parallel = ["crita-brush-engine/parallel", "crita-render/parallel"]
 
 [dependencies]
 crita-brush-engine = { path = "../brush-engine" }
