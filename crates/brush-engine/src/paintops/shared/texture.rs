@@ -236,11 +236,15 @@ pub enum TexturingMode {
     Multiply = 0,
     /// `SUBTRACT` (1): `msk = (msk - strength·(1 - t)).max(0)`.
     Subtract = 1,
-    /// `LIGHTNESS` / Lightness Map (2): recolours via the tip lightness (Pixel
-    /// Brush only); `apply_texture` leaves alpha untouched.
+    /// `LIGHTNESS` / Lightness Map (2): recolours RGB on Pixel Brush; ColorSmudge
+    /// coerces it to `Subtract` in Krita (`kis_texture_option.cpp:70-76`), so
+    /// ColorSmudge calls `apply_texture_with_mode` with `Subtract`. Plain
+    /// `apply_texture` leaves alpha untouched.
     Lightness = 2,
-    /// `GRADIENT` / Gradient Map (3): recolours via the gradient (Pixel Brush
-    /// only); `apply_texture` leaves alpha untouched.
+    /// `GRADIENT` / Gradient Map (3): recolours RGB on Pixel Brush; ColorSmudge
+    /// coerces it to `Subtract` in Krita (`kis_texture_option.cpp:70-76`), so
+    /// ColorSmudge calls `apply_texture_with_mode` with `Subtract`. Plain
+    /// `apply_texture` leaves alpha untouched.
     Gradient = 3,
     /// `DARKEN` (4): tonal minimum, `msk = min(msk, 1 - strength·(1 - t))`.
     Darken = 4,
@@ -338,7 +342,8 @@ impl TexturingMode {
     }
 
     /// True for the texture modes that recolour rather than modulate alpha
-    /// (`Lightness`, `Gradient`). Only Pixel Brush applies their colour remap.
+    /// (`Lightness`, `Gradient`). Only Pixel Brush applies their colour remap;
+    /// ColorSmudge coerces them to `Subtract` like Krita's flag-less `KisTextureOption`.
     pub fn is_color_recolor_only(self) -> bool {
         matches!(self, TexturingMode::Lightness | TexturingMode::Gradient)
     }

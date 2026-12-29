@@ -1004,6 +1004,21 @@ fn color_dodge_alpha(src: f32, dst: f32) -> f32 {
 /// `KisTextureOption::apply` branches.
 #[inline]
 pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) -> f32 {
+    apply_texture_with_mode(texture, texture.mode, msk, t, strength)
+}
+
+/// `apply_texture` with an explicit `mode` override, used by engines whose Krita
+/// paint op coerces specific `TexturingMode`s to another alpha mode (e.g.
+/// ColorSmudge coerces `Lightness`/`Gradient` to `Subtract` in Krita's
+/// `KisTextureOption::fillProperties`). Pixel Brush passes `texture.mode` above.
+#[inline]
+pub(crate) fn apply_texture_with_mode(
+    texture: &Texture,
+    mode: crate::paintops::TexturingMode,
+    msk: f32,
+    t: f32,
+    strength: f32,
+) -> f32 {
     // Never create coverage outside the brush tip: a pixel the dab does not
     // touch (`msk == 0`) must stay transparent no matter how bright the
     // texture sample is (Lighten/HardMix would otherwise paint the square
@@ -1020,7 +1035,7 @@ pub(crate) fn apply_texture(texture: &Texture, msk: f32, t: f32, strength: f32) 
         strength
     }
     .clamp(0.0, 1.0);
-    let out = match texture.mode {
+    let out = match mode {
         // Krita `KisMaskingBrushCompositeOp.h:68-94` (MULTIPLY):
         //   <true, false>: mul(src, dst, strength) = t * msk * s
         //   <true, true>:  mul(unionShapeOpacity(src, inv_s), dst)

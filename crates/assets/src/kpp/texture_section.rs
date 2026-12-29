@@ -96,10 +96,16 @@ pub(super) fn map_texture(
             let mode = TexturingMode::from_str_or_index(v);
             p.texture.mode = mode;
             // Report modes the target engine does not model faithfully:
-            // `mode.is_supported()` covers the alpha effect (`apply_texture`),
-            // while Lightness/Gradient colour recolouring is only modeled by
-            // Pixel Brush (`pixel/dab.rs`). ColorSmudge uses `apply_texture`
-            // only and therefore reports those two as unsupported.
+            // `mode.is_supported()` covers the alpha effect (`apply_texture`).
+            // `Lightness`/`Gradient` are modeled by both targets, each the way
+            // its own Krita paint op handles them: Pixel Brush recolours RGB
+            // (`pixel/dab.rs`, flags `SupportsLightnessMode|SupportsGradientMode`),
+            // while ColorSmudge runs flag-less `KisTextureOption` which coerces
+            // both to `SUBTRACT` alpha masking (`kis_texture_option.cpp:70-76`;
+            // applied in ColorSmudge `cs_texture_mode` -> Subtract `apply_texture`).
+            // Both targets pass `supports_color_recolor = true` here (Pixel natively,
+            // ColorSmudge via its exact Krita Subtract coercion); any other caller
+            // still reports `is_color_recolor_only` modes as unsupported.
             let recolor_ok = supports_color_recolor || !mode.is_color_recolor_only();
             if mode.is_supported() && recolor_ok {
                 report.mapped_fields.push("texture mode".to_owned());

@@ -49,7 +49,9 @@ Pipe-tip (`.gih`) sizing and legacy scale are now CLOSED:
 
 ## Decision
 
-Tag **ColorSmudge v0.1.0** with the following explicit boundary:
+Tag **ColorSmudge v0.1.0** with the following explicit boundary (later
+follow-ups below extended the scope to all four strategies, OverlayMode and
+texture Lightness/Gradient — see the updated bullets and final follow-up):
 
 **In scope (ported and parity-tested):**
 - `StrategyMask` (`useNewEngine=true`) and `StrategyMaskLegacy`
@@ -75,7 +77,11 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   `SmudgeRadius` (with version normalization and `Pressure*` checkbox gating)
   and their sensor curves, `Texture` masking on final blit (`apply_texture`),
   `BrushCompositeOp`, K-M / PBM `ColorMixMode`, and Pixel brush tip/dynamics
-  reuse via `with_base`.
+  reuse via `with_base`. Texture `TexturingMode` is supported for all 16 modes:
+  `Lightness`/`Gradient` execute Krita's flag-less `Subtract` coercion on
+  ColorSmudge (final follow-up below), so they emit no `unsupported_fields`
+  entry. `GradientMap` also binds real `.ggr` gradients via `CurrentGradient`
+  (`params.gradient`) and keeps `Qt::red` only when no gradient is bound.
 - The legacy 8-field seed (`krita_engine = false`) remains frozen only for the
   backward-compatibility golden (`tests/golden/stroke.ppm`); `ToolState` forces
   `krita_engine = true` for the UI. `ColorSmudgeParams::default().krita_engine`
@@ -83,16 +89,22 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   cleanup.
 
 **Out of scope (remaining known, documented limitations):**
-- Texture modes `TexturingMode::Lightness` / `Gradient` in ColorSmudge (color
-  recolouring is modeled only by Pixel Brush; `apply_texture` masks alpha only).
-  (See the OverlayMode follow-up below for `OverlayMode`/`MergedPaint`, now ported.)
+- Exact `KisRandomSource` draw sequence on `.gih` `sel1:random` ranks (Krita's PRNG
+  draw order is not bit-identical to Crita's RNG), plus the small pixelwise
+  residuals explicitly recorded in the follow-ups (multi-dab RGBA16 vs f32 and
+  dab-bound rounding; pre-existing `Subtract` coverage residual on Stamp and
+  LightnessMap texture postprocessing, measured below). `OverlayMode` and
+  `TexturingMode::Lightness`/`Gradient` are **closed** (follow-ups below).
 
 **Honest reporting and verification gate:**
-- The `.kpp` importer reports unported smudge strategies (with the fallback
-  named) and ColorSmudge texture recolour modes in `unsupported_fields`, and
-  does NOT emit the generic `"paintop 'colorsmudge' (non-pixel)"` warning for
-  supported ColorSmudge presets. The Asset Manager surfaces `unsupported_fields`
-  in its status message (naming the active engine, not hardcoding "pixel engine").
+- The `.kpp` importer no longer reports strategy-fallback or texture-mode
+  entries in `unsupported_fields` for ColorSmudge: all four `KisColorSmudgeStrategy*`
+  classes are ported and all 16 `TexturingMode` values are modeled (two of them
+  via Krita's exact `Subtract` coercion on ColorSmudge). It also consumes
+  `MergedPaint` (`OverlayMode`) and does NOT emit the generic
+  `"paintop 'colorsmudge' (non-pixel)"` warning. Genuine warnings (missing
+  texture/tip assets, unmapped paintop ids, etc.) are still surfaced by the Asset
+  Manager in `unsupported_fields` / `warnings` with the active engine named.
 - The ignored `krita_parity` test is a strict gate: it writes `report.json` and
   then fails (`assert!`) if any case is not `pass` or has `not found in catalog`
   warnings. `KRITA_ASSETS_DIR` is required to resolve real Krita tips/textures;
@@ -490,4 +502,132 @@ Tag **ColorSmudge v0.1.0** with the following explicit boundary:
   `0.157`). Remaining ~0.0006–0.0026 MAE is multi-dab f32 vs RGBA16 precision and
   dab-bound rounding; non-overlay OFF pixels are unchanged (all unit goldens and
   AlphaMask/Lightness/ColorImage tests green).
+
+## Follow-up (2026-12-29): `TexturingMode::Lightness` and `TexturingMode::Gradient` in ColorSmudge (Krita `Subtract` coercion — NOT colour recolour)
+
+- **Source finding (decisive, Krita `06190602`):** the original plan assumed
+  ColorSmudge needed Pixel-style colour recolouring (`apply_lightness_map` /
+  `grad.sample`). Reading Krita's real source proves **ColorSmudge never runs
+  `applyLightness` or `applyGradient`**: `KisColorSmudgeOp` constructs
+  `KisBrushBasedPaintOp(settings, painter)` with no texture flags
+  (`plugins/paintops/colorsmudge/kis_colorsmudgeop.cpp:49`), whose default parameter
+  is `KisBrushTextureFlags textureFlags = None`
+  (`plugins/paintops/libpaintop/kis_brush_based_paintop.h:53`). That flag set is
+  forwarded to `KisTextureOption` (`kis_brush_based_paintop.cpp:68-75`), and
+  `KisTextureOption::fillProperties`
+  (`plugins/paintops/libpaintop/kis_texture_option.cpp:70-76`) executes:
+  - `if (!(m_flags & SupportsLightnessMode) && m_texturingMode == LIGHTNESS) m_texturingMode = SUBTRACT;`
+  - `if (!(m_flags & SupportsGradientMode) && m_texturingMode == GRADIENT) m_texturingMode = SUBTRACT;`
+
+  Only Pixel Brush passes `SupportsGradientMode | SupportsLightnessMode`
+  (`plugins/paintops/defaultpaintops/brush/kis_brushop.cpp:48`,
+  `KisBrushOpResources.cpp:47-51`). ColorSmudge's own texture settings widget also
+  passes no flags (`kis_colorsmudgeop_settings_widget.cpp:109`), so
+  `KisTextureOptionWidget`'s mode dropdown (`kis_texture_chooser.cpp:50-58`) does
+  not even list Lightness/Gradient for ColorSmudge. `preserveAlpha` at
+  `kis_texture_option.cpp:78` is computed **after** the coercion (so it is `false`),
+  `KisTextureMaskInfo` builds an `alpha8` pattern mask (`KisTextureMaskInfo.cpp:142-147`)
+  with `maskValue = (qGray/255)·alpha + (1 - alpha)` then brightness/contrast/invert/
+  neutral-point/cutoff (`:185-226`, `CutoffBrush` outside range sets value `0` at
+  `:215-218`, `CutoffPattern` sets `1` at `:221-225`). Texture is applied to the
+  generated dab in `postProcessDab` (`KisDabCacheUtils.cpp:102-103`, called from
+  `kis_dab_cache.cpp:128,230`) **before** strategies derive `m_maskDab` (and for
+  Stamp `m_origDab` for Step 2) from that textured dab
+  (`KisColorSmudgeStrategyStamp.cpp:33-48`, `KisColorSmudgeStrategyLightness.cpp:96-135`).
+  `KisTextureOption::applyLightness`/`applyGradient` (`kis_texture_option.cpp:191-278`)
+  and their dispatch branches (`:285-291`) are only reachable with the flags set
+  (Pixel). In `KisMaskingBrushCompositeOp` (`KisMaskingBrushCompositeOp.h:754-776`)
+  the masking op touches **only** the alpha channel (`m_dstAlphaOffset`), never RGB.
+- **Live Krita proof (rendered by real Krita `6.0.2.1` before implementing):**
+  self-authored ColorSmudge `.kpp` presets differing only in
+  `Texture/Pattern/TexturingMode` (`1` Subtract, `2` Lightness, `3` Gradient, plus
+  `0` Multiply control), pattern `09_drawed_crosshatched.png`, `Strength = 1`,
+  `Scale = 1`, `CutoffPolicy = 0`, non-soft. Krita's exported PNGs at mode `2` and
+  mode `3` are **pixel-identical** (`MAE = 0.00000`, both projection and layer)
+  to mode `1` (`Subtract`) on **all four** strategies (`StrategyMask`,
+  `StrategyMaskLegacy`, `StrategyStamp`, `StrategyLightness`), while `Multiply`
+  differs (`MAE = 0.00548`). Implementing Pixel-style colour recolouring would
+  have diverged from Krita's actual rendering math (ADR-0020); the faithful port
+  is therefore `Subtract` alpha masking, which also matches the Krita GUI
+  contract.
+- **Crita implementation (engine + importer):**
+  - `pixel/dynamics.rs`: factored `apply_texture` into a thin delegate over
+    `apply_texture_with_mode(texture, mode, msk, t, strength)`; Pixel's
+    `apply_texture` passes `texture.mode` so Pixel math and its
+    `Lightness`/`Gradient` RGB recolouring (`pixel/dab.rs`) are 100% unchanged.
+  - `colorsmudge/krita.rs`: `cs_texture_mode` maps `Lightness | Gradient` to
+    `TexturingMode::Subtract` for ColorSmudge only, and `fill_active_row` (shared
+    by `paint_krita_dab`, `paint_lightness_dab` and `paint_stamp_dab` Step 3
+    coverage/`eff`) calls `apply_texture_with_mode` with that mode. Existing
+    texture `CutoffBrush` handling and all non-`Lightness`/`Gradient` modes take
+    their unchanged `apply_texture` formulas (`other => other`). No changes to
+    `paint_lightness_dab` internals, `ColorSmudgeParams`, `SpectralColor`
+    precomputation (`color_spec`) or Pixel `recolor_texture_pixel` — the user's
+    `color_spec` leak concern applied only to the recolour hypothesis; here
+    `color_spec` is untouched and bit-identity tests with `ColorMixMode::Spectral`
+    pass. `CutoffBrush` remains honored on the adjusted `t` (coerced `Subtract`
+    still runs through the same `fill_active_row` texture block).
+  - Importer (`kpp/mod.rs`): `map_texture` now receives `is_pixel || is_colorsmudge`
+    (variable `is_colorsmudge` from `kpp/mod.rs:601`); `texture_section.rs` comment
+    updated. `p.texture.mode` still stores `Lightness`/`Gradient` (preset intent /
+    UI label), while ColorSmudge's engine applies `cs_texture_mode`. Modes 2 and 3
+    now push `"texture mode"` into `mapped_fields` and emit **no**
+    `unsupported_fields` and **no** texture warning (unit test asserts both empty
+    with a resolvable pattern). Updated the old importer test that asserted the
+    warning.
+  - Unit tests (`krita.rs` `texture_mode_coercion_tests`):
+    - `Lightness` and `Gradient` render **bit-for-bit identical** `Image.data` to
+      explicit `Subtract` on all four strategies (Mask, MaskLegacy, ColorImage
+      Stamp, LightnessMap), for both `ColorMixMode::None` and `Spectral`, and with
+      `base.gradient` set to a contrasting magenta/lime gradient (proving the
+      gradient resource and `color_spec` are never used for texture colour).
+    - Solid bright pattern (`t = 1`) under `Lightness` carves all coverage
+      (`Subtract` at strength 1 -> `msk - 1 = 0`, zero painted pixels) whereas a
+      dark pattern (`t = 0`) paints normally (proving real alpha masking, not the
+      old alpha no-op).
+- **Live parity measurement (BEFORE vs AFTER against the SAME clean Krita
+  `6.0.2.1` reference PNGs from one session; same bridge `/harness` as previous
+  sections).** Crosshatched pattern `09_drawed_crosshatched.png` (mean gray
+  `135.48`, opaque), `Texture/Strength/Value = 1.0`, `Scale = 1`, `SoftTexturing =
+  false`, `CutoffPolicy = 0`; `500×320`, white bg, fg `(30,80,220)`, stroke
+  `(150,160)→(350,160)`, pressure `1.0`, tip `test pure grad.gbr` diameter `96.0`
+  (`brush_size` `96.000000` in Krita). Solid-pattern controls use synthetic
+  uniform 32×32 RGB patterns at `t = 0.25, 0.5, 0.8` embedded via `<resource
+  type="patterns">` and installed by filename/md5. BEFORE = Crita at `4722cca`
+  (coerces nothing; `Lightness`/`Gradient` left `apply_texture` alpha untouched
+  and emitted 1 `unsupported_fields` entry each). AFTER = `cs_texture_mode`
+  coercion + importer update. Every AFTER row for `Lightness`/`Gradient` is
+  **pixel-identical to Crita's own `Subtract` (`t1` / `tex_*_sub`) row**, matching
+  Krita's own mode-2/3 = mode-1 identity.
+
+  | Fixture (strategy, texture mode) | BEFORE MAE RGB | AFTER MAE RGB | BEFORE `cov_ratio` | AFTER `cov_ratio` | Crita `Subtract` ref (MAE / `cov`) | Krita mode2/3 vs mode1 MAE | AFTER `unsupported` / `warnings` |
+  |---|---|---|---|---|---|---|---|
+  | `StrategyMask` Lightness (2) | 0.02991 | **0.00104** | 1.9370 | **0.9971** | 0.00104 / 0.9971 | 0.00000 | 0 / 0 |
+  | `StrategyMask` Gradient (3) | 0.02991 | **0.00104** | 1.9370 | **0.9971** | 0.00104 / 0.9971 | 0.00000 | 0 / 0 |
+  | `StrategyMaskLegacy` Lightness (2) | 0.02344 | **0.00069** | 2.3277 | **0.9963** | 0.00069 / 0.9963 | 0.00000 | 0 / 0 |
+  | `StrategyMaskLegacy` Gradient (3) | 0.02344 | **0.00069** | 2.3277 | **0.9963** | 0.00069 / 0.9963 | 0.00000 | 0 / 0 |
+  | `StrategyStamp` (`ColorImage`) Lightness (2) | 0.00803 | **0.00329** | 2.7062 | 1.7003 | 0.00329 / 1.7003 | 0.00000 | 0 / 0 |
+  | `StrategyStamp` (`ColorImage`) Gradient (3) | 0.00803 | **0.00329** | 2.7062 | 1.7003 | 0.00329 / 1.7003 | 0.00000 | 0 / 0 |
+  | `StrategyLightness` Lightness (2) | 0.00568 | **0.00488** | 1.6541 | 1.3678 | 0.00488 / 1.3678 | 0.00000 | 0 / 0 |
+  | `StrategyLightness` Gradient (3) | 0.00568 | **0.00488** | 1.6541 | 1.3678 | 0.00488 / 1.3678 | 0.00000 | 0 / 0 |
+  | Solid `t=0.25` mode 2 and mode 3 | 0.00393 | **0.00060** | 1.0666 | **0.9972** | 0.00060 / 0.9972 | 0.00000 | 0 / 0 |
+  | Solid `t=0.50` mode 2 and mode 3 | 0.00834 | **0.00060** | 1.1558 | **0.9970** | 0.00060 / 0.9970 | 0.00000 | 0 / 0 |
+  | Solid `t=0.80` mode 2 and mode 3 | 0.01439 | **0.00057** | 1.3033 | **0.9969** | 0.00057 / 0.9969 | 0.00000 | 0 / 0 |
+
+  **Honest residuals:**
+  - Mask and MaskLegacy (plus all solid-pattern controls) reach ~`0.0006–0.0010`
+    MAE and `cov_ratio ≈ 0.997` — the exact same residual as explicit `Subtract`
+    (sub-0.3/255 mean RGB error).
+  - `StrategyStamp` (`0.00329` MAE, `cov` `1.7003`) and `StrategyLightness`
+    (`0.00488` MAE, `cov` `1.3678`) match Krita's mode identity and Crita's own
+    `Subtract` path bit-for-bit, so the mode-level feature is closed. Their
+    remaining gap against Krita's PNG is the **pre-existing `Subtract` texture
+    residual on those two strategies** — measured identically for explicit
+    `TexturingMode::Subtract` (mode `1`) BEFORE this commit (`tex_stamp_sub` was
+    already `0.00329` / `1.7003` and `tex_lmap_sub` `0.00488` / `1.3678` at
+    `4722cca`). It is tracked separately from the two texture modes rather than
+    patched with ad-hoc colour/alpha tweaks that would alter existing `Subtract`
+    or `ColorImage` parity.
+  - Exact `KisRandomSource` PRNG draw order on `.gih` `sel1:random` ranks remains
+    unported (engine RNG differs from Krita's `KisRandomSource`).
 

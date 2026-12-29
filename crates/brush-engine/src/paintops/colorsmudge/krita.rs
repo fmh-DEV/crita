@@ -11,9 +11,9 @@ use crate::mask::AutoBrushMask;
 #[cfg(feature = "parallel")]
 use crate::mask::PARALLEL_PIXEL_THRESHOLD;
 use crate::paintops::pixel::dynamics::{
-    apply_texture, dynamics, stroke_texture_offset, texture_pattern_value_at,
+    apply_texture_with_mode, dynamics, stroke_texture_offset, texture_pattern_value_at,
 };
-use crate::paintops::{CutoffPolicy, PixelBrushParams, Texture};
+use crate::paintops::{CutoffPolicy, PixelBrushParams, Texture, TexturingMode};
 use crate::sensors::{SensorInput, StrokeMetrics};
 use crate::surface::{Image, Rgba, Surface};
 use crate::tip::BrushType;
@@ -307,6 +307,29 @@ struct DabRowParams {
     dull_spec: Option<SpectralColor>,
 }
 
+/// Effective texture alpha mode for ColorSmudge (`KisColorSmudgeOp`).
+/// `KisColorSmudgeOp` constructs `KisBrushBasedPaintOp(settings, painter)` without
+/// texture flags (`plugins/paintops/colorsmudge/kis_colorsmudgeop.cpp:49`), defaulting
+/// to `KisBrushTextureFlags::None` (`plugins/paintops/libpaintop/kis_brush_based_paintop.h:53`;
+/// forwarded to `KisTextureOption` at `kis_brush_based_paintop.cpp:68-75`).
+/// Consequently `KisTextureOption::fillProperties`
+/// (`plugins/paintops/libpaintop/kis_texture_option.cpp:70-76`) coerces `LIGHTNESS`
+/// (2) and `GRADIENT` (3) to `SUBTRACT` (1), and the ColorSmudge texture widget
+/// does not even offer Lightness/Gradient entries
+/// (`kis_colorsmudgeop_settings_widget.cpp:109`, `kis_texture_chooser.cpp:50-58`).
+/// Texture is applied in `postProcessDab` (`KisDabCacheUtils.cpp:102-103`) to the
+/// dab's alpha before `m_maskDab` is built. Verified live against Krita 6.0.2.1:
+/// modes 2 and 3 render bit-identical PNGs to mode 1 (`Subtract`) in all four
+/// ColorSmudge strategies. Pixel Brush (`SupportsLightnessMode | SupportsGradientMode`,
+/// `kis_brushop.cpp:48`) is untouched and keeps colour recolouring.
+#[inline]
+fn cs_texture_mode(texture: &Texture) -> TexturingMode {
+    match texture.mode {
+        TexturingMode::Lightness | TexturingMode::Gradient => TexturingMode::Subtract,
+        other => other,
+    }
+}
+
 /// Step 1 + Step 2 for one mask row `my`: evaluates coverage/texture into
 /// `eff_row` and blended dab colours into `blend_row`. Local 1-slot caches only.
 fn fill_active_row(
@@ -340,7 +363,7 @@ fn fill_active_row(
             {
                 continue;
             }
-            m = apply_texture(texture, m, t, strength);
+            m = apply_texture_with_mode(texture, cs_texture_mode(texture), m, t, strength);
             if m <= 0.0 {
                 continue;
             }
@@ -2564,7 +2587,7 @@ mod fusion_oracle_tests {
                     {
                         continue;
                     }
-                    m = apply_texture(texture, m, t, strength);
+                    m = apply_texture_with_mode(texture, texture.mode, m, t, strength);
                     if m <= 0.0 {
                         continue;
                     }
@@ -4206,5 +4229,189 @@ mod overlay_mode_tests {
             "StrategyLightness does not receive useOverlayMode in Krita"
         );
         let _ = copy_check(ColorSmudgeParams::default());
+    }
+}
+
+#[cfg(test)]
+mod texture_mode_coercion_tests {
+    use super::super::{ColorSmudgeBrush, ColorSmudgeParams, SmudgeMode};
+    use super::*;
+    use crate::color::{ColorGradient, ColorMixMode};
+    use crate::tip::{BrushApplication, GrayTile, RgbaTile, SampledTip, TipKind};
+    use crate::Image;
+    use std::sync::Arc;
+
+    fn make_tex_brush(
+        app: BrushApplication,
+        new_engine: bool,
+        tex_mode: TexturingMode,
+        mix: ColorMixMode,
+        pattern_v: f32,
+        with_grad: bool,
+    ) -> ColorSmudgeBrush {
+        let (w, h) = (32u32, 32u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&[180, 40, 60, 255]);
+        }
+        let sampled = SampledTip {
+            bitmap: GrayTile::from_fn(w, h, |_, _| 1.0),
+            color_bitmap: Some(RgbaTile {
+                width: w,
+                height: h,
+                data: Arc::from(rgba),
+            }),
+            kind: TipKind::Image,
+            application: app,
+            ..SampledTip::default()
+        };
+        let texture = Texture {
+            enabled: true,
+            mode: tex_mode,
+            strength: 1.0,
+            scale: 1.0,
+            soft_texturing: false,
+            brightness: 0.0,
+            contrast: 1.0,
+            neutral_point: 0.5,
+            cutoff_policy: CutoffPolicy::Disabled,
+            invert: false,
+            offset: (0.0, 0.0),
+            random_offset_x: false,
+            random_offset_y: false,
+            bitmap: Some(GrayTile::from_fn(64, 64, |_, _| pattern_v)),
+            ..Texture::default()
+        };
+        let gradient = if with_grad {
+            Some(ColorGradient::two_stop(
+                Rgba::rgb(1.0, 0.0, 1.0),
+                Rgba::rgb(0.0, 1.0, 0.2),
+            ))
+        } else {
+            None
+        };
+        let base = crate::paintops::PixelBrushParams {
+            size: 40.0,
+            spacing: 0.2,
+            opacity: 1.0,
+            color: Rgba::rgb(0.1, 0.25, 0.9),
+            brush_type: BrushType::Predefined,
+            sampled,
+            texture,
+            texture_option: crate::sensors::CurveOption::new("Strength/"),
+            color_mix_mode: mix,
+            gradient,
+            ..crate::paintops::PixelBrushParams::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: new_engine,
+            mode: SmudgeMode::Smearing,
+            smear_alpha: true,
+            smudge_rate: 0.5,
+            color_rate: 0.6,
+            opacity: 1.0,
+            color: Rgba::rgb(0.1, 0.25, 0.9),
+            color_mix_mode: mix,
+            ..ColorSmudgeParams::default()
+        };
+        ColorSmudgeBrush::new(params).with_base(Box::new(base))
+    }
+
+    fn render_stroke(
+        app: BrushApplication,
+        new_engine: bool,
+        tex_mode: TexturingMode,
+        mix: ColorMixMode,
+        pattern_v: f32,
+        with_grad: bool,
+    ) -> Image {
+        let mut img = Image::new(200, 160, Rgba::rgb(0.75, 0.78, 0.8));
+        for y in 40..120 {
+            for x in 20..80 {
+                img.set_pixel(x, y, Rgba::rgb(0.2, 0.5, 0.3));
+            }
+        }
+        let mut b = make_tex_brush(app, new_engine, tex_mode, mix, pattern_v, with_grad);
+        for x in [95.0, 115.0, 135.0] {
+            b.dab(&mut img, x, 80.0, 1.0);
+        }
+        img
+    }
+
+    #[test]
+    fn coerced_modes_equal_subtract_bit_for_bit_across_strategies_and_mix_modes() {
+        let cases = [
+            (BrushApplication::AlphaMask, true),
+            (BrushApplication::AlphaMask, false),
+            (BrushApplication::ColorImage, true),
+            (BrushApplication::LightnessMap, true),
+        ];
+        for (app, ne) in cases {
+            for mix in [ColorMixMode::None, ColorMixMode::Spectral] {
+                for pattern_v in [0.2, 0.85] {
+                    let sub =
+                        render_stroke(app, ne, TexturingMode::Subtract, mix, pattern_v, false);
+                    let light =
+                        render_stroke(app, ne, TexturingMode::Lightness, mix, pattern_v, true);
+                    let grad =
+                        render_stroke(app, ne, TexturingMode::Gradient, mix, pattern_v, true);
+                    assert_eq!(
+                        light.data, sub.data,
+                        "app={app:?} ne={ne} mix={mix:?} pattern={pattern_v}: Lightness must execute Subtract exactly"
+                    );
+                    assert_eq!(
+                        grad.data, sub.data,
+                        "app={app:?} ne={ne} mix={mix:?} pattern={pattern_v}: Gradient must execute Subtract exactly (gradient ignored)"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coerced_lightness_carves_bright_pattern_alpha_and_dark_preserves_it() {
+        // Solid bright texture t=1.0 in Krita SUBTRACT (strength 1, non-soft):
+        // alpha_out = msk - (1.0 + (1 - 1)) = 0 -> nothing painted. Old Crita
+        // `apply_texture` treated Lightness as alpha no-op and painted the dab.
+        for (app, ne) in [
+            (BrushApplication::AlphaMask, true),
+            (BrushApplication::AlphaMask, false),
+        ] {
+            let bright_sub = render_stroke(
+                app,
+                ne,
+                TexturingMode::Lightness,
+                ColorMixMode::None,
+                1.0,
+                false,
+            );
+            let initial = {
+                let mut img = Image::new(200, 160, Rgba::rgb(0.75, 0.78, 0.8));
+                for y in 40..120 {
+                    for x in 20..80 {
+                        img.set_pixel(x, y, Rgba::rgb(0.2, 0.5, 0.3));
+                    }
+                }
+                img
+            };
+            assert_eq!(
+                bright_sub.data, initial.data,
+                "bright pattern at Subtract strength 1 must fully mask coverage"
+            );
+            let dark_sub = render_stroke(
+                app,
+                ne,
+                TexturingMode::Lightness,
+                ColorMixMode::None,
+                0.0,
+                false,
+            );
+            assert_ne!(
+                dark_sub.data, initial.data,
+                "dark pattern preserves coverage and paints"
+            );
+            assert_ne!(bright_sub.data, dark_sub.data);
+        }
     }
 }

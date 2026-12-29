@@ -26,12 +26,17 @@ Paint-style production workflow). Rust, GPL-3.0-or-later. Name: Crita
 Six active crates: `brush-engine` (zero-dependency painting core), `assets`
 (Krita resource/catalog/import), `engine`, `input`, `render` and `ui-egui`.
 The Pixel Engine (paintopid `paintbrush` / `KisBrushOp` / `defaultbrush`) and
-ColorSmudge v0.1 (Mask / MaskLegacy strategies) are validated for visual parity
-against Krita 6: golden tests and the `krita_parity` side-by-side bridge
-(tools/krita_plugin) drive the comparison. ColorSmudge StrategyLightness and
-StrategyStamp are NOT ported (presets fall back with explicit import warnings;
-see ADR-0027). Other paint engines (mypaint, sketch, spray, …) are out of the
-current scope. Open questions live in docs/decisions/ (ADRs).
+ColorSmudge (all four Krita strategies: Mask, MaskLegacy, LightnessMap with
+PaintThickness, and Stamp ColorImage/GradientMap) plus `MergedPaint` OverlayMode
+(on Mask/MaskLegacy/Stamp; ignored on LightnessMap as in Krita) and `.ggr`
+gradient parsing are ported against Krita 6.0.2.1 and driven by golden tests and
+the `krita_parity` side-by-side bridge (tools/krita_plugin); scope and live MAE
+numbers are tracked in ADR-0027 (in ColorSmudge, texture `Lightness`/`Gradient`
+execute Krita's flag-less `Subtract` coercion, not Pixel-style colour recolour).
+Remaining ColorSmudge residuals (exact `KisRandomSource` draws on `.gih`
+`sel1:random` ranks and small dab-placement/`Subtract`-on-Stamp residuals) are
+documented in ADR-0027. Other paint engines (mypaint, sketch, spray, …) are out of
+the current scope. Open questions live in docs/decisions/ (ADRs).
 
 ## Environment (dev machine)
 
@@ -65,9 +70,9 @@ current scope. Open questions live in docs/decisions/ (ADRs).
   (no import step).
 - Brush engines: one faithful port per Krita paint op, never merged;
   identified by the same paintopid as .kpp (see ADR-0002). Pixel engine
-  ported (core); colorsmudge v0.1 covers the Mask/MaskLegacy strategies only
-  (StrategyLightness/StrategyStamp and their PaintThickness option are deferred
-  — see ADR-0027).
+  ported (core); colorsmudge covers all four Krita strategies (Mask, MaskLegacy,
+  LightnessMap + PaintThickness, Stamp ColorImage/GradientMap), `MergedPaint`
+  OverlayMode and the `Subtract` texture coercion — see ADR-0027.
 - Pluggable engines: static factory registry (no dynamic plugins — Rust has
   no stable ABI). Engines from other ecosystems (PhotoCraft/Photoshop .abr,
   eventual CSP) enter as adapter crates reading their native preset format.

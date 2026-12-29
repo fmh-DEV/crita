@@ -3687,7 +3687,7 @@ fn colorsmudge_strategy_fallback_is_explicit_and_non_pixel_warning_removed() {
 }
 
 #[test]
-fn texture_recolor_modes_supported_for_pixel_but_reported_for_colorsmudge() {
+fn texture_lightness_and_gradient_modes_supported_for_pixel_and_colorsmudge() {
     let make = |paintop: &str, idx: i32| {
         format!(
             r#"<Preset paintopid="{paintop}" name="T">
@@ -3698,8 +3698,8 @@ fn texture_recolor_modes_supported_for_pixel_but_reported_for_colorsmudge() {
         )
     };
     let mut cat = Catalog::default();
-    for idx in [2, 3] {
-        let (_, px_rep) = map_preset_xml(&make("paintbrush", idx), &mut cat, Some("T")).unwrap();
+    for (idx, want_mode) in [(2, TexturingMode::Lightness), (3, TexturingMode::Gradient)] {
+        let (px, px_rep) = map_preset_xml(&make("paintbrush", idx), &mut cat, Some("T")).unwrap();
         assert!(
             !px_rep
                 .unsupported_fields
@@ -3708,16 +3708,63 @@ fn texture_recolor_modes_supported_for_pixel_but_reported_for_colorsmudge() {
             "Pixel models Lightness/Gradient texture recolor: {:?}",
             px_rep.unsupported_fields
         );
+        assert_eq!(px.texture.mode, want_mode);
 
-        let (_, cs_rep) = map_preset_xml(&make("colorsmudge", idx), &mut cat, Some("T")).unwrap();
+        // ColorSmudge: Krita's flag-less KisTextureOption coerces Lightness and
+        // Gradient to Subtract (`kis_texture_option.cpp:70-76`), which Crita's
+        // ColorSmudge engine applies — so neither mode is reported unsupported.
+        let (cs, cs_rep) = map_preset_xml(&make("colorsmudge", idx), &mut cat, Some("T")).unwrap();
         assert!(
-            cs_rep
+            !cs_rep
                 .unsupported_fields
                 .iter()
                 .any(|f| f.contains("TexturingMode")),
-            "ColorSmudge lacks texture recolor for idx {idx}: {:?}",
+            "ColorSmudge supports Lightness/Gradient via Krita Subtract coercion (idx {idx}): {:?}",
             cs_rep.unsupported_fields
         );
+        assert_eq!(
+            cs.texture.mode, want_mode,
+            "texture mode metadata preserved"
+        );
+        assert!(cs_rep.mapped_fields.iter().any(|f| f == "texture mode"));
+
+        // Typed import with a resolvable pattern emits zero warnings AND zero
+        // unsupported fields for ColorSmudge at modes 2 and 3.
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("crita_kpp_texmode_{}_{}", std::process::id(), idx));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pdir = dir.join("patterns");
+        std::fs::create_dir_all(&pdir).unwrap();
+        {
+            let file = std::fs::File::create(pdir.join("p.png")).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 4, 4);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[
+                30, 120, 200, 240, 90, 40, 160, 210, 60, 180, 20, 230, 110, 70, 190, 140,
+            ])
+            .unwrap();
+        }
+        let (mut real_cat, _) = Catalog::scan(&dir);
+        let (tp, trep) =
+            map_preset_xml_typed(&make("colorsmudge", idx), &mut real_cat, Some("T")).unwrap();
+        let ImportedPreset::ColorSmudge { base, .. } = tp else {
+            panic!("expected ColorSmudge typed preset for idx {idx}");
+        };
+        assert_eq!(base.texture.mode, want_mode);
+        assert!(base.texture.enabled);
+        assert!(
+            trep.unsupported_fields.is_empty(),
+            "no unsupported_fields for colorsmudge TexturingMode {idx}: {:?}",
+            trep.unsupported_fields
+        );
+        assert!(
+            trep.warnings.is_empty(),
+            "no warnings at all: {:?}",
+            trep.warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Hard Mix Softer (11) IS modeled by apply_texture in ColorSmudge too.

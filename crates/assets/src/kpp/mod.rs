@@ -748,7 +748,13 @@ pub fn map_preset_xml_typed(
         ));
     }
 
-    texture_section::map_texture(&px, &mut p, catalog, &mut report, is_pixel);
+    texture_section::map_texture(
+        &px,
+        &mut p,
+        catalog,
+        &mut report,
+        is_pixel || is_colorsmudge,
+    );
 
     // ---- stabilisation / airbrush ---------------------------------------
     let smoothing = px
