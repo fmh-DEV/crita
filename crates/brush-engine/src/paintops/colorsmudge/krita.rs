@@ -487,17 +487,21 @@ fn composite_active_row(
     }
 }
 
-/// Step 3 final masked blit for a whole target surface (serial `rows_mut` +
-/// fallback). Used to mirror Step 3 into the projection overlay in
-/// `OverlayMode`, matching Krita's second `m_overlayPainter` in `dstPainters`
-/// (`KisColorSmudgeStrategyWithOverlay.cpp:62-70`, `KisColorSmudgeStrategyBase.cpp:251-260`).
-fn step3_blit_serial<S: ?Sized + Surface>(
+/// Step 3 final masked blit for a whole target surface. Bit-exact serial and
+/// parallel (`rows_mut` row bands with per-row local `MixCache`); serial
+/// `get`/`set_pixel` fallback for non-contiguous surfaces. Used to mirror
+/// Step 3 into the projection overlay in `OverlayMode` (`m_overlayPainter`),
+/// matching Krita's `KisColorSmudgeStrategyWithOverlay.cpp:62-70` and
+/// `KisColorSmudgeStrategyBase.cpp:251-260`, and for Stamp's own Step 3.
+#[allow(clippy::too_many_arguments)]
+fn step3_blit<S: ?Sized + Surface>(
     target: &mut S,
     p: &DabRowParams,
     comp_op: Option<BrushCompositeOp>,
     blend_buf: &[Rgba],
     eff_buf: &[f32],
     mh: usize,
+    use_par: bool,
 ) {
     let sw = target.width() as i32;
     let sh = target.height() as i32;
@@ -511,32 +515,61 @@ fn step3_blit_serial<S: ?Sized + Surface>(
     }
     let my_start = (dst_y0 as i32 - dst_top) as usize;
     let row_count = dst_y1 - dst_y0;
-    if let Some((dst_rows, stride)) = target.rows_mut(dst_y0, dst_y1) {
-        for r in 0..row_count {
-            let dst_row = &mut dst_rows[r * stride..(r + 1) * stride];
-            let my = my_start + r;
-            let blend_row = &blend_buf[my * mw..(my + 1) * mw];
-            let eff_row = &eff_buf[my * mw..(my + 1) * mw];
-            composite_active_row(p, comp_op, blend_row, eff_row, dst_row);
+
+    #[cfg(feature = "parallel")]
+    let mut ran_parallel = false;
+    #[cfg(feature = "parallel")]
+    if use_par {
+        let b_start = my_start * mw;
+        let b_end = (my_start + row_count) * mw;
+        let b_slice = &blend_buf[b_start..b_end];
+        let e_slice = &eff_buf[b_start..b_end];
+        if let Some((dst_rows, stride)) = target.rows_mut(dst_y0, dst_y1) {
+            dst_rows
+                .par_chunks_mut(stride)
+                .zip(b_slice.par_chunks(mw))
+                .zip(e_slice.par_chunks(mw))
+                .for_each(|((dst_row, blend_row), eff_row)| {
+                    composite_active_row(p, comp_op, blend_row, eff_row, dst_row);
+                });
+            ran_parallel = true;
         }
-    } else {
-        for r in 0..row_count {
-            let my = my_start + r;
-            let dpy = (dst_y0 + r) as i32;
-            let mut step3_cache = MixCache::default();
-            for mx in 0..mw {
-                let eff = eff_buf[my * mw + mx];
-                if eff <= f32::EPSILON {
-                    continue;
+    }
+    #[cfg(feature = "parallel")]
+    let do_serial = !ran_parallel;
+    #[cfg(not(feature = "parallel"))]
+    let do_serial = true;
+    #[cfg(not(feature = "parallel"))]
+    let _ = use_par;
+
+    if do_serial {
+        if let Some((dst_rows, stride)) = target.rows_mut(dst_y0, dst_y1) {
+            for r in 0..row_count {
+                let dst_row = &mut dst_rows[r * stride..(r + 1) * stride];
+                let my = my_start + r;
+                let blend_row = &blend_buf[my * mw..(my + 1) * mw];
+                let eff_row = &eff_buf[my * mw..(my + 1) * mw];
+                composite_active_row(p, comp_op, blend_row, eff_row, dst_row);
+            }
+        } else {
+            for r in 0..row_count {
+                let my = my_start + r;
+                let dpy = (dst_y0 + r) as i32;
+                let mut step3_cache = MixCache::default();
+                for mx in 0..mw {
+                    let eff = eff_buf[my * mw + mx];
+                    if eff <= f32::EPSILON {
+                        continue;
+                    }
+                    let dpx = dst_left + mx as i32;
+                    if dpx < 0 || dpy < 0 || dpx >= sw || dpy >= sh {
+                        continue;
+                    }
+                    let cur = target.get(dpx as usize, dpy as usize);
+                    let blend = blend_buf[my * mw + mx];
+                    let out = step3_pixel(cur, blend, eff, comp_op, p, &mut step3_cache);
+                    target.set_pixel(dpx as usize, dpy as usize, out);
                 }
-                let dpx = dst_left + mx as i32;
-                if dpx < 0 || dpy < 0 || dpx >= sw || dpy >= sh {
-                    continue;
-                }
-                let cur = target.get(dpx as usize, dpy as usize);
-                let blend = blend_buf[my * mw + mx];
-                let out = step3_pixel(cur, blend, eff, comp_op, p, &mut step3_cache);
-                target.set_pixel(dpx as usize, dpy as usize, out);
             }
         }
     }
@@ -920,6 +953,8 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     #[cfg(feature = "parallel")]
     let use_par =
         params.color_mix_mode.is_active() && mw.saturating_mul(mh) >= PARALLEL_PIXEL_THRESHOLD;
+    #[cfg(not(feature = "parallel"))]
+    let use_par = false;
 
     // ---- Fused Step 1 + Step 2 (active pixels only) ----
     // Scoped so the immutable `surface` slice borrow ends before Step 3's
@@ -943,8 +978,10 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
         #[cfg(feature = "parallel")]
         if use_par && row_y0 < row_y1 {
             if let Some((src_rows, stride)) = surface.rows(row_y0, row_y1) {
-                let ov_rows: Option<(&[Rgba], usize)> =
-                    overlay.as_deref().and_then(|ob| ob.rows(row_y0, row_y1));
+                let ov_rows: Option<(&[Rgba], usize)> = overlay
+                    .as_deref()
+                    .filter(|ob| ob.width() as i32 == sw && ob.height() as i32 == sh)
+                    .and_then(|ob| ob.rows(row_y0, row_y1));
                 ctx.blend_buf[..mw * mh]
                     .par_chunks_mut(mw)
                     .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
@@ -1075,7 +1112,19 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     // projection reads accumulate this stroke's dabs; layer itself was written
     // above and `image->projection()` is never overwritten out-of-band.
     if let Some(ob) = overlay {
-        step3_blit_serial(ob, &row_params, comp_op, ctx.blend_buf, ctx.eff_buf, mh);
+        debug_assert_eq!(
+            (ob.width(), ob.height()),
+            (surface.width(), surface.height())
+        );
+        step3_blit(
+            ob,
+            &row_params,
+            comp_op,
+            ctx.blend_buf,
+            ctx.eff_buf,
+            mh,
+            use_par,
+        );
     }
 
     // Reclaim the mask scratch for the next dab (zero re-allocation).
@@ -2087,29 +2136,98 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
         dulling_avg,
         rates,
         color_spec: None,
-        dull_spec: None,
+        dull_spec: if params.mode == SmudgeMode::Dulling
+            && params.color_mix_mode == ColorMixMode::Spectral
+            && rates.dulling_rate_opacity > 0.0
+        {
+            dulling_avg.map(|c| SpectralColor::from_srgb([c.r, c.g, c.b]))
+        } else {
+            None
+        },
     };
+    #[cfg(feature = "parallel")]
+    let use_par = mw.saturating_mul(mh) >= PARALLEL_PIXEL_THRESHOLD;
+    #[cfg(not(feature = "parallel"))]
+    let use_par = false;
 
     // Step 1 into `blend_buf` (+ `eff` = `m_maskDab` alpha incl. Texture/cutoff).
-    let ov_ro: Option<&Image> = overlay.as_deref();
-    for my in 0..mh {
-        let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
-        let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
-        fill_active_row(
-            my,
-            &mask,
-            tex.as_ref(),
-            &step1_params,
-            blend_row,
-            eff_row,
-            |px, py| {
-                if let Some(ob) = ov_ro {
-                    ob.get(px as usize, py as usize)
-                } else {
-                    surface.get(px as usize, py as usize)
-                }
-            },
-        );
+    {
+        #[cfg(feature = "parallel")]
+        let (row_y0, row_y1) = if params.mode == SmudgeMode::Dulling {
+            (
+                dst_top.max(0) as usize,
+                (dst_top + mh as i32).min(sh) as usize,
+            )
+        } else {
+            (
+                dst_top.min(src_top).max(0) as usize,
+                (dst_top + mh as i32).max(src_top + mh as i32).min(sh) as usize,
+            )
+        };
+
+        #[cfg(feature = "parallel")]
+        let mut ran_parallel = false;
+        #[cfg(feature = "parallel")]
+        if use_par && row_y0 < row_y1 {
+            if let Some((src_rows, stride)) = surface.rows(row_y0, row_y1) {
+                let ov_rows: Option<(&[Rgba], usize)> = overlay
+                    .as_deref()
+                    .filter(|ob| ob.width() as i32 == sw && ob.height() as i32 == sh)
+                    .and_then(|ob| ob.rows(row_y0, row_y1));
+                ctx.blend_buf[..mw * mh]
+                    .par_chunks_mut(mw)
+                    .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
+                    .enumerate()
+                    .for_each(|(my, (blend_row, eff_row))| {
+                        fill_active_row(
+                            my,
+                            &mask,
+                            tex.as_ref(),
+                            &step1_params,
+                            blend_row,
+                            eff_row,
+                            |px, py| {
+                                debug_assert!(px >= 0 && px < sw && py >= 0 && py < sh);
+                                debug_assert!(py >= row_y0 as i32 && py < row_y1 as i32);
+                                if let Some((ovr, ovs)) = ov_rows {
+                                    ovr[(py as usize - row_y0) * ovs + px as usize]
+                                } else {
+                                    src_rows[(py as usize - row_y0) * stride + px as usize]
+                                }
+                            },
+                        );
+                    });
+                ran_parallel = true;
+            }
+        }
+
+        #[cfg(feature = "parallel")]
+        let do_serial = !ran_parallel;
+        #[cfg(not(feature = "parallel"))]
+        let do_serial = true;
+
+        if do_serial {
+            let ov_ro: Option<&Image> = overlay.as_deref();
+            for my in 0..mh {
+                let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
+                let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
+                fill_active_row(
+                    my,
+                    &mask,
+                    tex.as_ref(),
+                    &step1_params,
+                    blend_row,
+                    eff_row,
+                    |px, py| {
+                        if let Some(ob) = ov_ro {
+                            ob.get(px as usize, py as usize)
+                        } else {
+                            surface.get(px as usize, py as usize)
+                        }
+                    },
+                );
+            }
+        }
     }
 
     // Step 2: `DabColoringStrategyStamp::blendInColorRate` (`StrategyBase.cpp:70-86`)
@@ -2139,11 +2257,10 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
         let (bmp_w, bmp_h) = tip_color
             .map(|t| (t.width, t.height))
             .unwrap_or((b.sampled.bitmap.width, b.sampled.bitmap.height));
-        for my in 0..mh {
+        let step2_row = |my: usize, blend_row: &mut [Rgba], eff_row: &mut [f32]| {
             let mut step2_cache = MixCache::default();
             for mx in 0..mw {
-                let idx = my * mw + mx;
-                let eff = ctx.eff_buf[idx];
+                let eff = eff_row[mx];
                 if eff <= f32::EPSILON {
                     continue;
                 }
@@ -2158,7 +2275,6 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
                     mx,
                     my,
                 ) else {
-                    // Outside UV: `m_origDab` alpha is 0, so Step 2 is a no-op.
                     continue;
                 };
                 if app == crate::tip::BrushApplication::ColorImage {
@@ -2175,8 +2291,8 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
                         None => params.color,
                     };
                     if stamp_rgba.a > f32::EPSILON {
-                        let cur_blend = ctx.blend_buf[idx];
-                        ctx.blend_buf[idx] = composite_over_cached(
+                        let cur_blend = blend_row[mx];
+                        blend_row[mx] = composite_over_cached(
                             cur_blend,
                             stamp_rgba,
                             rates.color_rate_opacity,
@@ -2190,9 +2306,8 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
                         continue;
                     };
                     let Some(tile) = tip_tc else {
-                        // Missing frame: fall back to `params.color` (no panic).
-                        let cur_blend = ctx.blend_buf[idx];
-                        ctx.blend_buf[idx] = composite_over_cached(
+                        let cur_blend = blend_row[mx];
+                        blend_row[mx] = composite_over_cached(
                             cur_blend,
                             params.color,
                             rates.color_rate_opacity,
@@ -2206,10 +2321,6 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
                     else {
                         continue;
                     };
-                    // `kis_brush.cpp:649-657`: `gradientvalue` = curved tip gray
-                    // (`qGray` of curved `brushTipImage`), `m_origDab` alpha is
-                    // `gc.a * maskOpacity` and `m_maskDab` = that alpha
-                    // (`KisColorSmudgeStrategyStamp.cpp:47`).
                     let (stamp_a, eff_out) = match b.gradient.as_ref() {
                         Some(grad) => {
                             let gc = grad.sample(g_lin);
@@ -2224,24 +2335,20 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
                                 (eff * gc_a).clamp(0.0, 1.0),
                             )
                         }
-                        None => {
-                            // Krita missing-gradient fallback is solid `Qt::red`
-                            // (`kis_brush.cpp:631-636`), so `gradientOpacity = 1`.
-                            (
-                                Rgba {
-                                    r: 1.0,
-                                    g: 0.0,
-                                    b: 0.0,
-                                    a: ta,
-                                },
-                                eff,
-                            )
-                        }
+                        None => (
+                            Rgba {
+                                r: 1.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: ta,
+                            },
+                            eff,
+                        ),
                     };
-                    ctx.eff_buf[idx] = eff_out;
+                    eff_row[mx] = eff_out;
                     if stamp_a.a > f32::EPSILON {
-                        let cur_blend = ctx.blend_buf[idx];
-                        ctx.blend_buf[idx] = composite_over_cached(
+                        let cur_blend = blend_row[mx];
+                        blend_row[mx] = composite_over_cached(
                             cur_blend,
                             stamp_a,
                             rates.color_rate_opacity,
@@ -2252,22 +2359,41 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
                     }
                 }
             }
+        };
+
+        #[cfg(feature = "parallel")]
+        let mut ran_s2_par = false;
+        #[cfg(feature = "parallel")]
+        if use_par {
+            ctx.blend_buf[..mw * mh]
+                .par_chunks_mut(mw)
+                .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
+                .enumerate()
+                .for_each(|(my, (br, er))| step2_row(my, br, er));
+            ran_s2_par = true;
+        }
+        #[cfg(feature = "parallel")]
+        let do_s2_serial = !ran_s2_par;
+        #[cfg(not(feature = "parallel"))]
+        let do_s2_serial = true;
+        if do_s2_serial {
+            for my in 0..mh {
+                step2_row(
+                    my,
+                    &mut ctx.blend_buf[my * mw..(my + 1) * mw],
+                    &mut ctx.eff_buf[my * mw..(my + 1) * mw],
+                );
+            }
         }
     } else if app == crate::tip::BrushApplication::GradientMap {
-        // Fix 1A: `m_maskDab = copyOpacityU8(m_origDab)` is built in `updateMask`
-        // BEFORE `paintDab` and is independent of `colorRateOpacity`
+        // GradientMap's `m_maskDab` alpha carries `gc.a` even when `cr_on` is false
         // (`KisColorSmudgeStrategyStamp.cpp:43-47`, `kis_brush.cpp:656-657`).
-        // So GradientMap's `m_maskDab` alpha still carries `gc.a` when
-        // `color_rate == 0` (`!cr_on`). Only mask coverage changes here; Step 2
-        // colour blending stays skipped. `b.gradient == None` uses `Qt::red`
-        // (`gradientOpacity = 1`) so `eff` is unchanged.
         if let (Some(grad), Some((curve, Some(tile)))) = (b.gradient.as_ref(), grad_curve.as_ref())
         {
             let (bmp_w, bmp_h) = (tile.width, tile.height);
-            for my in 0..mh {
-                for mx in 0..mw {
-                    let idx = my * mw + mx;
-                    let eff = ctx.eff_buf[idx];
+            let grad_eff_row = |_my: usize, eff_row: &mut [f32]| {
+                for (mx, eff_cell) in eff_row.iter_mut().enumerate() {
+                    let eff = *eff_cell;
                     if eff <= f32::EPSILON {
                         continue;
                     }
@@ -2280,60 +2406,60 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
                         mh,
                         [0.0, 0.0],
                         mx,
-                        my,
+                        _my,
                     ) else {
                         continue;
                     };
                     if let Some((g_lin, _)) = sample_adjusted_tip_gray(Some(*tile), u, v, curve) {
                         let gc_a = grad.sample(g_lin).a.clamp(0.0, 1.0);
-                        ctx.eff_buf[idx] = (eff * gc_a).clamp(0.0, 1.0);
+                        *eff_cell = (eff * gc_a).clamp(0.0, 1.0);
                     }
                 }
+            };
+            #[cfg(feature = "parallel")]
+            if use_par {
+                ctx.eff_buf[..mw * mh]
+                    .par_chunks_mut(mw)
+                    .enumerate()
+                    .for_each(|(my, er)| grad_eff_row(my, er));
+            } else {
+                for my in 0..mh {
+                    grad_eff_row(my, &mut ctx.eff_buf[my * mw..(my + 1) * mw]);
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
+            for my in 0..mh {
+                grad_eff_row(my, &mut ctx.eff_buf[my * mw..(my + 1) * mw]);
             }
         }
     }
 
     // Step 3: `m_finalPainter` `COMPOSITE_COPY` at opacity 1.0 via `m_maskDab`.
-    let dst_y0 = dst_top.max(0) as usize;
-    let dst_y1 = (dst_top + mh as i32).min(sh) as usize;
-    if dst_y0 < dst_y1 {
-        let my_start = (dst_y0 as i32 - dst_top) as usize;
-        let row_count = dst_y1 - dst_y0;
-        if let Some((dst_rows, stride)) = surface.rows_mut(dst_y0, dst_y1) {
-            for r in 0..row_count {
-                let dst_row = &mut dst_rows[r * stride..(r + 1) * stride];
-                let my = my_start + r;
-                let blend_row = &ctx.blend_buf[my * mw..(my + 1) * mw];
-                let eff_row = &ctx.eff_buf[my * mw..(my + 1) * mw];
-                composite_active_row(&step1_params, comp_op, blend_row, eff_row, dst_row);
-            }
-        } else {
-            for r in 0..row_count {
-                let my = my_start + r;
-                let dpy = (dst_y0 + r) as i32;
-                let mut step3_cache = MixCache::default();
-                for mx in 0..mw {
-                    let eff = ctx.eff_buf[my * mw + mx];
-                    if eff <= f32::EPSILON {
-                        continue;
-                    }
-                    let dpx = dst_left + mx as i32;
-                    if dpx < 0 || dpy < 0 || dpx >= sw || dpy >= sh {
-                        continue;
-                    }
-                    let cur = surface.get(dpx as usize, dpy as usize);
-                    let blend = ctx.blend_buf[my * mw + mx];
-                    let out =
-                        step3_pixel(cur, blend, eff, comp_op, &step1_params, &mut step3_cache);
-                    surface.set_pixel(dpx as usize, dpy as usize, out);
-                }
-            }
-        }
-    }
+    step3_blit(
+        surface,
+        &step1_params,
+        comp_op,
+        ctx.blend_buf,
+        ctx.eff_buf,
+        mh,
+        use_par,
+    );
 
     // OverlayMode Step 3 mirror into projection overlay (`m_overlayPainter`).
     if let Some(ob) = overlay {
-        step3_blit_serial(ob, &step1_params, comp_op, ctx.blend_buf, ctx.eff_buf, mh);
+        debug_assert_eq!(
+            (ob.width(), ob.height()),
+            (surface.width(), surface.height())
+        );
+        step3_blit(
+            ob,
+            &step1_params,
+            comp_op,
+            ctx.blend_buf,
+            ctx.eff_buf,
+            mh,
+            use_par,
+        );
     }
 
     *ctx.mask_buf = mask.into_data();
@@ -3038,6 +3164,339 @@ mod parallel_parity_tests {
                     check_combo(&params, comp_op, true);
                     check_combo(&params, comp_op, false);
                 }
+            }
+        }
+    }
+    fn assert_images_bits_eq(a: &Image, b: &Image, label: &str) {
+        assert_eq!((a.width, a.height), (b.width, b.height), "{label}: dims");
+        assert_pixels_bits_eq(&a.data, &b.data, label);
+    }
+
+    fn run_stamp_surf<S: ?Sized + Surface>(
+        surface: &mut S,
+        params: &ColorSmudgeParams,
+        base: &PixelBrushParams,
+        overlay: &mut Option<Image>,
+        points: &[(f32, f32)],
+    ) {
+        let mut metrics = StrokeMetrics::new(7);
+        let mut last_pos = None;
+        let mut dab_index = 0u32;
+        let mut mask_buf = Vec::new();
+        let mut blend_buf = Vec::new();
+        let mut eff_buf = Vec::new();
+        let mut tex_offset = None;
+        for &(x, y) in points {
+            let pen = crate::PenSample::mouse(x, y);
+            let input = metrics.register_dab(&pen);
+            let mut ctx = KritaDabCtx {
+                base: Some(base),
+                curves: None,
+                input,
+                metrics: &mut metrics,
+                dab_index: &mut dab_index,
+                mask_buf: &mut mask_buf,
+                blend_buf: &mut blend_buf,
+                eff_buf: &mut eff_buf,
+                tex_offset: &mut tex_offset,
+                overlay_buf: overlay.as_mut(),
+            };
+            paint_stamp_dab(params, surface, x, y, 1.0, &mut ctx, &mut last_pos);
+        }
+    }
+
+    fn make_stamp_params_base(
+        app: crate::tip::BrushApplication,
+        gradient: Option<crate::color::ColorGradient>,
+    ) -> (ColorSmudgeParams, PixelBrushParams) {
+        use crate::tip::{GrayTile, RgbaTile, SampledTip, TipKind};
+        use std::sync::Arc;
+        let (tw, th) = (128u32, 128u32);
+        let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
+        for y in 0..th {
+            for x in 0..tw {
+                let r = ((x * 255) / (tw - 1)) as u8;
+                let g = ((y * 255) / (th - 1)) as u8;
+                let b = (((x + y) * 255) / (tw + th - 2)) as u8;
+                let a = (180 + (x % 76)) as u8;
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        let sampled = SampledTip {
+            bitmap: GrayTile::from_fn(tw, th, |x, y| 0.25 + 0.75 * ((x + y) % 17) as f32 / 16.0),
+            color_bitmap: Some(RgbaTile {
+                width: tw,
+                height: th,
+                data: Arc::from(rgba),
+            }),
+            kind: TipKind::Image,
+            application: app,
+            auto_midpoint: false,
+            midpoint: 120,
+            ..SampledTip::default()
+        };
+        let base = PixelBrushParams {
+            size: 230.0,
+            opacity: 0.95,
+            brush_type: BrushType::Predefined,
+            sampled,
+            gradient,
+            ..PixelBrushParams::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            mode: SmudgeMode::Smearing,
+            smear_alpha: true,
+            smudge_rate: 0.55,
+            color_rate: 0.7,
+            smudge_radius: 0.8,
+            opacity: 1.0,
+            color: Rgba::rgb(0.95, 0.35, 0.08),
+            ..ColorSmudgeParams::default()
+        };
+        (params, base)
+    }
+
+    #[test]
+    fn parallel_stamp_pipeline_bit_exact_serial_vs_parallel() {
+        let (w, h) = (360usize, 340usize);
+        let canvas = noisy_canvas(w, h);
+        let points = [
+            (12.0, 10.0),
+            (45.0, 22.0),
+            (348.0, 18.0),
+            (338.0, 325.0),
+            (170.0, 165.0),
+        ];
+        let grad_a = crate::color::ColorGradient::two_stop(
+            Rgba {
+                r: 0.1,
+                g: 0.2,
+                b: 0.8,
+                a: 0.6,
+            },
+            Rgba {
+                r: 0.95,
+                g: 0.85,
+                b: 0.1,
+                a: 1.0,
+            },
+        );
+        let cases = [
+            (crate::tip::BrushApplication::ColorImage, None),
+            (crate::tip::BrushApplication::GradientMap, Some(grad_a)),
+            (crate::tip::BrushApplication::GradientMap, None),
+        ];
+        let mut checked = 0usize;
+        for (app, grad) in cases {
+            let (p_tmpl, base) = make_stamp_params_base(app, grad);
+            for mode in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
+                for mix_mode in [
+                    ColorMixMode::None,
+                    ColorMixMode::Pbm,
+                    ColorMixMode::Spectral,
+                ] {
+                    for color_rate in [0.0, 0.7] {
+                        for overlay_mode in [false, true] {
+                            let mut params = p_tmpl;
+                            params.mode = mode;
+                            params.color_mix_mode = mix_mode;
+                            params.color_rate = color_rate;
+                            params.overlay_mode = overlay_mode;
+
+                            let mut par_img = copy_image(&canvas);
+                            let mut ser_surf = SerialSurface(copy_image(&canvas));
+                            let mut par_ov = if overlay_mode {
+                                Some(noisy_canvas(w, h))
+                            } else {
+                                None
+                            };
+                            let mut ser_ov = par_ov.as_ref().map(copy_image);
+
+                            run_stamp_surf(&mut par_img, &params, &base, &mut par_ov, &points);
+                            run_stamp_surf(&mut ser_surf, &params, &base, &mut ser_ov, &points);
+
+                            let label = format!(
+                                "stamp app={app:?} mode={mode:?} mix={mix_mode:?} cr={color_rate} ov={overlay_mode}"
+                            );
+                            let ser_img = ser_surf.0;
+                            assert_images_bits_eq(&par_img, &ser_img, &label);
+                            if let (Some(po), Some(so)) = (par_ov, ser_ov) {
+                                assert_images_bits_eq(&po, &so, &format!("{label} overlay"));
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 72);
+    }
+
+    #[test]
+    fn parallel_overlay_step3_blit_and_mask_bit_exact() {
+        // Direct step3_blit serial vs parallel on Image targets.
+        let (w, h) = (340usize, 320usize);
+        let mut row_params = DabRowParams {
+            mw: 240,
+            sw: w as i32,
+            sh: h as i32,
+            dst_left: -7,
+            dst_top: -5,
+            src_left: -12,
+            src_top: -9,
+            erasing: false,
+            cr_on: true,
+            mode: SmudgeMode::Smearing,
+            mix_mode: ColorMixMode::Spectral,
+            color: Rgba::rgb(0.2, 0.6, 0.9),
+            dulling_avg: Some(Rgba::rgb(0.7, 0.3, 0.2)),
+            rates: compute_rates(
+                &ColorSmudgeParams {
+                    krita_engine: true,
+                    use_new_engine: true,
+                    smudge_rate: 0.6,
+                    color_rate: 0.5,
+                    ..ColorSmudgeParams::default()
+                },
+                0.9,
+                0.6,
+                0.5,
+            ),
+            color_spec: None,
+            dull_spec: None,
+        };
+        let mut b0 = vec![Rgba::TRANSPARENT; row_params.mw * 260];
+        let mut e0 = vec![0.0f32; row_params.mw * 260];
+        for (i, px) in b0.iter_mut().enumerate() {
+            let hsh = (i as u32).wrapping_mul(2654435761);
+            *px = Rgba {
+                r: (hsh & 255) as f32 / 255.0,
+                g: ((hsh >> 8) & 255) as f32 / 255.0,
+                b: ((hsh >> 16) & 255) as f32 / 255.0,
+                a: ((hsh >> 24) & 255) as f32 / 255.0,
+            };
+            e0[i] = ((i * 37 % 101) as f32) / 100.0;
+        }
+        for mix_mode in [
+            ColorMixMode::None,
+            ColorMixMode::Pbm,
+            ColorMixMode::Spectral,
+        ] {
+            for final_copy in [false, true] {
+                row_params.mix_mode = mix_mode;
+                let mut rp = row_params;
+                rp.rates.final_copy = final_copy;
+                let mut t_ser = noisy_canvas(w, h);
+                let mut t_par = copy_image(&t_ser);
+                step3_blit(
+                    &mut t_ser,
+                    &rp,
+                    Some(BrushCompositeOp::Normal),
+                    &b0,
+                    &e0,
+                    260,
+                    false,
+                );
+                step3_blit(
+                    &mut t_par,
+                    &rp,
+                    Some(BrushCompositeOp::Normal),
+                    &b0,
+                    &e0,
+                    260,
+                    true,
+                );
+                assert_images_bits_eq(&t_ser, &t_par, "step3_blit serial vs parallel");
+            }
+        }
+
+        // OverlayMode Mask stroke with overlay mirror + projection reads.
+        let mut canvas = noisy_canvas(w, h);
+        let mut ser = SerialSurface(copy_image(&canvas));
+        for mix_mode in [
+            ColorMixMode::None,
+            ColorMixMode::Pbm,
+            ColorMixMode::Spectral,
+        ] {
+            for mode in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
+                let params = ColorSmudgeParams {
+                    krita_engine: true,
+                    use_new_engine: true,
+                    mode,
+                    color_mix_mode: mix_mode,
+                    overlay_mode: true,
+                    smudge_rate: 0.65,
+                    color_rate: 0.45,
+                    smudge_radius: 0.5,
+                    color: Rgba::rgb(0.8, 0.2, 0.3),
+                    ..ColorSmudgeParams::default()
+                };
+                canvas = noisy_canvas(w, h);
+                ser.0 = copy_image(&canvas);
+                let mut par_ov = Some(noisy_canvas(w, h));
+                let mut ser_ov = par_ov.as_ref().map(copy_image);
+                let mut par_b = copy_image(&canvas);
+
+                let pts = [(8.0, 12.0), (60.0, 30.0), (320.0, 40.0), (300.0, 290.0)];
+                // Run via concrete types to exercise Image rows vs SerialSurface fallback.
+                {
+                    let mut metrics = StrokeMetrics::new(3);
+                    let mut last_pos = None;
+                    let mut dab_index = 0u32;
+                    let mut mask_buf = Vec::new();
+                    let mut blend_buf = Vec::new();
+                    let mut eff_buf = Vec::new();
+                    let mut tex_offset = None;
+                    for &(x, y) in &pts {
+                        let input = metrics.register_dab(&crate::PenSample::mouse(x, y));
+                        let mut ctx = KritaDabCtx {
+                            base: None,
+                            curves: None,
+                            input,
+                            metrics: &mut metrics,
+                            dab_index: &mut dab_index,
+                            mask_buf: &mut mask_buf,
+                            blend_buf: &mut blend_buf,
+                            eff_buf: &mut eff_buf,
+                            tex_offset: &mut tex_offset,
+                            overlay_buf: par_ov.as_mut(),
+                        };
+                        paint_krita_dab(&params, &mut par_b, &mut last_pos, x, y, 1.0, &mut ctx);
+                    }
+                }
+                {
+                    let mut metrics = StrokeMetrics::new(3);
+                    let mut last_pos = None;
+                    let mut dab_index = 0u32;
+                    let mut mask_buf = Vec::new();
+                    let mut blend_buf = Vec::new();
+                    let mut eff_buf = Vec::new();
+                    let mut tex_offset = None;
+                    for &(x, y) in &pts {
+                        let input = metrics.register_dab(&crate::PenSample::mouse(x, y));
+                        let mut ctx = KritaDabCtx {
+                            base: None,
+                            curves: None,
+                            input,
+                            metrics: &mut metrics,
+                            dab_index: &mut dab_index,
+                            mask_buf: &mut mask_buf,
+                            blend_buf: &mut blend_buf,
+                            eff_buf: &mut eff_buf,
+                            tex_offset: &mut tex_offset,
+                            overlay_buf: ser_ov.as_mut(),
+                        };
+                        paint_krita_dab(&params, &mut ser, &mut last_pos, x, y, 1.0, &mut ctx);
+                    }
+                }
+                assert_images_bits_eq(&par_b, &ser.0, "overlay mask surface");
+                assert_images_bits_eq(
+                    par_ov.as_ref().unwrap(),
+                    ser_ov.as_ref().unwrap(),
+                    "overlay mask mirror",
+                );
             }
         }
     }
