@@ -661,10 +661,7 @@ impl CritaApp {
                     .all(|l| match l.blend_mode {
                         LayerBlendMode::Normal => true,
                         LayerBlendMode::Multiply => is_white_paper,
-                        LayerBlendMode::Screen
-                        | LayerBlendMode::Overlay
-                        | LayerBlendMode::Darken
-                        | LayerBlendMode::Lighten => false,
+                        _ => false,
                     });
                 if fast_over_paper {
                     self.canvas

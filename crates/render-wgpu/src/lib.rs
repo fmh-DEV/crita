@@ -650,6 +650,23 @@ fn op_code(blend: LayerBlend) -> u32 {
         LayerBlend::Overlay => 3,
         LayerBlend::Darken => 4,
         LayerBlend::Lighten => 5,
+        LayerBlend::Erase => 6,
+        LayerBlend::ColorDodge => 7,
+        LayerBlend::Burn => 8,
+        LayerBlend::Addition => 9,
+        LayerBlend::Divide => 10,
+        LayerBlend::Color => 11,
+        LayerBlend::Luminosity => 12,
+        LayerBlend::Hue => 13,
+        LayerBlend::Saturation => 14,
+        LayerBlend::SoftLightSvg => 15,
+        LayerBlend::LinearBurn => 16,
+        LayerBlend::LinearDodge => 17,
+        LayerBlend::HardLight => 18,
+        LayerBlend::Subtract => 19,
+        LayerBlend::Difference => 20,
+        LayerBlend::Exclusion => 21,
+        LayerBlend::Parallel => 22,
     }
 }
 

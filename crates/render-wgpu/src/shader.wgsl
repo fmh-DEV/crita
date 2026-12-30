@@ -9,7 +9,7 @@ struct Globals {
 
 struct LayerParams {
     dims: vec4<u32>,      // x=lw, y=lh, z=tile_cols, w=unused
-    style: vec4<u32>,     // x=op_code (0 Normal, 1 Multiply, 2 Screen, 3 Overlay, 4 Darken, 5 Lighten)
+    style: vec4<u32>,     // x=op_code (0..=22; 0..5 legacy, 6 Erase, 7..22 remaining BrushCompositeOp modes)
     opac: vec4<f32>,      // x=opacity
 };
 
@@ -100,8 +100,19 @@ fn sample_layer(slot: u32, doc_xy: vec2<f32>, lp: LayerParams) -> vec4<f32> {
     return vec4<f32>(rgb, a);
 }
 
-fn clamp01(v: f32) -> f32 {
+fn clamp01_safe(v: f32) -> f32 {
+    if (!(abs(v) <= 3.4028234663852886e38)) {
+        return 0.0;
+    }
     return clamp(v, 0.0, 1.0);
+}
+
+fn clamp01(v: f32) -> f32 {
+    return clamp01_safe(v);
+}
+
+fn clamp01_vec(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(clamp01_safe(v.x), clamp01_safe(v.y), clamp01_safe(v.z));
 }
 
 fn screen_c(d: f32, s: f32) -> f32 {
@@ -115,26 +126,160 @@ fn overlay_c(blend: f32, base: f32) -> f32 {
     return clamp01(1.0 - 2.0 * (1.0 - blend) * (1.0 - base));
 }
 
-fn clamp01_vec(v: vec3<f32>) -> vec3<f32> {
-    return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+fn color_dodge(d: f32, s: f32) -> f32 {
+    if (d <= 0.0) {
+        return 0.0;
+    } else if (s >= 1.0) {
+        return 1.0;
+    }
+    return clamp01(d / (1.0 - s));
+}
+
+fn color_burn(d: f32, s: f32) -> f32 {
+    if (d >= 1.0) {
+        return 1.0;
+    } else if (s <= 0.0) {
+        return 0.0;
+    }
+    return clamp01(1.0 - (1.0 - d) / s);
+}
+
+fn divide_c(d: f32, s: f32) -> f32 {
+    if (s <= EPS) {
+        return 1.0;
+    }
+    return clamp01(d / s);
+}
+
+fn parallel_c(d: f32, s: f32) -> f32 {
+    if (d <= EPS || s <= EPS) {
+        return 0.0;
+    }
+    return clamp01(2.0 / (1.0 / d + 1.0 / s));
+}
+
+fn soft_light_svg(d: f32, s: f32) -> f32 {
+    if (s <= 0.5) {
+        return clamp01(d - (1.0 - 2.0 * s) * d * (1.0 - d));
+    }
+    var dd = d;
+    if (d <= 0.25) {
+        dd = ((16.0 * d - 12.0) * d + 4.0) * d;
+    } else {
+        dd = sqrt(d);
+    }
+    return clamp01(d + (2.0 * s - 1.0) * (dd - d));
+}
+
+fn lum(c: vec3<f32>) -> f32 {
+    return 0.299 * c.x + 0.587 * c.y + 0.114 * c.z;
+}
+
+fn sat(c: vec3<f32>) -> f32 {
+    return max(max(c.x, c.y), c.z) - min(min(c.x, c.y), c.z);
+}
+
+fn clip_color(c: vec3<f32>, l_in: f32) -> vec3<f32> {
+    let l = clamp01_safe(l_in);
+    var cv = c;
+    let n = min(min(c.x, c.y), c.z);
+    let x = max(max(c.x, c.y), c.z);
+    if (n < 0.0) {
+        let denom = l - n;
+        if (abs(denom) > EPS) {
+            for (var k = 0; k < 3; k = k + 1) {
+                cv[k] = l + (cv[k] - l) * l / denom;
+            }
+        } else {
+            cv = vec3<f32>(l);
+        }
+    }
+    if (x > 1.0) {
+        let denom = x - l;
+        if (abs(denom) > EPS) {
+            for (var k = 0; k < 3; k = k + 1) {
+                cv[k] = l + (cv[k] - l) * (1.0 - l) / denom;
+            }
+        } else {
+            cv = vec3<f32>(l);
+        }
+    }
+    return clamp01_vec(cv);
+}
+
+fn set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    let d = l - lum(c);
+    let out = vec3<f32>(c.x + d, c.y + d, c.z + d);
+    return clip_color(out, l);
+}
+
+fn set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    var cv = c;
+    // Stable 3-element index sort (ties keep original index order 0, 1, 2).
+    var i0 = 0;
+    var i1 = 1;
+    var i2 = 2;
+    if (cv[i1] < cv[i0]) { let t = i0; i0 = i1; i1 = t; }
+    if (cv[i2] < cv[i1]) { let t = i1; i1 = i2; i2 = t; }
+    if (cv[i1] < cv[i0]) { let t = i0; i0 = i1; i1 = t; }
+    let imin = i0;
+    let imid = i1;
+    let imax = i2;
+    let cmin = cv[imin];
+    let cmid = cv[imid];
+    let cmax = cv[imax];
+    var out = cv;
+    if (cmax > cmin) {
+        out[imid] = (cmid - cmin) * s / (cmax - cmin);
+        out[imax] = s;
+    } else {
+        out[imid] = 0.0;
+        out[imax] = 0.0;
+    }
+    out[imin] = 0.0;
+    return out;
 }
 
 fn blend_rgb(op: u32, dst: vec3<f32>, src: vec3<f32>) -> vec3<f32> {
-    let d = clamp(dst, vec3<f32>(0.0), vec3<f32>(1.0));
-    let s = clamp(src, vec3<f32>(0.0), vec3<f32>(1.0));
-    if (op == 0u) { return s; } // Normal
+    let d = clamp01_vec(dst);
+    let s = clamp01_vec(src);
+    if (op == 0u || op == 6u) { return s; } // Normal (Erase handled in blend_pixel)
     if (op == 1u) { return clamp01_vec(d * s); } // Multiply
     if (op == 2u) { return vec3<f32>(screen_c(d.x, s.x), screen_c(d.y, s.y), screen_c(d.z, s.z)); } // Screen
     if (op == 3u) {
-        return vec3<f32>(overlay_c(s.x, d.x), overlay_c(s.y, d.y), overlay_c(s.z, d.z)); // Overlay (blend=src, base=dst)
+        return vec3<f32>(overlay_c(s.x, d.x), overlay_c(s.y, d.y), overlay_c(s.z, d.z)); // Overlay
     }
     if (op == 4u) { return min(d, s); } // Darken
-    return max(d, s); // Lighten
+    if (op == 5u) { return max(d, s); } // Lighten
+    if (op == 7u) { return vec3<f32>(color_dodge(d.x, s.x), color_dodge(d.y, s.y), color_dodge(d.z, s.z)); } // ColorDodge
+    if (op == 8u) { return vec3<f32>(color_burn(d.x, s.x), color_burn(d.y, s.y), color_burn(d.z, s.z)); } // Burn
+    if (op == 9u || op == 17u) { return clamp01_vec(d + s); } // Addition / LinearDodge
+    if (op == 10u) { return vec3<f32>(divide_c(d.x, s.x), divide_c(d.y, s.y), divide_c(d.z, s.z)); } // Divide
+    if (op == 11u) { return set_lum(s, lum(d)); } // Color
+    if (op == 12u) { return set_lum(d, lum(s)); } // Luminosity
+    if (op == 13u) { return set_lum(set_sat(s, sat(d)), lum(d)); } // Hue
+    if (op == 14u) { return set_lum(set_sat(d, sat(s)), lum(d)); } // Saturation
+    if (op == 15u) { return vec3<f32>(soft_light_svg(d.x, s.x), soft_light_svg(d.y, s.y), soft_light_svg(d.z, s.z)); } // SoftLightSvg
+    if (op == 16u) { return clamp01_vec(d + s - vec3<f32>(1.0)); } // LinearBurn
+    if (op == 18u) { return vec3<f32>(overlay_c(d.x, s.x), overlay_c(d.y, s.y), overlay_c(d.z, s.z)); } // HardLight
+    if (op == 19u) { return clamp01_vec(d - s); } // Subtract
+    if (op == 20u) { return abs(d - s); } // Difference
+    if (op == 21u) { return clamp01_vec(d + s - 2.0 * d * s); } // Exclusion
+    if (op == 22u) { return vec3<f32>(parallel_c(d.x, s.x), parallel_c(d.y, s.y), parallel_c(d.z, s.z)); } // Parallel
+    return s;
 }
 
-// Exact port of crita-brush-engine blend_pixel_with_op (blend.rs).
+// Exact port of crita-brush-engine blend_pixel_with_op (blend.rs), plus explicit
+// destination-out for op == 6u (Erase), which blend_pixel_with_op leaves to callers.
 fn blend_pixel(op: u32, dst: vec4<f32>, src: vec4<f32>, src_alpha: f32) -> vec4<f32> {
     let sa = clamp(src_alpha, 0.0, 1.0);
+    if (op == 6u) {
+        let ea = clamp(dst.a * (1.0 - sa), 0.0, 1.0);
+        if (ea <= EPS) {
+            return vec4<f32>(0.0);
+        }
+        return vec4<f32>(dst.rgb, ea);
+    }
     let da = clamp(dst.a, 0.0, 1.0);
     let omsa = 1.0 - sa;
     let out_a = clamp(sa + da * omsa, 0.0, 1.0);
@@ -151,13 +296,7 @@ fn blend_pixel(op: u32, dst: vec4<f32>, src: vec4<f32>, src_alpha: f32) -> vec4<
     let vr = (w_dst * dst.r + w_src * src.r + w_both * b.x) / out_a;
     let vg = (w_dst * dst.g + w_src * src.g + w_both * b.y) / out_a;
     let vb = (w_dst * dst.b + w_src * src.b + w_both * b.z) / out_a;
-    var cr = 0.0;
-    if (abs(vr) <= 3.4e38) { cr = clamp01(vr); }
-    var cg = 0.0;
-    if (abs(vg) <= 3.4e38) { cg = clamp01(vg); }
-    var cb = 0.0;
-    if (abs(vb) <= 3.4e38) { cb = clamp01(vb); }
-    return vec4<f32>(cr, cg, cb, out_a);
+    return vec4<f32>(clamp01_safe(vr), clamp01_safe(vg), clamp01_safe(vb), out_a);
 }
 
 fn linear_from_gamma(c: f32) -> f32 {

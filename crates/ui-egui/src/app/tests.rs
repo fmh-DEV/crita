@@ -2470,7 +2470,7 @@ mod layers_ux_tests {
             "Normal opaque blue covers red base"
         );
 
-        // Round-trip all six blend modes via .crita save/open through app.
+        // Round-trip all 23 layer blend modes via .crita save/open through app.
         let modes = crita_engine::LayerBlendMode::ALL;
         app.document.layer_mut(a).unwrap().blend_mode = modes[0];
         for &m in &modes[1..] {
@@ -2486,7 +2486,7 @@ mod layers_ux_tests {
             });
         }
         let expected_modes: Vec<_> = app.document.layers.iter().map(|l| l.blend_mode).collect();
-        assert_eq!(expected_modes.len(), 7);
+        assert_eq!(expected_modes.len(), modes.len() + 1);
         let dir = std::env::temp_dir().join(format!("crita_layers_ux_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("modes.crita");
@@ -3193,11 +3193,42 @@ mod stroke_coalesce_tests {
                 visible: l.visible,
                 blend: match l.blend_mode {
                     crita_engine::LayerBlendMode::Normal => crita_render::LayerBlend::Normal,
+                    crita_engine::LayerBlendMode::Erase => crita_render::LayerBlend::Erase,
                     crita_engine::LayerBlendMode::Multiply => crita_render::LayerBlend::Multiply,
                     crita_engine::LayerBlendMode::Screen => crita_render::LayerBlend::Screen,
                     crita_engine::LayerBlendMode::Overlay => crita_render::LayerBlend::Overlay,
                     crita_engine::LayerBlendMode::Darken => crita_render::LayerBlend::Darken,
                     crita_engine::LayerBlendMode::Lighten => crita_render::LayerBlend::Lighten,
+                    crita_engine::LayerBlendMode::ColorDodge => {
+                        crita_render::LayerBlend::ColorDodge
+                    }
+                    crita_engine::LayerBlendMode::Burn => crita_render::LayerBlend::Burn,
+                    crita_engine::LayerBlendMode::Addition => crita_render::LayerBlend::Addition,
+                    crita_engine::LayerBlendMode::Divide => crita_render::LayerBlend::Divide,
+                    crita_engine::LayerBlendMode::Color => crita_render::LayerBlend::Color,
+                    crita_engine::LayerBlendMode::Luminosity => {
+                        crita_render::LayerBlend::Luminosity
+                    }
+                    crita_engine::LayerBlendMode::Hue => crita_render::LayerBlend::Hue,
+                    crita_engine::LayerBlendMode::Saturation => {
+                        crita_render::LayerBlend::Saturation
+                    }
+                    crita_engine::LayerBlendMode::SoftLightSvg => {
+                        crita_render::LayerBlend::SoftLightSvg
+                    }
+                    crita_engine::LayerBlendMode::LinearBurn => {
+                        crita_render::LayerBlend::LinearBurn
+                    }
+                    crita_engine::LayerBlendMode::LinearDodge => {
+                        crita_render::LayerBlend::LinearDodge
+                    }
+                    crita_engine::LayerBlendMode::HardLight => crita_render::LayerBlend::HardLight,
+                    crita_engine::LayerBlendMode::Subtract => crita_render::LayerBlend::Subtract,
+                    crita_engine::LayerBlendMode::Difference => {
+                        crita_render::LayerBlend::Difference
+                    }
+                    crita_engine::LayerBlendMode::Exclusion => crita_render::LayerBlend::Exclusion,
+                    crita_engine::LayerBlendMode::Parallel => crita_render::LayerBlend::Parallel,
                 },
             })
             .collect();

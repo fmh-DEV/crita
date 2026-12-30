@@ -150,9 +150,11 @@ banding de rampa lenta é mitigado pelo dither determinístico no motor.
   supports up to `MAX_GPU_LAYERS = 12` visible layers (12 `texture_2d_array` bindings
   under the default 16 sampled-texture-per-stage limit); documents with more active
   layers fall back cleanly to the CPU `CanvasSource` path for that frame.
-- **WGSL math and sRGB handling**: exact port of `blend_pixel_with_op` for all 6
-  `LayerBlend` modes (`Normal`, `Multiply`, `Screen`, `Overlay`, `Darken`, `Lighten`)
-  from transparent + `over_white` paper fill (`v*a + (1-a)`). Premultiplied box taps
+- **WGSL math and sRGB handling**: exact port of `blend_pixel_with_op` for all 23
+  `LayerBlend` modes (all 23 `BrushCompositeOp` variants; `op_code` keeps legacy
+  `0..=5` and maps `Erase` to `6` with explicit destination-out in WGSL, `7..=22`
+  for the rest) from transparent + paper fill (`v*a + (1-a)` over paper or the
+  8x8 checkerboard when `paper = None`). Premultiplied box taps
   (`tap_n` 1/2/4) approximate `reduce_by_factor` when minified (ADR-0016/0020).
   Non-`sRGB` targets (`Rgba8Unorm`/`Bgra8Unorm`) receive gamma values directly
   (matching `egui_wgpu`'s `fs_main_gamma_framebuffer`); `*Srgb` targets receive

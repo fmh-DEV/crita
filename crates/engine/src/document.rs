@@ -27,54 +27,95 @@ pub struct LayerId(pub u64);
 pub enum LayerBlendMode {
     #[default]
     Normal,
+    Erase,
     Multiply,
     Screen,
     Overlay,
     Darken,
     Lighten,
+    ColorDodge,
+    Burn,
+    Addition,
+    Divide,
+    Color,
+    Luminosity,
+    Hue,
+    Saturation,
+    SoftLightSvg,
+    LinearBurn,
+    LinearDodge,
+    HardLight,
+    Subtract,
+    Difference,
+    Exclusion,
+    Parallel,
 }
 
 impl LayerBlendMode {
-    pub const ALL: [LayerBlendMode; 6] = [
+    pub const ALL: [LayerBlendMode; 23] = [
         LayerBlendMode::Normal,
+        LayerBlendMode::Erase,
         LayerBlendMode::Multiply,
         LayerBlendMode::Screen,
         LayerBlendMode::Overlay,
         LayerBlendMode::Darken,
         LayerBlendMode::Lighten,
+        LayerBlendMode::ColorDodge,
+        LayerBlendMode::Burn,
+        LayerBlendMode::Addition,
+        LayerBlendMode::Divide,
+        LayerBlendMode::Color,
+        LayerBlendMode::Luminosity,
+        LayerBlendMode::Hue,
+        LayerBlendMode::Saturation,
+        LayerBlendMode::SoftLightSvg,
+        LayerBlendMode::LinearBurn,
+        LayerBlendMode::LinearDodge,
+        LayerBlendMode::HardLight,
+        LayerBlendMode::Subtract,
+        LayerBlendMode::Difference,
+        LayerBlendMode::Exclusion,
+        LayerBlendMode::Parallel,
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
-            LayerBlendMode::Normal => "Normal",
-            LayerBlendMode::Multiply => "Multiply",
-            LayerBlendMode::Screen => "Screen",
-            LayerBlendMode::Overlay => "Overlay",
-            LayerBlendMode::Darken => "Darken",
-            LayerBlendMode::Lighten => "Lighten",
-        }
+        self.brush_op().label()
     }
 
-    /// Lowercase token stored in `.crita` `manifest.json` (`format_version: 1`).
+    /// Krita composite id stored in `.crita` `manifest.json` (`format_version: 1`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            LayerBlendMode::Normal => "normal",
-            LayerBlendMode::Multiply => "multiply",
-            LayerBlendMode::Screen => "screen",
-            LayerBlendMode::Overlay => "overlay",
-            LayerBlendMode::Darken => "darken",
-            LayerBlendMode::Lighten => "lighten",
-        }
+        self.brush_op().krita_id()
+    }
+
+    pub fn category(self) -> crita_brush_engine::BlendCategory {
+        self.brush_op().category()
     }
 
     pub fn brush_op(self) -> BrushCompositeOp {
         match self {
             LayerBlendMode::Normal => BrushCompositeOp::Normal,
+            LayerBlendMode::Erase => BrushCompositeOp::Erase,
             LayerBlendMode::Multiply => BrushCompositeOp::Multiply,
             LayerBlendMode::Screen => BrushCompositeOp::Screen,
             LayerBlendMode::Overlay => BrushCompositeOp::Overlay,
             LayerBlendMode::Darken => BrushCompositeOp::Darken,
             LayerBlendMode::Lighten => BrushCompositeOp::Lighten,
+            LayerBlendMode::ColorDodge => BrushCompositeOp::ColorDodge,
+            LayerBlendMode::Burn => BrushCompositeOp::Burn,
+            LayerBlendMode::Addition => BrushCompositeOp::Addition,
+            LayerBlendMode::Divide => BrushCompositeOp::Divide,
+            LayerBlendMode::Color => BrushCompositeOp::Color,
+            LayerBlendMode::Luminosity => BrushCompositeOp::Luminosity,
+            LayerBlendMode::Hue => BrushCompositeOp::Hue,
+            LayerBlendMode::Saturation => BrushCompositeOp::Saturation,
+            LayerBlendMode::SoftLightSvg => BrushCompositeOp::SoftLightSvg,
+            LayerBlendMode::LinearBurn => BrushCompositeOp::LinearBurn,
+            LayerBlendMode::LinearDodge => BrushCompositeOp::LinearDodge,
+            LayerBlendMode::HardLight => BrushCompositeOp::HardLight,
+            LayerBlendMode::Subtract => BrushCompositeOp::Subtract,
+            LayerBlendMode::Difference => BrushCompositeOp::Difference,
+            LayerBlendMode::Exclusion => BrushCompositeOp::Exclusion,
+            LayerBlendMode::Parallel => BrushCompositeOp::Parallel,
         }
     }
 }

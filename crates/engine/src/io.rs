@@ -102,11 +102,34 @@ struct LayerMetaIn {
 #[serde(rename_all = "lowercase")]
 enum BlendIn {
     Normal,
+    Erase,
     Multiply,
     Screen,
     Overlay,
     Darken,
     Lighten,
+    #[serde(rename = "dodge")]
+    ColorDodge,
+    Burn,
+    #[serde(rename = "add")]
+    Addition,
+    Divide,
+    Color,
+    Luminosity,
+    Hue,
+    Saturation,
+    #[serde(rename = "soft_light_svg")]
+    SoftLightSvg,
+    #[serde(rename = "linear_burn")]
+    LinearBurn,
+    #[serde(rename = "linear_dodge")]
+    LinearDodge,
+    #[serde(rename = "hard_light")]
+    HardLight,
+    Subtract,
+    Difference,
+    Exclusion,
+    Parallel,
 }
 
 fn default_paper() -> Option<[f32; 4]> {
@@ -483,11 +506,28 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
     for m in &manifest.layers {
         let blend = match m.blend_mode {
             BlendIn::Normal => LayerBlendMode::Normal,
+            BlendIn::Erase => LayerBlendMode::Erase,
             BlendIn::Multiply => LayerBlendMode::Multiply,
             BlendIn::Screen => LayerBlendMode::Screen,
             BlendIn::Overlay => LayerBlendMode::Overlay,
             BlendIn::Darken => LayerBlendMode::Darken,
             BlendIn::Lighten => LayerBlendMode::Lighten,
+            BlendIn::ColorDodge => LayerBlendMode::ColorDodge,
+            BlendIn::Burn => LayerBlendMode::Burn,
+            BlendIn::Addition => LayerBlendMode::Addition,
+            BlendIn::Divide => LayerBlendMode::Divide,
+            BlendIn::Color => LayerBlendMode::Color,
+            BlendIn::Luminosity => LayerBlendMode::Luminosity,
+            BlendIn::Hue => LayerBlendMode::Hue,
+            BlendIn::Saturation => LayerBlendMode::Saturation,
+            BlendIn::SoftLightSvg => LayerBlendMode::SoftLightSvg,
+            BlendIn::LinearBurn => LayerBlendMode::LinearBurn,
+            BlendIn::LinearDodge => LayerBlendMode::LinearDodge,
+            BlendIn::HardLight => LayerBlendMode::HardLight,
+            BlendIn::Subtract => LayerBlendMode::Subtract,
+            BlendIn::Difference => LayerBlendMode::Difference,
+            BlendIn::Exclusion => LayerBlendMode::Exclusion,
+            BlendIn::Parallel => LayerBlendMode::Parallel,
         };
         let mut img = Image::new(w, h, Rgba::TRANSPARENT);
         let mut found = 0usize;
@@ -698,11 +738,28 @@ mod tests {
                     visible: l.visible,
                     blend: match l.blend_mode {
                         LayerBlendMode::Normal => crita_render::LayerBlend::Normal,
+                        LayerBlendMode::Erase => crita_render::LayerBlend::Erase,
                         LayerBlendMode::Multiply => crita_render::LayerBlend::Multiply,
                         LayerBlendMode::Screen => crita_render::LayerBlend::Screen,
                         LayerBlendMode::Overlay => crita_render::LayerBlend::Overlay,
                         LayerBlendMode::Darken => crita_render::LayerBlend::Darken,
                         LayerBlendMode::Lighten => crita_render::LayerBlend::Lighten,
+                        LayerBlendMode::ColorDodge => crita_render::LayerBlend::ColorDodge,
+                        LayerBlendMode::Burn => crita_render::LayerBlend::Burn,
+                        LayerBlendMode::Addition => crita_render::LayerBlend::Addition,
+                        LayerBlendMode::Divide => crita_render::LayerBlend::Divide,
+                        LayerBlendMode::Color => crita_render::LayerBlend::Color,
+                        LayerBlendMode::Luminosity => crita_render::LayerBlend::Luminosity,
+                        LayerBlendMode::Hue => crita_render::LayerBlend::Hue,
+                        LayerBlendMode::Saturation => crita_render::LayerBlend::Saturation,
+                        LayerBlendMode::SoftLightSvg => crita_render::LayerBlend::SoftLightSvg,
+                        LayerBlendMode::LinearBurn => crita_render::LayerBlend::LinearBurn,
+                        LayerBlendMode::LinearDodge => crita_render::LayerBlend::LinearDodge,
+                        LayerBlendMode::HardLight => crita_render::LayerBlend::HardLight,
+                        LayerBlendMode::Subtract => crita_render::LayerBlend::Subtract,
+                        LayerBlendMode::Difference => crita_render::LayerBlend::Difference,
+                        LayerBlendMode::Exclusion => crita_render::LayerBlend::Exclusion,
+                        LayerBlendMode::Parallel => crita_render::LayerBlend::Parallel,
                     },
                 })
                 .collect()
@@ -724,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn all_six_blend_modes_round_trip_in_v1_manifest() {
+    fn all_23_blend_modes_round_trip_in_v1_manifest() {
         let path = tmp_path("blend_modes");
         let mut doc = Document::new(32, 24, 300);
         let base_id = doc.active;
@@ -748,9 +805,50 @@ mod tests {
         }
         save_document(&path, &doc, Rgba::TRANSPARENT, Rgba::rgb(1.0, 1.0, 1.0)).unwrap();
         let loaded = load_document(&path).unwrap();
-        assert_eq!(loaded.document.layers.len(), 6);
+        assert_eq!(loaded.document.layers.len(), LayerBlendMode::ALL.len());
         for (orig, got) in doc.layers.iter().zip(&loaded.document.layers) {
             assert_eq!(orig.blend_mode, got.blend_mode);
+        }
+        assert_eq!(LayerBlendMode::Normal.as_str(), "normal");
+        assert_eq!(LayerBlendMode::Multiply.as_str(), "multiply");
+        assert_eq!(LayerBlendMode::Screen.as_str(), "screen");
+        assert_eq!(LayerBlendMode::Overlay.as_str(), "overlay");
+        assert_eq!(LayerBlendMode::Darken.as_str(), "darken");
+        assert_eq!(LayerBlendMode::Lighten.as_str(), "lighten");
+        for mode in LayerBlendMode::ALL {
+            let json = serde_json::to_value(mode.as_str()).unwrap();
+            let back: BlendIn = serde_json::from_value(json).unwrap();
+            let back_mode = match back {
+                BlendIn::Normal => LayerBlendMode::Normal,
+                BlendIn::Erase => LayerBlendMode::Erase,
+                BlendIn::Multiply => LayerBlendMode::Multiply,
+                BlendIn::Screen => LayerBlendMode::Screen,
+                BlendIn::Overlay => LayerBlendMode::Overlay,
+                BlendIn::Darken => LayerBlendMode::Darken,
+                BlendIn::Lighten => LayerBlendMode::Lighten,
+                BlendIn::ColorDodge => LayerBlendMode::ColorDodge,
+                BlendIn::Burn => LayerBlendMode::Burn,
+                BlendIn::Addition => LayerBlendMode::Addition,
+                BlendIn::Divide => LayerBlendMode::Divide,
+                BlendIn::Color => LayerBlendMode::Color,
+                BlendIn::Luminosity => LayerBlendMode::Luminosity,
+                BlendIn::Hue => LayerBlendMode::Hue,
+                BlendIn::Saturation => LayerBlendMode::Saturation,
+                BlendIn::SoftLightSvg => LayerBlendMode::SoftLightSvg,
+                BlendIn::LinearBurn => LayerBlendMode::LinearBurn,
+                BlendIn::LinearDodge => LayerBlendMode::LinearDodge,
+                BlendIn::HardLight => LayerBlendMode::HardLight,
+                BlendIn::Subtract => LayerBlendMode::Subtract,
+                BlendIn::Difference => LayerBlendMode::Difference,
+                BlendIn::Exclusion => LayerBlendMode::Exclusion,
+                BlendIn::Parallel => LayerBlendMode::Parallel,
+            };
+            assert_eq!(
+                back_mode,
+                mode,
+                "token {} round-trips through BlendIn",
+                mode.as_str()
+            );
         }
         let _ = fs::remove_file(&path);
     }

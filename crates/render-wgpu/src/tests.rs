@@ -917,3 +917,169 @@ fn a4_gpu_compositor_bench() {
     );
     println!("=== end a4_gpu_compositor_bench ===");
 }
+
+#[test]
+fn gpu_all_23_layer_blends_parity_vs_cpu_oracle() {
+    let Some((device, queue)) = init_gpu() else {
+        return;
+    };
+    let (cw, ch) = (192usize, 128usize);
+    // 4 pool images uploaded once; cases only permute z-order / blend / opacity
+    // metadata so tile caches stay warm and zero re-uploads occur.
+    let mut pool: Vec<Image> = vec![
+        varied_layer_image(cw, ch, 11, true),
+        varied_layer_image(cw, ch, 23, true),
+        varied_layer_image(cw, ch, 37, true),
+        varied_layer_image(cw, ch, 53, true),
+        varied_layer_image(cw, ch, 71, false),
+    ];
+    for (i, img) in pool.iter_mut().enumerate() {
+        // pool[2] is the blend source: avoid the exact degenerate ColorBurn tie
+        // (s == 0 with d == 1.0) where FMA rounding flips an if-branch; bases
+        // keep exact 0.0 and 1.0 channel edges.
+        let lo = if i == 2 { 0.02 } else { 0.0 };
+        for k in 0..256 {
+            let idx = (k * 97 + i * 31) % img.data.len();
+            img.data[idx].r = if k % 2 == 0 { lo } else { 1.0 };
+            img.data[idx].b = if k % 3 == 0 { 1.0 } else { lo };
+            if k % 4 == 0 {
+                img.data[idx].a = 0.0;
+            } else if k % 4 == 1 {
+                img.data[idx].a = 1.0;
+            }
+        }
+    }
+    for (i, px) in pool[4].data.iter_mut().enumerate() {
+        px.a = 1.0;
+        px.r = if i % 7 == 0 { 0.25 } else { 0.3 };
+    }
+
+    let mut comp = GpuLayerCompositor::new(&device, wgpu::TextureFormat::Rgba32Float);
+    for i in 0..pool.len() {
+        comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(cw, ch));
+    }
+    let uploads: Vec<LayerUpload<'_>> = pool
+        .iter()
+        .enumerate()
+        .map(|(i, image)| LayerUpload {
+            id: (i + 1) as u64,
+            image,
+        })
+        .collect();
+    comp.upload_dirty_tiles(&device, &queue, &uploads);
+
+    // Build descs borrowing pool entries explicitly by pool index.
+    let mk_descs = |order: &[(usize, LayerBlend, f32)]| -> Vec<GpuLayerDesc<'_>> {
+        order
+            .iter()
+            .map(|&(pi, blend, opacity)| GpuLayerDesc {
+                id: (pi + 1) as u64,
+                image: &pool[pi],
+                opacity,
+                visible: true,
+                blend,
+            })
+            .collect()
+    };
+
+    let mut global_float_err = 0.0f32;
+    let mut global_lsb_trunc = 0i32;
+    let mut global_lsb_round = 0i32;
+    let mut per_mode_max_err = [0.0f32; 23];
+    let mut per_mode_max_lsb = [0i32; 23];
+
+    for (mi, &mode) in LayerBlend::ALL.iter().enumerate() {
+        for (case_i, op) in [0.85f32, 0.35, 1.0].iter().enumerate() {
+            let descs = match case_i {
+                0 => mk_descs(&[
+                    (4, LayerBlend::Normal, 1.0),  // opaque bottom
+                    (2, mode, *op),                // mode over opaque
+                    (1, LayerBlend::Normal, 0.75), // semi above
+                    (3, LayerBlend::Screen, 0.4),  // mixed accent
+                    (0, LayerBlend::Normal, 0.6),  // extra Normal
+                ]),
+                1 => mk_descs(&[
+                    (2, mode, *op),                // mode as BOTTOM over transparent acc
+                    (1, LayerBlend::Normal, 0.8),  // semi above
+                    (4, LayerBlend::Normal, 0.65), // opaque above
+                    (3, LayerBlend::Normal, 0.5),
+                    (0, LayerBlend::Normal, 0.9),
+                ]),
+                _ => mk_descs(&[
+                    (1, LayerBlend::Normal, 1.0), // semi-transparent bottom base
+                    (4, LayerBlend::Normal, 0.9), // opaque mid
+                    (2, mode, *op),               // mode over semi + opaque
+                    (3, LayerBlend::Normal, 0.5),
+                    (0, LayerBlend::Multiply, 0.4),
+                ]),
+            };
+            assert_eq!(descs.len(), 5);
+            let mut view = GpuViewParams::for_1to1_target(
+                wgpu::TextureFormat::Rgba32Float,
+                cw as u32,
+                ch as u32,
+            );
+            let frame = comp
+                .prepare_frame(&device, &queue, &descs, &view)
+                .expect("prepare_frame 23-mode");
+            let cpu_full = view_for_cpu(&descs, cw, ch);
+            let max_err = max_error_over_cpu(&device, &queue, &frame, cw, ch, &cpu_full);
+            per_mode_max_err[mi] = per_mode_max_err[mi].max(max_err);
+            global_float_err = global_float_err.max(max_err);
+            assert!(
+                max_err <= 2e-3,
+                "mode {:?} case {case_i} float parity error {max_err} > 2e-3",
+                mode.brush_op()
+            );
+
+            for format in [
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+            ] {
+                view.target_format = format;
+                let f = comp
+                    .prepare_frame(&device, &queue, &descs, &view)
+                    .expect("prepare 8bit 23-mode");
+                let raw = render_and_read_bytes(&device, &queue, &f, format, cw as u32, ch as u32);
+                for i in 0..(cw * ch) {
+                    let want_t = cpu_over_white_u8(cpu_full.data[i]);
+                    let wf = cpu_over_white_float(cpu_full.data[i]);
+                    let want_r = [
+                        ((wf[0] * 255.0) + 0.5) as u8,
+                        ((wf[1] * 255.0) + 0.5) as u8,
+                        ((wf[2] * 255.0) + 0.5) as u8,
+                    ];
+                    let b = &raw[i * 4..(i + 1) * 4];
+                    let got: [u8; 3] = match format {
+                        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+                            [b[2], b[1], b[0]]
+                        }
+                        _ => [b[0], b[1], b[2]],
+                    };
+                    for c in 0..3 {
+                        let lt = (got[c] as i32 - want_t[c] as i32).abs();
+                        let lr = (got[c] as i32 - want_r[c] as i32).abs();
+                        per_mode_max_lsb[mi] = per_mode_max_lsb[mi].max(lt).max(lr);
+                        global_lsb_trunc = global_lsb_trunc.max(lt);
+                        global_lsb_round = global_lsb_round.max(lr);
+                    }
+                }
+            }
+        }
+        println!(
+            "23-mode parity {:<14} op_code={:>2}: max float err = {:.6}, max 8-bit LSB = {}",
+            mode.brush_op().label(),
+            op_code(mode),
+            per_mode_max_err[mi],
+            per_mode_max_lsb[mi]
+        );
+    }
+    println!(
+        "ALL 23 LayerBlend modes: global max float err = {global_float_err:.6} (<= 2e-3), global 8-bit LSB vs trunc = {global_lsb_trunc}, vs round = {global_lsb_round}"
+    );
+    assert!(global_float_err <= 2e-3);
+    assert!(
+        global_lsb_round <= 1 && global_lsb_trunc <= 1,
+        "global 8-bit LSB diff > 1"
+    );
+}

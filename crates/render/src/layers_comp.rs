@@ -15,23 +15,83 @@ use crate::reduced::PixelRect;
 pub enum LayerBlend {
     #[default]
     Normal,
+    Erase,
     Multiply,
     Screen,
     Overlay,
     Darken,
     Lighten,
+    ColorDodge,
+    Burn,
+    Addition,
+    Divide,
+    Color,
+    Luminosity,
+    Hue,
+    Saturation,
+    SoftLightSvg,
+    LinearBurn,
+    LinearDodge,
+    HardLight,
+    Subtract,
+    Difference,
+    Exclusion,
+    Parallel,
 }
 
 impl LayerBlend {
+    pub const ALL: [LayerBlend; 23] = [
+        LayerBlend::Normal,
+        LayerBlend::Erase,
+        LayerBlend::Multiply,
+        LayerBlend::Screen,
+        LayerBlend::Overlay,
+        LayerBlend::Darken,
+        LayerBlend::Lighten,
+        LayerBlend::ColorDodge,
+        LayerBlend::Burn,
+        LayerBlend::Addition,
+        LayerBlend::Divide,
+        LayerBlend::Color,
+        LayerBlend::Luminosity,
+        LayerBlend::Hue,
+        LayerBlend::Saturation,
+        LayerBlend::SoftLightSvg,
+        LayerBlend::LinearBurn,
+        LayerBlend::LinearDodge,
+        LayerBlend::HardLight,
+        LayerBlend::Subtract,
+        LayerBlend::Difference,
+        LayerBlend::Exclusion,
+        LayerBlend::Parallel,
+    ];
+
     #[inline]
-    fn brush_op(self) -> BrushCompositeOp {
+    pub fn brush_op(self) -> BrushCompositeOp {
         match self {
             LayerBlend::Normal => BrushCompositeOp::Normal,
+            LayerBlend::Erase => BrushCompositeOp::Erase,
             LayerBlend::Multiply => BrushCompositeOp::Multiply,
             LayerBlend::Screen => BrushCompositeOp::Screen,
             LayerBlend::Overlay => BrushCompositeOp::Overlay,
             LayerBlend::Darken => BrushCompositeOp::Darken,
             LayerBlend::Lighten => BrushCompositeOp::Lighten,
+            LayerBlend::ColorDodge => BrushCompositeOp::ColorDodge,
+            LayerBlend::Burn => BrushCompositeOp::Burn,
+            LayerBlend::Addition => BrushCompositeOp::Addition,
+            LayerBlend::Divide => BrushCompositeOp::Divide,
+            LayerBlend::Color => BrushCompositeOp::Color,
+            LayerBlend::Luminosity => BrushCompositeOp::Luminosity,
+            LayerBlend::Hue => BrushCompositeOp::Hue,
+            LayerBlend::Saturation => BrushCompositeOp::Saturation,
+            LayerBlend::SoftLightSvg => BrushCompositeOp::SoftLightSvg,
+            LayerBlend::LinearBurn => BrushCompositeOp::LinearBurn,
+            LayerBlend::LinearDodge => BrushCompositeOp::LinearDodge,
+            LayerBlend::HardLight => BrushCompositeOp::HardLight,
+            LayerBlend::Subtract => BrushCompositeOp::Subtract,
+            LayerBlend::Difference => BrushCompositeOp::Difference,
+            LayerBlend::Exclusion => BrushCompositeOp::Exclusion,
+            LayerBlend::Parallel => BrushCompositeOp::Parallel,
         }
     }
 }
@@ -59,7 +119,12 @@ pub fn composite_pixel_at(layers: &[LayerView<'_>], x: usize, y: usize) -> Rgba 
         if sa <= 0.0 {
             continue;
         }
-        acc = blend_pixel_with_op(l.blend.brush_op(), acc, src, sa);
+        let op = l.blend.brush_op();
+        acc = if op == BrushCompositeOp::Erase {
+            erase_dest_out(acc, sa)
+        } else {
+            blend_pixel_with_op(op, acc, src, sa)
+        };
     }
     acc
 }
@@ -126,6 +191,33 @@ define_blend_layer_row!(blend_row_overlay, BrushCompositeOp::Overlay);
 define_blend_layer_row!(blend_row_darken, BrushCompositeOp::Darken);
 define_blend_layer_row!(blend_row_lighten, BrushCompositeOp::Lighten);
 
+#[inline(always)]
+fn erase_dest_out(dst: Rgba, src_alpha: f32) -> Rgba {
+    let sa = src_alpha.clamp(0.0, 1.0);
+    let out_a = (dst.a * (1.0 - sa)).clamp(0.0, 1.0);
+    if out_a <= f32::EPSILON {
+        Rgba::TRANSPARENT
+    } else {
+        Rgba {
+            r: dst.r,
+            g: dst.g,
+            b: dst.b,
+            a: out_a,
+        }
+    }
+}
+
+#[inline(always)]
+fn erase_row(dst: &mut [Rgba], src: &[Rgba], opacity: f32) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let sa = (s.a * opacity).clamp(0.0, 1.0);
+        if sa <= 0.0 {
+            continue;
+        }
+        *d = erase_dest_out(*d, sa);
+    }
+}
+
 #[inline]
 fn apply_layer_row(op: BrushCompositeOp, dst: &mut [Rgba], src: &[Rgba], opacity: f32) {
     match op {
@@ -135,6 +227,7 @@ fn apply_layer_row(op: BrushCompositeOp, dst: &mut [Rgba], src: &[Rgba], opacity
         BrushCompositeOp::Overlay => blend_row_overlay(dst, src, opacity),
         BrushCompositeOp::Darken => blend_row_darken(dst, src, opacity),
         BrushCompositeOp::Lighten => blend_row_lighten(dst, src, opacity),
+        BrushCompositeOp::Erase => erase_row(dst, src, opacity),
         other => {
             for (d, &s) in dst.iter_mut().zip(src.iter()) {
                 let sa = (s.a * opacity).clamp(0.0, 1.0);
@@ -180,7 +273,7 @@ fn composite_rows(
             let lw = l.image.width;
             let src_row = &l.image.data[y * lw + x0..y * lw + cx1];
             let n = cx1 - x0;
-            if !first_drawn {
+            if !first_drawn && l.op != BrushCompositeOp::Erase {
                 first_layer_row(&mut dst_row[..n], src_row, l.opacity);
                 first_drawn = true;
             } else {
@@ -425,14 +518,7 @@ mod tests {
         let images: Vec<Image> = (0..6)
             .map(|s| textured(640, 640, (s * 5 + 3) as u8))
             .collect();
-        let modes = [
-            LayerBlend::Normal,
-            LayerBlend::Multiply,
-            LayerBlend::Screen,
-            LayerBlend::Overlay,
-            LayerBlend::Darken,
-            LayerBlend::Lighten,
-        ];
+        let modes = LayerBlend::ALL;
         let layers: Vec<LayerView<'_>> = images
             .iter()
             .zip(modes.iter())
@@ -536,17 +622,10 @@ mod tests {
             .enumerate()
             .map(|(i, &(w, h))| weird_textured(w, h, (i as u32 + 1) * 7))
             .collect();
-        let modes = [
-            LayerBlend::Normal,
-            LayerBlend::Multiply,
-            LayerBlend::Screen,
-            LayerBlend::Overlay,
-            LayerBlend::Darken,
-            LayerBlend::Lighten,
-        ];
+        let modes = LayerBlend::ALL;
         let opacities = [1.0, 0.5, 0.0, 0.85, 1.0, 0.37, 1.0];
 
-        for rotation in 0..6 {
+        for rotation in 0..LayerBlend::ALL.len() {
             let layers: Vec<LayerView<'_>> = images
                 .iter()
                 .enumerate()
@@ -626,14 +705,7 @@ mod tests {
     fn with_white_base_matches_opaque_white_bottom_layer_bit_exact() {
         let (w, h) = (640usize, 96usize); // above parallel threshold area when large region
         let white_img = Image::new(w, h, Rgba::WHITE);
-        let modes = [
-            LayerBlend::Normal,
-            LayerBlend::Multiply,
-            LayerBlend::Screen,
-            LayerBlend::Overlay,
-            LayerBlend::Darken,
-            LayerBlend::Lighten,
-        ];
+        let modes = LayerBlend::ALL;
         for &mode in &modes {
             for op in [0.0f32, 0.5, 1.0] {
                 let mut top_img = textured(w, h, 42);
@@ -688,5 +760,101 @@ mod tests {
             }
         }
         let _ = textured(w, h, 42);
+    }
+
+    #[test]
+    fn erase_layer_is_destination_out_and_never_first_layer_row() {
+        let erase_img = Image::new(
+            2,
+            1,
+            Rgba {
+                r: 0.9,
+                g: 0.1,
+                b: 0.3,
+                a: 0.5,
+            },
+        );
+        let opaque = Image::new(2, 1, Rgba::rgb(0.2, 0.4, 0.6));
+        let semi = Image::new(
+            2,
+            1,
+            Rgba {
+                r: 0.4,
+                g: 0.3,
+                b: 0.2,
+                a: 0.8,
+            },
+        );
+        let erase_view = |op: f32| LayerView {
+            image: &erase_img,
+            opacity: op,
+            visible: true,
+            blend: LayerBlend::Erase,
+        };
+        // Single Erase over transparent stays transparent (no first_layer_row placement).
+        let solo = composite_layers(&[erase_view(1.0)], 2, 1);
+        assert_eq!(solo.data, vec![Rgba::TRANSPARENT; 2]);
+        // Erase over opaque: out_a = 1*(1-0.5*op), straight rgb unchanged.
+        for op in [0.0f32, 0.5, 1.0] {
+            let base_v = LayerView {
+                image: &opaque,
+                opacity: 1.0,
+                visible: true,
+                blend: LayerBlend::Normal,
+            };
+            let stack = [base_v, erase_view(op)];
+            let got = composite_layers(&stack, 2, 1);
+            for (x, &got_px) in got.data.iter().enumerate() {
+                let px = composite_pixel_at(&stack, x, 0);
+                assert_px_bits_eq(got_px, px, "erase parity with composite_pixel_at");
+                let expected_a = 1.0 - 0.5 * op;
+                assert!(
+                    (got_px.a - expected_a).abs() < 1e-6,
+                    "out_a {:?} expected_a {expected_a}",
+                    got_px.a
+                );
+            }
+        }
+        // Erase over semi-transparent base and with base=Rgba::WHITE.
+        let base_semi_v = LayerView {
+            image: &semi,
+            opacity: 0.8,
+            visible: true,
+            blend: LayerBlend::Normal,
+        };
+        let stack = [base_semi_v, erase_view(0.5)];
+        let out = composite_layers(&stack, 2, 1);
+        for (x, &out_px) in out.data.iter().enumerate() {
+            assert_px_bits_eq(out_px, composite_pixel_at(&stack, x, 0), "semi erase");
+        }
+        // Over an explicit white base via composite_layers_rect_with_base,
+        // matches an opaque white bottom Normal layer composited over transparent.
+        let white_bottom = LayerView {
+            image: &Image::new(2, 1, Rgba::WHITE),
+            opacity: 1.0,
+            visible: true,
+            blend: LayerBlend::Normal,
+        };
+        let white_stack = [white_bottom, erase_view(0.5)];
+        let mut want = Image::new(2, 1, Rgba::TRANSPARENT);
+        composite_layers_rect(&white_stack, &mut want, PixelRect::of_size(2, 1));
+        let mut got_base = Image::new(2, 1, Rgba::TRANSPARENT);
+        composite_layers_rect_with_base(
+            &[erase_view(0.5)],
+            &mut got_base,
+            PixelRect::of_size(2, 1),
+            Rgba::WHITE,
+        );
+        for x in 0..2 {
+            assert_px_bits_eq(got_base.data[x], want.data[x], "erase over white base");
+        }
+        // Non-Erase first_layer_row path never triggers for Erase after hidden layers.
+        let hidden = LayerView {
+            visible: false,
+            ..base_semi_v
+        };
+        let stack2 = [hidden, erase_view(0.75)];
+        let out2 = composite_layers(&stack2, 2, 1);
+        assert_eq!(out2.data, vec![Rgba::TRANSPARENT; 2]);
     }
 }

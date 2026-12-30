@@ -45,11 +45,28 @@ impl LayersUiState {
 pub(crate) fn layer_blend_to_render(b: crita_engine::LayerBlendMode) -> crita_render::LayerBlend {
     match b {
         crita_engine::LayerBlendMode::Normal => crita_render::LayerBlend::Normal,
+        crita_engine::LayerBlendMode::Erase => crita_render::LayerBlend::Erase,
         crita_engine::LayerBlendMode::Multiply => crita_render::LayerBlend::Multiply,
         crita_engine::LayerBlendMode::Screen => crita_render::LayerBlend::Screen,
         crita_engine::LayerBlendMode::Overlay => crita_render::LayerBlend::Overlay,
         crita_engine::LayerBlendMode::Darken => crita_render::LayerBlend::Darken,
         crita_engine::LayerBlendMode::Lighten => crita_render::LayerBlend::Lighten,
+        crita_engine::LayerBlendMode::ColorDodge => crita_render::LayerBlend::ColorDodge,
+        crita_engine::LayerBlendMode::Burn => crita_render::LayerBlend::Burn,
+        crita_engine::LayerBlendMode::Addition => crita_render::LayerBlend::Addition,
+        crita_engine::LayerBlendMode::Divide => crita_render::LayerBlend::Divide,
+        crita_engine::LayerBlendMode::Color => crita_render::LayerBlend::Color,
+        crita_engine::LayerBlendMode::Luminosity => crita_render::LayerBlend::Luminosity,
+        crita_engine::LayerBlendMode::Hue => crita_render::LayerBlend::Hue,
+        crita_engine::LayerBlendMode::Saturation => crita_render::LayerBlend::Saturation,
+        crita_engine::LayerBlendMode::SoftLightSvg => crita_render::LayerBlend::SoftLightSvg,
+        crita_engine::LayerBlendMode::LinearBurn => crita_render::LayerBlend::LinearBurn,
+        crita_engine::LayerBlendMode::LinearDodge => crita_render::LayerBlend::LinearDodge,
+        crita_engine::LayerBlendMode::HardLight => crita_render::LayerBlend::HardLight,
+        crita_engine::LayerBlendMode::Subtract => crita_render::LayerBlend::Subtract,
+        crita_engine::LayerBlendMode::Difference => crita_render::LayerBlend::Difference,
+        crita_engine::LayerBlendMode::Exclusion => crita_render::LayerBlend::Exclusion,
+        crita_engine::LayerBlendMode::Parallel => crita_render::LayerBlend::Parallel,
     }
 }
 
@@ -299,8 +316,23 @@ impl CritaApp {
                         .selected_text(crate::i18n::t(mode.label()))
                         .width(ui.available_width().max(80.0))
                         .show_ui(ui, |ui| {
-                            for m in crita_engine::LayerBlendMode::ALL {
-                                ui.selectable_value(&mut mode, m, crate::i18n::t(m.label()));
+                            for (gi, cat) in
+                                crita_brush_engine::BlendCategory::ALL.iter().enumerate()
+                            {
+                                let modes: Vec<_> = crita_engine::LayerBlendMode::ALL
+                                    .into_iter()
+                                    .filter(|m| m.category() == *cat)
+                                    .collect();
+                                if modes.is_empty() {
+                                    continue;
+                                }
+                                if gi > 0 {
+                                    ui.separator();
+                                }
+                                ui.weak(crate::i18n::t(cat.label()));
+                                for m in modes {
+                                    ui.selectable_value(&mut mode, m, crate::i18n::t(m.label()));
+                                }
                             }
                         });
                     if mode != cur_mode {
