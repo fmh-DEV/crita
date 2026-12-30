@@ -8,7 +8,7 @@
 //! atribuicao e o projeto segue GPL-3.0-or-later.
 //!
 //! Entrada/saida em RGB sRGB *encodado* 0..1 (o mesmo dominio do `Rgba` e
-//! do seletor de cor). O calculo interno e linear de 38 bandas em f64.
+//! do seletor de cor). Hot path: 40 lanes `f32` (NEON no aarch64), erro <= 1e-3 contra `spectral_mix_ref` (f64).
 //! Alpha fica fora: ADR-0005 item 5 — K-M opera sobre straight color.
 //!
 //! Uso previsto: modo espectral do colorsmudge (por pixel, via LUT 3D) e
@@ -94,16 +94,114 @@ const XYZ_RGB: [[f64; 3]; 3] = [
     [0.05568392, -0.20417438, 1.05799454],
 ];
 
-/// Precomputed 38-band reflectance, K/S ratios and CIE Y luminance for one
-/// constant sRGB color (bit-exact with calling `spectral_mix` repeatedly).
+const LANES: usize = 40;
+
+const fn pad38(src: &[f64; SIZE]) -> [f32; LANES] {
+    let mut out = [0.0f32; LANES];
+    let mut i = 0;
+    while i < SIZE {
+        out[i] = src[i] as f32;
+        i += 1;
+    }
+    out
+}
+
+static SPD_C_F: [f32; LANES] = pad38(&SPD_C);
+static SPD_M_F: [f32; LANES] = pad38(&SPD_M);
+static SPD_Y_F: [f32; LANES] = pad38(&SPD_Y);
+static SPD_R_F: [f32; LANES] = pad38(&SPD_R);
+static SPD_G_F: [f32; LANES] = pad38(&SPD_G);
+static SPD_B_F: [f32; LANES] = pad38(&SPD_B);
+static CIE_CMF_X_F: [f32; LANES] = pad38(&CIE_CMF_X);
+static CIE_CMF_Y_F: [f32; LANES] = pad38(&CIE_CMF_Y);
+static CIE_CMF_Z_F: [f32; LANES] = pad38(&CIE_CMF_Z);
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn uncompand_poly(x: f32) -> f32 {
+    if x <= 0.04045 {
+        x * (1.0 / 12.92)
+    } else {
+        let u = ((x.clamp(0.0, 1.0) - 0.04045) * (1.0 / 0.95955)).max(0.0);
+        let c = [
+            3.130_805e-3,
+            7.534_195e-2,
+            0.538_682,
+            0.624_328_35,
+            -0.470_645_46,
+            0.377_148_45,
+            -0.189_962_98,
+            4.197_689_4e-2,
+        ];
+        let mut acc = c[7];
+        for k in (0..7).rev() {
+            acc = acc * u + c[k];
+        }
+        acc
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn compand_poly(x: f32) -> f32 {
+    if x < 0.003_130_8 {
+        x * 12.92
+    } else {
+        let u0 = 0.003_130_8_f32.sqrt();
+        let u = ((x.clamp(0.0, 1.0).sqrt() - u0) / (1.0 - u0)).max(0.0);
+        let c = [
+            4.044_990_7e-2,
+            1.337_837_2,
+            -1.617_069_4,
+            5.944_035_4,
+            -17.751_562,
+            36.206_68,
+            -47.832_76,
+            38.970_04,
+            -17.752_577,
+            3.454_925_6,
+        ];
+        let mut acc = c[9];
+        for k in (0..9).rev() {
+            acc = acc * u + c[k];
+        }
+        acc.clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn weights_f32(lrgb: [f32; 3]) -> [f32; 7] {
+    let w = lrgb[0].min(lrgb[1]).min(lrgb[2]);
+    let l0 = lrgb[0] - w;
+    let l1 = lrgb[1] - w;
+    let l2 = lrgb[2] - w;
+    let c = l1.min(l2);
+    let m = l0.min(l2);
+    let y = l0.min(l1);
+    let r = 0.0f32.max((l0 - l2).min(l0 - l1));
+    let g = 0.0f32.max((l1 - l2).min(l1 - l0));
+    let b = 0.0f32.max((l2 - l1).min(l2 - l0));
+    [w, c, m, y, r, g, b]
+}
+
+/// Precomputed 40-lane (`f32`) K/S ratios, sRGB and CIE Y luminance for one
+/// constant sRGB color (bit-exact with calling `spectral_mix` repeatedly and
+/// within `1e-3` per channel of [`spectral_mix_ref`]).
 #[derive(Clone, Copy, Debug)]
 pub struct SpectralColor {
+    srgb: [f32; 3],
+    ks: [f32; LANES],
+    lum_y: f32,
+}
+
+struct SpectralRef {
     srgb: [f32; 3],
     ks: [f64; SIZE],
     lum_y: f64,
 }
 
-impl SpectralColor {
+impl SpectralRef {
     #[inline]
     pub fn from_srgb(srgb: [f32; 3]) -> Self {
         let r = linear_to_reflectance(srgb_to_linear(srgb));
@@ -156,9 +254,399 @@ impl SpectralColor {
     }
 }
 
-/// Mistura de pigmento entre duas cores sRGB encodadas 0..1; `t` e a
-/// fracao de `b` (0 → `a`, 1 → `b`). Saida sRGB 0..1 (fora de gamut e
-/// clampada, como no `spectral.py`). Alpha nao participa.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::*;
+    use core::arch::aarch64::*;
+
+    #[repr(C)]
+    struct BasisTables {
+        spd: [[f32; 4]; 60],
+        cmf: [[f32; 4]; 30],
+    }
+
+    static TABS: BasisTables = {
+        let mut t = BasisTables {
+            spd: [[0.0; 4]; 60],
+            cmf: [[0.0; 4]; 30],
+        };
+        let mut i = 0;
+        while i < 10 {
+            let mut j = 0;
+            while j < 4 {
+                t.spd[i][j] = SPD_C_F[i * 4 + j];
+                t.spd[10 + i][j] = SPD_M_F[i * 4 + j];
+                t.spd[20 + i][j] = SPD_Y_F[i * 4 + j];
+                t.spd[30 + i][j] = SPD_R_F[i * 4 + j];
+                t.spd[40 + i][j] = SPD_G_F[i * 4 + j];
+                t.spd[50 + i][j] = SPD_B_F[i * 4 + j];
+                t.cmf[i][j] = CIE_CMF_X_F[i * 4 + j];
+                t.cmf[10 + i][j] = CIE_CMF_Y_F[i * 4 + j];
+                t.cmf[20 + i][j] = CIE_CMF_Z_F[i * 4 + j];
+                j += 1;
+            }
+            i += 1;
+        }
+        t
+    };
+
+    static XYZ_COLS: [f32; 12] = [
+        3.243_063_4,
+        -0.968_963_1,
+        0.055_683_92,
+        0.0,
+        -1.538_376_2,
+        1.875_424_5,
+        -0.204_174_38,
+        0.0,
+        -0.498_932_84,
+        0.041_543_03,
+        1.057_994_5,
+        0.0,
+    ];
+
+    #[inline(always)]
+    unsafe fn vrecip(v: float32x4_t) -> float32x4_t {
+        let r = vrecpeq_f32(v);
+        vmulq_f32(r, vfmsq_f32(vdupq_n_f32(2.0), v, r))
+    }
+
+    #[inline(always)]
+    unsafe fn uncompand4(x: float32x4_t) -> float32x4_t {
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let xc = vminq_f32(vmaxq_f32(x, zero), one);
+        let u = vmaxq_f32(
+            vmulq_n_f32(vsubq_f32(xc, vdupq_n_f32(0.04045)), 1.0 / 0.95955),
+            zero,
+        );
+        let mut p = vdupq_n_f32(4.197_689_4e-2);
+        p = vfmaq_f32(vdupq_n_f32(-1.899_629_9e-1), p, u);
+        p = vfmaq_f32(vdupq_n_f32(0.377_148_45), p, u);
+        p = vfmaq_f32(vdupq_n_f32(-0.470_645_46), p, u);
+        p = vfmaq_f32(vdupq_n_f32(0.624_328_4), p, u);
+        p = vfmaq_f32(vdupq_n_f32(0.538_682), p, u);
+        p = vfmaq_f32(vdupq_n_f32(7.534_195e-2), p, u);
+        p = vfmaq_f32(vdupq_n_f32(3.130_805e-3), p, u);
+        let lin = vmulq_n_f32(xc, 1.0 / 12.92);
+        vbslq_f32(vcleq_f32(xc, vdupq_n_f32(0.04045)), lin, p)
+    }
+
+    #[inline(always)]
+    unsafe fn compand4(x: float32x4_t) -> float32x4_t {
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let xc = vminq_f32(vmaxq_f32(x, zero), one);
+        let u0 = 0.003_130_8_f32.sqrt();
+        let root = vsqrtq_f32(xc);
+        let u = vmulq_n_f32(
+            vmaxq_f32(vsubq_f32(root, vdupq_n_f32(u0)), zero),
+            1.0 / (1.0 - u0),
+        );
+        let mut p = vdupq_n_f32(3.454_925_6);
+        p = vfmaq_f32(vdupq_n_f32(-17.752_577), p, u);
+        p = vfmaq_f32(vdupq_n_f32(38.970_04), p, u);
+        p = vfmaq_f32(vdupq_n_f32(-47.832_76), p, u);
+        p = vfmaq_f32(vdupq_n_f32(36.206_68), p, u);
+        p = vfmaq_f32(vdupq_n_f32(-17.751_562), p, u);
+        p = vfmaq_f32(vdupq_n_f32(5.944_035_4), p, u);
+        p = vfmaq_f32(vdupq_n_f32(-1.617_069_4), p, u);
+        p = vfmaq_f32(vdupq_n_f32(1.337_837_2), p, u);
+        p = vfmaq_f32(vdupq_n_f32(4.044_990_7e-2), p, u);
+        let lin = vmulq_n_f32(xc, 12.92);
+        let is_lin = vcgeq_f32(vdupq_n_f32(0.003_130_8), xc);
+        vminq_f32(vmaxq_f32(vbslq_f32(is_lin, lin, p), zero), one)
+    }
+
+    #[inline(always)]
+    fn weights4(srgb: [f32; 3]) -> [float32x4_t; 7] {
+        unsafe {
+            let u = uncompand4(vld1q_f32(srgb.as_ptr()));
+            let r = vgetq_lane_f32::<0>(u);
+            let g = vgetq_lane_f32::<1>(u);
+            let b = vgetq_lane_f32::<2>(u);
+            let w = r.min(g).min(b);
+            let l0 = r - w;
+            let l1 = g - w;
+            let l2 = b - w;
+            let c = l1.min(l2);
+            let m = l0.min(l2);
+            let y = l0.min(l1);
+            let rr = 0.0f32.max((l0 - l2).min(l0 - l1));
+            let gg = 0.0f32.max((l1 - l2).min(l1 - l0));
+            let bb = 0.0f32.max((l2 - l1).min(l2 - l0));
+            [
+                vdupq_n_f32(w),
+                vdupq_n_f32(c),
+                vdupq_n_f32(m),
+                vdupq_n_f32(y),
+                vdupq_n_f32(rr),
+                vdupq_n_f32(gg),
+                vdupq_n_f32(bb),
+            ]
+        }
+    }
+
+    macro_rules! lum_and_ks_chunk {
+        ($off:literal, $lum:ident, $w:ident, $base_spd:expr, $base_y:expr, $out_ptr:expr) => {{
+            let off = $off;
+            let r = {
+                let base = $base_spd;
+                let mut r = vfmaq_f32($w[0], $w[1], vld1q_f32(base.add(off)));
+                r = vfmaq_f32(r, $w[2], vld1q_f32(base.add(40 + off)));
+                r = vfmaq_f32(r, $w[3], vld1q_f32(base.add(80 + off)));
+                r = vfmaq_f32(r, $w[4], vld1q_f32(base.add(120 + off)));
+                r = vfmaq_f32(r, $w[5], vld1q_f32(base.add(160 + off)));
+                r = vfmaq_f32(r, $w[6], vld1q_f32(base.add(200 + off)));
+                vmaxq_f32(r, vdupq_n_f32(1e-8))
+            };
+            $lum = vfmaq_f32($lum, r, vld1q_f32($base_y.add(off)));
+            let o = vsubq_f32(vdupq_n_f32(1.0), r);
+            vst1q_f32(
+                $out_ptr.add(off),
+                vmulq_f32(vmulq_f32(o, o), vmulq_n_f32(vrecip(r), 0.5)),
+            );
+        }};
+    }
+
+    impl SpectralColor {
+        #[inline(never)]
+        pub fn from_srgb(srgb: [f32; 3]) -> Self {
+            let w = weights4(srgb);
+            unsafe {
+                let mut ks = [0.0f32; LANES];
+                let (mut l0, mut l1, mut l2, mut l3) = (
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                );
+                let spd_base = TABS.spd.as_ptr().cast::<f32>();
+                let y_base = TABS.cmf.as_ptr().add(10).cast::<f32>();
+                let dst = ks.as_mut_ptr();
+                lum_and_ks_chunk!(0, l0, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(4, l1, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(8, l2, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(12, l3, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(16, l0, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(20, l1, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(24, l2, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(28, l3, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(32, l0, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(36, l1, w, spd_base, y_base, dst);
+                ks[38] = 0.0;
+                ks[39] = 0.0;
+                let lv = vaddq_f32(vaddq_f32(l0, l1), vaddq_f32(l2, l3));
+                Self {
+                    srgb,
+                    ks,
+                    lum_y: vaddvq_f32(lv),
+                }
+            }
+        }
+
+        /// Mix `a` (variable dst) with `self` (precomputed src); `t` is fraction of `self`.
+        #[inline(never)]
+        pub fn mix_dst(&self, a: [f32; 3], t: f32) -> [f32; 3] {
+            let t = t.clamp(0.0, 1.0);
+            if t <= 0.0 {
+                return a;
+            }
+            if t >= 1.0 {
+                return self.srgb;
+            }
+            let w = weights4(a);
+            unsafe {
+                let mut ks1 = [0.0f32; LANES];
+                let (mut l0, mut l1, mut l2, mut l3) = (
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                );
+                let spd_base = TABS.spd.as_ptr().cast::<f32>();
+                let cmf_base = TABS.cmf.as_ptr().cast::<f32>();
+                let y_base = cmf_base.add(40);
+                let dst = ks1.as_mut_ptr();
+                lum_and_ks_chunk!(0, l0, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(4, l1, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(8, l2, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(12, l3, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(16, l0, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(20, l1, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(24, l2, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(28, l3, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(32, l0, w, spd_base, y_base, dst);
+                lum_and_ks_chunk!(36, l1, w, spd_base, y_base, dst);
+                let l1 = vaddvq_f32(vaddq_f32(vaddq_f32(l0, l1), vaddq_f32(l2, l3)));
+
+                let omt_t = 1.0 - t;
+                let t1 = l1 * omt_t * omt_t;
+                let t2 = self.lum_y * t * t;
+                let inv_d = 1.0 / (t1 + t2).max(1e-30);
+                let vomt = vdupq_n_f32(t1 * inv_d);
+                let vtc = vdupq_n_f32(t2 * inv_d);
+                let one = vdupq_n_f32(1.0);
+                let two = vdupq_n_f32(2.0);
+                let mut vx0 = vdupq_n_f32(0.0);
+                let mut vx1 = vdupq_n_f32(0.0);
+                let mut vx2 = vdupq_n_f32(0.0);
+                let mut vx3 = vdupq_n_f32(0.0);
+                let mut vy0 = vdupq_n_f32(0.0);
+                let mut vy1 = vdupq_n_f32(0.0);
+                let mut vy2 = vdupq_n_f32(0.0);
+                let mut vy3 = vdupq_n_f32(0.0);
+                let mut vz0 = vdupq_n_f32(0.0);
+                let mut vz1 = vdupq_n_f32(0.0);
+                let mut vz2 = vdupq_n_f32(0.0);
+                let mut vz3 = vdupq_n_f32(0.0);
+
+                macro_rules! mchunk {
+                    ($off:literal, $vx:ident, $vy:ident, $vz:ident) => {{
+                        let off = $off;
+                        let ks = vfmaq_f32(
+                            vmulq_f32(vomt, vld1q_f32(ks1.as_ptr().add(off))),
+                            vtc,
+                            vld1q_f32(self.ks.as_ptr().add(off)),
+                        );
+                        let root = vsqrtq_f32(vmulq_f32(ks, vaddq_f32(ks, two)));
+                        let rm = vrecip(vaddq_f32(one, vaddq_f32(ks, root)));
+                        $vx = vfmaq_f32($vx, rm, vld1q_f32(cmf_base.add(off)));
+                        $vy = vfmaq_f32($vy, rm, vld1q_f32(cmf_base.add(40 + off)));
+                        $vz = vfmaq_f32($vz, rm, vld1q_f32(cmf_base.add(80 + off)));
+                    }};
+                }
+                mchunk!(0, vx0, vy0, vz0);
+                mchunk!(4, vx1, vy1, vz1);
+                mchunk!(8, vx2, vy2, vz2);
+                mchunk!(12, vx3, vy3, vz3);
+                mchunk!(16, vx0, vy0, vz0);
+                mchunk!(20, vx1, vy1, vz1);
+                mchunk!(24, vx2, vy2, vz2);
+                mchunk!(28, vx3, vy3, vz3);
+                mchunk!(32, vx0, vy0, vz0);
+                mchunk!(36, vx1, vy1, vz1);
+
+                let x = vaddvq_f32(vaddq_f32(vaddq_f32(vx0, vx1), vaddq_f32(vx2, vx3)));
+                let y = vaddvq_f32(vaddq_f32(vaddq_f32(vy0, vy1), vaddq_f32(vy2, vy3)));
+                let z = vaddvq_f32(vaddq_f32(vaddq_f32(vz0, vz1), vaddq_f32(vz2, vz3)));
+                let rgb_lin = vfmaq_f32(
+                    vfmaq_f32(
+                        vmulq_f32(vdupq_n_f32(x), vld1q_f32(XYZ_COLS.as_ptr())),
+                        vdupq_n_f32(y),
+                        vld1q_f32(XYZ_COLS.as_ptr().add(4)),
+                    ),
+                    vdupq_n_f32(z),
+                    vld1q_f32(XYZ_COLS.as_ptr().add(8)),
+                );
+                let mut out = [0.0f32; 4];
+                vst1q_f32(out.as_mut_ptr(), compand4(rgb_lin));
+                [out[0], out[1], out[2]]
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn uncompand4_test(x: f32) -> core::arch::aarch64::float32x4_t {
+        unsafe { uncompand4(core::arch::aarch64::vdupq_n_f32(x)) }
+    }
+    #[cfg(test)]
+    pub fn compand4_test(x: f32) -> core::arch::aarch64::float32x4_t {
+        unsafe { compand4(core::arch::aarch64::vdupq_n_f32(x)) }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+impl SpectralColor {
+    #[inline]
+    pub fn from_srgb(srgb: [f32; 3]) -> Self {
+        let lrgb = [
+            uncompand_poly(srgb[0]),
+            uncompand_poly(srgb[1]),
+            uncompand_poly(srgb[2]),
+        ];
+        let w = weights_f32(lrgb);
+        let mut lum_y = 0.0f32;
+        let mut ks = [0.0f32; LANES];
+        for i in 0..SIZE {
+            let r = (w[0]
+                + w[1] * SPD_C_F[i]
+                + w[2] * SPD_M_F[i]
+                + w[3] * SPD_Y_F[i]
+                + w[4] * SPD_R_F[i]
+                + w[5] * SPD_G_F[i]
+                + w[6] * SPD_B_F[i])
+                .max(1e-8);
+            lum_y += r * CIE_CMF_Y_F[i];
+            ks[i] = (1.0 - r) * (1.0 - r) * (0.5 / r);
+        }
+        Self { srgb, ks, lum_y }
+    }
+
+    /// Mix `a` (variable dst) with `self` (precomputed src); `t` is fraction of `self`.
+    #[inline]
+    pub fn mix_dst(&self, a: [f32; 3], t: f32) -> [f32; 3] {
+        let t = t.clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return a;
+        }
+        if t >= 1.0 {
+            return self.srgb;
+        }
+        let lrgb = [
+            uncompand_poly(a[0]),
+            uncompand_poly(a[1]),
+            uncompand_poly(a[2]),
+        ];
+        let w = weights_f32(lrgb);
+        let mut ks1 = [0.0f32; SIZE];
+        let mut l1 = 0.0f32;
+        for i in 0..SIZE {
+            let r = (w[0]
+                + w[1] * SPD_C_F[i]
+                + w[2] * SPD_M_F[i]
+                + w[3] * SPD_Y_F[i]
+                + w[4] * SPD_R_F[i]
+                + w[5] * SPD_G_F[i]
+                + w[6] * SPD_B_F[i])
+                .max(1e-8);
+            l1 += r * CIE_CMF_Y_F[i];
+            ks1[i] = (1.0 - r) * (1.0 - r) * (0.5 / r);
+        }
+        let omt_t = 1.0 - t;
+        let t1 = l1 * omt_t * omt_t;
+        let t2 = self.lum_y * t * t;
+        let inv_d = 1.0 / (t1 + t2).max(1e-30);
+        let tc = t2 * inv_d;
+        let omt = t1 * inv_d;
+        let mut xyz = [0.0f32; 3];
+        for i in 0..SIZE {
+            let ks = omt * ks1[i] + tc * self.ks[i];
+            let r = 1.0 / ((1.0 + ks) + (ks * ks + 2.0 * ks).sqrt());
+            xyz[0] += r * CIE_CMF_X_F[i];
+            xyz[1] += r * CIE_CMF_Y_F[i];
+            xyz[2] += r * CIE_CMF_Z_F[i];
+        }
+        [
+            compand_poly(3.243_063_4 * xyz[0] - 1.538_376_2 * xyz[1] - 0.498_932_84 * xyz[2]),
+            compand_poly(-0.968_963_1 * xyz[0] + 1.875_424_5 * xyz[1] + 0.041_543_03 * xyz[2]),
+            compand_poly(0.055_683_92 * xyz[0] - 0.204_174_38 * xyz[1] + 1.057_994_5 * xyz[2]),
+        ]
+    }
+}
+
+/// Exact `f64` reference oracle (`spectral.py` port, original `SpectralColor`
+/// operation order) — kept for golden parity and accuracy checks of the `f32`
+/// fast path. Do not use in the dab hot loop.
+#[doc(hidden)]
+#[inline]
+pub fn spectral_mix_ref(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    SpectralRef::from_srgb(b).mix_dst(a, t)
+}
+
+/// Fast `f32` spectral K-M mix (within `1e-3` per channel of `spectral_mix_ref`;
+/// exact endpoints `t <= 0` / `t >= 1`).
+#[inline]
 pub fn spectral_mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let t_clamped = t.clamp(0.0, 1.0);
     if t_clamped <= 0.0 {
@@ -249,7 +737,7 @@ fn dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::spectral_mix;
+    use super::{compand, spectral_mix, spectral_mix_ref, uncompand, SpectralColor};
 
     const EPS: f32 = 1e-3;
 
@@ -264,8 +752,8 @@ mod tests {
 
     #[test]
     fn azul_mais_amarelo_da_verde() {
-        // spectral.py: spectral_mix([0,0,255], [255,255,0], 0.5)
-        let got = spectral_mix([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.5);
+        // spectral.py: spectral_mix_ref([0,0,255], [255,255,0], 0.5)
+        let got = spectral_mix_ref([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.5);
         close(got, [0.21966, 0.561099, 0.329002]);
         assert!(
             got[1] > got[0] && got[1] > got[2],
@@ -279,33 +767,37 @@ mod tests {
         // proporcoes assimetricas nao sao lerp: t=0.25 puxa para o azul,
         // t=0.75 para o amarelo (valores do spectral.py, ja clampados)
         close(
-            spectral_mix([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.25),
+            spectral_mix_ref([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.25),
             [0.0, 0.357784, 0.384075],
         );
         close(
-            spectral_mix([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.75),
+            spectral_mix_ref([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.75),
             [0.652071, 0.798817, 0.254937],
         );
     }
 
     #[test]
     fn extremos_devolvem_as_cores_originais() {
-        let azul = [0.0, 0.0, 1.0];
-        let amarelo = [1.0, 1.0, 0.0];
-        assert_eq!(spectral_mix(azul, amarelo, 0.0), azul);
-        assert_eq!(spectral_mix(azul, amarelo, 1.0), amarelo);
+        for f in [spectral_mix, spectral_mix_ref] {
+            let azul = [0.0, 0.0, 1.0];
+            let amarelo = [1.0, 1.0, 0.0];
+            assert_eq!(f(azul, amarelo, 0.0), azul);
+            assert_eq!(f(azul, amarelo, 1.0), amarelo);
+            assert_eq!(f(azul, amarelo, -0.5), azul);
+            assert_eq!(f(azul, amarelo, 1.5), amarelo);
+        }
     }
 
     #[test]
     fn vermelho_mais_branco_clareia_sem_dessaturar() {
         // spectral.py: red + white a 0.5 → r estoura o gamut e clampa em 1
-        let got = spectral_mix([1.0, 0.0, 0.0], [1.0, 1.0, 1.0], 0.5);
+        let got = spectral_mix_ref([1.0, 0.0, 0.0], [1.0, 1.0, 1.0], 0.5);
         close(got, [1.0, 0.258216, 0.288758]);
     }
 
     #[test]
     fn cinza_mais_cinza_continua_cinza() {
-        let got = spectral_mix([0.5, 0.5, 0.5], [0.25, 0.25, 0.25], 0.5);
+        let got = spectral_mix_ref([0.5, 0.5, 0.5], [0.25, 0.25, 0.25], 0.5);
         close(got, [0.398169, 0.39813, 0.398134]);
         assert!((got[0] - got[1]).abs() < 1e-4 && (got[1] - got[2]).abs() < 1e-4);
     }
@@ -343,5 +835,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spectral_fast_matches_f64_oracle_within_1e_3() {
+        let palette = [
+            [0.0, 0.0, 0.0],
+            [0.005, 0.01, 0.015],
+            [0.03, 0.04, 0.08],
+            [1.0, 1.0, 1.0],
+            [0.98, 0.97, 0.95],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.988, 0.827, 0.0],
+            [0.0, 0.129, 0.522],
+            [0.2, 0.45, 0.77],
+            [0.87, 0.13, 0.52],
+            [0.5, 0.5, 0.5],
+            [0.08, 0.75, 0.2],
+            [0.92, 0.3, 0.12],
+            [0.33, 0.11, 0.68],
+            [0.61, 0.47, 0.15],
+        ];
+        let ts = [
+            0.0, 0.0005, 0.002, 0.01, 0.03, 0.08, 0.125, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.875,
+            0.95, 0.99, 0.998, 0.9995, 1.0,
+        ];
+        let mut max_err = 0.0f32;
+        for a in palette {
+            for b in palette {
+                let sp = SpectralColor::from_srgb(b);
+                for t in ts {
+                    let want = spectral_mix_ref(a, b, t);
+                    let got_fn = spectral_mix(a, b, t);
+                    let got_sp = sp.mix_dst(a, t);
+                    for c in 0..3 {
+                        assert_eq!(
+                            got_fn[c].to_bits(),
+                            got_sp[c].to_bits(),
+                            "SpectralColor must be bit-identical to spectral_mix"
+                        );
+                        let e = (got_fn[c] - want[c]).abs();
+                        max_err = max_err.max(e);
+                        assert!(
+                            e <= 1e-3,
+                            "spectral err {e} > 1e-3 at a={a:?} b={b:?} t={t} ch={c}: got {} want {}",
+                            got_fn[c],
+                            want[c]
+                        );
+                    }
+                }
+            }
+        }
+        for i in 0..50_000 {
+            let x = i as f32 / 49_999.0;
+            let u_ref = uncompand(f64::from(x)) as f32;
+            let c_ref = compand(f64::from(x)) as f32;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut u4 = [0.0f32; 4];
+                let mut c4 = [0.0f32; 4];
+                unsafe {
+                    core::arch::aarch64::vst1q_f32(
+                        u4.as_mut_ptr(),
+                        super::neon::uncompand4_test(x),
+                    );
+                    core::arch::aarch64::vst1q_f32(c4.as_mut_ptr(), super::neon::compand4_test(x));
+                }
+                assert!((u4[0] - u_ref).abs() < 5e-4, "uncompand4 at {x}");
+                assert!((c4[0] - c_ref).abs() < 5e-4, "compand4 at {x}");
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                assert!(
+                    (super::uncompand_poly(x) - u_ref).abs() < 5e-4,
+                    "uncompand poly at {x}"
+                );
+                assert!(
+                    (super::compand_poly(x) - c_ref).abs() < 5e-4,
+                    "compand poly at {x}"
+                );
+            }
+        }
+        eprintln!("spectral max abs channel error vs f64 oracle = {max_err:.6}");
     }
 }

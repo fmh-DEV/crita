@@ -22,7 +22,8 @@ pub mod spectral;
 pub use gradient::{ColorGradient, GradientStop};
 pub use lightness::{apply_lightness_map, get_lightness_hsl, set_lightness_hsl};
 pub use pbm::pbm_mix;
-pub use spectral::spectral_mix;
+pub use pbm::pbm_mix_ref;
+pub use spectral::{spectral_mix, spectral_mix_ref};
 
 /// Modo de mistura de tinta (ADR-0005), propriedade do brush (como `tip`).
 /// O default é `None` (sem mistura); `Spectral`/`Pbm` ativam o "pincel sujo"
