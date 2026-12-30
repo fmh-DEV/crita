@@ -625,6 +625,20 @@ impl CritaApp {
                 .colorsmudge
                 .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
         {
+            if perf_log_enabled() {
+                let t0 = Instant::now();
+                let data = self.canvas.data.clone();
+                let clone_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "[perf] overlay snapshot clone: {:.3}ms ({}x{} px)",
+                    clone_ms, self.canvas.width, self.canvas.height
+                );
+                return Some(crita_brush_engine::Image {
+                    width: self.canvas.width,
+                    height: self.canvas.height,
+                    data,
+                });
+            }
             Some(crita_brush_engine::Image {
                 width: self.canvas.width,
                 height: self.canvas.height,
@@ -861,6 +875,26 @@ impl CritaApp {
                 self.frame_ms_worst,
                 self.history.applied_len()
             );
+            let perf_log = perf_log_enabled();
+            if perf_log
+                && (self.line_n > 0
+                    || self.active_frames_window > 0
+                    || self.comp_ms_window > 0.0
+                    || self.read_ms_window > 0.0)
+            {
+                eprintln!(
+                    "[perf] brush={} {}x{} {} | n={} | {}",
+                    self.tools.engine_id,
+                    self.canvas.width,
+                    self.canvas.height,
+                    self.tools
+                        .colorsmudge
+                        .map(|cs| format!("mix={:?} ov={}", cs.color_mix_mode, cs.overlay_mode))
+                        .unwrap_or_else(|| format!("mix={:?}", self.tools.brush.color_mix_mode)),
+                    self.line_n,
+                    self.stats
+                );
+            }
             self.line_ms_sum = 0.0;
             self.line_ms_worst = 0.0;
             self.line_n = 0;
@@ -1352,6 +1386,17 @@ impl CritaApp {
         }
         self.canvas_view = new_view;
     }
+}
+
+/// Cached `CRITA_PERF_LOG` switch (`1` / any non-zero non-empty value enables).
+/// Reads the environment once per process via `OnceLock`; when unset it never
+/// calls `Instant::now()` and only adds a single cached boolean check at the
+/// two log sites.
+fn perf_log_enabled() -> bool {
+    static PERF_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PERF_LOG.get_or_init(|| {
+        std::env::var_os("CRITA_PERF_LOG").is_some_and(|v| v != "0" && !v.is_empty())
+    })
 }
 
 /// Converts the UI dirty rect (inclusive `min`/`max`) to the engine undo rect.
