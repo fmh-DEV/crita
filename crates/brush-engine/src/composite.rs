@@ -261,6 +261,7 @@ impl BrushCompositeOp {
     /// this mode, returning the blended colour (finite, `0..=1`). This is the
     /// blend function `B(dst, src)`; the alpha/Porter-Duff compositing is done
     /// by the caller ([`blend_pixel_with_op`](crate::blend_pixel_with_op)).
+    #[inline]
     pub fn blend_rgb(self, dst: [f32; 3], src: [f32; 3]) -> [f32; 3] {
         let d = [clamp01(dst[0]), clamp01(dst[1]), clamp01(dst[2])];
         let s = [clamp01(src[0]), clamp01(src[1]), clamp01(src[2])];

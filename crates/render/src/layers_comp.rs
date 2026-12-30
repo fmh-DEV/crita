@@ -23,6 +23,7 @@ pub enum LayerBlend {
 }
 
 impl LayerBlend {
+    #[inline]
     fn brush_op(self) -> BrushCompositeOp {
         match self {
             LayerBlend::Normal => BrushCompositeOp::Normal,
@@ -44,6 +45,7 @@ pub struct LayerView<'a> {
     pub blend: LayerBlend,
 }
 
+#[cfg(test)]
 fn composite_pixel(layers: &[LayerView<'_>], x: usize, y: usize) -> Rgba {
     let mut acc = Rgba::TRANSPARENT;
     for l in layers {
@@ -69,24 +71,113 @@ pub fn composite_layers(layers: &[LayerView<'_>], width: usize, height: usize) -
 
 /// Above this region area (with `parallel`) the compositor splits rows into
 /// disjoint bands on the shared global rayon pool (no OS thread spawn per pass).
-/// Stroke dirty rects stay on the serial loop below `PARALLEL_MIN_PIXELS`.
 #[cfg(feature = "parallel")]
-const PARALLEL_MIN_PIXELS: usize = 262_144;
+const PARALLEL_MIN_PIXELS: usize = 16_384;
 #[cfg(feature = "parallel")]
 const MAX_PARALLEL_THREADS: usize = 8;
 
+#[derive(Clone, Copy)]
+struct ActiveLayer<'a> {
+    image: &'a Image,
+    opacity: f32,
+    op: BrushCompositeOp,
+}
+
+/// First non-skipped layer over an all-`TRANSPARENT` row slice: exact fast path
+/// of `blend_pixel_with_op` with `da == 0` (`out_a = sa`; `sa <= EPSILON` stays
+/// `TRANSPARENT`, otherwise source placed as-is with `a = sa`).
+#[inline(always)]
+fn first_layer_row(dst: &mut [Rgba], src: &[Rgba], opacity: f32) {
+    for (slot, &s) in dst.iter_mut().zip(src.iter()) {
+        let sa = (s.a * opacity).clamp(0.0, 1.0);
+        if sa <= f32::EPSILON {
+            continue;
+        }
+        *slot = Rgba {
+            r: s.r,
+            g: s.g,
+            b: s.b,
+            a: sa,
+        };
+    }
+}
+
+macro_rules! define_blend_layer_row {
+    ($name:ident, $op:expr) => {
+        #[inline(always)]
+        fn $name(dst: &mut [Rgba], src: &[Rgba], opacity: f32) {
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                let sa = (s.a * opacity).clamp(0.0, 1.0);
+                if sa <= 0.0 {
+                    continue;
+                }
+                *d = blend_pixel_with_op($op, *d, s, sa);
+            }
+        }
+    };
+}
+
+define_blend_layer_row!(blend_row_normal, BrushCompositeOp::Normal);
+define_blend_layer_row!(blend_row_multiply, BrushCompositeOp::Multiply);
+define_blend_layer_row!(blend_row_screen, BrushCompositeOp::Screen);
+define_blend_layer_row!(blend_row_overlay, BrushCompositeOp::Overlay);
+define_blend_layer_row!(blend_row_darken, BrushCompositeOp::Darken);
+define_blend_layer_row!(blend_row_lighten, BrushCompositeOp::Lighten);
+
+#[inline]
+fn apply_layer_row(op: BrushCompositeOp, dst: &mut [Rgba], src: &[Rgba], opacity: f32) {
+    match op {
+        BrushCompositeOp::Normal => blend_row_normal(dst, src, opacity),
+        BrushCompositeOp::Multiply => blend_row_multiply(dst, src, opacity),
+        BrushCompositeOp::Screen => blend_row_screen(dst, src, opacity),
+        BrushCompositeOp::Overlay => blend_row_overlay(dst, src, opacity),
+        BrushCompositeOp::Darken => blend_row_darken(dst, src, opacity),
+        BrushCompositeOp::Lighten => blend_row_lighten(dst, src, opacity),
+        other => {
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                let sa = (s.a * opacity).clamp(0.0, 1.0);
+                if sa <= 0.0 {
+                    continue;
+                }
+                *d = blend_pixel_with_op(other, *d, s, sa);
+            }
+        }
+    }
+}
+
+/// Streams row-by-row over a contiguous row-major band (`rows.len()` is a
+/// multiple of `stride`), touching each source row once per layer instead of
+/// visiting layers inner-per-pixel.
 fn composite_rows(
-    layers: &[LayerView<'_>],
-    rows: &mut [&mut [Rgba]],
+    layers: &[ActiveLayer<'_>],
+    rows: &mut [Rgba],
+    stride: usize,
     y_start: usize,
     x0: usize,
     x1: usize,
 ) {
-    for (i, row) in rows.iter_mut().enumerate() {
-        let y = y_start + i;
-        let data = &mut **row;
-        for (i, slot) in data[x0..x1].iter_mut().enumerate() {
-            *slot = composite_pixel(layers, x0 + i, y);
+    for (r, row) in rows.chunks_exact_mut(stride).enumerate() {
+        let y = y_start + r;
+        let dst_row = &mut row[x0..x1];
+        dst_row.fill(Rgba::TRANSPARENT);
+        let mut first_drawn = false;
+        for l in layers {
+            if y >= l.image.height {
+                continue;
+            }
+            let cx1 = x1.min(l.image.width);
+            if cx1 <= x0 {
+                continue;
+            }
+            let lw = l.image.width;
+            let src_row = &l.image.data[y * lw + x0..y * lw + cx1];
+            let n = cx1 - x0;
+            if !first_drawn {
+                first_layer_row(&mut dst_row[..n], src_row, l.opacity);
+                first_drawn = true;
+            } else {
+                apply_layer_row(l.op, &mut dst_row[..n], src_row, l.opacity);
+            }
         }
     }
 }
@@ -103,29 +194,37 @@ pub fn composite_layers_rect(layers: &[LayerView<'_>], out: &mut Image, region: 
     if x1 <= x0 || y1 <= y0 {
         return;
     }
+    let active: Vec<ActiveLayer<'_>> = layers
+        .iter()
+        .filter(|l| l.visible && l.opacity > 0.0 && l.image.width > x0 && l.image.height > y0)
+        .map(|l| ActiveLayer {
+            image: l.image,
+            opacity: l.opacity.clamp(0.0, 1.0),
+            op: l.blend.brush_op(),
+        })
+        .collect();
+
     let slice_h = y1 - y0;
     let w = out.width;
     let base = y0 * w;
     let sub = &mut out.data[base..base + slice_h * w];
-    let mut row_refs: Vec<&mut [Rgba]> = sub.chunks_exact_mut(w).collect();
     let total_px = (x1 - x0).saturating_mul(slice_h);
     #[cfg(feature = "parallel")]
     {
         if total_px >= PARALLEL_MIN_PIXELS && slice_h > 1 {
             use rayon::prelude::*;
             let band_rows = slice_h.div_ceil(MAX_PARALLEL_THREADS).max(1);
-            row_refs
-                .par_chunks_mut(band_rows)
+            sub.par_chunks_mut(band_rows * w)
                 .enumerate()
                 .for_each(|(b, chunk)| {
                     let y_start = y0 + b * band_rows;
-                    composite_rows(layers, chunk, y_start, x0, x1);
+                    composite_rows(&active, chunk, w, y_start, x0, x1);
                 });
             return;
         }
     }
     let _ = total_px;
-    composite_rows(layers, &mut row_refs, y0, x0, x1);
+    composite_rows(&active, sub, w, y0, x0, x1);
 }
 
 #[cfg(test)]
@@ -302,7 +401,7 @@ mod tests {
 
     #[test]
     fn parallel_band_region_is_bit_exact_and_leaves_outside_untouched() {
-        // Region (590 x 560) is above PARALLEL_MIN_PIXELS, exercising bands.
+        // Region (590 x 560) exceeds PARALLEL_MIN_PIXELS when `parallel` is on, exercising bands.
         let images: Vec<Image> = (0..6)
             .map(|s| textured(640, 640, (s * 5 + 3) as u8))
             .collect();
@@ -344,6 +443,161 @@ mod tests {
                     want,
                     "pixel ({x},{y})"
                 );
+            }
+        }
+    }
+
+    fn weird_textured(w: usize, h: usize, seed: u32) -> Image {
+        let mut img = Image::new(w, h, Rgba::TRANSPARENT);
+        for y in 0..h {
+            for x in 0..w {
+                let k = (x as u32)
+                    .wrapping_mul(73856093)
+                    .wrapping_add((y as u32).wrapping_mul(19349663))
+                    .wrapping_add(seed.wrapping_mul(83492791));
+                let unit = ((k >> 8) & 0xffff) as f32 / 65535.0;
+                let alpha_mode = k % 11;
+                let a = match alpha_mode {
+                    0 => 0.0,
+                    1 => 1e-20,
+                    2 => 5e-8,
+                    3 => 1e-7,
+                    _ => unit,
+                };
+                let gamut = match (k >> 4) % 7 {
+                    0 => -0.15,
+                    1 => 1.2,
+                    _ => unit,
+                };
+                img.data[y * w + x] = Rgba {
+                    r: gamut,
+                    g: (unit * 1.3 - 0.1).clamp(-0.2, 1.2),
+                    b: (1.0 - unit).clamp(0.0, 1.3),
+                    a,
+                };
+            }
+        }
+        img
+    }
+
+    fn assert_px_bits_eq(got: Rgba, want: Rgba, label: &str) {
+        assert!(
+            got.r.to_bits() == want.r.to_bits()
+                && got.g.to_bits() == want.g.to_bits()
+                && got.b.to_bits() == want.b.to_bits()
+                && got.a.to_bits() == want.a.to_bits(),
+            "{label}: got ({:?}, {:?}, {:?}, {:?}) want ({:?}, {:?}, {:?}, {:?})",
+            got.r,
+            got.g,
+            got.b,
+            got.a,
+            want.r,
+            want.g,
+            want.b,
+            want.a
+        );
+    }
+
+    #[test]
+    fn row_streaming_matches_composite_pixel_bit_exact_matrix() {
+        let (cw, ch) = (210usize, 130usize);
+        // Partial dimensions overlap/interleave in both x and y.
+        let dims = [
+            (210, 130),
+            (173, 97),
+            (96, 130),
+            (210, 61),
+            (51, 39),
+            (199, 120),
+            (88, 70),
+        ];
+        let images: Vec<Image> = dims
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| weird_textured(w, h, (i as u32 + 1) * 7))
+            .collect();
+        let modes = [
+            LayerBlend::Normal,
+            LayerBlend::Multiply,
+            LayerBlend::Screen,
+            LayerBlend::Overlay,
+            LayerBlend::Darken,
+            LayerBlend::Lighten,
+        ];
+        let opacities = [1.0, 0.5, 0.0, 0.85, 1.0, 0.37, 1.0];
+
+        for rotation in 0..6 {
+            let layers: Vec<LayerView<'_>> = images
+                .iter()
+                .enumerate()
+                .map(|(i, img)| LayerView {
+                    image: img,
+                    opacity: opacities[(i + rotation) % opacities.len()],
+                    visible: i != 5 || rotation.is_multiple_of(2),
+                    blend: modes[(i + rotation) % modes.len()],
+                })
+                .collect();
+
+            // Regions: small serial (<16,384 px), large parallel (>16,384 px),
+            // odd offsets, clipped outside bounds, and full canvas.
+            let regions = [
+                PixelRect::new(3, 5, 41, 29),
+                PixelRect::new(7, 11, 198, 121),
+                PixelRect::new(-9, -4, 150, 90),
+                PixelRect::new(0, 0, cw as i32, ch as i32),
+            ];
+            for &region in &regions {
+                let sentinel = Rgba {
+                    r: 0.123_456,
+                    g: 0.456_789,
+                    b: 0.987_654,
+                    a: 0.333_333,
+                };
+                let mut out = Image::new(cw, ch, sentinel);
+                composite_layers_rect(&layers, &mut out, region);
+                let x0 = region.x0.clamp(0, cw as i32) as usize;
+                let y0 = region.y0.clamp(0, ch as i32) as usize;
+                let x1 = region.x1.clamp(0, cw as i32) as usize;
+                let y1 = region.y1.clamp(0, ch as i32) as usize;
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let got = out.data[y * cw + x];
+                        if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                            let want = composite_pixel(&layers, x, y);
+                            assert_px_bits_eq(
+                                got,
+                                want,
+                                &format!(
+                                    "region {:?} rot {rotation} pixel ({x},{y})",
+                                    (region.x0, region.y0, region.x1, region.y1)
+                                ),
+                            );
+                        } else {
+                            assert_px_bits_eq(got, sentinel, "outside region untouched");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Empty active layers (all hidden) fills region with exact TRANSPARENT.
+        let hidden = [LayerView {
+            image: &images[0],
+            opacity: 1.0,
+            visible: false,
+            blend: LayerBlend::Normal,
+        }];
+        let mut out = Image::new(cw, ch, Rgba::rgb(0.5, 0.4, 0.3));
+        let region = PixelRect::new(5, 7, 120, 60);
+        composite_layers_rect(&hidden, &mut out, region);
+        for y in 0..ch {
+            for x in 0..cw {
+                let want = if (5..120).contains(&x) && (7..60).contains(&y) {
+                    composite_pixel(&hidden, x, y)
+                } else {
+                    Rgba::rgb(0.5, 0.4, 0.3)
+                };
+                assert_px_bits_eq(out.data[y * cw + x], want, "hidden layer case");
             }
         }
     }

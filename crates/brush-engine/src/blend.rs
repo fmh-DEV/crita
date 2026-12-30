@@ -83,6 +83,7 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 /// `rgb = ((1−sa)·dst.a·dst.rgb + sa·(1−dst.a)·src.rgb + sa·dst.a·b) / out_a`.
 /// Over a transparent destination the source is placed as-is. `Erase` is handled
 /// by the caller (destination-out), never here.
+#[inline]
 pub fn blend_pixel_with_op(
     op: crate::composite::BrushCompositeOp,
     dst: Rgba,
@@ -91,7 +92,8 @@ pub fn blend_pixel_with_op(
 ) -> Rgba {
     let sa = src_alpha.clamp(0.0, 1.0);
     let da = dst.a.clamp(0.0, 1.0);
-    let out_a = (sa + da * (1.0 - sa)).clamp(0.0, 1.0);
+    let omsa = 1.0 - sa;
+    let out_a = (sa + da * omsa).clamp(0.0, 1.0);
     if out_a <= f32::EPSILON {
         return Rgba::TRANSPARENT;
     }
@@ -104,8 +106,11 @@ pub fn blend_pixel_with_op(
         };
     }
     let b = op.blend_rgb([dst.r, dst.g, dst.b], [src.r, src.g, src.b]);
+    let w_dst = omsa * da;
+    let w_src = sa * (1.0 - da);
+    let w_both = sa * da;
     let mix = |d: f32, s: f32, bb: f32| -> f32 {
-        let v = ((1.0 - sa) * da * d + sa * (1.0 - da) * s + sa * da * bb) / out_a;
+        let v = (w_dst * d + w_src * s + w_both * bb) / out_a;
         if v.is_finite() {
             v.clamp(0.0, 1.0)
         } else {

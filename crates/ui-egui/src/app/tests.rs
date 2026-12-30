@@ -3467,7 +3467,7 @@ mod a4_pipeline_bench {
         println!(
             "\n--- 2. comp (recompose_display_rect / recompose_display_full over 5 layers) ---"
         );
-        println!("  note: crita-render parallel threshold = 262,144 px (max 8 threads) -> 300x300 (90,000 px) runs serial; 800x400 (320,000 px) and full A4 run parallel.");
+        println!("  note: crita-render parallel threshold = 16,384 px (max 8 threads) -> 300x300, 800x400 and full A4 all run parallel bands when parallel feature is on.");
         let comp_300 = median3_of(|| {
             let t0 = Instant::now();
             app.recompose_display_rect(crita_engine::Rect {
