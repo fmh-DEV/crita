@@ -23,8 +23,10 @@ Paint-style production workflow). Rust, GPL-3.0-or-later. Name: Crita
 
 ## Status: Pixel Engine and ColorSmudge (v0.1) parity validation
 
-Six active crates: `brush-engine` (zero-dependency painting core), `assets`
-(Krita resource/catalog/import), `engine`, `input`, `render` and `ui-egui`.
+Seven active crates: `brush-engine` (zero-dependency painting core), `assets`
+(Krita resource/catalog/import), `engine`, `input`, `render` (CPU compositor oracle),
+`render-wgpu` (Phase 1 tiled wgpu display compositor; zero GUI deps, depends on
+`render`/`brush-engine`, never vice versa) and `ui-egui`.
 The Pixel Engine (paintopid `paintbrush` / `KisBrushOp` / `defaultbrush`) and
 ColorSmudge (all four Krita strategies: Mask, MaskLegacy, LightnessMap with
 PaintThickness, and Stamp ColorImage/GradientMap) plus `MergedPaint` OverlayMode

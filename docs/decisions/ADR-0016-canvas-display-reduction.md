@@ -127,3 +127,80 @@ preserva o gradiente; a codificação de ppp mantém `device_zoom` exato.
 Limite: a textura do craft é RGBA8 (`egui::ColorImage`); RGBA16F (como o
 `GL_RGBA16F` do Krita) exigiria trocar o canvas do craft (ADR-0018), então o
 banding de rampa lenta é mitigado pelo dither determinístico no motor.
+
+---
+
+## Phase 1 tiled `wgpu` layer compositor (`crita-render-wgpu`) — landed
+
+- **Crate boundaries (golden rules 1 & 2 preserved)**: new crate `crita-render-wgpu`
+  depends ONLY on `crita-brush-engine`, `crita-render`, and `wgpu 30.0.2` (the exact
+  same single `wgpu` package as `egui-wgpu` — verified in `Cargo.lock` and
+  `cargo tree`; zero duplicate `wgpu`). `pollster` is a dev-dependency only (matching
+  the version already in `Cargo.lock`). `crita-brush-engine` and `crita-render` stay
+  100% CPU-only with zero `wgpu`/GUI dependencies; `crita-render` remains the oracle.
+- **Tiled lazy layer textures**: `TILE_SIZE = 512`. Each non-empty layer lazily owns
+  a `Texture2DArray` of `512x512` slices in `Rgba16Float` (8 bytes/texel — half the
+  VRAM of `Rgba32Float`; shader uses `textureLoad` only so no float-filtering feature
+  is required). Untouched array slices stay zero-initialized; fully transparent
+  layers allocate zero GPU textures. `mark_layer_dirty` + `upload_dirty_tiles`
+  uploads only dirty 512x512 tiles (single 240px dab on A4 uploads 1 tile / 2 MiB).
+  Removing a layer drops its GPU cache via `retain` on current layer ids.
+- **Zero-upload metadata changes**: opacity, visibility, blend mode, and z-order
+  only update uniform buffers (`prepare_frame`) — `tiles_uploaded == 0`. One pass
+  supports up to `MAX_GPU_LAYERS = 12` visible layers (12 `texture_2d_array` bindings
+  under the default 16 sampled-texture-per-stage limit); documents with more active
+  layers fall back cleanly to the CPU `CanvasSource` path for that frame.
+- **WGSL math and sRGB handling**: exact port of `blend_pixel_with_op` for all 6
+  `LayerBlend` modes (`Normal`, `Multiply`, `Screen`, `Overlay`, `Darken`, `Lighten`)
+  from transparent + `over_white` paper fill (`v*a + (1-a)`). Premultiplied box taps
+  (`tap_n` 1/2/4) approximate `reduce_by_factor` when minified (ADR-0016/0020).
+  Non-`sRGB` targets (`Rgba8Unorm`/`Bgra8Unorm`) receive gamma values directly
+  (matching `egui_wgpu`'s `fs_main_gamma_framebuffer`); `*Srgb` targets receive
+  `linear_from_gamma` values so the hardware OETF writes the exact sRGB result
+  (matching `fs_main_linear_framebuffer`) — no double-gamma.
+- **UI wiring and CPU fallback**: `CritaApp` enables GPU only when
+  `cc.wgpu_render_state` is `Some` and `CRITA_CPU_COMPOSITOR=1` is unset. Display
+  uses craft `RasterDisplay::painted` (`AppPaint`) wrapping an
+  `egui_wgpu::Callback` (`CallbackTrait`), so pasteboard/checkerboard/border,
+  brush cursor and all UI overlays keep drawing above the picture with craft's
+  `CanvasView` pan/zoom/rotation/flip/aspect transform. `layers.rs`
+  `recompose_display_rect`/`recompose_display_full` chokepoints skip CPU
+  `self.canvas` recomposition while GPU is active, mark GPU dirty/upload work, and
+  set `cpu_stale` flags. CPU `self.canvas` is synced lazily (`sync_cpu_canvas_mirror`)
+  only for readers (`pick_at` eyedropper, diagnostic dumps); `OverlayMode`
+  `overlay_projection_snapshot_for` computes a fresh CPU `composite_layers_rect`
+  when `cpu_stale`. Headless `egui_kittest` (`wgpu_render_state == None`) uses the
+  untouched CPU `CanvasSource` path. `CRITA_CPU_COMPOSITOR=1` forces CPU display
+  (plus `set_runtime_enabled` toggle for tests).
+
+### Measured GPU parity vs CPU oracle (Apple M2 Pro, Metal, `wgpu 30.0.2`)
+
+- `Rgba16Float` tiles vs f32 `crita-render` composite + `over_white` (`Rgba32Float`
+  readback): **max channel error `0.000294`** (budget `<= 2e-3`), also `0.000294`
+  after a partial 140x40 incremental dirty upload crossing the 512 tile boundary,
+  and **`0.000211`** after metadata-only opacity/blend/visibility/z-order changes
+  with **`0` tiles uploaded**.
+- 8-bit output vs CPU `over_white` (all within **1 LSB**, both vs CPU `as u8`
+  truncation and round-to-nearest):
+  - `Rgba8Unorm` and `Bgra8Unorm`: max **1 LSB**, **97.66%** byte-identical to round.
+  - `Rgba8UnormSrgb` and `Bgra8UnormSrgb`: max **1 LSB**, **96.57%** byte-identical
+    to round. (The 1-LSB tail is f16 tile storage crossing half-byte boundaries —
+    visually identical, no gamma mismatch.)
+
+### Measured GPU A4 bench (`2480x3508` x 5 layers, offscreen `Rgba8Unorm` full A4 pass, `device.poll` wait)
+
+- Full initial upload (5 layers, 175 tiles, 331.9 MiB): **~301 ms** upload-only,
+  **~332 ms** upload + first pass. (One-time CPU f16 packing + `write_texture`
+  staging per layer; moving f16 conversion to GPU is a future optimization.)
+- Single 240px dab: **1 tile (2 MiB)** uploaded in **~1.75 ms**; full A4 composite
+  pass alone **~4.25 ms**; dirty upload + full pass **~6.12 ms**.
+- **Layer opacity/blend toggle: `3.94 ms` GPU with 0 tile uploads**, vs
+  `63.8 ms` CPU `a4_pipeline_bench` parallel full-A4 composite (and `347.9 ms`
+  non-parallel CPU `crita-render` measured in the same bench run) — **~16x faster**
+  than the 63.8 ms parallel CPU toggle.
+
+Phase 1 limits: max 12 active visible layers per GPU pass (CPU fallback above),
+f16 CPU packing on initial/large tile uploads, tap box filter at minified zoom
+(parity asserted at 1:1 footprint), and display-path GPU integration exercised via
+the `render-wgpu` offscreen tests rather than `egui_kittest` (which intentionally
+runs on the CPU fallback).
