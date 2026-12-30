@@ -296,12 +296,12 @@ impl StrokeState {
     }
 
     /// Como [`line_to_aniso`](Self::line_to_aniso), mas o espaçamento pode
-    /// **mudar a cada dab**. Intentionally left on the unrotated walker (unlike
-    /// ColorSmudge's `line_to_aniso_rot`): Pixel/MaskedBrush opt-in would alter
-    /// the existing `stroke.ppm` goldens and needs its own parity verification. o callback devolve o `(step_x, step_y)` a usar
+    /// **mudar a cada dab**: o callback devolve o `(step_x, step_y)` a usar
     /// dali para frente (Krita: `KisDistanceInformation` reavalia o spacing
     /// por dab, com a pressão do ponto atual). A elipse é resolvida a cada
     /// passo — com `step_x == step_y` vira o círculo (isotrópico).
+    ///
+    /// Note: see `line_to_aniso_dyn_rot` for the rotated ellipse variant.
     pub fn line_to_aniso_dyn(
         &mut self,
         step0_x: f32,
