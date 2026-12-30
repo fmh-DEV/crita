@@ -47,6 +47,8 @@ struct ColorSmudgeState {
     /// `reset_stroke` drops every box immediately.
     heightmap_buf: krita::SparseTileSurface,
     color_only_buf: krita::SparseTileSurface,
+    light_color_rect: Vec<Rgba>,
+    light_height_rect: Vec<Rgba>,
     /// Projection overlay scratch for `OverlayMode` (`m_imageOverlayDevice`):
     /// seeded from the caller's projection snapshot only when `overlay_mode`
     /// is true, so non-overlay brushes allocate zero bytes here.
@@ -68,6 +70,8 @@ impl Default for ColorSmudgeState {
             tex_offset: None,
             heightmap_buf: krita::SparseTileSurface::default(),
             color_only_buf: krita::SparseTileSurface::default(),
+            light_color_rect: Vec::new(),
+            light_height_rect: Vec::new(),
             overlay_buf: None,
         }
     }
@@ -86,6 +90,8 @@ impl ColorSmudgeState {
         self.tex_offset = None;
         self.heightmap_buf.clear();
         self.color_only_buf.clear();
+        self.light_color_rect.clear();
+        self.light_height_rect.clear();
         self.overlay_buf = None;
     }
 }
@@ -236,6 +242,8 @@ impl ColorSmudgeBrush {
                 tex_offset,
                 heightmap_buf,
                 color_only_buf,
+                light_color_rect,
+                light_height_rect,
                 overlay_buf,
                 ..
             } = &mut self.state;
@@ -256,6 +264,8 @@ impl ColorSmudgeBrush {
                 heightmap: heightmap_buf,
                 color_only: color_only_buf,
                 last_pos,
+                color_rect: light_color_rect,
+                height_rect: light_height_rect,
             };
             krita::paint_dab_dispatch(
                 &self.params,
@@ -337,6 +347,8 @@ impl PaintOp for ColorSmudgeBrush {
                 tex_offset,
                 heightmap_buf,
                 color_only_buf,
+                light_color_rect,
+                light_height_rect,
                 overlay_buf,
                 ..
             } = &mut self.state;
@@ -379,6 +391,8 @@ impl PaintOp for ColorSmudgeBrush {
                     heightmap: heightmap_buf,
                     color_only: color_only_buf,
                     last_pos,
+                    color_rect: light_color_rect,
+                    height_rect: light_height_rect,
                 };
                 krita::paint_dab_dispatch(
                     &params,

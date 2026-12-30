@@ -1240,6 +1240,148 @@ impl SparseTileSurface {
         }
     }
 
+    /// Copies region `[rx0, rx1) × [ry0, ry1)` into a dense `rw × rh` scratch
+    /// buffer (out-of-canvas or unallocated tile pixels become `TRANSPARENT`),
+    /// doing one `BTreeMap` lookup per overlapped tile instead of per pixel.
+    fn stage_rect(&self, rx0: i32, ry0: i32, rx1: i32, ry1: i32, out: &mut Vec<Rgba>) {
+        let rw = (rx1 - rx0).max(0) as usize;
+        let rh = (ry1 - ry0).max(0) as usize;
+        out.resize(rw * rh, Rgba::TRANSPARENT);
+        out.fill(Rgba::TRANSPARENT);
+        let cx0 = rx0.clamp(0, self.w as i32);
+        let cy0 = ry0.clamp(0, self.h as i32);
+        let cx1 = rx1.clamp(0, self.w as i32);
+        let cy1 = ry1.clamp(0, self.h as i32);
+        if cx1 <= cx0 || cy1 <= cy0 || rw == 0 {
+            return;
+        }
+        let tx0 = (cx0 as usize) / LIGHTNESS_TILE;
+        let tx1 = (cx1 as usize - 1) / LIGHTNESS_TILE;
+        let ty0 = (cy0 as usize) / LIGHTNESS_TILE;
+        let ty1 = (cy1 as usize - 1) / LIGHTNESS_TILE;
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let Some(buf) = self.tiles.get(&(tx as u32, ty as u32)) else {
+                    continue;
+                };
+                let tile_x0 = (tx * LIGHTNESS_TILE) as i32;
+                let tile_y0 = (ty * LIGHTNESS_TILE) as i32;
+                let ix0 = (tile_x0.max(cx0)).max(rx0);
+                let ix1 = (tile_x0 + LIGHTNESS_TILE as i32).min(cx1).min(rx1);
+                let iy0 = (tile_y0.max(cy0)).max(ry0);
+                let iy1 = (tile_y0 + LIGHTNESS_TILE as i32).min(cy1).min(ry1);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    continue;
+                }
+                let len = (ix1 - ix0) as usize;
+                for y in iy0..iy1 {
+                    let src0 = ((y - tile_y0) as usize) * LIGHTNESS_TILE + (ix0 - tile_x0) as usize;
+                    let dst0 = ((y - ry0) as usize) * rw + (ix0 - rx0) as usize;
+                    out[dst0..dst0 + len].copy_from_slice(&buf[src0..src0 + len]);
+                }
+            }
+        }
+    }
+
+    /// Writes back in-canvas intersection of canvas target rect `[cx0, cx1) ×
+    /// [cy0, cy1)` from dense `rect` (origin `(rx0, ry0)`, stride `rw`) into
+    /// ALREADY allocated tiles only (`color_only` tiles were pre-ensured).
+    #[allow(clippy::too_many_arguments)]
+    fn writeback_existing(
+        &mut self,
+        rx0: i32,
+        ry0: i32,
+        rw: usize,
+        rect: &[Rgba],
+        cx0: i32,
+        cy0: i32,
+        cx1: i32,
+        cy1: i32,
+    ) {
+        self.for_each_tile_subrect(rx0, ry0, rw, rect, cx0, cy0, cx1, cy1, false);
+    }
+
+    /// Heightmap write-back preserving sparse allocation semantics: updates
+    /// existing tiles in place and only allocates a missing tile when a pixel
+    /// inside its in-canvas sub-rect was written with non-zero alpha.
+    #[allow(clippy::too_many_arguments)]
+    fn writeback_heightmap(
+        &mut self,
+        rx0: i32,
+        ry0: i32,
+        rw: usize,
+        rect: &[Rgba],
+        cx0: i32,
+        cy0: i32,
+        cx1: i32,
+        cy1: i32,
+    ) {
+        self.for_each_tile_subrect(rx0, ry0, rw, rect, cx0, cy0, cx1, cy1, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_each_tile_subrect(
+        &mut self,
+        rx0: i32,
+        ry0: i32,
+        rw: usize,
+        rect: &[Rgba],
+        cx0: i32,
+        cy0: i32,
+        cx1: i32,
+        cy1: i32,
+        alloc_nonzero_height: bool,
+    ) {
+        let cx0 = cx0.clamp(0, self.w as i32);
+        let cy0 = cy0.clamp(0, self.h as i32);
+        let cx1 = cx1.clamp(0, self.w as i32);
+        let cy1 = cy1.clamp(0, self.h as i32);
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let tx0 = (cx0 as usize) / LIGHTNESS_TILE;
+        let tx1 = (cx1 as usize - 1) / LIGHTNESS_TILE;
+        let ty0 = (cy0 as usize) / LIGHTNESS_TILE;
+        let ty1 = (cy1 as usize - 1) / LIGHTNESS_TILE;
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let tile_x0 = (tx * LIGHTNESS_TILE) as i32;
+                let tile_y0 = (ty * LIGHTNESS_TILE) as i32;
+                let ix0 = tile_x0.max(cx0);
+                let ix1 = (tile_x0 + LIGHTNESS_TILE as i32).min(cx1);
+                let iy0 = tile_y0.max(cy0);
+                let iy1 = (tile_y0 + LIGHTNESS_TILE as i32).min(cy1);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    continue;
+                }
+                let len = (ix1 - ix0) as usize;
+                let t_key = (tx as u32, ty as u32);
+                if !self.tiles.contains_key(&t_key) {
+                    if !alloc_nonzero_height {
+                        continue;
+                    }
+                    let mut any_nonzero = false;
+                    for y in iy0..iy1 {
+                        let s0 = ((y - ry0) as usize) * rw + (ix0 - rx0) as usize;
+                        if rect[s0..s0 + len].iter().any(|p| p.a.to_bits() != 0) {
+                            any_nonzero = true;
+                            break;
+                        }
+                    }
+                    if !any_nonzero {
+                        continue;
+                    }
+                }
+                let buf = self.ensure_zero_tile(t_key.0, t_key.1);
+                for y in iy0..iy1 {
+                    let s0 = ((y - ry0) as usize) * rw + (ix0 - rx0) as usize;
+                    let d0 = ((y - tile_y0) as usize) * LIGHTNESS_TILE + (ix0 - tile_x0) as usize;
+                    buf[d0..d0 + len].copy_from_slice(&rect[s0..s0 + len]);
+                }
+            }
+        }
+    }
+
     fn get(&self, x: usize, y: usize) -> Rgba {
         let (tx, ty) = ((x / LIGHTNESS_TILE) as u32, (y / LIGHTNESS_TILE) as u32);
         let (lx, ly) = (x % LIGHTNESS_TILE, y % LIGHTNESS_TILE);
@@ -1274,6 +1416,8 @@ pub(super) struct LightnessScratch<'a> {
     pub heightmap: &'a mut SparseTileSurface,
     pub color_only: &'a mut SparseTileSurface,
     pub last_pos: &'a mut Option<(f32, f32)>,
+    pub color_rect: &'a mut Vec<Rgba>,
+    pub height_rect: &'a mut Vec<Rgba>,
 }
 
 /// Routes ColorSmudge dabs to the strategy selected in
@@ -1795,6 +1939,23 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
         None
     };
 
+    let color_spec = if cr_on && params.color_mix_mode == ColorMixMode::Spectral {
+        Some(SpectralColor::from_srgb([
+            params.color.r,
+            params.color.g,
+            params.color.b,
+        ]))
+    } else {
+        None
+    };
+    let dull_spec = if params.mode == SmudgeMode::Dulling
+        && params.color_mix_mode == ColorMixMode::Spectral
+        && rates.dulling_rate_opacity > 0.0
+    {
+        dulling_avg.map(|c| SpectralColor::from_srgb([c.r, c.g, c.b]))
+    } else {
+        None
+    };
     let row_params = DabRowParams {
         mw,
         sw,
@@ -1810,47 +1971,147 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
         color: params.color,
         dulling_avg,
         rates,
-        color_spec: None,
-        dull_spec: None,
+        color_spec,
+        dull_spec,
     };
 
-    // Step 1 + Step 2 into `blend_buf` reading unmodulated `color_only`.
-    for my in 0..mh {
-        let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
-        let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
-        fill_active_row(
-            my,
-            &mask,
-            tex.as_ref(),
-            &row_params,
-            blend_row,
-            eff_row,
-            |px, py| color_only_buf.get(px as usize, py as usize),
-        );
-    }
-    // Step 3 blits onto `m_colorOnlyDevice` (`COMPOSITE_COPY`, opacity 1.0) in
-    // sparse tiles — only active pixels touch (and therefore allocate) tiles.
-    for my in 0..mh {
-        let dpy = dst_top + my as i32;
-        if dpy < 0 || dpy >= sh {
-            continue;
+    #[cfg(feature = "parallel")]
+    let use_par = mw.saturating_mul(mh) >= PARALLEL_PIXEL_THRESHOLD;
+
+    // Stage the union of dst/src rects from sparse tiles into one contiguous
+    // buffer (origin `(rx0, ry0)`, stride `rw`) so Step 1/2/3 and the heightmap
+    // loop do zero per-pixel `BTreeMap` lookups. Sparse tile allocation rules
+    // are preserved on write-back below.
+    let smearing_mode = params.mode == SmudgeMode::Smearing;
+    let rx0 = if smearing_mode {
+        dst_left.min(src_left)
+    } else {
+        dst_left
+    };
+    let ry0 = if smearing_mode {
+        dst_top.min(src_top)
+    } else {
+        dst_top
+    };
+    let rx1 = if smearing_mode {
+        (dst_left + mw as i32).max(src_left + mw as i32)
+    } else {
+        dst_left + mw as i32
+    };
+    let ry1 = if smearing_mode {
+        (dst_top + mh as i32).max(src_top + mh as i32)
+    } else {
+        dst_top + mh as i32
+    };
+    let rw = (rx1 - rx0) as usize;
+    let color_rect = &mut *scratch.color_rect;
+    color_only_buf.stage_rect(rx0, ry0, rx1, ry1, color_rect);
+
+    // Step 1 + Step 2 into `blend_buf` reading staged unmodulated `color_only`.
+    {
+        let color_src: &[Rgba] = color_rect.as_slice();
+        #[cfg(feature = "parallel")]
+        let mut ran_par = false;
+        #[cfg(feature = "parallel")]
+        if use_par {
+            ctx.blend_buf[..mw * mh]
+                .par_chunks_mut(mw)
+                .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
+                .enumerate()
+                .for_each(|(my, (blend_row, eff_row))| {
+                    fill_active_row(
+                        my,
+                        &mask,
+                        tex.as_ref(),
+                        &row_params,
+                        blend_row,
+                        eff_row,
+                        |px, py| {
+                            debug_assert!(px >= 0 && px < sw && py >= 0 && py < sh);
+                            debug_assert!(px >= rx0 && px < rx1 && py >= ry0 && py < ry1);
+                            color_src[((py - ry0) as usize) * rw + (px - rx0) as usize]
+                        },
+                    );
+                });
+            ran_par = true;
         }
-        let mut step3_cache = MixCache::default();
-        for mx in 0..mw {
-            let eff = ctx.eff_buf[my * mw + mx];
-            if eff <= f32::EPSILON {
-                continue;
+        #[cfg(feature = "parallel")]
+        let do_serial = !ran_par;
+        #[cfg(not(feature = "parallel"))]
+        let do_serial = true;
+        if do_serial {
+            for my in 0..mh {
+                let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
+                let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
+                fill_active_row(
+                    my,
+                    &mask,
+                    tex.as_ref(),
+                    &row_params,
+                    blend_row,
+                    eff_row,
+                    |px, py| color_src[((py - ry0) as usize) * rw + (px - rx0) as usize],
+                );
             }
-            let dpx = dst_left + mx as i32;
-            if dpx < 0 || dpx >= sw {
-                continue;
-            }
-            let cur = color_only_buf.get(dpx as usize, dpy as usize);
-            let blend = ctx.blend_buf[my * mw + mx];
-            let out = step3_pixel(cur, blend, eff, comp_op, &row_params, &mut step3_cache);
-            color_only_buf.set(dpx as usize, dpy as usize, out);
         }
     }
+
+    // Step 3 blits onto staged `color_only` (`COMPOSITE_COPY`, opacity 1.0).
+    {
+        let c_off = (dst_left - rx0) as usize;
+        let cy_start = (dst_top - ry0) as usize;
+        let color_dst_view = &mut color_rect[cy_start * rw..(cy_start + mh) * rw];
+        let s3_row = |my: usize, color_sub: &mut [Rgba], blend_row: &[Rgba], eff_row: &[f32]| {
+            let dpy = dst_top + my as i32;
+            if dpy < 0 || dpy >= sh {
+                return;
+            }
+            let mut step3_cache = MixCache::default();
+            for (mx, c_dst) in color_sub.iter_mut().enumerate() {
+                let eff = eff_row[mx];
+                if eff <= f32::EPSILON {
+                    continue;
+                }
+                let dpx = dst_left + mx as i32;
+                if dpx < 0 || dpx >= sw {
+                    continue;
+                }
+                let cur = *c_dst;
+                let blend = blend_row[mx];
+                *c_dst = step3_pixel(cur, blend, eff, comp_op, &row_params, &mut step3_cache);
+            }
+        };
+
+        #[cfg(feature = "parallel")]
+        let mut ran_par = false;
+        #[cfg(feature = "parallel")]
+        if use_par {
+            color_dst_view
+                .par_chunks_mut(rw)
+                .zip(ctx.blend_buf[..mw * mh].par_chunks(mw))
+                .zip(ctx.eff_buf[..mw * mh].par_chunks(mw))
+                .enumerate()
+                .for_each(|(my, ((crow, brow), erow))| {
+                    s3_row(my, &mut crow[c_off..c_off + mw], brow, erow);
+                });
+            ran_par = true;
+        }
+        #[cfg(feature = "parallel")]
+        let do_serial = !ran_par;
+        #[cfg(not(feature = "parallel"))]
+        let do_serial = true;
+        if do_serial {
+            for (my, crow) in color_dst_view.chunks_mut(rw).enumerate() {
+                s3_row(
+                    my,
+                    &mut crow[c_off..c_off + mw],
+                    &ctx.blend_buf[my * mw..(my + 1) * mw],
+                    &ctx.eff_buf[my * mw..(my + 1) * mw],
+                );
+            }
+        }
+    }
+    color_only_buf.writeback_existing(rx0, ry0, rw, color_rect, dst_left, dst_top, dst_x1, dst_y1);
 
     // Heightmap OVER update + projection lightness modulation over dstRect.
     let tip_color = b.sampled.color_frame_at(gih_frame);
@@ -1859,74 +2120,142 @@ fn paint_lightness_dab<S: ?Sized + Surface>(
     let bmp_w = tip_color.map(|t| t.width).unwrap_or(0);
     let bmp_h = tip_color.map(|t| t.height).unwrap_or(0);
 
-    for my in 0..mh {
-        let dpy = dst_top + my as i32;
-        if dpy < 0 || dpy >= sh {
-            continue;
-        }
-        for mx in 0..mw {
-            let dpx = dst_left + mx as i32;
-            if dpx < 0 || dpx >= sw {
-                continue;
-            }
-            // Heightmap blit of m_origDab at brush_heightmap_opacity (`:169-170`).
-            let sample_opt = crate::mask::sampled_tip_uv(
-                bmp_w,
-                bmp_h,
-                radius,
-                &geom,
-                mw,
-                mh,
-                [0.0, 0.0],
-                mx,
-                my,
-            )
-            .and_then(|(u, v)| sample_adjusted_tip_gray(tip_color, u, v, &curve));
-            if let Some((g_lin, a_lin)) = sample_opt {
-                if g_lin.is_finite() && a_lin.is_finite() {
-                    let v_i = (g_lin * 255.0).round() as i32;
-                    let h_l = rescale_paint_thickness(v_i, pt_val) as f32 / 255.0;
-                    // Texture mask also scales heightmap alpha (postProcessDab).
-                    let src_a = if tex.is_some() {
-                        ctx.eff_buf[my * mw + mx]
+    let height_rect = &mut *scratch.height_rect;
+    height_rect.resize(mw * mh, Rgba::TRANSPARENT);
+    height_rect.fill(Rgba::TRANSPARENT);
+    // Stage heightmap dstRect into `height_rect` (origin `(dst_left, dst_top)`, stride `mw`).
+    heightmap_buf.stage_rect(dst_left, dst_top, dst_x1, dst_y1, height_rect);
+
+    // Pure per-pixel evaluation: given current heightmap pixel `hp0`, coverage
+    // `eff` and post-Step-3 `color_only` `co`, returns `(new_heightmap_if_written,
+    // projection_color_if_written)`. Shared by serial and parallel drivers so
+    // both produce bit-identical results.
+    let hm_eval = |my: usize,
+                   mx: usize,
+                   hp0: Rgba,
+                   eff: f32,
+                   co: Rgba|
+     -> (Option<Rgba>, Option<Rgba>) {
+        let mut hp = hp0;
+        let mut new_h = None;
+        let sample_opt =
+            crate::mask::sampled_tip_uv(bmp_w, bmp_h, radius, &geom, mw, mh, [0.0, 0.0], mx, my)
+                .and_then(|(u, v)| sample_adjusted_tip_gray(tip_color, u, v, &curve));
+        if let Some((g_lin, a_lin)) = sample_opt {
+            if g_lin.is_finite() && a_lin.is_finite() {
+                let v_i = (g_lin * 255.0).round() as i32;
+                let h_l = rescale_paint_thickness(v_i, pt_val) as f32 / 255.0;
+                let src_a = if tex.is_some() { eff } else { a_lin };
+                let ea = (src_a * brush_heightmap_opacity).clamp(0.0, 1.0);
+                if ea > 0.0 {
+                    let da = hp.a.clamp(0.0, 1.0);
+                    let out_a = (ea + da * (1.0 - ea)).clamp(0.0, 1.0);
+                    let out_r = if out_a > f32::EPSILON {
+                        ((h_l * ea + hp.r * da * (1.0 - ea)) / out_a).clamp(0.0, 1.0)
                     } else {
-                        a_lin
+                        0.5
                     };
-                    let ea = (src_a * brush_heightmap_opacity).clamp(0.0, 1.0);
-                    if ea > 0.0 {
-                        let hp = heightmap_buf.get(dpx as usize, dpy as usize);
-                        let da = hp.a.clamp(0.0, 1.0);
-                        let out_a = (ea + da * (1.0 - ea)).clamp(0.0, 1.0);
-                        let out_r = if out_a > f32::EPSILON {
-                            ((h_l * ea + hp.r * da * (1.0 - ea)) / out_a).clamp(0.0, 1.0)
-                        } else {
-                            0.5
-                        };
-                        heightmap_buf.set(
-                            dpx as usize,
-                            dpy as usize,
-                            Rgba {
-                                r: out_r,
-                                g: out_r,
-                                b: out_r,
-                                a: out_a,
-                            },
-                        );
+                    hp = Rgba {
+                        r: out_r,
+                        g: out_r,
+                        b: out_r,
+                        a: out_a,
+                    };
+                    new_h = Some(hp);
+                }
+            }
+        }
+        let proj = if hp.a <= f32::EPSILON && eff <= f32::EPSILON {
+            None
+        } else {
+            Some(modulate_lightness_by_gray(co, hp.r, hp.a, 1.0))
+        };
+        (new_h, proj)
+    };
+
+    let dst_y0 = dst_top.max(0) as usize;
+    let dst_y1_c = (dst_top + mh as i32).min(sh) as usize;
+    if dst_y0 < dst_y1_c {
+        let my_start = (dst_y0 as i32 - dst_top) as usize;
+        let row_count = dst_y1_c - dst_y0;
+
+        let color_src: &[Rgba] = color_rect.as_slice();
+
+        #[cfg(feature = "parallel")]
+        let mut ran_hm_par = false;
+        #[cfg(feature = "parallel")]
+        if use_par {
+            if let Some((dst_rows, stride)) = surface.rows_mut(dst_y0, dst_y1_c) {
+                let h_start = my_start * mw;
+                let h_end = (my_start + row_count) * mw;
+                dst_rows
+                    .par_chunks_mut(stride)
+                    .zip(height_rect[h_start..h_end].par_chunks_mut(mw))
+                    .zip(ctx.eff_buf[h_start..h_end].par_chunks(mw))
+                    .enumerate()
+                    .for_each(|(r, ((drow, hrow), erow))| {
+                        let my = my_start + r;
+                        let dpy = dst_top + my as i32;
+                        let color_row_base =
+                            ((dpy - ry0) as usize) * rw + (dst_left - rx0) as usize;
+                        for (mx, h_cell) in hrow.iter_mut().enumerate() {
+                            let dpx = dst_left + mx as i32;
+                            if dpx < 0 || dpx >= sw {
+                                continue;
+                            }
+                            let eff = erow[mx];
+                            let co = color_src[color_row_base + mx];
+                            let (nh, proj) = hm_eval(my, mx, *h_cell, eff, co);
+                            if let Some(nh_v) = nh {
+                                *h_cell = nh_v;
+                            }
+                            if let Some(out) = proj {
+                                drow[dpx as usize] = out;
+                            }
+                        }
+                    });
+                ran_hm_par = true;
+            }
+        }
+
+        #[cfg(feature = "parallel")]
+        let do_hm_serial = !ran_hm_par;
+        #[cfg(not(feature = "parallel"))]
+        let do_hm_serial = true;
+        if do_hm_serial {
+            for my in my_start..(my_start + row_count) {
+                let dpy = dst_top + my as i32;
+                let color_row_base = ((dpy - ry0) as usize) * rw + (dst_left - rx0) as usize;
+                for mx in 0..mw {
+                    let dpx = dst_left + mx as i32;
+                    if dpx < 0 || dpx >= sw {
+                        continue;
+                    }
+                    let idx = my * mw + mx;
+                    let eff = ctx.eff_buf[idx];
+                    let co = color_src[color_row_base + mx];
+                    let hp0 = height_rect[idx];
+                    let (nh, proj) = hm_eval(my, mx, hp0, eff, co);
+                    if let Some(nh_v) = nh {
+                        height_rect[idx] = nh_v;
+                    }
+                    if let Some(out) = proj {
+                        surface.set_pixel(dpx as usize, dpy as usize, out);
                     }
                 }
             }
-            // Projection: modulate copy of color_only, write to projection
-            // surface (never mutating color_only, `KisColorSmudgeStrategyLightness.cpp:175-196`).
-            // Skip untouched bbox corners where neither heightmap nor coverage changed.
-            let hp = heightmap_buf.get(dpx as usize, dpy as usize);
-            if hp.a <= f32::EPSILON && ctx.eff_buf[my * mw + mx] <= f32::EPSILON {
-                continue;
-            }
-            let co = color_only_buf.get(dpx as usize, dpy as usize);
-            let out = modulate_lightness_by_gray(co, hp.r, hp.a, 1.0);
-            surface.set_pixel(dpx as usize, dpy as usize, out);
         }
     }
+    heightmap_buf.writeback_heightmap(
+        dst_left,
+        dst_top,
+        mw,
+        height_rect,
+        dst_left,
+        dst_top,
+        dst_x1,
+        dst_y1,
+    );
 
     *ctx.mask_buf = mask.into_data();
     *last_pos = Some((cx, cy));
@@ -3499,6 +3828,139 @@ mod parallel_parity_tests {
                 );
             }
         }
+    }
+    fn make_light_brush_for_par(
+        mix_mode: ColorMixMode,
+        mode: SmudgeMode,
+        pt_mode: PaintThicknessMode,
+        color_rate: f32,
+    ) -> crate::paintops::ColorSmudgeBrush {
+        use crate::tip::{GrayTile, RgbaTile, SampledTip, TipKind};
+        use std::sync::Arc;
+        let (tw, th) = (64u32, 64u32);
+        let mut bytes = Vec::with_capacity((tw * th * 4) as usize);
+        for y in 0..th {
+            for x in 0..tw {
+                let g = ((x * 200 + y * 55) % 256) as u8;
+                bytes.extend_from_slice(&[g, g, g, 230]);
+            }
+        }
+        let sampled = SampledTip {
+            bitmap: GrayTile::from_fn(tw, th, |x, y| {
+                0.35 + 0.65 * ((x * 3 + y) % 13) as f32 / 12.0
+            }),
+            color_bitmap: Some(RgbaTile {
+                width: tw,
+                height: th,
+                data: Arc::from(bytes),
+            }),
+            kind: TipKind::Image,
+            application: crate::tip::BrushApplication::LightnessMap,
+            auto_midpoint: false,
+            midpoint: 127,
+            ..SampledTip::default()
+        };
+        let mut base = PixelBrushParams {
+            size: 230.0,
+            spacing: 0.2,
+            opacity: 0.95,
+            brush_type: BrushType::Predefined,
+            sampled,
+            ..PixelBrushParams::default()
+        };
+        base.size_option.is_checked = false;
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            mode,
+            color_mix_mode: mix_mode,
+            smear_alpha: true,
+            smudge_rate: 0.6,
+            color_rate,
+            smudge_radius: 0.7,
+            opacity: 1.0,
+            color: Rgba::rgb(0.15, 0.65, 0.3),
+            paint_thickness: 0.85,
+            paint_thickness_mode: pt_mode,
+            ..ColorSmudgeParams::default()
+        };
+        crate::paintops::ColorSmudgeBrush::new(params).with_base(Box::new(base))
+    }
+
+    fn assert_sparse_tiles_bits_eq(a: &SparseTileSurface, b: &SparseTileSurface, label: &str) {
+        assert_eq!(a.w, b.w, "{label}: w");
+        assert_eq!(a.h, b.h, "{label}: h");
+        assert_eq!(
+            a.tiles.keys().collect::<Vec<_>>(),
+            b.tiles.keys().collect::<Vec<_>>(),
+            "{label}: tile key sets differ (allocated={} vs {})",
+            a.tiles.len(),
+            b.tiles.len()
+        );
+        for (k, ta) in &a.tiles {
+            let tb = &b.tiles[k];
+            for (i, (pa, pb)) in ta.iter().zip(tb.iter()).enumerate() {
+                assert!(
+                    pa.r.to_bits() == pb.r.to_bits()
+                        && pa.g.to_bits() == pb.g.to_bits()
+                        && pa.b.to_bits() == pb.b.to_bits()
+                        && pa.a.to_bits() == pb.a.to_bits(),
+                    "{label}: tile {k:?} px {i} bit mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_lightness_map_pipeline_bit_exact_serial_vs_parallel() {
+        let (w, h) = (360usize, 340usize);
+        let canvas = noisy_canvas(w, h);
+        let points = [
+            (10.0, 12.0),
+            (45.0, 30.0),
+            (345.0, 22.0),
+            (335.0, 325.0),
+            (180.0, 170.0),
+        ];
+        let mut checked = 0usize;
+        for mix_mode in [
+            ColorMixMode::None,
+            ColorMixMode::Pbm,
+            ColorMixMode::Spectral,
+        ] {
+            for mode in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
+                for color_rate in [0.0, 0.7] {
+                    for pt_mode in [PaintThicknessMode::Overlay, PaintThicknessMode::Overwrite] {
+                        let mut b_par =
+                            make_light_brush_for_par(mix_mode, mode, pt_mode, color_rate);
+                        let mut b_ser =
+                            make_light_brush_for_par(mix_mode, mode, pt_mode, color_rate);
+                        let mut par_img = copy_image(&canvas);
+                        let mut ser_surf = SerialSurface(copy_image(&canvas));
+                        for &(x, y) in &points {
+                            b_par.dab(&mut par_img, x, y, 1.0);
+                            b_ser.dab(&mut ser_surf, x, y, 1.0);
+                        }
+                        let label = format!(
+                            "lightness mix={mix_mode:?} mode={mode:?} cr={color_rate} pt={pt_mode:?}"
+                        );
+                        assert_images_bits_eq(&par_img, &ser_surf.0, &label);
+                        assert_sparse_tiles_bits_eq(
+                            &b_par.state.heightmap_buf,
+                            &b_ser.state.heightmap_buf,
+                            &format!("{label} heightmap"),
+                        );
+                        assert_sparse_tiles_bits_eq(
+                            &b_par.state.color_only_buf,
+                            &b_ser.state.color_only_buf,
+                            &format!("{label} color_only"),
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 24);
     }
 }
 
