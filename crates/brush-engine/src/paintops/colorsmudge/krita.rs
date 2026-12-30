@@ -575,6 +575,25 @@ fn step3_blit<S: ?Sized + Surface>(
     }
 }
 
+/// Validates projection `overlay` dimensions once at strategy entry so Step 1,
+/// dulling sampling and Step 3 never mix layer and projection sources: debug
+/// builds assert on mismatch, release builds disable `overlay` consistently.
+#[inline]
+fn checked_overlay(buf: Option<&mut Image>, sw: usize, sh: usize) -> Option<&mut Image> {
+    buf.filter(|ob| {
+        let ok = ob.width() == sw && ob.height() == sh;
+        debug_assert!(
+            ok,
+            "overlay_buf dimensions ({}x{}) must match surface ({}x{})",
+            ob.width(),
+            ob.height(),
+            sw,
+            sh
+        );
+        ok
+    })
+}
+
 /// Weighted / averaged ink sampling for Dulling. Mirrors
 /// `KisColorSmudgeSampleUtils::sampleColor` blow-rect (`:152-156`) and the
 /// weighted (`WeightedSampleWrapper`) vs averaged (`AveragedSampleWrapper`)
@@ -882,7 +901,11 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     // When `overlay_mode == false`, `overlay` is `None` and every branch below
     // takes the exact pre-existing layer/surface path with zero extra work.
     let overlay = if params.overlay_mode {
-        ctx.overlay_buf.as_deref_mut()
+        checked_overlay(
+            ctx.overlay_buf.as_deref_mut(),
+            surface.width(),
+            surface.height(),
+        )
     } else {
         None
     };
@@ -978,10 +1001,8 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
         #[cfg(feature = "parallel")]
         if use_par && row_y0 < row_y1 {
             if let Some((src_rows, stride)) = surface.rows(row_y0, row_y1) {
-                let ov_rows: Option<(&[Rgba], usize)> = overlay
-                    .as_deref()
-                    .filter(|ob| ob.width() as i32 == sw && ob.height() as i32 == sh)
-                    .and_then(|ob| ob.rows(row_y0, row_y1));
+                let ov_rows: Option<(&[Rgba], usize)> =
+                    overlay.as_deref().and_then(|ob| ob.rows(row_y0, row_y1));
                 ctx.blend_buf[..mw * mh]
                     .par_chunks_mut(mw)
                     .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
@@ -1112,10 +1133,6 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     // projection reads accumulate this stroke's dabs; layer itself was written
     // above and `image->projection()` is never overwritten out-of-band.
     if let Some(ob) = overlay {
-        debug_assert_eq!(
-            (ob.width(), ob.height()),
-            (surface.width(), surface.height())
-        );
         step3_blit(
             ob,
             &row_params,
@@ -1246,8 +1263,8 @@ impl SparseTileSurface {
     fn stage_rect(&self, rx0: i32, ry0: i32, rx1: i32, ry1: i32, out: &mut Vec<Rgba>) {
         let rw = (rx1 - rx0).max(0) as usize;
         let rh = (ry1 - ry0).max(0) as usize;
+        out.clear();
         out.resize(rw * rh, Rgba::TRANSPARENT);
-        out.fill(Rgba::TRANSPARENT);
         let cx0 = rx0.clamp(0, self.w as i32);
         let cy0 = ry0.clamp(0, self.h as i32);
         let cx1 = rx1.clamp(0, self.w as i32);
@@ -2433,7 +2450,11 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
     // Skip sampling when `dulling_rate_opacity == 0.0` (composite opacity 0 is a
     // no-op on `blend`; Step 2 stamp color still applies per `:240-246`).
     let overlay = if params.overlay_mode {
-        ctx.overlay_buf.as_deref_mut()
+        checked_overlay(
+            ctx.overlay_buf.as_deref_mut(),
+            surface.width(),
+            surface.height(),
+        )
     } else {
         None
     };
@@ -2499,10 +2520,8 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
         #[cfg(feature = "parallel")]
         if use_par && row_y0 < row_y1 {
             if let Some((src_rows, stride)) = surface.rows(row_y0, row_y1) {
-                let ov_rows: Option<(&[Rgba], usize)> = overlay
-                    .as_deref()
-                    .filter(|ob| ob.width() as i32 == sw && ob.height() as i32 == sh)
-                    .and_then(|ob| ob.rows(row_y0, row_y1));
+                let ov_rows: Option<(&[Rgba], usize)> =
+                    overlay.as_deref().and_then(|ob| ob.rows(row_y0, row_y1));
                 ctx.blend_buf[..mw * mh]
                     .par_chunks_mut(mw)
                     .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
@@ -2776,10 +2795,6 @@ fn paint_stamp_dab<S: ?Sized + Surface>(
 
     // OverlayMode Step 3 mirror into projection overlay (`m_overlayPainter`).
     if let Some(ob) = overlay {
-        debug_assert_eq!(
-            (ob.width(), ob.height()),
-            (surface.width(), surface.height())
-        );
         step3_blit(
             ob,
             &step1_params,

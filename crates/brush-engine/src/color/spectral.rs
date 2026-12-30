@@ -360,8 +360,9 @@ mod neon {
 
     #[inline(always)]
     fn weights4(srgb: [f32; 3]) -> [float32x4_t; 7] {
+        let srgb4 = [srgb[0], srgb[1], srgb[2], 0.0];
         unsafe {
-            let u = uncompand4(vld1q_f32(srgb.as_ptr()));
+            let u = uncompand4(vld1q_f32(srgb4.as_ptr()));
             let r = vgetq_lane_f32::<0>(u);
             let g = vgetq_lane_f32::<1>(u);
             let b = vgetq_lane_f32::<2>(u);
