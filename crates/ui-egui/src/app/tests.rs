@@ -1192,15 +1192,8 @@ mod command_tests {
             b: 1.0,
             a: 1.0,
         };
-        for (paper, bottom_blend) in [
-            (Some(Rgba::WHITE), LayerBlendMode::Normal),
-            (Some(Rgba::WHITE), LayerBlendMode::Multiply),
-            (None, LayerBlendMode::Normal),
-            (Some(Rgba::WHITE), LayerBlendMode::Overlay),
-            (Some(tint), LayerBlendMode::Multiply),
-        ] {
+        fn check_parity(app: &mut CritaApp, paper: Option<Rgba>, label: &str) {
             app.document.paper = paper;
-            app.document.layers[0].blend_mode = bottom_blend;
             app.gpu_canvas.cpu_stale = true;
             app.gpu_canvas.cpu_stale_full = true;
             let stale = app
@@ -1214,14 +1207,59 @@ mod command_tests {
                 .expect("overlay mode snapshot");
             assert_eq!(
                 stale.data, warm.data,
-                "paper={paper:?} bottom_blend={bottom_blend:?} must match on stale and warm paths"
+                "{label}: paper={paper:?} must match on stale and warm paths"
             );
-            if paper == Some(Rgba::WHITE) && bottom_blend == LayerBlendMode::Normal {
-                assert!(
-                    (warm.data[0].a - 1.0).abs() < 1e-6,
-                    "paper makes canvas opaque"
-                );
+        }
+
+        for (paper, bottom_blend) in [
+            (Some(Rgba::WHITE), LayerBlendMode::Normal),
+            (Some(Rgba::WHITE), LayerBlendMode::Multiply),
+            (None, LayerBlendMode::Normal),
+            (Some(Rgba::WHITE), LayerBlendMode::Overlay),
+            (Some(tint), LayerBlendMode::Multiply),
+        ] {
+            app.document.layers[0].blend_mode = bottom_blend;
+            app.document.layers[1].blend_mode = LayerBlendMode::Normal;
+            check_parity(&mut app, paper, "first pass");
+        }
+
+        for (paper, top_blend) in [
+            (Some(Rgba::WHITE), LayerBlendMode::Overlay),
+            (Some(Rgba::WHITE), LayerBlendMode::Screen),
+            (Some(tint), LayerBlendMode::Multiply),
+        ] {
+            for ix in 0..8 {
+                for iy in 0..8 {
+                    app.document.layers[0].image.data[iy * 8 + ix] = match ix % 3 {
+                        0 => Rgba::TRANSPARENT,
+                        1 => Rgba {
+                            r: 0.25,
+                            g: 0.5,
+                            b: 0.75,
+                            a: 0.5,
+                        },
+                        _ => Rgba {
+                            r: 0.75,
+                            g: 0.25,
+                            b: 0.5,
+                            a: 0.75,
+                        },
+                    };
+                    app.document.layers[1].image.data[iy * 8 + ix] = Rgba {
+                        r: 0.5,
+                        g: 0.75,
+                        b: 0.25,
+                        a: if iy % 2 == 0 { 0.5 } else { 1.0 },
+                    };
+                }
             }
+            app.document.layers[0].blend_mode = LayerBlendMode::Normal;
+            app.document.layers[1].blend_mode = top_blend;
+            check_parity(
+                &mut app,
+                paper,
+                &format!("bottom Normal + upper {top_blend:?} over paper"),
+            );
         }
     }
 

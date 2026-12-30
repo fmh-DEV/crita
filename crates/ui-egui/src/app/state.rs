@@ -652,17 +652,20 @@ impl CritaApp {
                 self.compute_cpu_projection().data
             } else if let Some(paper) = self.document.paper {
                 use crita_engine::LayerBlendMode;
-                let bottom_blend = self
+                let is_white_paper = paper == crita_brush_engine::Rgba::WHITE;
+                let fast_over_paper = self
                     .document
                     .layers
                     .iter()
-                    .find(|l| l.visible && l.opacity > 0.0)
-                    .map(|l| l.blend_mode);
-                let fast_over_paper = match bottom_blend {
-                    None | Some(LayerBlendMode::Normal) => true,
-                    Some(LayerBlendMode::Multiply) => paper == crita_brush_engine::Rgba::WHITE,
-                    _ => false,
-                };
+                    .filter(|l| l.visible && l.opacity > 0.0)
+                    .all(|l| match l.blend_mode {
+                        LayerBlendMode::Normal => true,
+                        LayerBlendMode::Multiply => is_white_paper,
+                        LayerBlendMode::Screen
+                        | LayerBlendMode::Overlay
+                        | LayerBlendMode::Darken
+                        | LayerBlendMode::Lighten => false,
+                    });
                 if fast_over_paper {
                     self.canvas
                         .data
