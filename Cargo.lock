@@ -1997,6 +1997,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crita-render-wgpu"
+version = "0.1.0"
+dependencies = [
+ "crita-brush-engine",
+ "crita-render",
+ "pollster 1.0.3",
+ "wgpu",
+]
+
+[[package]]
 name = "crita-ui-egui"
 version = "0.1.0"
 dependencies = [

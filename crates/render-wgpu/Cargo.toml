@@ -1,0 +1,14 @@
+[package]
+name = "crita-render-wgpu"
+version = "0.1.0"
+edition = "2021"
+description = "Phase 1 tiled wgpu layer compositor (GPU display only; CPU crates stay wgpu-free)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+crita-brush-engine = { path = "../brush-engine" }
+crita-render = { path = "../render" }
+wgpu = { version = "30.0.2", features = ["wgsl"] }
+
+[dev-dependencies]
+pollster = "1.0"

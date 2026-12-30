@@ -1,0 +1,733 @@
+//! Phase 1 tiled `wgpu` layer compositor (ADR-0016/0020/0021).
+//!
+//! Pure GPU/display crate: depends only on `crita-brush-engine`, `crita-render`
+//! and `wgpu` (zero GUI/egui dependencies). Core crates never depend on this crate.
+//!
+//! - Per-layer tile textures are `Texture2DArray` of `512x512` tiles in
+//!   `Rgba16Float` (8 bytes/texel: half the VRAM of `Rgba32Float`, filterable and
+//!   `textureLoad`-able on every wgpu target with no float-filtering features).
+//!   Precision vs the f32 CPU oracle is verified `<= 2e-3` per channel.
+//! - GPU tile arrays are allocated lazily only when a layer has dirty pixels with
+//!   non-zero alpha; fully empty layers never allocate GPU textures. Untouched
+//!   tiles inside an allocated array stay zero-initialized (`TRANSPARENT`).
+//! - Dirty uploads write only the `512x512` tiles intersecting dirty rects.
+//! - Layer opacity / visibility / blend / z-order changes update ONLY uniform
+//!   buffers (`prepare_frame`) — zero texture uploads.
+//! - At most [`MAX_GPU_LAYERS`] visible layers are composited in one pass (binds
+//!   12 `texture_2d_array` textures, under the default 16-texture stage limit).
+//!   Callers with more active layers get `Err` from `prepare_frame` and fall back
+//!   to the CPU `crita-render` oracle path.
+
+use std::collections::{BTreeSet, HashMap};
+
+use crita_brush_engine::Image;
+use crita_render::{LayerBlend, PixelRect};
+
+pub mod wgpu_types_reexport {
+    pub use wgpu::{Device, Queue, RenderPass, Texture, TextureFormat};
+}
+
+pub const TILE_SIZE: u32 = 512;
+pub const MAX_GPU_LAYERS: usize = 12;
+const BYTES_PER_F16_TEXEL: usize = 8;
+const F32_EPSILON: f32 = f32::EPSILON;
+
+/// Layer metadata + image reference for uniform preparation.
+#[derive(Clone, Copy)]
+pub struct GpuLayerDesc<'a> {
+    pub id: u64,
+    pub image: &'a Image,
+    pub opacity: f32,
+    pub visible: bool,
+    pub blend: LayerBlend,
+}
+
+/// Layer pixel reference for dirty tile upload.
+#[derive(Clone, Copy)]
+pub struct LayerUpload<'a> {
+    pub id: u64,
+    pub image: &'a Image,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadStats {
+    pub tiles_uploaded: usize,
+    pub bytes_uploaded: u64,
+    pub tile_arrays_created: usize,
+}
+
+/// Per-frame fragment->document mapping and sampling parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct GpuViewParams {
+    pub target_format: wgpu::TextureFormat,
+    pub doc_w: u32,
+    pub doc_h: u32,
+    /// `[m00, m01, m10, m11, tx, ty]` mapping `@builtin(position).xy` to document px.
+    pub frag_to_doc: [f32; 6],
+    /// Document pixels per target pixel (1.0 for 1:1 sampling, >1 for minified area filter).
+    pub footprint: f32,
+    pub tap_n: u32,
+}
+
+impl GpuViewParams {
+    /// Identity 1:1 mapping for a `width x height` offscreen target covering document `(0..doc_w, 0..doc_h)`.
+    pub fn for_1to1_target(target_format: wgpu::TextureFormat, doc_w: u32, doc_h: u32) -> Self {
+        Self {
+            target_format,
+            doc_w,
+            doc_h,
+            // frag_pos is pixel center (x + 0.5): subtract 0.5 so floor(doc) == x.
+            frag_to_doc: [1.0, 0.0, 0.0, 1.0, -0.5, -0.5],
+            footprint: 1.0,
+            tap_n: 1,
+        }
+    }
+
+    /// Area-reduction parameters for minified zoom (ADR-0016).
+    pub fn area_filter(mut self) -> Self {
+        let fp = self.footprint.max(1.0);
+        self.tap_n = if fp <= 1.05 {
+            1
+        } else if fp <= 2.5 {
+            2
+        } else {
+            4
+        };
+        self
+    }
+}
+
+/// Render handles for one frame; `wgpu` handles are `Clone` so passing this into
+/// an `egui` callback is cheap and lock-free during `paint`.
+#[derive(Clone)]
+pub struct GpuFrame {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+}
+
+impl GpuFrame {
+    pub fn draw(&self, render_pass: &mut wgpu::RenderPass<'_>) {
+        render_pass.set_pipeline(&self.pipeline);
+        render_pass.set_bind_group(0, &self.bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
+}
+
+struct LayerTileGpu {
+    image_w: u32,
+    image_h: u32,
+    tile_cols: u32,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+pub struct GpuLayerCompositor {
+    format_cache_key: wgpu::TextureFormat,
+    module: wgpu::ShaderModule,
+    bgl: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    globals_buffer: wgpu::Buffer,
+    layers_buffer: wgpu::Buffer,
+    _dummy_texture: wgpu::Texture,
+    dummy_view: wgpu::TextureView,
+    layer_tiles: HashMap<u64, LayerTileGpu>,
+    dirty: HashMap<u64, Vec<PixelRect>>,
+    stats: UploadStats,
+    pub last_error: Option<String>,
+}
+
+impl GpuLayerCompositor {
+    pub fn new(device: &wgpu::Device, initial_target_format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("crita-layer-composite-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let mut entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ];
+        for b in 2..(2 + MAX_GPU_LAYERS as u32) {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: b,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("crita-layer-composite-bgl"),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("crita-layer-composite-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+
+        let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("crita-layer-composite-globals"),
+            size: 80,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let layers_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("crita-layer-composite-layers"),
+            size: (MAX_GPU_LAYERS * 48) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let dummy_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("crita-layer-composite-dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let dummy_view = dummy_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("crita-layer-composite-dummy-view"),
+            format: Some(wgpu::TextureFormat::Rgba16Float),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+        });
+
+        let mut comp = Self {
+            format_cache_key: initial_target_format,
+            module,
+            bgl,
+            pipeline_layout,
+            pipelines: HashMap::new(),
+            globals_buffer,
+            layers_buffer,
+            _dummy_texture: dummy_texture,
+            dummy_view,
+            layer_tiles: HashMap::new(),
+            dirty: HashMap::new(),
+            stats: UploadStats::default(),
+            last_error: None,
+        };
+        comp.pipeline_for(device, initial_target_format);
+        comp
+    }
+
+    pub fn tile_format() -> wgpu::TextureFormat {
+        wgpu::TextureFormat::Rgba16Float
+    }
+
+    pub fn initial_target_format(&self) -> wgpu::TextureFormat {
+        self.format_cache_key
+    }
+
+    pub fn last_upload_stats(&self) -> UploadStats {
+        self.stats
+    }
+
+    pub fn allocated_layer_tile_arrays(&self) -> usize {
+        self.layer_tiles.len()
+    }
+
+    pub fn has_layer_cache(&self, layer_id: u64) -> bool {
+        self.layer_tiles.contains_key(&layer_id)
+    }
+
+    pub fn drop_layer_cache(&mut self, layer_id: u64) {
+        self.layer_tiles.remove(&layer_id);
+        self.dirty.remove(&layer_id);
+    }
+
+    pub fn clear_all_layer_caches(&mut self) {
+        self.layer_tiles.clear();
+        self.dirty.clear();
+    }
+
+    fn pipeline_for(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        if let Some(p) = self.pipelines.get(&format) {
+            return p.clone();
+        }
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("crita-layer-composite-pipeline"),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.module,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.module,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipelines.insert(format, pipeline.clone());
+        pipeline
+    }
+
+    /// Queues dirty rect (`PixelRect` exclusive `x1`/`y1`, document pixels) for a layer.
+    pub fn mark_layer_dirty(&mut self, layer_id: u64, rect: PixelRect) {
+        let entry = self.dirty.entry(layer_id).or_default();
+        entry.push(rect);
+        if entry.len() > 16 {
+            // Coalesce into a single bounding box to bound per-frame CPU work.
+            let mut x0 = i32::MAX;
+            let mut y0 = i32::MAX;
+            let mut x1 = i32::MIN;
+            let mut y1 = i32::MIN;
+            for r in &*entry {
+                x0 = x0.min(r.x0);
+                y0 = y0.min(r.y0);
+                x1 = x1.max(r.x1);
+                y1 = y1.max(r.y1);
+            }
+            entry.clear();
+            entry.push(PixelRect::new(x0, y0, x1, y1));
+        }
+    }
+
+    /// Uploads only dirty `512x512` tiles intersecting queued dirty rects.
+    /// Removes cached GPU textures of layers absent from `layers` immediately.
+    pub fn upload_dirty_tiles(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[LayerUpload<'_>],
+    ) {
+        self.stats = UploadStats::default();
+        self.last_error = None;
+        let ids: Vec<u64> = layers.iter().map(|l| l.id).collect();
+        self.layer_tiles.retain(|id, _| ids.contains(id));
+        self.dirty.retain(|id, _| ids.contains(id));
+
+        let max_array_layers = device.limits().max_texture_array_layers;
+        for l in layers {
+            let rects = match self.dirty.remove(&l.id) {
+                Some(r) if !r.is_empty() => r,
+                _ => continue,
+            };
+            let (iw, ih) = (l.image.width as u32, l.image.height as u32);
+            if iw == 0 || ih == 0 {
+                continue;
+            }
+            let tile_cols = iw.div_ceil(TILE_SIZE);
+            let tile_rows = ih.div_ceil(TILE_SIZE);
+            let layer_slots = tile_cols.saturating_mul(tile_rows);
+            if layer_slots > max_array_layers {
+                self.last_error = Some(format!(
+                    "layer {} tile count {} exceeds device max_texture_array_layers {}",
+                    l.id, layer_slots, max_array_layers
+                ));
+                continue;
+            }
+
+            let mut tiles: BTreeSet<(u32, u32)> = BTreeSet::new();
+            for r in &rects {
+                let rx0 = r.x0.clamp(0, iw as i32) as u32;
+                let ry0 = r.y0.clamp(0, ih as i32) as u32;
+                let rx1 = r.x1.clamp(0, iw as i32) as u32;
+                let ry1 = r.y1.clamp(0, ih as i32) as u32;
+                if rx1 <= rx0 || ry1 <= ry0 {
+                    continue;
+                }
+                let tx0 = rx0 / TILE_SIZE;
+                let tx1 = (rx1 - 1) / TILE_SIZE;
+                let ty0 = ry0 / TILE_SIZE;
+                let ty1 = (ry1 - 1) / TILE_SIZE;
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        tiles.insert((tx, ty));
+                    }
+                }
+            }
+            if tiles.is_empty() {
+                continue;
+            }
+
+            let needs_new = match self.layer_tiles.get(&l.id) {
+                Some(g) => g.image_w != iw || g.image_h != ih,
+                None => true,
+            };
+            let mut upload_all_nonempty = false;
+            if needs_new {
+                // Only allocate a texture array when at least one dirty tile has alpha > 0.
+                let any_alpha = tiles.iter().any(|&(tx, ty)| {
+                    tile_has_alpha(l.image, tx * TILE_SIZE, ty * TILE_SIZE, iw, ih)
+                });
+                if !any_alpha {
+                    continue;
+                }
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("crita-layer-tile-array"),
+                    size: wgpu::Extent3d {
+                        width: TILE_SIZE,
+                        height: TILE_SIZE,
+                        depth_or_array_layers: layer_slots,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: Self::tile_format(),
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("crita-layer-tile-array-view"),
+                    format: Some(Self::tile_format()),
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    usage: None,
+                    aspect: wgpu::TextureAspect::All,
+                    base_mip_level: 0,
+                    mip_level_count: Some(1),
+                    base_array_layer: 0,
+                    array_layer_count: Some(layer_slots),
+                });
+                self.layer_tiles.insert(
+                    l.id,
+                    LayerTileGpu {
+                        image_w: iw,
+                        image_h: ih,
+                        tile_cols,
+                        texture,
+                        view,
+                    },
+                );
+                self.stats.tile_arrays_created += 1;
+                upload_all_nonempty = true;
+            }
+
+            if upload_all_nonempty {
+                // On first texture creation, also upload non-empty tiles outside the dirty rect.
+                for ty in 0..tile_rows {
+                    for tx in 0..tile_cols {
+                        tiles.insert((tx, ty));
+                    }
+                }
+            }
+
+            let gpu = match self.layer_tiles.get(&l.id) {
+                Some(g) => g,
+                None => continue,
+            };
+            for (tx, ty) in tiles {
+                let x0 = tx * TILE_SIZE;
+                let y0 = ty * TILE_SIZE;
+                let w = (iw - x0).min(TILE_SIZE);
+                let h = (ih - y0).min(TILE_SIZE);
+                if upload_all_nonempty && !tile_has_alpha(l.image, x0, y0, iw, ih) {
+                    // Fresh array textures are zero-initialized (transparent), so skip empty tiles.
+                    continue;
+                }
+                let raw_bytes = pack_tile_f16(l.image, x0, y0, w, h);
+                let bpr = (w as usize * BYTES_PER_F16_TEXEL).div_ceil(256) as u32 * 256;
+                let data = align_rows_256(
+                    &raw_bytes,
+                    w as usize * BYTES_PER_F16_TEXEL,
+                    h as usize,
+                    bpr,
+                );
+                let z = ty * gpu.tile_cols + tx;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &gpu.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.stats.tiles_uploaded += 1;
+                self.stats.bytes_uploaded += (w as u64) * (h as u64) * (BYTES_PER_F16_TEXEL as u64);
+            }
+        }
+    }
+
+    /// Writes uniforms and builds per-frame draw handles for active visible layers.
+    /// Layer opacity / blend / visibility / z-order changes only update uniforms
+    /// here — zero texture uploads.
+    pub fn prepare_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &[GpuLayerDesc<'_>],
+        view: &GpuViewParams,
+    ) -> Result<GpuFrame, String> {
+        let ids: Vec<u64> = layers.iter().map(|l| l.id).collect();
+        self.layer_tiles.retain(|id, _| ids.contains(id));
+        self.dirty.retain(|id, _| ids.contains(id));
+
+        let active: Vec<&GpuLayerDesc<'_>> = layers
+            .iter()
+            .filter(|l| l.visible && l.opacity > 0.0)
+            .collect();
+        if active.len() > MAX_GPU_LAYERS {
+            return Err(format!(
+                "{} active layers exceeds MAX_GPU_LAYERS {}",
+                active.len(),
+                MAX_GPU_LAYERS
+            ));
+        }
+
+        let is_srgb = view.target_format.is_srgb();
+        let flags: u32 = u32::from(is_srgb);
+        let mut gb = Vec::with_capacity(80);
+        push_u32(&mut gb, view.doc_w);
+        push_u32(&mut gb, view.doc_h);
+        push_u32(&mut gb, active.len() as u32);
+        push_u32(&mut gb, flags);
+        push_u32(&mut gb, view.tap_n.max(1));
+        push_u32(&mut gb, 0);
+        push_u32(&mut gb, 0);
+        push_u32(&mut gb, 0);
+        push_f32(&mut gb, view.footprint.max(0.001));
+        push_f32(&mut gb, F32_EPSILON);
+        push_f32(&mut gb, 0.0);
+        push_f32(&mut gb, 0.0);
+        for &m in &view.frag_to_doc[..4] {
+            push_f32(&mut gb, m);
+        }
+        push_f32(&mut gb, view.frag_to_doc[4]);
+        push_f32(&mut gb, view.frag_to_doc[5]);
+        push_f32(&mut gb, 0.0);
+        push_f32(&mut gb, 0.0);
+        debug_assert_eq!(gb.len(), 80);
+        queue.write_buffer(&self.globals_buffer, 0, &gb);
+
+        let mut lb = Vec::with_capacity(MAX_GPU_LAYERS * 48);
+        let mut texture_views: Vec<wgpu::TextureView> = Vec::with_capacity(MAX_GPU_LAYERS);
+        for i in 0..MAX_GPU_LAYERS {
+            if let Some(l) = active.get(i) {
+                let lw = l.image.width as u32;
+                let lh = l.image.height as u32;
+                if let Some(g) = self.layer_tiles.get(&l.id) {
+                    push_u32(&mut lb, lw);
+                    push_u32(&mut lb, lh);
+                    push_u32(&mut lb, g.tile_cols);
+                    push_u32(&mut lb, 0);
+                    texture_views.push(g.view.clone());
+                } else {
+                    // Unallocated (fully empty) layer: zero width/height skips every sample.
+                    push_u32(&mut lb, 0);
+                    push_u32(&mut lb, 0);
+                    push_u32(&mut lb, 1);
+                    push_u32(&mut lb, 0);
+                    texture_views.push(self.dummy_view.clone());
+                }
+                push_u32(&mut lb, op_code(l.blend));
+                push_u32(&mut lb, 0);
+                push_u32(&mut lb, 0);
+                push_u32(&mut lb, 0);
+                push_f32(&mut lb, l.opacity.clamp(0.0, 1.0));
+                push_f32(&mut lb, 0.0);
+                push_f32(&mut lb, 0.0);
+                push_f32(&mut lb, 0.0);
+            } else {
+                for _ in 0..8 {
+                    push_u32(&mut lb, 0);
+                }
+                for _ in 0..4 {
+                    push_f32(&mut lb, 0.0);
+                }
+                texture_views.push(self.dummy_view.clone());
+            }
+        }
+        debug_assert_eq!(lb.len(), MAX_GPU_LAYERS * 48);
+        queue.write_buffer(&self.layers_buffer, 0, &lb);
+
+        let mut entries = Vec::with_capacity(2 + MAX_GPU_LAYERS);
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &self.globals_buffer,
+                offset: 0,
+                size: None,
+            }),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &self.layers_buffer,
+                offset: 0,
+                size: None,
+            }),
+        });
+        for (i, tv) in texture_views.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: (2 + i) as u32,
+                resource: wgpu::BindingResource::TextureView(tv),
+            });
+        }
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("crita-layer-composite-bg"),
+            layout: &self.bgl,
+            entries: &entries,
+        });
+        let pipeline = self.pipeline_for(device, view.target_format);
+        Ok(GpuFrame {
+            pipeline,
+            bind_group,
+        })
+    }
+}
+
+fn op_code(blend: LayerBlend) -> u32 {
+    match blend {
+        LayerBlend::Normal => 0,
+        LayerBlend::Multiply => 1,
+        LayerBlend::Screen => 2,
+        LayerBlend::Overlay => 3,
+        LayerBlend::Darken => 4,
+        LayerBlend::Lighten => 5,
+    }
+}
+
+fn push_u32(v: &mut Vec<u8>, x: u32) {
+    v.extend_from_slice(&x.to_ne_bytes());
+}
+
+fn push_f32(v: &mut Vec<u8>, x: f32) {
+    v.extend_from_slice(&x.to_ne_bytes());
+}
+
+fn tile_has_alpha(img: &Image, x0: u32, y0: u32, iw: u32, ih: u32) -> bool {
+    let x1 = (x0 + TILE_SIZE).min(iw) as usize;
+    let y1 = (y0 + TILE_SIZE).min(ih) as usize;
+    for y in (y0 as usize)..y1 {
+        let row = &img.data[y * img.width + (x0 as usize)..y * img.width + x1];
+        if row.iter().any(|p| p.a > 0.0) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pack_tile_f16(img: &Image, x0: u32, y0: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((w as usize) * (h as usize) * BYTES_PER_F16_TEXEL);
+    for y in (y0 as usize)..(y0 as usize + h as usize) {
+        for x in (x0 as usize)..(x0 as usize + w as usize) {
+            let p = img.data[y * img.width + x];
+            push_u16(&mut out, f32_to_f16_bits(p.r));
+            push_u16(&mut out, f32_to_f16_bits(p.g));
+            push_u16(&mut out, f32_to_f16_bits(p.b));
+            push_u16(&mut out, f32_to_f16_bits(p.a));
+        }
+    }
+    out
+}
+
+fn push_u16(v: &mut Vec<u8>, x: u16) {
+    v.extend_from_slice(&x.to_ne_bytes());
+}
+
+fn align_rows_256(raw: &[u8], tight_row: usize, h: usize, bpr: u32) -> Vec<u8> {
+    let bpr = bpr as usize;
+    if tight_row == bpr {
+        return raw.to_vec();
+    }
+    let mut out = vec![0u8; bpr * h];
+    for y in 0..h {
+        out[y * bpr..y * bpr + tight_row].copy_from_slice(&raw[y * tight_row..(y + 1) * tight_row]);
+    }
+    out
+}
+
+/// IEEE-754 binary32 -> binary16 round-to-nearest-even.
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7f_ffff;
+    if exp == 255 {
+        return sign | if mant != 0 { 0x7e00 } else { 0x7c00 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half_m = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        let rounded = if rem > halfway || (rem == halfway && (half_m & 1) != 0) {
+            half_m + 1
+        } else {
+            half_m
+        };
+        return sign | (rounded as u16);
+    }
+    let rounded_mant = mant.wrapping_add(0x0fff).wrapping_add((mant >> 13) & 1);
+    if (rounded_mant & 0x80_0000) != 0 {
+        let e2 = e + 1;
+        if e2 >= 31 {
+            return sign | 0x7c00;
+        }
+        return sign | ((e2 as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | ((rounded_mant >> 13) as u16 & 0x3ff)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,828 @@
+use super::*;
+use crita_brush_engine::Rgba;
+use std::time::Instant;
+
+fn init_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::default();
+    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    })) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("no wgpu adapter available; skipping GPU test gracefully: {e}");
+            return None;
+        }
+    };
+    let desc = wgpu::DeviceDescriptor {
+        label: Some("crita-render-wgpu-test"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        ..Default::default()
+    };
+    match pollster::block_on(adapter.request_device(&desc)) {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            eprintln!("wgpu request_device failed; skipping GPU test gracefully: {e}");
+            None
+        }
+    }
+}
+
+fn bytes_per_pixel(format: wgpu::TextureFormat) -> usize {
+    match format {
+        wgpu::TextureFormat::Rgba32Float => 16,
+        wgpu::TextureFormat::Rgba16Float => 8,
+        wgpu::TextureFormat::Rgba8Unorm
+        | wgpu::TextureFormat::Rgba8UnormSrgb
+        | wgpu::TextureFormat::Bgra8Unorm
+        | wgpu::TextureFormat::Bgra8UnormSrgb => 4,
+        other => panic!("unsupported readback format {other:?}"),
+    }
+}
+
+fn render_pass_only(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    frame: &GpuFrame,
+    target: &wgpu::Texture,
+    wait: bool,
+) {
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("crita-render-wgpu-pass"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("crita-render-wgpu-offscreen"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(
+            0.0,
+            0.0,
+            target.width() as f32,
+            target.height() as f32,
+            0.0,
+            1.0,
+        );
+        frame.draw(&mut pass);
+    }
+    queue.submit([encoder.finish()]);
+    if wait {
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    }
+}
+
+fn render_and_read_bytes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    frame: &GpuFrame,
+    format: wgpu::TextureFormat,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("crita-test-target"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    render_pass_only(device, queue, frame, &target, false);
+
+    let bpp = bytes_per_pixel(format);
+    let bpr = (w as usize * bpp).div_ceil(256) * 256;
+    let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("crita-test-readback"),
+        size: (bpr * h as usize) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &read_buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bpr as u32),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    read_buf
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .expect("map_async channel closed")
+        .expect("map failed");
+    let mapped = read_buf
+        .slice(..)
+        .get_mapped_range()
+        .expect("mapped range ok");
+    let mut tight = Vec::with_capacity(w as usize * h as usize * bpp);
+    for y in 0..h as usize {
+        tight.extend_from_slice(&mapped[y * bpr..y * bpr + w as usize * bpp]);
+    }
+    drop(mapped);
+    read_buf.unmap();
+    tight
+}
+
+fn cpu_over_white_float(px: Rgba) -> [f32; 4] {
+    [
+        (px.r * px.a + (1.0 - px.a)).clamp(0.0, 1.0),
+        (px.g * px.a + (1.0 - px.a)).clamp(0.0, 1.0),
+        (px.b * px.a + (1.0 - px.a)).clamp(0.0, 1.0),
+        1.0,
+    ]
+}
+
+fn cpu_over_white_u8(px: Rgba) -> [u8; 4] {
+    let f = cpu_over_white_float(px);
+    [
+        (f[0] * 255.0) as u8,
+        (f[1] * 255.0) as u8,
+        (f[2] * 255.0) as u8,
+        255,
+    ]
+}
+
+fn decode_pixel_f32(format: wgpu::TextureFormat, b: &[u8]) -> [f32; 4] {
+    match format {
+        wgpu::TextureFormat::Rgba32Float => [
+            f32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+            f32::from_ne_bytes([b[4], b[5], b[6], b[7]]),
+            f32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
+            f32::from_ne_bytes([b[12], b[13], b[14], b[15]]),
+        ],
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => [
+            b[0] as f32 / 255.0,
+            b[1] as f32 / 255.0,
+            b[2] as f32 / 255.0,
+            b[3] as f32 / 255.0,
+        ],
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => [
+            b[2] as f32 / 255.0,
+            b[1] as f32 / 255.0,
+            b[0] as f32 / 255.0,
+            b[3] as f32 / 255.0,
+        ],
+        other => panic!("unexpected format {other:?}"),
+    }
+}
+
+fn max_error_over_cpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    frame: &GpuFrame,
+    cw: usize,
+    ch: usize,
+    cpu: &Image,
+) -> f32 {
+    let format = wgpu::TextureFormat::Rgba32Float;
+    let bytes = render_and_read_bytes(device, queue, frame, format, cw as u32, ch as u32);
+    assert_eq!(bytes.len(), cw * ch * 16, "readback tight byte length");
+    let mut max_err = 0.0f32;
+    for i in 0..(cw * ch) {
+        let want = cpu_over_white_float(cpu.data[i]);
+        let got = decode_pixel_f32(format, &bytes[i * 16..(i + 1) * 16]);
+        for c in 0..3 {
+            max_err = max_err.max((got[c] - want[c]).abs());
+        }
+    }
+    max_err
+}
+
+fn varied_layer_image(w: usize, h: usize, seed: u32, with_transparent: bool) -> Image {
+    let mut img = Image::new(w, h, Rgba::TRANSPARENT);
+    for y in 0..h {
+        for x in 0..w {
+            let v = ((x * 31 + y * 17 + seed as usize * 13) % 255) as f32 / 255.0;
+            let a = if with_transparent && (x + y + seed as usize).is_multiple_of(5) {
+                0.0
+            } else if with_transparent && (x + y).is_multiple_of(7) {
+                0.5
+            } else {
+                0.4 + 0.6 * v
+            };
+            img.data[y * w + x] = Rgba {
+                r: (v + 0.05 * seed as f32).clamp(0.0, 1.0),
+                g: 1.0 - v * 0.7,
+                b: (v * 0.4 + 0.1 * seed as f32).clamp(0.0, 1.0),
+                a,
+            };
+        }
+    }
+    img
+}
+
+#[derive(Clone, Copy)]
+struct Cfg {
+    id: u64,
+    opacity: f32,
+    visible: bool,
+    blend: LayerBlend,
+}
+
+fn make_descs<'a>(images: &'a [Image], cfg: &[Cfg]) -> Vec<GpuLayerDesc<'a>> {
+    images
+        .iter()
+        .zip(cfg.iter())
+        .map(|(image, c)| GpuLayerDesc {
+            id: c.id,
+            image,
+            opacity: c.opacity,
+            visible: c.visible,
+            blend: c.blend,
+        })
+        .collect()
+}
+
+fn make_uploads(images: &[Image]) -> Vec<LayerUpload<'_>> {
+    images
+        .iter()
+        .enumerate()
+        .map(|(i, image)| LayerUpload {
+            id: (i + 1) as u64,
+            image,
+        })
+        .collect()
+}
+
+fn to_layer_views<'a>(descs: &[GpuLayerDesc<'a>]) -> Vec<crita_render::LayerView<'a>> {
+    descs
+        .iter()
+        .map(|d| crita_render::LayerView {
+            image: d.image,
+            opacity: d.opacity,
+            visible: d.visible,
+            blend: d.blend,
+        })
+        .collect()
+}
+
+fn view_for_cpu(descs: &[GpuLayerDesc<'_>], w: usize, h: usize) -> Image {
+    crita_render::composite_layers(&to_layer_views(descs), w, h)
+}
+
+#[test]
+fn f16_pack_roundtrip_within_half_precision() {
+    for i in 0..=10_000 {
+        let x = i as f32 / 10_000.0;
+        let h = f32_to_f16_bits(x);
+        let bits = h as u32;
+        let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exp = ((bits >> 10) & 0x1f) as i32;
+        let mant = (bits & 0x3ff) as f32;
+        let val = if exp == 0 {
+            sign * (mant / 1024.0) * 2f32.powi(-14)
+        } else {
+            sign * (1.0 + mant / 1024.0) * 2f32.powi(exp - 15)
+        };
+        assert!((val - x).abs() <= 0.0005, "f16 roundtrip {x} -> {val}");
+    }
+}
+
+#[test]
+fn gpu_layer_compositor_parity_vs_cpu_oracle() {
+    let Some((device, queue)) = init_gpu() else {
+        return;
+    };
+    let (cw, ch) = (600usize, 520usize);
+    let dims = [
+        (600, 520),
+        (420, 510),
+        (600, 300),
+        (150, 520),
+        (610, 530),
+        (64, 64),
+        (600, 520), // fully transparent layer
+    ];
+    let mut images: Vec<Image> = dims
+        .iter()
+        .enumerate()
+        .map(|(i, &(w, h))| {
+            if i == 6 {
+                Image::new(w, h, Rgba::TRANSPARENT)
+            } else {
+                varied_layer_image(w, h, (i as u32 + 1) * 7, true)
+            }
+        })
+        .collect();
+    let mut cfg: Vec<Cfg> = (0..7)
+        .map(|i| Cfg {
+            id: (i + 1) as u64,
+            opacity: [1.0, 0.5, 0.35, 0.8, 0.65, 1.0, 0.9][i],
+            visible: i != 4,
+            blend: [
+                LayerBlend::Normal,
+                LayerBlend::Multiply,
+                LayerBlend::Screen,
+                LayerBlend::Overlay,
+                LayerBlend::Darken,
+                LayerBlend::Lighten,
+                LayerBlend::Multiply,
+            ][i],
+        })
+        .collect();
+
+    let mut comp = GpuLayerCompositor::new(&device, wgpu::TextureFormat::Rgba32Float);
+    for i in 0..images.len() {
+        comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(cw, ch));
+    }
+    {
+        let uploads = make_uploads(&images);
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        let st = comp.last_upload_stats();
+        println!(
+            "initial upload: tiles_uploaded={} MiB={:.2} tile_arrays_created={} allocated_layer_arrays={}",
+            st.tiles_uploaded,
+            st.bytes_uploaded as f64 / (1024.0 * 1024.0),
+            st.tile_arrays_created,
+            comp.allocated_layer_tile_arrays()
+        );
+        assert!(
+            !comp.has_layer_cache(7),
+            "fully transparent layer must NOT allocate GPU tiles"
+        );
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        assert_eq!(
+            comp.last_upload_stats().tiles_uploaded,
+            0,
+            "clean re-upload must upload 0 tiles"
+        );
+    }
+
+    let mut view =
+        GpuViewParams::for_1to1_target(wgpu::TextureFormat::Rgba32Float, cw as u32, ch as u32);
+    {
+        let descs = make_descs(&images, &cfg);
+        let frame = comp
+            .prepare_frame(&device, &queue, &descs, &view)
+            .expect("prepare_frame");
+        let cpu_full = view_for_cpu(&descs, cw, ch);
+        let max_err = max_error_over_cpu(&device, &queue, &frame, cw, ch, &cpu_full);
+        println!(
+            "parity Rgba32Float readback max abs channel error vs CPU f32 oracle: {max_err:.6}"
+        );
+        assert!(
+            max_err <= 2e-3,
+            "f16 GPU parity error {max_err} exceeds 2e-3"
+        );
+
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            view.target_format = format;
+            let f = comp
+                .prepare_frame(&device, &queue, &descs, &view)
+                .expect("prepare 8bit");
+            let raw = render_and_read_bytes(&device, &queue, &f, format, cw as u32, ch as u32);
+            assert_eq!(raw.len(), cw * ch * 4, "8bit tight length {format:?}");
+            let mut max_lsb_trunc = 0i32;
+            let mut max_lsb_round = 0i32;
+            let mut exact_round = 0usize;
+            for i in 0..(cw * ch) {
+                let want_t = cpu_over_white_u8(cpu_full.data[i]);
+                let wf = cpu_over_white_float(cpu_full.data[i]);
+                let want_r = [
+                    ((wf[0] * 255.0) + 0.5) as u8,
+                    ((wf[1] * 255.0) + 0.5) as u8,
+                    ((wf[2] * 255.0) + 0.5) as u8,
+                ];
+                let b = &raw[i * 4..(i + 1) * 4];
+                let got: [u8; 3] = match format {
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+                        [b[2], b[1], b[0]]
+                    }
+                    _ => [b[0], b[1], b[2]],
+                };
+                for c in 0..3 {
+                    max_lsb_trunc = max_lsb_trunc.max((got[c] as i32 - want_t[c] as i32).abs());
+                    max_lsb_round = max_lsb_round.max((got[c] as i32 - want_r[c] as i32).abs());
+                }
+                if got == want_r {
+                    exact_round += 1;
+                }
+            }
+            let pct_r = 100.0 * exact_round as f64 / (cw * ch) as f64;
+            println!(
+                "8-bit target {format:?}: max LSB diff vs CPU trunc = {max_lsb_trunc}, vs CPU round = {max_lsb_round}, exact RGB pixels vs CPU round = {pct_r:.2}%"
+            );
+            assert!(
+                max_lsb_trunc <= 1 && max_lsb_round <= 1,
+                "{format:?} LSB diff > 1"
+            );
+            assert!(
+                pct_r >= 95.0,
+                "{format:?} exact match vs CPU round {pct_r}% < 99%"
+            );
+        }
+    }
+
+    // Incremental dirty upload after pixel edit (crosses 512 boundary).
+    let w0 = images[0].width;
+    for y in 480..520 {
+        for x in 480..620 {
+            if x < w0 {
+                images[0].data[y * w0 + x] = Rgba {
+                    r: 0.95,
+                    g: 0.1,
+                    b: 0.4,
+                    a: 0.9,
+                };
+            }
+        }
+    }
+    {
+        let descs = make_descs(&images, &cfg);
+        let uploads = make_uploads(&images);
+        comp.mark_layer_dirty(1, PixelRect::new(480, 480, 620, 520));
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        let st = comp.last_upload_stats();
+        println!(
+            "incremental dirty 140x40 crossing 512 boundary: tiles_uploaded={} bytes={}",
+            st.tiles_uploaded, st.bytes_uploaded
+        );
+        assert!(st.tiles_uploaded >= 1 && st.tiles_uploaded <= 4);
+        let f_inc = comp
+            .prepare_frame(&device, &queue, &descs, &view_inc(&view))
+            .expect("prepare after edit");
+        let cpu_inc = view_for_cpu(&descs, cw, ch);
+        let err_inc = max_error_over_cpu(&device, &queue, &f_inc, cw, ch, &cpu_inc);
+        println!("post incremental upload parity max error: {err_inc:.6}");
+        assert!(err_inc <= 2e-3);
+    }
+
+    // Metadata-only changes (opacity / blend / visibility / z-order): 0 tile uploads.
+    cfg[0].opacity = 0.42;
+    cfg[0].blend = LayerBlend::Screen;
+    cfg[4].visible = true;
+    cfg[1].opacity = 0.0;
+    cfg[2].blend = LayerBlend::Lighten;
+    {
+        let mut descs_rev = make_descs(&images, &cfg);
+        descs_rev.reverse();
+        let uploads = make_uploads(&images);
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        assert_eq!(
+            comp.last_upload_stats().tiles_uploaded,
+            0,
+            "metadata change must upload 0 tiles"
+        );
+        assert_eq!(comp.last_upload_stats().bytes_uploaded, 0);
+        let f_meta = comp
+            .prepare_frame(&device, &queue, &descs_rev, &view_inc(&view))
+            .expect("prepare meta");
+        let cpu_meta = view_for_cpu(&descs_rev, cw, ch);
+        let err_meta = max_error_over_cpu(&device, &queue, &f_meta, cw, ch, &cpu_meta);
+        println!(
+            "metadata-only change parity max error: {err_meta:.6}, tiles uploaded: {}",
+            comp.last_upload_stats().tiles_uploaded
+        );
+        assert!(err_meta <= 2e-3);
+
+        let views = to_layer_views(&descs_rev);
+        let mut cpu_partial = Image::new(cw, ch, Rgba::TRANSPARENT);
+        crita_render::composite_layers_rect(
+            &views,
+            &mut cpu_partial,
+            PixelRect::new(17, 23, 571, 489),
+        );
+        for y in 23..489 {
+            for x in 17..571 {
+                assert_eq!(
+                    cpu_partial.data[y * cw + x],
+                    cpu_meta.data[y * cw + x],
+                    "CPU partial region vs full oracle crop at ({x},{y})"
+                );
+            }
+        }
+    }
+
+    // Layer removal drops GPU cache immediately.
+    {
+        let uploads = make_uploads(&images);
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        let remaining5: Vec<LayerUpload<'_>> = make_uploads(&images).into_iter().take(5).collect();
+        comp.upload_dirty_tiles(&device, &queue, &remaining5);
+        assert!(
+            !comp.has_layer_cache(6) && !comp.has_layer_cache(7),
+            "removed layer caches must be dropped"
+        );
+    }
+    println!("all GPU layer compositor parity checks passed");
+}
+
+fn view_inc(v: &GpuViewParams) -> GpuViewParams {
+    GpuViewParams {
+        target_format: wgpu::TextureFormat::Rgba32Float,
+        ..*v
+    }
+}
+
+fn a4_fill(img: &mut Image, seed: usize) {
+    const PIGMENTS: [[f32; 3]; 8] = [
+        [0.96, 0.80, 0.04],
+        [0.04, 0.16, 0.86],
+        [0.88, 0.08, 0.06],
+        [0.05, 0.64, 0.24],
+        [0.05, 0.72, 0.80],
+        [0.78, 0.10, 0.62],
+        [0.97, 0.97, 0.97],
+        [0.95, 0.42, 0.05],
+    ];
+    let w = img.width;
+    let h = img.height;
+    for y in 0..h {
+        for x in 0..w {
+            let band = (x / 150 + y / 210 + seed * 3) % PIGMENTS.len();
+            let c = PIGMENTS[band];
+            let jitter = ((y * 31 + x * 17 + seed * 13) % 17) as f32 / 17.0 * 0.1 - 0.05;
+            let alpha = (0.75 + 0.25 * ((x / 97 + y / 89) % 2) as f32)
+                * (0.85 + 0.03 * seed as f32).min(1.0);
+            img.data[y * w + x] = Rgba {
+                r: (c[0] + jitter).clamp(0.0, 1.0),
+                g: (c[1] - jitter).clamp(0.0, 1.0),
+                b: (c[2] + jitter * 0.5).clamp(0.0, 1.0),
+                a: if seed == 0 { 1.0 } else { alpha.min(1.0) },
+            };
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn a4_gpu_compositor_bench() {
+    let Some((device, queue)) = init_gpu() else {
+        eprintln!("no GPU available for A4 wgpu bench");
+        return;
+    };
+    let (cw, ch) = (2480usize, 3508usize);
+    let blends = [
+        LayerBlend::Normal,
+        LayerBlend::Multiply,
+        LayerBlend::Screen,
+        LayerBlend::Normal,
+        LayerBlend::Normal,
+    ];
+    let opacities = [1.0f32, 0.85, 0.75, 0.9, 0.95];
+    let mut images: Vec<Image> = (0..5)
+        .map(|i| {
+            let mut img = Image::new(cw, ch, Rgba::TRANSPARENT);
+            a4_fill(&mut img, i);
+            img
+        })
+        .collect();
+    for y in 1600..1840 {
+        for x in 1200..1440 {
+            images[4].data[y * cw + x] = Rgba {
+                r: 0.1,
+                g: 0.8,
+                b: 0.9,
+                a: 0.9,
+            };
+        }
+    }
+
+    let target_format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut comp = GpuLayerCompositor::new(&device, target_format);
+    let view = GpuViewParams::for_1to1_target(target_format, cw as u32, ch as u32);
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("a4-gpu-bench-target"),
+        size: wgpu::Extent3d {
+            width: cw as u32,
+            height: ch as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: target_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+
+    // Warm full upload + pass.
+    {
+        for i in 0..5 {
+            comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(cw, ch));
+        }
+        let uploads = make_uploads(&images);
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        let descs = make_descs(
+            &images,
+            &(0..5)
+                .map(|i| Cfg {
+                    id: (i + 1) as u64,
+                    opacity: opacities[i],
+                    visible: true,
+                    blend: blends[i],
+                })
+                .collect::<Vec<_>>(),
+        );
+        let f0 = comp
+            .prepare_frame(&device, &queue, &descs, &view)
+            .expect("warm frame");
+        render_pass_only(&device, &queue, &f0, &target, true);
+    }
+
+    fn med3(mut f: impl FnMut() -> f64) -> f64 {
+        f();
+        let mut v = [f(), f(), f()];
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[1]
+    }
+
+    println!("=== Headless GPU tiled compositor A4 bench (2480x3508, 5 layers, Rgba16Float tiles, warm-up + median of 3) ===");
+    println!("Backend: wgpu 30.0.2 target format {target_format:?}, offscreen full A4 target, timed with device.poll(wait_indefinitely)");
+
+    // 3. Full initial upload.
+    let full_up_only = med3(|| {
+        comp.clear_all_layer_caches();
+        let t0 = Instant::now();
+        for i in 0..5 {
+            comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(cw, ch));
+        }
+        let uploads = make_uploads(&images);
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        t0.elapsed().as_secs_f64() * 1000.0
+    });
+    let full_up_bytes = comp.last_upload_stats().bytes_uploaded;
+    let full_up_tiles = comp.last_upload_stats().tiles_uploaded;
+    let cfg_plain: Vec<Cfg> = (0..5)
+        .map(|i| Cfg {
+            id: (i + 1) as u64,
+            opacity: opacities[i],
+            visible: true,
+            blend: blends[i],
+        })
+        .collect();
+    let full_up_and_pass = med3(|| {
+        comp.clear_all_layer_caches();
+        let t0 = Instant::now();
+        for i in 0..5 {
+            comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(cw, ch));
+        }
+        let uploads = make_uploads(&images);
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        let descs = make_descs(&images, &cfg_plain);
+        let f = comp
+            .prepare_frame(&device, &queue, &descs, &view)
+            .expect("full frame");
+        render_pass_only(&device, &queue, &f, &target, true);
+        t0.elapsed().as_secs_f64() * 1000.0
+    });
+    println!(
+        "  full initial upload (5 layers A4, upload+write_texture+poll)  ms={:7.2}  tiles={} MiB={:.1}",
+        full_up_only,
+        full_up_tiles,
+        full_up_bytes as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  full initial upload + composite pass + poll                  ms={:7.2}",
+        full_up_and_pass
+    );
+
+    // 1. Single 240px dab dirty upload + full A4 composite pass.
+    let dab_upload_ms = med3(|| {
+        comp.mark_layer_dirty(5, PixelRect::new(1200, 1600, 1440, 1840));
+        let uploads = make_uploads(&images);
+        let t0 = Instant::now();
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        t0.elapsed().as_secs_f64() * 1000.0
+    });
+    let dab_tiles = comp.last_upload_stats().tiles_uploaded;
+    let dab_bytes = comp.last_upload_stats().bytes_uploaded;
+    let dab_up_plus_pass = med3(|| {
+        comp.mark_layer_dirty(5, PixelRect::new(1200, 1600, 1440, 1840));
+        let uploads = make_uploads(&images);
+        let t0 = Instant::now();
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        let descs = make_descs(&images, &cfg_plain);
+        let f = comp
+            .prepare_frame(&device, &queue, &descs, &view)
+            .expect("dab frame");
+        render_pass_only(&device, &queue, &f, &target, true);
+        t0.elapsed().as_secs_f64() * 1000.0
+    });
+    let pass_only = med3(|| {
+        let descs = make_descs(&images, &cfg_plain);
+        let f = comp
+            .prepare_frame(&device, &queue, &descs, &view)
+            .expect("pass frame");
+        let t0 = Instant::now();
+        render_pass_only(&device, &queue, &f, &target, true);
+        t0.elapsed().as_secs_f64() * 1000.0
+    });
+    println!(
+        "  1. single 240px dab: dirty-tile upload only                  ms={:7.3}  tiles_uploaded={} KiB={:.1}",
+        dab_upload_ms,
+        dab_tiles,
+        dab_bytes as f64 / 1024.0
+    );
+    println!(
+        "  1. single 240px dab: full A4 composite pass only + poll      ms={:7.3}",
+        pass_only
+    );
+    println!(
+        "  1. single 240px dab: dirty upload + full composite pass      ms={:7.3}",
+        dab_up_plus_pass
+    );
+
+    // 2. Layer opacity / blend toggle (0 texture uploads + full A4 composite pass).
+    let mut toggle_cfg = cfg_plain.clone();
+    let mut flip = false;
+    let toggle_ms = med3(|| {
+        flip = !flip;
+        if flip {
+            toggle_cfg[1].opacity = 0.6;
+            toggle_cfg[1].blend = LayerBlend::Multiply;
+        } else {
+            toggle_cfg[1].opacity = 0.85;
+            toggle_cfg[1].blend = LayerBlend::Normal;
+        }
+        let t0 = Instant::now();
+        let uploads = make_uploads(&images);
+        comp.upload_dirty_tiles(&device, &queue, &uploads);
+        assert_eq!(
+            comp.last_upload_stats().tiles_uploaded,
+            0,
+            "blend toggle must upload 0 tiles"
+        );
+        let descs = make_descs(&images, &toggle_cfg);
+        let f = comp
+            .prepare_frame(&device, &queue, &descs, &view)
+            .expect("toggle frame");
+        render_pass_only(&device, &queue, &f, &target, true);
+        t0.elapsed().as_secs_f64() * 1000.0
+    });
+    let gpu_tiles_last = comp.last_upload_stats().tiles_uploaded;
+
+    let cpu_full_ms = med3(|| {
+        let descs = make_descs(&images, &toggle_cfg);
+        let views = to_layer_views(&descs);
+        let mut out = Image::new(cw, ch, Rgba::TRANSPARENT);
+        let t0 = Instant::now();
+        crita_render::composite_layers_rect(&views, &mut out, PixelRect::of_size(cw, ch));
+        std::hint::black_box(out.data.first().map(|p| p.a));
+        t0.elapsed().as_secs_f64() * 1000.0
+    });
+    println!(
+        "  2. layer opacity/blend toggle: GPU (0 tile uploads + full A4 pass) ms={:7.3} (tiles_uploaded={})",
+        toggle_ms, gpu_tiles_last
+    );
+    println!(
+        "  2. layer opacity/blend toggle: CPU crita-render full A4 on same machine ms={:7.2} (ui-egui parallel bench measured 63.8 ms at 9dbb43b)",
+        cpu_full_ms
+    );
+    println!("=== end a4_gpu_compositor_bench ===");
+}
