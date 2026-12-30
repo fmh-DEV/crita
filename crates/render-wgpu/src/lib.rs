@@ -70,6 +70,10 @@ pub struct GpuViewParams {
     pub tap_n: u32,
     /// Document paper: `Some` opaque color fill, `None` checkerboard preview.
     pub paper: Option<Rgba>,
+    /// Optional target-space clip rect `[min_x, min_y, max_x, max_y]` in
+    /// physical `@builtin(position)` pixels (bounds multi-pass ping-pong size
+    /// to the visible viewport at high zoom).
+    pub clip_rect: Option<[f32; 4]>,
 }
 
 impl GpuViewParams {
@@ -84,6 +88,7 @@ impl GpuViewParams {
             footprint: 1.0,
             tap_n: 1,
             paper: Some(Rgba::WHITE),
+            clip_rect: None,
         }
     }
 
@@ -415,6 +420,12 @@ impl GpuLayerCompositor {
 
     pub fn has_layer_cache(&self, layer_id: u64) -> bool {
         self.layer_tiles.contains_key(&layer_id)
+    }
+
+    /// Size of the lazily allocated multi-pass ping-pong textures (`None` when
+    /// multi-pass has never allocated them).
+    pub fn pingpong_size(&self) -> Option<(u32, u32)> {
+        self.pingpong.as_ref().map(|pp| (pp.w, pp.h))
     }
 
     pub fn drop_layer_cache(&mut self, layer_id: u64) {
@@ -896,14 +907,37 @@ impl GpuLayerCompositor {
                 min_y = min_y.min(ry);
                 max_y = max_y.max(ry);
             }
-            let ox = min_x - 0.5;
-            let oy = min_y - 0.5;
-            let w = (max_x - min_x).ceil().max(1.0) as u32;
-            let h = (max_y - min_y).ceil().max(1.0) as u32;
+            if let Some([cx0, cy0, cx1, cy1]) = view.clip_rect {
+                min_x = min_x.max(cx0.max(0.0));
+                min_y = min_y.max(cy0.max(0.0));
+                max_x = max_x.min(cx1.max(0.0));
+                max_y = max_y.min(cy1.max(0.0));
+            }
+            if max_x <= min_x || max_y <= min_y {
+                // Outside viewport: no ping-pong allocation; caller skips draw cleanly.
+                return Err("multi-pass document bounds outside viewport".to_owned());
+            }
+            let ox = min_x.floor();
+            let oy = min_y.floor();
+            let w = (max_x.ceil() - ox).max(1.0) as u32;
+            let h = (max_y.ceil() - oy).max(1.0) as u32;
             (ox, oy, w, h)
         } else {
-            (0.0, 0.0, view.doc_w.max(1), view.doc_h.max(1))
+            if let Some([cx0, cy0, cx1, cy1]) = view.clip_rect {
+                let w = (cx1 - cx0).floor().max(1.0) as u32;
+                let h = (cy1 - cy0).floor().max(1.0) as u32;
+                (cx0.floor(), cy0.floor(), w, h)
+            } else {
+                (0.0, 0.0, view.doc_w.max(1), view.doc_h.max(1))
+            }
         };
+
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if tw > max_dim || th > max_dim {
+            return Err(format!(
+                "multi-pass target {tw}x{th} exceeds max_texture_dimension_2d {max_dim}"
+            ));
+        }
 
         let ping_views = self.ensure_pingpong(device, tw, th);
         let dummy_base = self.base_dummy_view.clone();

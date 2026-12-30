@@ -1282,3 +1282,258 @@ fn gpu_18_layer_multi_pass_parity_vs_cpu_oracle() {
         );
     }
 }
+
+fn cpu_composite_at_doc_coord(layers: &[crita_render::LayerView<'_>], sx: i32, sy: i32) -> Rgba {
+    let mut acc = Rgba::TRANSPARENT;
+    if sx < 0 || sy < 0 {
+        return acc;
+    }
+    let (x, y) = (sx as usize, sy as usize);
+    for l in layers {
+        if !l.visible || l.opacity <= 0.0 || x >= l.image.width || y >= l.image.height {
+            continue;
+        }
+        let src = l.image.data[y * l.image.width + x];
+        let sa = (src.a * l.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        if sa <= 0.0 {
+            continue;
+        }
+        let op = l.blend.brush_op();
+        acc = if op == crita_brush_engine::BrushCompositeOp::Erase {
+            let out_a = (acc.a * (1.0 - sa)).clamp(0.0, 1.0);
+            if out_a <= f32::EPSILON {
+                Rgba::TRANSPARENT
+            } else {
+                Rgba {
+                    r: acc.r,
+                    g: acc.g,
+                    b: acc.b,
+                    a: out_a,
+                }
+            }
+        } else {
+            crita_brush_engine::blend_pixel_with_op(op, acc, src, sa)
+        };
+    }
+    acc
+}
+
+#[test]
+fn gpu_18_layer_multi_pass_fractional_pan_zoom_parity() {
+    let Some((device, queue)) = init_gpu() else {
+        return;
+    };
+    let (cw, ch) = (240usize, 192usize);
+    let blends = [
+        LayerBlend::Normal,
+        LayerBlend::Multiply,
+        LayerBlend::Screen,
+        LayerBlend::Overlay,
+        LayerBlend::Erase,
+        LayerBlend::ColorDodge,
+        LayerBlend::Hue,
+        LayerBlend::Normal,
+        LayerBlend::Lighten,
+        LayerBlend::Multiply,
+        LayerBlend::Screen,
+        LayerBlend::Overlay,
+        LayerBlend::Erase,
+        LayerBlend::ColorDodge,
+        LayerBlend::Hue,
+        LayerBlend::Normal,
+        LayerBlend::Overlay,
+        LayerBlend::Screen,
+    ];
+    let mut images = Vec::with_capacity(18);
+    for (i, _) in blends.iter().enumerate() {
+        let (w, h) = if i % 4 == 3 {
+            (cw + 40 - i * 3, ch + 20)
+        } else {
+            (cw + 120, ch + 80)
+        };
+        let mut img = varied_layer_image(w, h, (i as u32 + 3) * 29, true);
+        for (k, px) in img.data.iter_mut().enumerate() {
+            px.a = (px.a * 0.75).clamp(0.0, 0.95);
+            if k % 113 == 0 {
+                px.g = 1.0;
+            } else if k % 127 == 0 {
+                px.g = 0.0;
+            }
+        }
+        images.push(img);
+    }
+    let descs: Vec<GpuLayerDesc<'_>> = images
+        .iter()
+        .enumerate()
+        .map(|(i, image)| GpuLayerDesc {
+            id: (i + 1) as u64,
+            image,
+            opacity: [1.0, 0.55, 0.8, 0.4][i % 4],
+            visible: true,
+            blend: blends[i],
+        })
+        .collect();
+    let views = to_layer_views(&descs);
+
+    let mut comp = GpuLayerCompositor::new(&device, wgpu::TextureFormat::Rgba32Float);
+    for i in 0..images.len() {
+        comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(cw + 160, ch + 120));
+    }
+    let uploads: Vec<LayerUpload<'_>> = images
+        .iter()
+        .enumerate()
+        .map(|(i, image)| LayerUpload {
+            id: (i + 1) as u64,
+            image,
+        })
+        .collect();
+    comp.upload_dirty_tiles(&device, &queue, &uploads);
+
+    // 1.35x zoom (target px per doc px = 1.35 -> m = 1/1.35) with non-integer translation.
+    let m = 1.0f32 / 1.35f32;
+    for clip in [
+        Some([0.0, 0.0, cw as f32, ch as f32]),
+        Some([16.0, 24.0, 224.0, 176.0]),
+    ] {
+        let view = GpuViewParams {
+            target_format: wgpu::TextureFormat::Rgba32Float,
+            doc_w: cw as u32,
+            doc_h: ch as u32,
+            frag_to_doc: [m, 0.0, 0.0, m, 13.37, 27.63],
+            footprint: 1.0,
+            tap_n: 1,
+            paper: Some(Rgba::WHITE),
+            clip_rect: clip,
+        };
+        let frame = comp
+            .prepare_frame(&device, &queue, &descs, &view)
+            .expect("prepare_frame fractional pan/zoom 18 layers");
+        assert_eq!(frame.offscreen_pass_count(), 1);
+        let bytes = render_and_read_bytes(
+            &device,
+            &queue,
+            &frame,
+            wgpu::TextureFormat::Rgba32Float,
+            cw as u32,
+            ch as u32,
+        );
+
+        // Compare over the viewport region covered by integer-snapped origin/clip.
+        let (rx0, ry0, rx1, ry1) = match clip {
+            Some([cx0, cy0, cx1, cy1]) => (cx0 as usize, cy0 as usize, cx1 as usize, cy1 as usize),
+            None => (0, 0, cw, ch),
+        };
+        let mut max_err = 0.0f32;
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+                let doc_x =
+                    view.frag_to_doc[0] * fx + view.frag_to_doc[1] * fy + view.frag_to_doc[4];
+                let doc_y =
+                    view.frag_to_doc[2] * fx + view.frag_to_doc[3] * fy + view.frag_to_doc[5];
+                let px =
+                    cpu_composite_at_doc_coord(&views, doc_x.floor() as i32, doc_y.floor() as i32);
+                let want = [
+                    (px.r * px.a + (1.0 - px.a)).clamp(0.0, 1.0),
+                    (px.g * px.a + (1.0 - px.a)).clamp(0.0, 1.0),
+                    (px.b * px.a + (1.0 - px.a)).clamp(0.0, 1.0),
+                ];
+                let got = decode_pixel_f32(
+                    wgpu::TextureFormat::Rgba32Float,
+                    &bytes[(y * cw + x) * 16..(y * cw + x + 1) * 16],
+                );
+                for c in 0..3 {
+                    max_err = max_err.max((got[c] - want[c]).abs());
+                }
+            }
+        }
+        println!("fractional pan/zoom clip={clip:?}: 18-layer max abs err vs CPU = {max_err:.6}");
+        assert!(
+            max_err <= 2e-3,
+            "fractional pan/zoom clip {clip:?} max err {max_err} > 2e-3"
+        );
+    }
+}
+
+#[test]
+fn gpu_14_layer_high_zoom_8x_clip_allocates_bounded_pingpong() {
+    let Some((device, queue)) = init_gpu() else {
+        return;
+    };
+    let small_imgs: Vec<Image> = (0..14)
+        .map(|i| varied_layer_image(32, 32, (i as u32 + 1) * 11, true))
+        .collect();
+    let descs: Vec<GpuLayerDesc<'_>> = small_imgs
+        .iter()
+        .enumerate()
+        .map(|(i, image)| GpuLayerDesc {
+            id: (i + 1) as u64,
+            image,
+            opacity: 0.8,
+            visible: true,
+            blend: LayerBlend::Normal,
+        })
+        .collect();
+
+    let mut comp = GpuLayerCompositor::new(&device, wgpu::TextureFormat::Rgba32Float);
+    for i in 0..small_imgs.len() {
+        comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(32, 32));
+    }
+    let uploads: Vec<LayerUpload<'_>> = small_imgs
+        .iter()
+        .enumerate()
+        .map(|(i, image)| LayerUpload {
+            id: (i + 1) as u64,
+            image,
+        })
+        .collect();
+    comp.upload_dirty_tiles(&device, &queue, &uploads);
+
+    // A4 doc at 8x zoom: full projected doc spans ~19,840 x 28,064 target px (> 16,384 max_dim on some GPUs).
+    let view = GpuViewParams {
+        target_format: wgpu::TextureFormat::Rgba32Float,
+        doc_w: 2480,
+        doc_h: 3508,
+        frag_to_doc: [0.125, 0.0, 0.0, 0.125, 1200.0, 1700.0],
+        footprint: 1.0,
+        tap_n: 1,
+        paper: Some(Rgba::WHITE),
+        clip_rect: Some([0.0, 0.0, 640.0, 480.0]),
+    };
+    let frame = comp
+        .prepare_frame(&device, &queue, &descs, &view)
+        .expect("clipped 8x high-zoom multi-pass must succeed");
+    let pp = comp.pingpong_size().expect("pingpong allocated");
+    println!(
+        "8x high-zoom with 640x480 clip: ping-pong allocated = {pp:?}, offscreen passes = {}",
+        frame.offscreen_pass_count()
+    );
+    assert!(
+        pp.0 <= 641 && pp.1 <= 481,
+        "ping-pong {pp:?} not bounded by clip"
+    );
+
+    // Without a viewport clip, the projected doc target exceeds the 640x480 clip and
+    // still stays bounded by max_texture_dimension_2d (or errors cleanly via guard).
+    let unclipped = GpuViewParams {
+        clip_rect: None,
+        ..view
+    };
+    match comp.prepare_frame(&device, &queue, &descs, &unclipped) {
+        Ok(_) => {
+            let upp = comp.pingpong_size().unwrap();
+            assert!(
+                upp.0 <= device.limits().max_texture_dimension_2d
+                    && upp.1 <= device.limits().max_texture_dimension_2d
+            );
+        }
+        Err(e) => {
+            assert!(
+                e.contains("max_texture_dimension_2d"),
+                "unexpected error: {e}"
+            );
+            println!("unclipped 8x guard returned expected Err: {e}");
+        }
+    }
+}

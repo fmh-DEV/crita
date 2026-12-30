@@ -290,6 +290,12 @@ fn view_params_for_canvas_view(
             footprint,
             tap_n: 1,
             paper: Some(crita_brush_engine::Rgba::WHITE),
+            clip_rect: Some([
+                (view.rect.min.x * ppp).floor(),
+                (view.rect.min.y * ppp).floor(),
+                (view.rect.max.x * ppp).ceil(),
+                (view.rect.max.y * ppp).ceil(),
+            ]),
         }
         .area_filter(),
     )

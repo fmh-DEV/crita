@@ -371,7 +371,9 @@ fn fs_main_multi(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f3
     let flags = globals.info.w;
     var acc = vec4<f32>(0.0);
     if ((flags & 2u) != 0u) {
-        acc = textureLoad(base_tex, vec2<i32>(frag_pos.xy - m1.zw), 0);
+        let bd = vec2<i32>(textureDimensions(base_tex));
+        let bidx = clamp(vec2<i32>(frag_pos.xy - m1.zw), vec2<i32>(0), bd - vec2<i32>(1));
+        acc = textureLoad(base_tex, bidx, 0);
     }
     let n = globals.info.z;
     for (var i = 0u; i < n; i = i + 1u) {
