@@ -185,6 +185,7 @@ pub struct CritaApp {
     pub(crate) canvas_view: CanvasView,
     /// Dirty tracking/revision the craft `RasterSource` reads.
     pub(crate) canvas_damage: CanvasDamage,
+    pub(crate) gpu_canvas: crate::canvas_wgpu::CanvasGpuState,
     /// Box window (physical px) each display texel is averaged over when the
     /// view minifies, so a bilinear-minified sample reads an area average
     /// instead of a single texel and the AA ramp survives. `1` = off.
@@ -386,6 +387,10 @@ impl CritaApp {
             layers_ui: super::layers::LayersUiState::default(),
             canvas_view,
             canvas_damage: CanvasDamage::new(),
+            gpu_canvas: crate::canvas_wgpu::CanvasGpuState::new(
+                cc.wgpu_render_state.as_ref(),
+                (canvas_w, canvas_h),
+            ),
             prefilter: 1,
             defer_stroke_recompose: false,
             pending_stroke_dirty: None,
@@ -568,6 +573,8 @@ impl CritaApp {
         self.doc = preset;
         self.canvas = Image::new(w.max(1), h.max(1), Rgba::TRANSPARENT);
         self.document = crita_engine::Document::new(w.max(1), h.max(1), preset.dpi());
+        self.gpu_canvas
+            .invalidate_for_document(self.canvas.width, self.canvas.height);
         self.doc_io.dirty = false;
         self.layers_ui.clear_thumbs();
         self.history.clear();
@@ -625,24 +632,26 @@ impl CritaApp {
                 .colorsmudge
                 .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
         {
+            let t0 = Instant::now();
+            // When GPU display skipped CPU mirror recomposition, compute fresh CPU
+            // projection from current layers instead of cloning stale `self.canvas`.
+            let data = if self.gpu_canvas.cpu_stale {
+                self.compute_cpu_projection().data
+            } else {
+                self.canvas.data.clone()
+            };
             if perf_log_enabled() {
-                let t0 = Instant::now();
-                let data = self.canvas.data.clone();
-                let clone_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 eprintln!(
                     "[perf] overlay snapshot clone: {:.3}ms ({}x{} px)",
-                    clone_ms, self.canvas.width, self.canvas.height
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    self.canvas.width,
+                    self.canvas.height
                 );
-                return Some(crita_brush_engine::Image {
-                    width: self.canvas.width,
-                    height: self.canvas.height,
-                    data,
-                });
             }
             Some(crita_brush_engine::Image {
                 width: self.canvas.width,
                 height: self.canvas.height,
-                data: self.canvas.data.clone(),
+                data,
             })
         } else {
             None
@@ -719,6 +728,7 @@ impl CritaApp {
         if x < 0.0 || y < 0.0 || x >= self.canvas.width as f32 || y >= self.canvas.height as f32 {
             return;
         }
+        self.sync_cpu_canvas_mirror();
         let px = self.canvas.get(x as usize, y as usize);
         let over = |v: f32| (v * px.a + (1.0 - px.a)).clamp(0.0, 1.0);
         self.brush_color = Srgba {
@@ -1376,12 +1386,31 @@ impl CritaApp {
                 let prefilter = app.prefilter;
                 // The tool painted into the canvas above: the display reads the
                 // same pass's pixels with this pass's prefilter.
-                let source = CanvasSource::new(&app.canvas, &app.canvas_damage, prefilter);
-                let display = RasterDisplay::new(
-                    "canvas-display",
-                    &source as &dyn craft::ui::canvas::RasterSource,
-                );
-                let _ = display.show_at(ui, body.rect);
+                if app.gpu_canvas.gpu_usable_for_doc(&app.document) {
+                    let ms = app
+                        .gpu_canvas
+                        .sync_uploads_for_frame(&app.document, &app.layers_ui);
+                    app.comp_ms_window += ms;
+                    let doc = &app.document;
+                    let gpu = &mut app.gpu_canvas;
+                    crate::canvas_wgpu::paint_gpu_canvas_display(
+                        ui,
+                        body.rect,
+                        doc,
+                        gpu,
+                        app.pixels_per_point.max(1.0),
+                    );
+                } else {
+                    if app.gpu_canvas.cpu_stale {
+                        app.sync_cpu_canvas_mirror();
+                    }
+                    let source = CanvasSource::new(&app.canvas, &app.canvas_damage, prefilter);
+                    let display = RasterDisplay::new(
+                        "canvas-display",
+                        &source as &dyn craft::ui::canvas::RasterSource,
+                    );
+                    let _ = display.show_at(ui, body.rect);
+                }
             });
         }
         self.canvas_view = new_view;

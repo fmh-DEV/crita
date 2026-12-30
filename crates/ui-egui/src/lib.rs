@@ -10,6 +10,7 @@ pub mod asset_manager;
 pub mod brush_assets;
 pub mod brush_editor;
 pub mod canvas;
+pub(crate) mod canvas_wgpu;
 pub mod color_panel;
 pub mod i18n;
 pub mod panels;

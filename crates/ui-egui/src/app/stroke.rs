@@ -240,6 +240,7 @@ impl CritaApp {
             self.live_render_for_color = Some(self.brush_color);
         }
         if std::env::var_os("CRITA_DUMP").is_some() {
+            self.sync_cpu_canvas_mirror();
             dump_canvas(&self.canvas);
             request_window_dump(ctx);
         }

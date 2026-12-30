@@ -2018,6 +2018,7 @@ dependencies = [
  "crita-engine",
  "crita-input",
  "crita-render",
+ "crita-render-wgpu",
  "eframe",
  "egui_kittest",
  "fontdue",

@@ -127,6 +127,7 @@ impl CritaApp {
     }
 
     fn reset_canvas_and_history_for_new_doc(&mut self, w: usize, h: usize) {
+        self.gpu_canvas.invalidate_for_document(w, h);
         // Ensure display mirror matches document contents and dimensions.
         if self.canvas.width != w || self.canvas.height != h {
             self.canvas = Image::new(w, h, Rgba::TRANSPARENT);

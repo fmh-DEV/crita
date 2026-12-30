@@ -7,7 +7,7 @@ mod diagnostics;
 mod doc_io;
 mod dock;
 pub(crate) mod file_import;
-mod layers;
+pub(crate) mod layers;
 mod state;
 mod stroke;
 #[cfg(test)]

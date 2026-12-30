@@ -4,6 +4,7 @@
 //! segment). Every layer-tree mutation in the widget goes through
 //! `AppCommand`/`dispatch` (ADR-0026 rule 3).
 
+use crita_brush_engine::{Image, Rgba};
 use eframe::egui;
 
 use super::commands::AppCommand;
@@ -41,21 +42,25 @@ impl LayersUiState {
     }
 }
 
-fn layer_views<'a>(doc: &'a crita_engine::Document) -> Vec<crita_render::LayerView<'a>> {
+pub(crate) fn layer_blend_to_render(b: crita_engine::LayerBlendMode) -> crita_render::LayerBlend {
+    match b {
+        crita_engine::LayerBlendMode::Normal => crita_render::LayerBlend::Normal,
+        crita_engine::LayerBlendMode::Multiply => crita_render::LayerBlend::Multiply,
+        crita_engine::LayerBlendMode::Screen => crita_render::LayerBlend::Screen,
+        crita_engine::LayerBlendMode::Overlay => crita_render::LayerBlend::Overlay,
+        crita_engine::LayerBlendMode::Darken => crita_render::LayerBlend::Darken,
+        crita_engine::LayerBlendMode::Lighten => crita_render::LayerBlend::Lighten,
+    }
+}
+
+pub(crate) fn layer_views<'a>(doc: &'a crita_engine::Document) -> Vec<crita_render::LayerView<'a>> {
     doc.layers
         .iter()
         .map(|l| crita_render::LayerView {
             image: &l.image,
             opacity: l.opacity,
             visible: l.visible,
-            blend: match l.blend_mode {
-                crita_engine::LayerBlendMode::Normal => crita_render::LayerBlend::Normal,
-                crita_engine::LayerBlendMode::Multiply => crita_render::LayerBlend::Multiply,
-                crita_engine::LayerBlendMode::Screen => crita_render::LayerBlend::Screen,
-                crita_engine::LayerBlendMode::Overlay => crita_render::LayerBlend::Overlay,
-                crita_engine::LayerBlendMode::Darken => crita_render::LayerBlend::Darken,
-                crita_engine::LayerBlendMode::Lighten => crita_render::LayerBlend::Lighten,
-            },
+            blend: layer_blend_to_render(l.blend_mode),
         })
         .collect()
 }
@@ -96,6 +101,59 @@ impl CritaApp {
     /// document pixels) from the current layer stack, and marks that region
     /// damaged for display upload.
     pub(crate) fn recompose_display_rect(&mut self, rect: crita_engine::Rect) {
+        if self.gpu_canvas.is_gpu_enabled() {
+            let t0 = std::time::Instant::now();
+            let (w, h) = (self.canvas.width as i32, self.canvas.height as i32);
+            let x0 = rect.min[0].clamp(0, w);
+            let y0 = rect.min[1].clamp(0, h);
+            let x1 = (rect.max[0] + 1).clamp(0, w);
+            let y1 = (rect.max[1] + 1).clamp(0, h);
+            if x1 > x0 && y1 > y0 {
+                let d = DirtyRect {
+                    min: [x0 as usize, y0 as usize],
+                    max: [(x1 - 1) as usize, (y1 - 1) as usize],
+                };
+                self.canvas_damage.mark(d);
+                self.gpu_canvas.mark_rect(d);
+                self.comp_ms_window += t0.elapsed().as_secs_f64() * 1e3;
+            }
+            return;
+        }
+        self.recompose_cpu_mirror_rect(rect);
+    }
+
+    /// Lazily re-synchronizes `self.canvas` from current document layers when
+    /// GPU display skipped CPU recomposition. Zero work when mirror is fresh.
+    pub(crate) fn sync_cpu_canvas_mirror(&mut self) {
+        if !self.gpu_canvas.cpu_stale {
+            return;
+        }
+        let full = self.gpu_canvas.cpu_stale_full;
+        let rect = self.gpu_canvas.cpu_stale_rect;
+        self.gpu_canvas.cpu_stale = false;
+        self.gpu_canvas.cpu_stale_full = false;
+        self.gpu_canvas.cpu_stale_rect = None;
+        if full {
+            self.recompose_cpu_mirror_full();
+        } else if let Some(d) = rect {
+            self.recompose_cpu_mirror_rect(dirty_to_rect(d));
+        }
+    }
+
+    /// Fresh CPU composite of all layers into a new `Image` (does not mutate
+    /// `self.canvas`; used by `&self` readers such as OverlayMode snapshot).
+    pub(crate) fn compute_cpu_projection(&self) -> Image {
+        let views = layer_views(&self.document);
+        let mut out = Image::new(self.canvas.width, self.canvas.height, Rgba::TRANSPARENT);
+        crita_render::composite_layers_rect(
+            &views,
+            &mut out,
+            crita_render::PixelRect::of_size(self.canvas.width, self.canvas.height),
+        );
+        out
+    }
+
+    fn recompose_cpu_mirror_rect(&mut self, rect: crita_engine::Rect) {
         let (w, h) = (self.canvas.width as i32, self.canvas.height as i32);
         let x0 = rect.min[0].clamp(0, w);
         let y0 = rect.min[1].clamp(0, h);
@@ -123,6 +181,15 @@ impl CritaApp {
     }
 
     pub(crate) fn recompose_display_full(&mut self) {
+        if self.gpu_canvas.is_gpu_enabled() {
+            self.canvas_damage.mark_all(self.physical_size());
+            self.gpu_canvas.mark_full();
+            return;
+        }
+        self.recompose_cpu_mirror_full();
+    }
+
+    fn recompose_cpu_mirror_full(&mut self) {
         let (w, h) = (self.canvas.width, self.canvas.height);
         let views = layer_views(&self.document);
         let t0 = std::time::Instant::now();

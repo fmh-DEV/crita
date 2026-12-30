@@ -13,6 +13,7 @@ parallel = ["crita-brush-engine/parallel", "crita-render/parallel"]
 crita-brush-engine = { path = "../brush-engine" }
 crita-input = { path = "../input" }
 crita-render = { path = "../render" }
+crita-render-wgpu = { path = "../render-wgpu" }
 crita-engine = { path = "../engine" }
 crita-assets = { path = "../assets" }
 # ADR-0007: dock manager and app runtime come from craft (pinned rev in the
