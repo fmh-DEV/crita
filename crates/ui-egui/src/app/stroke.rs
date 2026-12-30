@@ -98,6 +98,7 @@ impl CritaApp {
             self.color_history.insert(0, c);
             self.color_history.truncate(16);
         }
+        self.prepare_overlay_projection_mirror();
         let brush = self.current_brush();
         // The recorded command carries the PHYSICAL brush (size/device_scale/
         // stabilization), so replay is deterministic regardless of DPI.
@@ -259,6 +260,7 @@ impl CritaApp {
     /// and parameters (Pixel or ColorSmudge). No-op when idle/none.
     pub(crate) fn rerender_live_stroke(&mut self) {
         self.sync_tools_color();
+        self.prepare_overlay_projection_mirror();
         let op = self.current_brush();
         let smoothing = self.physical_smoothing();
         let reach = self.dirty_radius();

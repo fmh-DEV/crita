@@ -209,8 +209,14 @@ impl CanvasGpuState {
                         crita_render::PixelRect::of_size(l.image.width, l.image.height),
                     );
                 } else if let Some(pr) = dirty_pixel_rect {
-                    if l.id == active_layer || rev_changed {
+                    if l.id == active_layer {
                         comp.mark_layer_dirty(l.id.0, dirty_to_pixel_rect(pr));
+                    } else if rev_changed {
+                        // A non-active layer's rev may reflect edits outside `pr`.
+                        comp.mark_layer_dirty(
+                            l.id.0,
+                            crita_render::PixelRect::of_size(l.image.width, l.image.height),
+                        );
                     }
                 }
             }
@@ -383,5 +389,79 @@ mod tests {
         // OverlayMode projection snapshot also returns fresh projection when stale.
         app.gpu_canvas.mark_full();
         assert!(app.gpu_canvas.cpu_stale);
+    }
+
+    #[test]
+    fn pick_at_reads_fresh_pixel_when_stale_without_clearing_stale_flag() {
+        use crita_brush_engine::Rgba;
+        let ctx = eframe::egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = crate::app::CritaApp::with_decision(&cc, crate::window::decide());
+        let w = app.document.width;
+        let h = app.document.height;
+        let (ix, iy) = (w / 2, h / 2);
+        // Layer 0 bottom and active layer: modify active layer AFTER dirty mark so
+        // `self.canvas` mirror is stale relative to document.
+        app.gpu_canvas.mark_rect(crate::canvas::DirtyRect {
+            min: [0, 0],
+            max: [w - 1, h - 1],
+        });
+        assert!(app.gpu_canvas.cpu_stale);
+        let target = Rgba {
+            r: 0.8,
+            g: 0.3,
+            b: 0.2,
+            a: 1.0,
+        };
+        app.document.active_layer_mut().image.data[iy * w + ix] = target;
+        app.pick_at((ix as f32 + 0.5, iy as f32 + 0.5));
+        assert!(
+            app.gpu_canvas.cpu_stale,
+            "pick_at must not trigger full mirror sync when stale"
+        );
+        let over = |v: f32| (v * target.a + (1.0 - target.a)).clamp(0.0, 1.0);
+        assert_eq!(app.brush_color.r.to_bits(), over(target.r).to_bits());
+        assert_eq!(app.brush_color.g.to_bits(), over(target.g).to_bits());
+        assert_eq!(app.brush_color.b.to_bits(), over(target.b).to_bits());
+    }
+
+    #[test]
+    fn prepare_overlay_projection_mirror_only_syncs_when_overlay_mode_on() {
+        let ctx = eframe::egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = crate::app::CritaApp::with_decision(&cc, crate::window::decide());
+        let w = app.document.width;
+        app.gpu_canvas.mark_rect(crate::canvas::DirtyRect {
+            min: [0, 0],
+            max: [w - 1, app.document.height - 1],
+        });
+        app.prepare_overlay_projection_mirror();
+        assert!(
+            app.gpu_canvas.cpu_stale,
+            "OverlayMode OFF must leave cpu_stale untouched"
+        );
+
+        app.tools.engine_id = "colorsmudge".to_owned();
+        app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
+            krita_engine: true,
+            overlay_mode: true,
+            ..Default::default()
+        });
+        app.prepare_overlay_projection_mirror();
+        assert!(
+            !app.gpu_canvas.cpu_stale,
+            "OverlayMode ON must sync and clear cpu_stale"
+        );
+        // Subsequent snapshot just clones clean self.canvas without dirty work.
+        let snap = app
+            .overlay_projection_snapshot_for(&app.tools)
+            .expect("overlay snapshot");
+        assert_eq!(snap.data.len(), app.canvas.data.len());
+        for (a, b) in snap.data.iter().zip(&app.canvas.data) {
+            assert_eq!(
+                (a.r.to_bits(), a.a.to_bits()),
+                (b.r.to_bits(), b.a.to_bits())
+            );
+        }
     }
 }

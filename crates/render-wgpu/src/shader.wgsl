@@ -72,7 +72,6 @@ fn sample_layer(slot: u32, doc_xy: vec2<f32>, lp: LayerParams) -> vec4<f32> {
         return load_global(slot, i32(floor(doc_xy.x)), i32(floor(doc_xy.y)), lp);
     }
     let half = 0.5 * footprint;
-    let step = footprint / f32(tap_n);
     var pr = 0.0;
     var pg = 0.0;
     var pb = 0.0;

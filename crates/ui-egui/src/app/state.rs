@@ -623,6 +623,17 @@ impl CritaApp {
     /// when the active brush is a Krita-engine ColorSmudge with `OverlayMode`
     /// (`MergedPaint`) enabled (`KisColorSmudgeStrategyWithOverlay.cpp:26-33`
     /// reads `image->projection()`). `None` — zero clone/allocation — otherwise.
+    pub(crate) fn prepare_overlay_projection_mirror(&mut self) {
+        if self.tools.engine_id == "colorsmudge"
+            && self
+                .tools
+                .colorsmudge
+                .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
+        {
+            self.sync_cpu_canvas_mirror();
+        }
+    }
+
     pub(crate) fn overlay_projection_snapshot_for(
         &self,
         tools: &crita_engine::ToolState,
@@ -632,15 +643,17 @@ impl CritaApp {
                 .colorsmudge
                 .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
         {
-            let t0 = Instant::now();
+            let t0 = perf_log_enabled().then(Instant::now);
             // When GPU display skipped CPU mirror recomposition, compute fresh CPU
             // projection from current layers instead of cloning stale `self.canvas`.
+            // Stroke callers run `prepare_overlay_projection_mirror()` first so
+            // `cpu_stale` is already false and only dirty rects are synced.
             let data = if self.gpu_canvas.cpu_stale {
                 self.compute_cpu_projection().data
             } else {
                 self.canvas.data.clone()
             };
-            if perf_log_enabled() {
+            if let Some(t0) = t0 {
                 eprintln!(
                     "[perf] overlay snapshot clone: {:.3}ms ({}x{} px)",
                     t0.elapsed().as_secs_f64() * 1000.0,
@@ -728,8 +741,13 @@ impl CritaApp {
         if x < 0.0 || y < 0.0 || x >= self.canvas.width as f32 || y >= self.canvas.height as f32 {
             return;
         }
-        self.sync_cpu_canvas_mirror();
-        let px = self.canvas.get(x as usize, y as usize);
+        let (ix, iy) = (x as usize, y as usize);
+        let px = if self.gpu_canvas.cpu_stale {
+            let views = super::layers::layer_views(&self.document);
+            crita_render::composite_pixel_at(&views, ix, iy)
+        } else {
+            self.canvas.get(ix, iy)
+        };
         let over = |v: f32| (v * px.a + (1.0 - px.a)).clamp(0.0, 1.0);
         self.brush_color = Srgba {
             r: over(px.r),

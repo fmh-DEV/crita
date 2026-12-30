@@ -45,8 +45,10 @@ pub struct LayerView<'a> {
     pub blend: LayerBlend,
 }
 
-#[cfg(test)]
-fn composite_pixel(layers: &[LayerView<'_>], x: usize, y: usize) -> Rgba {
+/// Composites a single pixel `(x, y)` bottom-to-top using the exact same math
+/// as `composite_layers_rect` with zero heap allocation (ideal for eyedropper).
+#[inline]
+pub fn composite_pixel_at(layers: &[LayerView<'_>], x: usize, y: usize) -> Rgba {
     let mut acc = Rgba::TRANSPARENT;
     for l in layers {
         if !l.visible || l.opacity <= 0.0 || x >= l.image.width || y >= l.image.height {
@@ -184,7 +186,7 @@ fn composite_rows(
 
 /// Recomputes `out` pixels inside `region` (exclusive `x1`/`y1`) from the layer
 /// stack; pixels outside `region` are left untouched. Parallel band evaluation
-/// runs the exact same per-pixel `composite_pixel`, so output is bit-identical
+/// runs the exact same per-pixel `composite_pixel_at`, so output is bit-identical
 /// to the serial loop regardless of thread count.
 pub fn composite_layers_rect(layers: &[LayerView<'_>], out: &mut Image, region: PixelRect) {
     let x0 = region.x0.max(0).min(out.width as i32) as usize;
@@ -563,7 +565,7 @@ mod tests {
                     for x in 0..cw {
                         let got = out.data[y * cw + x];
                         if x >= x0 && x < x1 && y >= y0 && y < y1 {
-                            let want = composite_pixel(&layers, x, y);
+                            let want = composite_pixel_at(&layers, x, y);
                             assert_px_bits_eq(
                                 got,
                                 want,
@@ -593,7 +595,7 @@ mod tests {
         for y in 0..ch {
             for x in 0..cw {
                 let want = if (5..120).contains(&x) && (7..60).contains(&y) {
-                    composite_pixel(&hidden, x, y)
+                    composite_pixel_at(&hidden, x, y)
                 } else {
                     Rgba::rgb(0.5, 0.4, 0.3)
                 };
