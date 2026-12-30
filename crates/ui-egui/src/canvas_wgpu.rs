@@ -454,12 +454,18 @@ mod tests {
             !app.gpu_canvas.cpu_stale,
             "OverlayMode ON must sync and clear cpu_stale"
         );
-        // Subsequent snapshot just clones clean self.canvas without dirty work.
+        // Subsequent snapshot reads clean self.canvas without dirty work: over
+        // default white paper it is opaque; with paper = None it is an exact clone.
         let snap = app
             .overlay_projection_snapshot_for(&app.tools)
             .expect("overlay snapshot");
         assert_eq!(snap.data.len(), app.canvas.data.len());
-        for (a, b) in snap.data.iter().zip(&app.canvas.data) {
+        assert!(snap.data.iter().all(|p| p.a.to_bits() == 1.0f32.to_bits()));
+        app.document.paper = None;
+        let transparent_snap = app
+            .overlay_projection_snapshot_for(&app.tools)
+            .expect("overlay snapshot");
+        for (a, b) in transparent_snap.data.iter().zip(&app.canvas.data) {
             assert_eq!(
                 (a.r.to_bits(), a.a.to_bits()),
                 (b.r.to_bits(), b.a.to_bits())

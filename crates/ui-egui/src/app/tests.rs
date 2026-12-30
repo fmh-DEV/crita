@@ -1136,6 +1136,177 @@ mod command_tests {
         let _ = std::fs::remove_file(dump_dir().join(format!("{stem}.ppm")));
         let _ = std::fs::remove_file(dump_dir().join(format!("{stem}.png")));
     }
+
+    fn overlay_tools(app: &mut CritaApp) {
+        app.tools.engine_id = "colorsmudge".to_owned();
+        app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
+            krita_engine: true,
+            overlay_mode: true,
+            mode: crita_brush_engine::SmudgeMode::Smearing,
+            ..crita_brush_engine::ColorSmudgeParams::default()
+        });
+    }
+
+    #[test]
+    fn overlay_snapshot_parity_between_stale_and_warm_mirror() {
+        use crita_engine::LayerBlendMode;
+        let mut app = make();
+        app.document = crita_engine::Document::new(8, 8, 72);
+        app.canvas = Image::new(8, 8, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.dispatch(AppCommand::AddLayer);
+        overlay_tools(&mut app);
+
+        for ix in 0..8 {
+            for iy in 0..8 {
+                let p = if (ix + iy) % 2 == 0 {
+                    Rgba {
+                        r: 0.25,
+                        g: 0.5,
+                        b: 0.75,
+                        a: 0.5,
+                    }
+                } else {
+                    Rgba {
+                        r: 0.5,
+                        g: 0.25,
+                        b: 1.0,
+                        a: 1.0,
+                    }
+                };
+                app.document.layers[0].image.data[iy * 8 + ix] = p;
+                if ix % 4 == 0 {
+                    app.document.layers[1].image.data[iy * 8 + ix] = Rgba {
+                        r: 0.125,
+                        g: 0.5,
+                        b: 0.25,
+                        a: 1.0,
+                    };
+                }
+            }
+        }
+
+        let tint = Rgba {
+            r: 0.5,
+            g: 0.75,
+            b: 1.0,
+            a: 1.0,
+        };
+        for (paper, bottom_blend) in [
+            (Some(Rgba::WHITE), LayerBlendMode::Normal),
+            (Some(Rgba::WHITE), LayerBlendMode::Multiply),
+            (None, LayerBlendMode::Normal),
+            (Some(Rgba::WHITE), LayerBlendMode::Overlay),
+            (Some(tint), LayerBlendMode::Multiply),
+        ] {
+            app.document.paper = paper;
+            app.document.layers[0].blend_mode = bottom_blend;
+            app.gpu_canvas.cpu_stale = true;
+            app.gpu_canvas.cpu_stale_full = true;
+            let stale = app
+                .overlay_projection_snapshot_for(&app.tools)
+                .expect("overlay mode snapshot");
+            assert!(app.gpu_canvas.cpu_stale);
+            app.sync_cpu_canvas_mirror();
+            assert!(!app.gpu_canvas.cpu_stale);
+            let warm = app
+                .overlay_projection_snapshot_for(&app.tools)
+                .expect("overlay mode snapshot");
+            assert_eq!(
+                stale.data, warm.data,
+                "paper={paper:?} bottom_blend={bottom_blend:?} must match on stale and warm paths"
+            );
+            if paper == Some(Rgba::WHITE) && bottom_blend == LayerBlendMode::Normal {
+                assert!(
+                    (warm.data[0].a - 1.0).abs() < 1e-6,
+                    "paper makes canvas opaque"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn set_paper_command_is_undoable_and_redoable() {
+        let mut app = make();
+        app.document = crita_engine::Document::new(8, 8, 72);
+        app.canvas = Image::new(8, 8, Rgba::TRANSPARENT);
+        app.history.clear();
+        assert_eq!(app.document.paper, Some(Rgba::WHITE));
+        app.doc_io.dirty = false;
+
+        app.dispatch(AppCommand::SetPaper(None));
+        assert_eq!(app.document.paper, None);
+        assert!(app.doc_io.dirty);
+        assert!(app.history.can_undo());
+
+        app.dispatch(AppCommand::Undo);
+        assert_eq!(app.document.paper, Some(Rgba::WHITE));
+        app.dispatch(AppCommand::Redo);
+        assert_eq!(app.document.paper, None);
+
+        app.dispatch(AppCommand::SetPaper(None));
+        app.dispatch(AppCommand::Undo);
+        assert_eq!(
+            app.document.paper,
+            Some(Rgba::WHITE),
+            "dispatching the current paper value is a no-op and adds no history entry"
+        );
+
+        let mut edit = crita_engine::LayerTreeEdit::SetPaper {
+            before: None,
+            after: Some(Rgba::WHITE),
+        };
+        let mut doc = crita_engine::Document::new(4, 4, 72);
+        doc.paper = None;
+        edit.apply(&mut doc);
+        assert_eq!(doc.paper, Some(Rgba::WHITE));
+        edit.revert(&mut doc);
+        assert_eq!(doc.paper, None);
+    }
+
+    #[test]
+    fn pick_at_transparent_paper_picks_pure_color_and_skips_clear_pixels() {
+        let mut app = make();
+        app.document = crita_engine::Document::new(8, 8, 72);
+        app.canvas = Image::new(8, 8, Rgba::TRANSPARENT);
+        app.document.paper = None;
+        let semi = Rgba {
+            r: 0.2,
+            g: 0.6,
+            b: 0.4,
+            a: 0.5,
+        };
+        app.document.active_layer_mut().image.data[3 * 8 + 5] = semi;
+
+        for stale in [true, false] {
+            app.gpu_canvas.cpu_stale = stale;
+            app.gpu_canvas.cpu_stale_full = stale;
+            if !stale {
+                app.recompose_display_full();
+                assert!(!app.gpu_canvas.cpu_stale);
+            }
+            let sentinel = Srgba {
+                r: 0.11,
+                g: 0.22,
+                b: 0.33,
+                a: 1.0,
+            };
+            app.brush_color = sentinel;
+            app.pick_at((2.5, 3.5));
+            assert_eq!(app.brush_color.r.to_bits(), sentinel.r.to_bits());
+            assert_eq!(app.brush_color.g.to_bits(), sentinel.g.to_bits());
+            assert_eq!(app.brush_color.b.to_bits(), sentinel.b.to_bits());
+
+            app.pick_at((5.5, 3.5));
+            assert_eq!(app.brush_color.r.to_bits(), semi.r.to_bits());
+            assert_eq!(app.brush_color.g.to_bits(), semi.g.to_bits());
+            assert_eq!(app.brush_color.b.to_bits(), semi.b.to_bits());
+            assert_eq!(app.brush_color.a.to_bits(), 1.0f32.to_bits());
+            if stale {
+                assert!(app.gpu_canvas.cpu_stale, "pick_at must not clear cpu_stale");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -650,6 +650,35 @@ impl CritaApp {
             // `cpu_stale` is already false and only dirty rects are synced.
             let data = if self.gpu_canvas.cpu_stale {
                 self.compute_cpu_projection().data
+            } else if let Some(paper) = self.document.paper {
+                use crita_engine::LayerBlendMode;
+                let bottom_blend = self
+                    .document
+                    .layers
+                    .iter()
+                    .find(|l| l.visible && l.opacity > 0.0)
+                    .map(|l| l.blend_mode);
+                let fast_over_paper = match bottom_blend {
+                    None | Some(LayerBlendMode::Normal) => true,
+                    Some(LayerBlendMode::Multiply) => paper == crita_brush_engine::Rgba::WHITE,
+                    _ => false,
+                };
+                if fast_over_paper {
+                    self.canvas
+                        .data
+                        .iter()
+                        .map(|&px| {
+                            crita_brush_engine::blend_pixel_with_op(
+                                crita_brush_engine::BrushCompositeOp::Normal,
+                                paper,
+                                px,
+                                px.a.clamp(0.0, 1.0),
+                            )
+                        })
+                        .collect()
+                } else {
+                    self.compute_cpu_projection().data
+                }
             } else {
                 self.canvas.data.clone()
             };
@@ -733,8 +762,9 @@ impl CritaApp {
         s
     }
 
-    /// Eyedropper tool: copies the visible canvas colour under `pos` (the
-    /// canvas is shown over white, so transparent paper reads as white).
+    /// Eyedropper tool: copies the visible canvas colour under `pos`. Over an
+    /// opaque document paper the layer composite is sampled over that paper;
+    /// with transparent paper it picks the pure layer RGB (never the checker).
     pub(crate) fn pick_at(&mut self, pos: (f32, f32)) {
         let x = pos.0.floor();
         let y = pos.1.floor();
@@ -750,26 +780,31 @@ impl CritaApp {
         } else {
             self.canvas.get(ix, iy)
         };
-        // With `paper == None` (transparent paper) sample over the same 8x8
-        // checkerboard squares shown on canvas, so eyedropper matches visuals.
-        let (br, bg, bb) = match self.document.paper {
-            Some(p) => (p.r, p.g, p.b),
+        match self.document.paper {
+            Some(p) => {
+                let over =
+                    |v: f32, b: f32| (v * layer_px.a + b * (1.0 - layer_px.a)).clamp(0.0, 1.0);
+                self.brush_color = Srgba {
+                    r: over(layer_px.r, p.r),
+                    g: over(layer_px.g, p.g),
+                    b: over(layer_px.b, p.b),
+                    a: 1.0,
+                };
+            }
             None => {
-                let odd = ((ix / 8) + (iy / 8)) % 2 == 1;
-                if odd {
-                    (0.78, 0.78, 0.78)
-                } else {
-                    (0.88, 0.88, 0.88)
+                // On transparent paper, never pick the display checkerboard grey:
+                // keep the pure straight-alpha layer color, and leave brush_color
+                // untouched on fully transparent pixels.
+                if layer_px.a > f32::EPSILON {
+                    self.brush_color = Srgba {
+                        r: layer_px.r.clamp(0.0, 1.0),
+                        g: layer_px.g.clamp(0.0, 1.0),
+                        b: layer_px.b.clamp(0.0, 1.0),
+                        a: 1.0,
+                    };
                 }
             }
-        };
-        let over = |v: f32, b: f32| (v * layer_px.a + b * (1.0 - layer_px.a)).clamp(0.0, 1.0);
-        self.brush_color = Srgba {
-            r: over(layer_px.r, br),
-            g: over(layer_px.g, bg),
-            b: over(layer_px.b, bb),
-            a: 1.0,
-        };
+        }
     }
 
     /// Runs any native-import request the brush editor queued this frame (its

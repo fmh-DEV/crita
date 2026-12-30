@@ -418,13 +418,12 @@ impl CritaApp {
                 let mut has_paper = self.document.paper.is_some();
                 let label = crate::i18n::t("Paper");
                 if ui.checkbox(&mut has_paper, label).changed() {
-                    self.document.paper = if has_paper {
+                    let next = if has_paper {
                         Some(crita_brush_engine::Rgba::WHITE)
                     } else {
                         None
                     };
-                    self.recompose_display_full();
-                    self.doc_io.dirty = true;
+                    self.dispatch(AppCommand::SetPaper(next));
                 }
                 ui.weak("0 MB");
             });

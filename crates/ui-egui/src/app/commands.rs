@@ -58,6 +58,8 @@ pub enum AppCommand {
     SetLayerName(crita_engine::LayerId, String),
     /// Lock/unlock pixel edits on a layer (undoable).
     SetLayerLocked(crita_engine::LayerId, bool),
+    /// Set document paper background (`None` = transparent paper) (undoable).
+    SetPaper(Option<crita_brush_engine::Rgba>),
     /// Merge the active layer down into the layer directly below it (undoable).
     MergeDown,
     /// Switch document preset — guarded by unsaved-changes confirmation.
@@ -277,6 +279,14 @@ impl CritaApp {
                             after,
                         });
                     }
+                }
+            }
+            AppCommand::SetPaper(after) => {
+                if self.document.paper != after {
+                    self.apply_layer_edit(crita_engine::LayerTreeEdit::SetPaper {
+                        before: self.document.paper,
+                        after,
+                    });
                 }
             }
             AppCommand::MergeDown => {

@@ -332,6 +332,10 @@ pub enum LayerTreeEdit {
         before: bool,
         after: bool,
     },
+    SetPaper {
+        before: Option<Rgba>,
+        after: Option<Rgba>,
+    },
     /// Merges `source_id` into `target_id` and removes `source_id` from the
     /// stack. Target keeps its name/opacity/blend/visibility; merged pixels
     /// blend source onto target pixels using source's opacity/blend mode.
@@ -447,6 +451,9 @@ impl LayerTreeEdit {
                 if let Some(l) = doc.layer_mut(*layer_id) {
                     l.locked = *after;
                 }
+            }
+            LayerTreeEdit::SetPaper { after, .. } => {
+                doc.paper = *after;
             }
             LayerTreeEdit::MergeDown {
                 target_id,
@@ -584,6 +591,9 @@ impl LayerTreeEdit {
                 if let Some(l) = doc.layer_mut(*layer_id) {
                     l.locked = *before;
                 }
+            }
+            LayerTreeEdit::SetPaper { before, .. } => {
+                doc.paper = *before;
             }
             LayerTreeEdit::MergeDown {
                 target_id,
