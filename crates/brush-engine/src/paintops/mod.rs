@@ -301,7 +301,7 @@ impl StrokeState {
     /// por dab, com a pressão do ponto atual). A elipse é resolvida a cada
     /// passo — com `step_x == step_y` vira o círculo (isotrópico).
     ///
-    /// Note: see `line_to_aniso_dyn_rot` for the rotated ellipse variant.
+    /// Delegates to the rotated ellipse walker with `rot_rad = 0.0`.
     pub fn line_to_aniso_dyn(
         &mut self,
         step0_x: f32,
@@ -310,11 +310,33 @@ impl StrokeState {
         y: f32,
         mut dab: impl FnMut(f32, f32) -> (f32, f32),
     ) {
+        self.line_to_aniso_dyn_rot(step0_x, step0_y, 0.0, x, y, move |dx, dy| {
+            let (nsx, nsy) = dab(dx, dy);
+            (nsx, nsy, 0.0)
+        });
+    }
+
+    /// Dynamic per-dab spacing on a rotated ellipse (Krita
+    /// `KisDistanceInformation::getNextPointPositionAnisotropic` with
+    /// `KisSpacingInformation::rotation` updated per dab).
+    ///
+    /// `dab` returns `(step_x, step_y, rot_rad)` for the next step from that dab.
+    /// `acc_xy` is stored in world coordinates and rotated by `rot_rad` only to
+    /// solve the ellipse; `rot_rad == 0.0` steps run bit-identically to the
+    /// original unrotated walker.
+    pub fn line_to_aniso_dyn_rot(
+        &mut self,
+        step0_x: f32,
+        step0_y: f32,
+        rot0_rad: f32,
+        x: f32,
+        y: f32,
+        mut dab: impl FnMut(f32, f32) -> (f32, f32, f32),
+    ) {
         let (mut sx, mut sy) = (step0_x.max(0.5), step0_y.max(0.5));
+        let mut rot_rad = rot0_rad;
         let (mut lx, mut ly) = match self.last {
             None => {
-                // Primeiro ponto do traço: um dab na origem; o espaçamento
-                // devolvido vale para o próximo segmento.
                 dab(x, y);
                 self.last = Some((x, y));
                 self.acc_xy = (0.0, 0.0);
@@ -332,31 +354,44 @@ impl StrokeState {
             }
             guard += 1;
             let (a_rev, b_rev) = (1.0 / sx, 1.0 / sy);
-            let (ax, ay) = self.acc_xy;
+            let (wx, wy) = self.acc_xy;
+            let (ax, ay, ldx, ldy) = if rot_rad != 0.0 {
+                let (sin, cos) = rot_rad.sin_cos();
+                (
+                    cos * wx - sin * wy,
+                    sin * wx + cos * wy,
+                    cos * dx - sin * dy,
+                    sin * dx + cos * dy,
+                )
+            } else {
+                (wx, wy, dx, dy)
+            };
             let gamma = (ax * a_rev) * (ax * a_rev) + (ay * b_rev) * (ay * b_rev) - 1.0;
             if gamma >= 0.0 {
-                let (nsx, nsy) = dab(lx, ly);
+                let (nsx, nsy, nrot) = dab(lx, ly);
                 sx = nsx.max(0.5);
                 sy = nsy.max(0.5);
+                rot_rad = nrot;
                 self.acc_xy = (0.0, 0.0);
                 continue;
             }
-            let alpha = (dx * a_rev) * (dx * a_rev) + (dy * b_rev) * (dy * b_rev);
-            let beta = ax * dx * a_rev * a_rev + ay * dy * b_rev * b_rev;
+            let alpha = (ldx * a_rev) * (ldx * a_rev) + (ldy * b_rev) * (ldy * b_rev);
+            let beta = ax * ldx * a_rev * a_rev + ay * ldy * b_rev * b_rev;
             let d4 = beta * beta - alpha * gamma;
             if d4 < 0.0 || alpha <= 1e-12 {
-                self.acc_xy = (ax + dx, ay + dy);
+                self.acc_xy = (wx + dx, wy + dy);
                 break;
             }
             let k = (-beta + d4.sqrt()) / alpha;
             if !(0.0..=1.0).contains(&k) {
-                self.acc_xy = (ax + dx, ay + dy);
+                self.acc_xy = (wx + dx, wy + dy);
                 break;
             }
             let (nx, ny) = (lx + dx * k, ly + dy * k);
-            let (nsx, nsy) = dab(nx, ny);
+            let (nsx, nsy, nrot) = dab(nx, ny);
             sx = nsx.max(0.5);
             sy = nsy.max(0.5);
+            rot_rad = nrot;
             self.acc_xy = (0.0, 0.0);
             lx = nx;
             ly = ny;
@@ -565,5 +600,140 @@ mod tests {
                 "position drift {a:?} vs {b:?}"
             );
         }
+    }
+
+    #[test]
+    fn aniso_dyn_rot_steps_short_axis_on_h_v_d45_dm45_and_long_on_perp() {
+        let cases = [
+            ("H", 0.0, (600.0, 0.0), 12.09f32),
+            ("V", 1.5 * std::f32::consts::PI, (0.0, 600.0), 12.09f32),
+            (
+                "D45",
+                1.75 * std::f32::consts::PI,
+                (424.26407, 424.26407),
+                12.09f32,
+            ),
+            (
+                "D-45",
+                std::f32::consts::FRAC_PI_4,
+                (424.26407, -424.26407),
+                12.09f32,
+            ),
+            ("long", std::f32::consts::FRAC_PI_2, (600.0, 0.0), 20.8f32),
+        ];
+        for (label, rot, (x1, y1), want_step) in cases {
+            let mut s = StrokeState::default();
+            let mut pts = Vec::new();
+            s.line_to_aniso_dyn_rot(12.09, 20.8, rot, 0.0, 0.0, |x, y| {
+                pts.push((x, y));
+                (12.09, 20.8, rot)
+            });
+            s.line_to_aniso_dyn_rot(12.09, 20.8, rot, x1, y1, |x, y| {
+                pts.push((x, y));
+                (12.09, 20.8, rot)
+            });
+            assert!(pts.len() > 20, "{label}: dabs {}", pts.len());
+            for w in pts.windows(2) {
+                let d = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+                assert!(
+                    (d - want_step).abs() < 0.02,
+                    "{label}: step {d} != {want_step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aniso_dyn_rot_zero_is_bit_identical_to_line_to_aniso_dyn() {
+        let mut ca = StrokeState::default();
+        let mut cb = StrokeState::default();
+        let mut va = Vec::new();
+        let mut vb = Vec::new();
+        for i in 0..=30 {
+            let (x, y) = (i as f32 * 8.7, (i as f32 * 0.4).sin() * 19.0);
+            ca.line_to_aniso_dyn(7.0, 3.5, x, y, |px, py| {
+                va.push((px, py));
+                (7.0, 3.5)
+            });
+            cb.line_to_aniso_dyn_rot(7.0, 3.5, 0.0, x, y, |px, py| {
+                vb.push((px, py));
+                (7.0, 3.5, 0.0)
+            });
+        }
+        assert_eq!(va, vb);
+    }
+
+    #[test]
+    fn aniso_dyn_rot_dynamic_rotation_change_and_multisegment_consistency() {
+        // rot transitions from 0 to PI/2 after halfway along a 45-degree ray.
+        let mut s = StrokeState::default();
+        let mut pts = Vec::new();
+        s.line_to_aniso_dyn_rot(12.0, 6.0, 0.0, 0.0, 0.0, |x, y| {
+            pts.push((x, y));
+            let next_rot = if x > 150.0 {
+                std::f32::consts::FRAC_PI_2
+            } else {
+                0.0
+            };
+            (12.0, 6.0, next_rot)
+        });
+        s.line_to_aniso_dyn_rot(12.0, 6.0, 0.0, 400.0, 400.0, |x, y| {
+            pts.push((x, y));
+            let next_rot = if x > 150.0 {
+                std::f32::consts::FRAC_PI_2
+            } else {
+                0.0
+            };
+            (12.0, 6.0, next_rot)
+        });
+        assert!(
+            pts.len() > 15,
+            "dabs emitted across rotation change: {}",
+            pts.len()
+        );
+        for w in pts.windows(2) {
+            assert!(
+                w[1].0 >= w[0].0 - 1e-4 && w[1].1 >= w[0].1 - 1e-4,
+                "monotonic progress: {w:?}"
+            );
+        }
+
+        // Multi-segment consistency with constant rotated ellipse.
+        let rot = 1.75 * std::f32::consts::PI;
+        let mut one = StrokeState::default();
+        let mut many = StrokeState::default();
+        let mut p1 = Vec::new();
+        let mut p2 = Vec::new();
+        one.line_to_aniso_dyn_rot(12.09, 20.8, rot, 0.0, 0.0, |_, _| (12.09, 20.8, rot));
+        one.line_to_aniso_dyn_rot(12.09, 20.8, rot, 424.26407, 424.26407, |x, y| {
+            p1.push((x, y));
+            (12.09, 20.8, rot)
+        });
+        let mut p0 = Vec::new();
+        many.line_to_aniso_dyn_rot(12.09, 20.8, rot, 0.0, 0.0, |x, y| {
+            p0.push((x, y));
+            (12.09, 20.8, rot)
+        });
+        for i in 1..=41 {
+            let d = if i == 41 {
+                600.0
+            } else {
+                600.0 * (i as f32 / 41.0) + (i as f32 * 0.29).cos() * 0.5
+            };
+            let s = d / 2.0f32.sqrt();
+            many.line_to_aniso_dyn_rot(12.09, 20.8, rot, s, s, |x, y| {
+                p2.push((x, y));
+                (12.09, 20.8, rot)
+            });
+        }
+        assert_eq!(p1.len(), p2.len(), "dab counts equal");
+        for (a, b) in p1.iter().zip(&p2) {
+            assert!(
+                (a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05,
+                "drift {a:?} vs {b:?}"
+            );
+        }
+        assert!(!p1.is_empty());
+        assert_eq!(p0.len(), 1);
     }
 }
