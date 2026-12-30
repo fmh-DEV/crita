@@ -150,6 +150,10 @@ pub struct CritaApp {
     pub(crate) history: History,
     /// Per-stroke `before` tile backup accumulator over `canvas`.
     pub(crate) stroke_recorder: Option<TileCapture>,
+    /// Dense staging buffer for the active layer during an in-progress stroke
+    /// (ADR-0029 Phase 2): brush kernels paint at native `Image` slice speed,
+    /// then dirty rects are written back into the layer `SparseImage`.
+    pub(crate) stroke_scratch: Option<Image>,
 
     /// Physical scale factor (Retina/HiDPI): canvas dimensions are multiplied
     /// by this, pointer coordinates are divided by it (golden rule 3: the
@@ -371,6 +375,7 @@ impl CritaApp {
             tools,
             history: History::default(),
             stroke_recorder: None,
+            stroke_scratch: None,
             pixels_per_point,
             doc,
             canvas_scale: pixels_per_point,
@@ -574,6 +579,7 @@ impl CritaApp {
         self.history.clear();
         self.stroke = None;
         self.live_stroke = None;
+        self.stroke_scratch = None;
         self.last_pos = None;
         self.stroke_sample = None;
         self.canvas_damage.mark_all(self.physical_size());
@@ -769,8 +775,8 @@ impl CritaApp {
         // Read layer composite directly when stale (zero full-A4 recompute) and
         // apply the document paper once — identical to what `CanvasSource` shows.
         let layer_px = if self.gpu_canvas.cpu_stale {
-            let views = super::layers::layer_views(&self.document);
-            crita_render::composite_pixel_at(&views, ix, iy)
+            let views = super::layers::layer_views_src(&self.document);
+            crita_render::composite_pixel_at_src(&views, ix, iy)
         } else {
             self.canvas.get(ix, iy)
         };

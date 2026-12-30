@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crita_brush_engine::{Image, Rgba};
+use crita_brush_engine::{Rgba, SparseImage, SPARSE_TILE_SIZE};
 use serde::{Deserialize, Serialize};
 
 use crate::document::{Document, Layer, LayerBlendMode};
@@ -176,38 +176,25 @@ fn tile_geometry(
     Some((x0, y0, cols, rows))
 }
 
-fn tile_is_non_empty(img: &Image, tx: usize, ty: usize) -> bool {
-    let Some((x0, y0, cols, rows)) = tile_geometry(
-        tx,
-        ty,
-        img.width.div_ceil(TILE as usize),
-        img.height.div_ceil(TILE as usize),
-        img.width,
-        img.height,
-    ) else {
-        return false;
-    };
-    for y in y0..y0 + rows {
-        for x in x0..x0 + cols {
-            let p = img.data[y * img.width + x];
-            if p.r != 0.0 || p.g != 0.0 || p.b != 0.0 || p.a != 0.0 {
-                return true;
-            }
-        }
-    }
-    false
+fn tile_is_non_empty(img: &SparseImage, tx: usize, ty: usize) -> bool {
+    img.tile(tx as u32, ty as u32).is_some_and(|t| {
+        t.iter()
+            .any(|p| p.r != 0.0 || p.g != 0.0 || p.b != 0.0 || p.a != 0.0)
+    })
 }
 
-fn encode_tile(img: &Image, tx: usize, ty: usize) -> Vec<u8> {
+fn encode_tile(img: &SparseImage, tx: usize, ty: usize) -> Vec<u8> {
     let ts = TILE as usize;
+    debug_assert_eq!(ts, SPARSE_TILE_SIZE);
     let x0 = tx * ts;
     let y0 = ty * ts;
-    let cols = (x0 + ts).min(img.width) - x0;
-    let rows = (y0 + ts).min(img.height) - y0;
+    let cols = (x0 + ts).min(img.width()) - x0;
+    let rows = (y0 + ts).min(img.height()) - y0;
     let mut out = Vec::with_capacity(cols * rows * BYTES_PER_PX);
+    let mut row_buf = [Rgba::TRANSPARENT; SPARSE_TILE_SIZE];
     for y in y0..y0 + rows {
-        for x in x0..x0 + cols {
-            let p = img.data[y * img.width + x];
+        img.read_row(y, x0, x0 + cols, &mut row_buf);
+        for p in &row_buf[..cols] {
             out.extend_from_slice(&p.r.to_le_bytes());
             out.extend_from_slice(&p.g.to_le_bytes());
             out.extend_from_slice(&p.b.to_le_bytes());
@@ -529,7 +516,7 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
             BlendIn::Exclusion => LayerBlendMode::Exclusion,
             BlendIn::Parallel => LayerBlendMode::Parallel,
         };
-        let mut img = Image::new(w, h, Rgba::TRANSPARENT);
+        let mut img = SparseImage::new(w, h);
         let mut found = 0usize;
         for ty in 0..th {
             for tx in 0..tw {
@@ -537,7 +524,7 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
                 let Some(&idx) = by_name.get(&name) else {
                     continue;
                 };
-                let (x0, y0, cols, rows) = tile_geometry(tx, ty, tw, th, w, h)
+                let (_, _, cols, rows) = tile_geometry(tx, ty, tw, th, w, h)
                     .ok_or_else(|| DocumentIoError::BadFormat("tile out of grid".into()))?;
                 let expected_bytes = cols
                     .checked_mul(rows)
@@ -562,9 +549,8 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
                         data.len()
                     )));
                 }
-                // Write rows of pixels into the layer image.
+                let mut tile_px = Vec::with_capacity(cols * rows);
                 for r in 0..rows {
-                    let dst_start = (y0 + r) * w + x0;
                     let src_row = r * cols * BYTES_PER_PX;
                     for c in 0..cols {
                         let o = src_row + c * BYTES_PER_PX;
@@ -583,14 +569,15 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
                                 "non-finite pixel in tile {name}"
                             )));
                         }
-                        img.data[dst_start + c] = Rgba {
+                        tile_px.push(Rgba {
                             r: r_,
                             g: g_,
                             b: b_,
                             a: a_,
-                        };
+                        });
                     }
                 }
+                img.write_tile_patch(tx as u32, ty as u32, cols, rows, &tile_px);
                 found += 1;
             }
         }
@@ -627,6 +614,7 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crita_brush_engine::Image;
 
     fn tmp_path(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -643,10 +631,11 @@ mod tests {
         let b = LayerId(5);
         // Fill bottom with deterministic fractional f32 values.
         let dw = doc.width;
+        let mut base_img = Image::new(dw, doc.height, Rgba::TRANSPARENT);
         for y in 0..doc.height {
             for x in 0..dw {
                 let v = ((x * 13 + y * 29) % 251) as f32 / 255.0;
-                doc.active_layer_mut().image.data[y * dw + x] = Rgba {
+                base_img.data[y * dw + x] = Rgba {
                     r: v,
                     g: (v * 0.7 + 0.13).fract(),
                     b: (1.0 - v) * 0.6,
@@ -654,6 +643,7 @@ mod tests {
                 };
             }
         }
+        doc.active_layer_mut().image = SparseImage::from_dense(&base_img);
         doc.layers.push(Layer {
             locked: false,
             id: b,
@@ -661,7 +651,7 @@ mod tests {
             visible: true,
             opacity: 0.42,
             blend_mode: LayerBlendMode::Multiply,
-            image: Image::new(doc.width, doc.height, Rgba::TRANSPARENT),
+            image: SparseImage::new(doc.width, doc.height),
         });
         let mut top_img = Image::new(doc.width, doc.height, Rgba::TRANSPARENT);
         // Non-empty tile only in corner (x ~ 285..300, y ~ 180..200 -> edge tile).
@@ -682,7 +672,7 @@ mod tests {
             visible: false,
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
-            image: top_img,
+            image: SparseImage::from_dense(&top_img),
         });
         doc.active = a;
         doc.next_layer_id = 10;
@@ -720,8 +710,10 @@ mod tests {
             assert_eq!(a.visible, b.visible);
             assert_eq!(a.opacity.to_bits(), b.opacity.to_bits());
             assert_eq!(a.blend_mode, b.blend_mode);
-            assert_eq!(a.image.data.len(), b.image.data.len());
-            for (pa, pb) in a.image.data.iter().zip(&b.image.data) {
+            let da = a.image.to_dense();
+            let db = b.image.to_dense();
+            assert_eq!(da.data.len(), db.data.len());
+            for (pa, pb) in da.data.iter().zip(&db.data) {
                 assert_eq!(pa.r.to_bits(), pb.r.to_bits());
                 assert_eq!(pa.g.to_bits(), pb.g.to_bits());
                 assert_eq!(pa.b.to_bits(), pb.b.to_bits());
@@ -729,11 +721,11 @@ mod tests {
             }
         }
         // Composite-identical using crita-render layer compositor.
-        fn views<'a>(d: &'a Document) -> Vec<crita_render::LayerView<'a>> {
+        fn views<'a>(d: &'a Document) -> Vec<crita_render::LayerViewSrc<'a>> {
             d.layers
                 .iter()
-                .map(|l| crita_render::LayerView {
-                    image: &l.image,
+                .map(|l| crita_render::LayerViewSrc {
+                    image: crita_render::LayerSource::Sparse(&l.image),
                     opacity: l.opacity,
                     visible: l.visible,
                     blend: match l.blend_mode {
@@ -764,8 +756,8 @@ mod tests {
                 })
                 .collect()
         }
-        let comp_a = crita_render::composite_layers(&views(&doc), doc.width, doc.height);
-        let comp_b = crita_render::composite_layers(
+        let comp_a = crita_render::composite_layers_src(&views(&doc), doc.width, doc.height);
+        let comp_b = crita_render::composite_layers_src(
             &views(&loaded.document),
             loaded.document.width,
             loaded.document.height,
@@ -785,11 +777,8 @@ mod tests {
         let path = tmp_path("blend_modes");
         let mut doc = Document::new(32, 24, 300);
         let base_id = doc.active;
-        doc.layer_mut(base_id)
-            .unwrap()
-            .image
-            .data
-            .fill(Rgba::rgb(0.4, 0.5, 0.6));
+        doc.layer_mut(base_id).unwrap().image =
+            SparseImage::from_dense(&Image::new(32, 24, Rgba::rgb(0.4, 0.5, 0.6)));
         let modes = LayerBlendMode::ALL;
         for &mode in &modes[1..] {
             let id = doc.allocate_layer_id();
@@ -800,7 +789,7 @@ mod tests {
                 visible: true,
                 opacity: 0.8,
                 blend_mode: mode,
-                image: Image::new(32, 24, Rgba::rgb(0.2, 0.7, 0.3)),
+                image: SparseImage::from_dense(&Image::new(32, 24, Rgba::rgb(0.2, 0.7, 0.3))),
             });
         }
         save_document(&path, &doc, Rgba::TRANSPARENT, Rgba::rgb(1.0, 1.0, 1.0)).unwrap();

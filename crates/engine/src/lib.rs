@@ -3,7 +3,7 @@
 //!
 //! Brush edits are tool state: the UI commits drafts via `ToolState::set_brush`,
 //! which never enters document Ctrl/Cmd+Z. Document `History` (undo + redo)
-//! holds only document edits (`TilePatch` before/after over `Image`, plus
+//! holds only document edits (`TilePatch` before/after over layer `SparseImage`s, plus
 //! reversible layer tree edits in S2); redo restores `after` tiles and never
 //! replays ColorSmudge strokes (ADR-0028).
 
@@ -308,7 +308,7 @@ mod tests {
 mod flow_tests {
     use super::*;
     use crate::tile_patch::TileCapture;
-    use crita_brush_engine::{Image, PenSample, StrokeCommand, StrokeSample, Surface};
+    use crita_brush_engine::{Image, PenSample, StrokeCommand, StrokeSample};
 
     #[test]
     fn brush_edit_does_not_enter_document_history_but_paint_does() {
@@ -324,14 +324,15 @@ mod flow_tests {
         assert!(hist.is_empty(), "SetBrush never enters document History");
 
         let mut cap = TileCapture::new();
-        cap.capture(&doc.active_layer().image, Rect::new([0, 0], [127, 127]));
+        let mut dense = doc.active_layer().image.to_dense();
+        cap.capture(&dense, Rect::new([0, 0], [127, 127]));
         {
             let mut op = tool.build_paint_op(1.0);
-            let img = &mut doc.active_layer_mut().image;
-            op.line_to(img, &PenSample::mouse(40.0, 64.0));
-            op.line_to(img, &PenSample::mouse(80.0, 64.0));
+            op.line_to(&mut dense, &PenSample::mouse(40.0, 64.0));
+            op.line_to(&mut dense, &PenSample::mouse(80.0, 64.0));
         }
-        let patch = cap.finish_patch(&doc.active_layer().image).unwrap();
+        let patch = cap.finish_patch(&dense).unwrap();
+        doc.active_layer_mut().image = crita_brush_engine::SparseImage::from_dense(&dense);
         hist.record_paint(lid, patch);
 
         assert_eq!(tool.brush.size, 52.0);

@@ -515,7 +515,9 @@ mod airbrush_app_tests {
 
         // Fill the whole active layer opaque red (mirror recomposed below).
         let (w, h) = (app.canvas.width, app.canvas.height);
-        app.document.active_layer_mut().image = Image::new(w, h, Rgba::rgb(0.9, 0.1, 0.1));
+        app.document.active_layer_mut().image = crita_brush_engine::SparseImage::from_dense(
+            &Image::new(w, h, Rgba::rgb(0.9, 0.1, 0.1)),
+        );
         app.recompose_display_full();
         let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
         assert!(app.canvas.get(cx as usize, cy as usize).a > 0.99);
@@ -1174,14 +1176,18 @@ mod command_tests {
                         a: 1.0,
                     }
                 };
-                app.document.layers[0].image.data[iy * 8 + ix] = p;
+                app.document.layers[0].image.set_pixel(ix, iy, p);
                 if ix % 4 == 0 {
-                    app.document.layers[1].image.data[iy * 8 + ix] = Rgba {
-                        r: 0.125,
-                        g: 0.5,
-                        b: 0.25,
-                        a: 1.0,
-                    };
+                    app.document.layers[1].image.set_pixel(
+                        ix,
+                        iy,
+                        Rgba {
+                            r: 0.125,
+                            g: 0.5,
+                            b: 0.25,
+                            a: 1.0,
+                        },
+                    );
                 }
             }
         }
@@ -1230,27 +1236,35 @@ mod command_tests {
         ] {
             for ix in 0..8 {
                 for iy in 0..8 {
-                    app.document.layers[0].image.data[iy * 8 + ix] = match ix % 3 {
-                        0 => Rgba::TRANSPARENT,
-                        1 => Rgba {
-                            r: 0.25,
-                            g: 0.5,
-                            b: 0.75,
-                            a: 0.5,
+                    app.document.layers[0].image.set_pixel(
+                        ix,
+                        iy,
+                        match ix % 3 {
+                            0 => Rgba::TRANSPARENT,
+                            1 => Rgba {
+                                r: 0.25,
+                                g: 0.5,
+                                b: 0.75,
+                                a: 0.5,
+                            },
+                            _ => Rgba {
+                                r: 0.75,
+                                g: 0.25,
+                                b: 0.5,
+                                a: 0.75,
+                            },
                         },
-                        _ => Rgba {
-                            r: 0.75,
-                            g: 0.25,
-                            b: 0.5,
-                            a: 0.75,
+                    );
+                    app.document.layers[1].image.set_pixel(
+                        ix,
+                        iy,
+                        Rgba {
+                            r: 0.5,
+                            g: 0.75,
+                            b: 0.25,
+                            a: if iy % 2 == 0 { 0.5 } else { 1.0 },
                         },
-                    };
-                    app.document.layers[1].image.data[iy * 8 + ix] = Rgba {
-                        r: 0.5,
-                        g: 0.75,
-                        b: 0.25,
-                        a: if iy % 2 == 0 { 0.5 } else { 1.0 },
-                    };
+                    );
                 }
             }
             app.document.layers[0].blend_mode = LayerBlendMode::Normal;
@@ -1314,7 +1328,7 @@ mod command_tests {
             b: 0.4,
             a: 0.5,
         };
-        app.document.active_layer_mut().image.data[3 * 8 + 5] = semi;
+        app.document.active_layer_mut().image.set_pixel(5, 3, semi);
 
         for stale in [true, false] {
             app.gpu_canvas.cpu_stale = stale;
@@ -1861,12 +1875,17 @@ mod layer_stack_tests {
     fn layer_add_select_paint_undo_targets_owner_layer_and_mirror_updates() {
         let mut app = small_app();
         let a = app.document.active;
-        app.document.active_layer_mut().image.data.fill(Rgba {
-            r: 0.8,
-            g: 0.1,
-            b: 0.1,
-            a: 1.0,
-        });
+        app.document.active_layer_mut().image =
+            crita_brush_engine::SparseImage::from_dense(&Image::new(
+                app.document.width,
+                app.document.height,
+                Rgba {
+                    r: 0.8,
+                    g: 0.1,
+                    b: 0.1,
+                    a: 1.0,
+                },
+            ));
         app.recompose_display_full();
         let a_only = app.canvas.data.clone();
 
@@ -1895,12 +1914,13 @@ mod layer_stack_tests {
                 .layer(a)
                 .unwrap()
                 .image
+                .to_dense()
                 .data
                 .iter()
                 .all(|p| (p.r - 0.8).abs() < 1e-6),
             "layer A untouched by stroke on B"
         );
-        let b_painted = app.document.layer(b).unwrap().image.data.clone();
+        let b_painted = app.document.layer(b).unwrap().image.to_dense().data.clone();
         assert!(b_painted.iter().any(|p| p.b > 0.5 && p.a > 0.5));
         assert_ne!(
             app.canvas.data, a_only,
@@ -1915,6 +1935,7 @@ mod layer_stack_tests {
                 .layer(b)
                 .unwrap()
                 .image
+                .to_dense()
                 .data
                 .iter()
                 .filter(|p| p.a > 0.0)
@@ -1926,7 +1947,10 @@ mod layer_stack_tests {
             "display mirror recomposited after undo"
         );
         app.dispatch(AppCommand::Redo);
-        assert_eq!(app.document.layer(b).unwrap().image.data, b_painted);
+        assert_eq!(
+            app.document.layer(b).unwrap().image.to_dense().data,
+            b_painted
+        );
 
         // Opacity and visibility are invertible tree commands in History.
         let h_before = app.history.applied_len();
@@ -1940,7 +1964,10 @@ mod layer_stack_tests {
         assert_eq!(app.canvas.data, a_only, "hidden B removed from mirror");
         app.dispatch(AppCommand::Undo);
         assert!(app.document.layer(b).unwrap().visible);
-        assert_eq!(app.document.layer(b).unwrap().image.data, b_painted);
+        assert_eq!(
+            app.document.layer(b).unwrap().image.to_dense().data,
+            b_painted
+        );
 
         // Remove B then undo restores B content + active id; redo removes it again.
         app.dispatch(AppCommand::SelectLayer(b));
@@ -1950,12 +1977,18 @@ mod layer_stack_tests {
         app.dispatch(AppCommand::Undo);
         assert_eq!(app.document.layers.len(), 2);
         assert_eq!(app.document.active, b);
-        assert_eq!(app.document.layer(b).unwrap().image.data, b_painted);
+        assert_eq!(
+            app.document.layer(b).unwrap().image.to_dense().data,
+            b_painted
+        );
         app.dispatch(AppCommand::Redo);
         assert_eq!(app.document.layers.len(), 1);
         app.dispatch(AppCommand::Undo);
         assert_eq!(app.document.layers.len(), 2);
-        assert_eq!(app.document.layer(b).unwrap().image.data, b_painted);
+        assert_eq!(
+            app.document.layer(b).unwrap().image.to_dense().data,
+            b_painted
+        );
         // Last remaining layer cannot be removed.
         app.dispatch(AppCommand::RemoveLayer(b));
         app.dispatch(AppCommand::RemoveLayer(a));
@@ -2346,7 +2379,9 @@ mod layers_ux_tests {
     }
 
     fn fill_layer(app: &mut CritaApp, id: crita_engine::LayerId, color: Rgba) {
-        app.document.layer_mut(id).unwrap().image.data.fill(color);
+        app.document.layer_mut(id).unwrap().image = crita_brush_engine::SparseImage::from_dense(
+            &Image::new(app.document.width, app.document.height, color),
+        );
         app.recompose_display_full();
     }
 
@@ -2407,8 +2442,8 @@ mod layers_ux_tests {
         assert_eq!(app.document.layer_index(dup_id), Some(1));
         assert_eq!(app.document.layer(dup_id).unwrap().name, "Layer 1 copy");
         assert_eq!(
-            app.document.layer(dup_id).unwrap().image.data,
-            app.document.layer(a).unwrap().image.data
+            app.document.layer(dup_id).unwrap().image.to_dense().data,
+            app.document.layer(a).unwrap().image.to_dense().data
         );
 
         // Independent pixels.
@@ -2482,7 +2517,11 @@ mod layers_ux_tests {
                 visible: true,
                 opacity: 1.0,
                 blend_mode: m,
-                image: Image::new(160, 160, Rgba::rgb(0.3, 0.3, 0.3)),
+                image: crita_brush_engine::SparseImage::from_dense(&Image::new(
+                    160,
+                    160,
+                    Rgba::rgb(0.3, 0.3, 0.3),
+                )),
             });
         }
         let expected_modes: Vec<_> = app.document.layers.iter().map(|l| l.blend_mode).collect();
@@ -2551,7 +2590,11 @@ mod layers_ux_tests {
     #[test]
     fn layers_panel_renders_and_buttons_dispatch_commands() {
         let mut app = small_app();
-        app.document.layers[0].image = Image::new(160, 160, Rgba::rgb(0.5, 0.2, 0.2));
+        app.document.layers[0].image = crita_brush_engine::SparseImage::from_dense(&Image::new(
+            160,
+            160,
+            Rgba::rgb(0.5, 0.2, 0.2),
+        ));
         app.recompose_display_full();
         let mut h = Harness::builder()
             .allow_missing_glyphs()
@@ -2600,7 +2643,7 @@ mod layers_review_fix_tests {
     use crate::app::commands::AppCommand;
     use crate::app::state::{CritaApp, Tool};
     use crita_brush_engine::{
-        BrushCompositeOp, ColorSmudgeParams, GrayTile, Image, Rgba, Stabilization, Surface,
+        BrushCompositeOp, ColorSmudgeParams, GrayTile, Image, Rgba, Stabilization,
     };
     use std::sync::Arc;
 
@@ -2650,7 +2693,11 @@ mod layers_review_fix_tests {
             visible: true,
             opacity: 1.0,
             blend_mode: crita_engine::LayerBlendMode::Normal,
-            image: Image::new(160, 160, Rgba::TRANSPARENT),
+            image: crita_brush_engine::SparseImage::from_dense(&Image::new(
+                160,
+                160,
+                Rgba::TRANSPARENT,
+            )),
         });
         let b_rev0 = app.layers_ui.thumb_rev(b_id);
 
@@ -2708,8 +2755,17 @@ mod layers_review_fix_tests {
         app.canvas = Image::new(10, 10, Rgba::TRANSPARENT);
         let one = app.document.layer_pixel_bytes();
         assert_eq!(one, 10 * 10 * 16);
-        assert!(app.document.can_add_layer_within(one * 2));
-        assert!(!app.document.can_add_layer_within(one * 2 - 1));
+        assert_eq!(app.document.pixel_bytes(), 0, "empty sparse layer uses 0 B");
+        assert!(app.document.can_add_layer_within(one));
+        assert!(!app.document.can_add_layer_within(one - 1));
+        app.document
+            .active_layer_mut()
+            .image
+            .set_pixel(0, 0, Rgba::WHITE);
+        let resident = app.document.pixel_bytes();
+        assert_eq!(resident, 128 * 128 * 16);
+        assert!(app.document.can_add_layer_within(resident + one));
+        assert!(!app.document.can_add_layer_within(resident + one - 1));
 
         app.document = crita_engine::Document::new(160, 160, 300);
         let a = app.document.active;
@@ -2760,12 +2816,12 @@ mod layers_review_fix_tests {
         for (engine, new_engine, sr) in cases {
             let mut app = small_app();
             let lid = app.document.active;
-            app.document
-                .layer_mut(lid)
-                .unwrap()
-                .image
-                .data
-                .fill(Rgba::rgb(1.0, 0.0, 0.0));
+            app.document.layer_mut(lid).unwrap().image =
+                crita_brush_engine::SparseImage::from_dense(&Image::new(
+                    app.document.width,
+                    app.document.height,
+                    Rgba::rgb(1.0, 0.0, 0.0),
+                ));
             app.recompose_display_full();
             app.tools.engine_id = engine.to_owned();
             if engine == "colorsmudge" {
@@ -2863,21 +2919,21 @@ mod merge_and_lock_tests {
     fn merge_down_dispatch_merges_pixels_and_undo_redo_restores_exactly() {
         let mut app = small_app();
         let a = app.document.active;
-        app.document
-            .layer_mut(a)
-            .unwrap()
-            .image
-            .data
-            .fill(Rgba::rgb(1.0, 0.0, 0.0));
+        app.document.layer_mut(a).unwrap().image =
+            crita_brush_engine::SparseImage::from_dense(&Image::new(
+                app.document.width,
+                app.document.height,
+                Rgba::rgb(1.0, 0.0, 0.0),
+            ));
         app.recompose_display_full();
         app.dispatch(AppCommand::AddLayer);
         let b = app.document.active;
-        app.document
-            .layer_mut(b)
-            .unwrap()
-            .image
-            .data
-            .fill(Rgba::rgb(0.0, 0.0, 1.0));
+        app.document.layer_mut(b).unwrap().image =
+            crita_brush_engine::SparseImage::from_dense(&Image::new(
+                app.document.width,
+                app.document.height,
+                Rgba::rgb(0.0, 0.0, 1.0),
+            ));
         app.recompose_display_full();
 
         app.dispatch(AppCommand::MergeDown);
@@ -2913,12 +2969,12 @@ mod merge_and_lock_tests {
     fn layer_lock_blocks_paint_clear_and_merge_and_undoable() {
         let mut app = small_app();
         let a = app.document.active;
-        app.document
-            .layer_mut(a)
-            .unwrap()
-            .image
-            .data
-            .fill(Rgba::rgb(1.0, 0.0, 0.0));
+        app.document.layer_mut(a).unwrap().image =
+            crita_brush_engine::SparseImage::from_dense(&Image::new(
+                app.document.width,
+                app.document.height,
+                Rgba::rgb(1.0, 0.0, 0.0),
+            ));
         app.recompose_display_full();
         app.dispatch(AppCommand::AddLayer);
         let b = app.document.active;
@@ -2943,6 +2999,7 @@ mod merge_and_lock_tests {
                 .layer(b)
                 .unwrap()
                 .image
+                .to_dense()
                 .data
                 .iter()
                 .filter(|p| p.a > 0.0)
@@ -2983,12 +3040,12 @@ mod merge_and_lock_tests {
     fn layers_panel_lock_and_merge_buttons_dispatch() {
         let mut app = small_app();
         let a = app.document.active;
-        app.document
-            .layer_mut(a)
-            .unwrap()
-            .image
-            .data
-            .fill(Rgba::rgb(0.3, 0.5, 0.7));
+        app.document.layer_mut(a).unwrap().image =
+            crita_brush_engine::SparseImage::from_dense(&Image::new(
+                app.document.width,
+                app.document.height,
+                Rgba::rgb(0.3, 0.5, 0.7),
+            ));
         app.dispatch(AppCommand::AddLayer);
         app.recompose_display_full();
         let mut h = Harness::builder()
@@ -3059,13 +3116,20 @@ mod edge_case_review_tests {
         for tool in [Tool::Brush, Tool::Eraser] {
             let mut app = small_app();
             let lid = app.document.active;
-            app.document
-                .layer_mut(lid)
+            app.document.layer_mut(lid).unwrap().image =
+                crita_brush_engine::SparseImage::from_dense(&Image::new(
+                    app.document.width,
+                    app.document.height,
+                    Rgba::rgb(0.2, 0.6, 0.8),
+                ));
+            let before_pixels = app
+                .document
+                .layer(lid)
                 .unwrap()
                 .image
+                .to_dense()
                 .data
-                .fill(Rgba::rgb(0.2, 0.6, 0.8));
-            let before_pixels = app.document.layer(lid).unwrap().image.data.clone();
+                .clone();
             app.dispatch(AppCommand::SetLayerLocked(lid, true));
             app.doc_io.status = None;
             app.tool = tool;
@@ -3096,7 +3160,10 @@ mod edge_case_review_tests {
                 Some(crate::i18n::t("Layer is locked").as_str()),
                 "locked status shown for {tool:?} press via BrushTool::press"
             );
-            assert_eq!(app.document.layer(lid).unwrap().image.data, before_pixels);
+            assert_eq!(
+                app.document.layer(lid).unwrap().image.to_dense().data,
+                before_pixels
+            );
         }
     }
 
@@ -3183,12 +3250,12 @@ mod stroke_coalesce_tests {
     }
 
     fn full_reference(app: &CritaApp) -> Image {
-        let views: Vec<crita_render::LayerView<'_>> = app
+        let views: Vec<crita_render::LayerViewSrc<'_>> = app
             .document
             .layers
             .iter()
-            .map(|l| crita_render::LayerView {
-                image: &l.image,
+            .map(|l| crita_render::LayerViewSrc {
+                image: crita_render::LayerSource::Sparse(&l.image),
                 opacity: l.opacity,
                 visible: l.visible,
                 blend: match l.blend_mode {
@@ -3234,7 +3301,7 @@ mod stroke_coalesce_tests {
             .collect();
         let (w, h) = (app.canvas.width, app.canvas.height);
         let mut ref_img = Image::new(w, h, Rgba::TRANSPARENT);
-        crita_render::composite_layers_rect(
+        crita_render::composite_layers_rect_src(
             &views,
             &mut ref_img,
             crita_render::PixelRect::new(0, 0, w as i32, h as i32),
@@ -3343,10 +3410,10 @@ mod a4_pipeline_bench {
     use craft::ui::canvas::{PixelRect as CraftPixelRect, RasterSource};
     use crita_brush_engine::{
         BrushApplication, BrushType, ColorMixMode, ColorSmudgeBrush, ColorSmudgeParams, GrayTile,
-        Image, Rgba, RgbaTile, SampledTip, SmudgeMode, TipKind,
+        Image, Rgba, RgbaTile, SampledTip, SmudgeMode, SparseImage, TipKind,
     };
     use crita_engine::{Document, LayerBlendMode, LayerMeta};
-    use eframe::egui;
+    use eframe::{egui, wgpu};
     use std::hint::black_box;
     use std::sync::Arc;
     use std::time::Instant;
@@ -3434,7 +3501,13 @@ mod a4_pipeline_bench {
         app
     }
 
-    fn fill_layer_varied(img: &mut Image, base: Rgba, seed: usize) {
+    fn fill_layer_varied(img: &mut SparseImage, base: Rgba, seed: usize) {
+        let mut dense = Image::new(img.width(), img.height(), Rgba::TRANSPARENT);
+        fill_layer_varied_dense(&mut dense, base, seed);
+        *img = SparseImage::from_dense(&dense);
+    }
+
+    fn fill_layer_varied_dense(img: &mut Image, base: Rgba, seed: usize) {
         const PIGMENTS: [[f32; 3]; 8] = [
             [0.96, 0.80, 0.04],
             [0.04, 0.16, 0.86],
@@ -3562,12 +3635,15 @@ mod a4_pipeline_bench {
         b
     }
 
-    fn run_timed_stroke(app: &mut CritaApp, baseline_active_data: &[Rgba]) -> (f64, usize, String) {
-        app.document
-            .active_layer_mut()
-            .image
-            .data
-            .copy_from_slice(baseline_active_data);
+    struct TimedStroke {
+        engine_ms: f64,
+        writeback_ms: f64,
+        changed: usize,
+        bbox: String,
+    }
+
+    fn run_timed_stroke(app: &mut CritaApp, baseline_active: &SparseImage) -> TimedStroke {
+        app.document.active_layer_mut().image = baseline_active.clone_cow();
         app.recompose_display_rect(crita_engine::Rect {
             min: [470, 770],
             max: [2820, 3120],
@@ -3577,28 +3653,36 @@ mod a4_pipeline_bench {
         let y0 = 900.0;
         let dx = 110.0;
         let dy = 110.0;
-        brush.dab(
-            &mut app.document.active_layer_mut().image,
-            x0 - dx,
-            y0 - dy,
-            1.0,
-        );
-        let layer_img = &mut app.document.active_layer_mut().image;
+        // Native dense staging buffer, same materialize -> paint -> write_region
+        // staging pattern used by `CritaApp::begin_stroke`/`continue_stroke`.
+        let mut layer_img = app.document.active_layer().image.to_dense();
+        brush.dab(&mut layer_img, x0 - dx, y0 - dy, 1.0);
         let t0 = Instant::now();
         for i in 0..TIMED_DABS {
             let x = x0 + i as f32 * dx;
             let y = y0 + i as f32 * dy;
-            brush.dab(layer_img, x, y, 1.0);
+            brush.dab(&mut layer_img, x, y, 1.0);
         }
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let engine_ms = t0.elapsed().as_secs_f64() * 1000.0;
         black_box(&layer_img.data[0]);
+        let t_wb = Instant::now();
+        app.document.active_layer_mut().image.write_region(
+            0,
+            0,
+            W as i32 - 1,
+            H as i32 - 1,
+            &layer_img,
+        );
+        let writeback_ms = t_wb.elapsed().as_secs_f64() * 1000.0;
+
+        let baseline_dense = baseline_active.to_dense();
         let mut changed = 0usize;
         let (mut x0b, mut y0b, mut x1b, mut y1b) = (usize::MAX, usize::MAX, 0usize, 0usize);
         for y in 700..3250 {
             for x in 400..2900 {
                 let i = y * W + x;
                 let a = layer_img.data[i];
-                let b = baseline_active_data[i];
+                let b = baseline_dense.data[i];
                 if (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs() > 1e-4 {
                     changed += 1;
                     x0b = x0b.min(x);
@@ -3613,14 +3697,61 @@ mod a4_pipeline_bench {
         } else {
             "0x0".to_owned()
         };
-        (ms, changed, bbox)
+        TimedStroke {
+            engine_ms,
+            writeback_ms,
+            changed,
+            bbox,
+        }
+    }
+
+    fn block_on_fut<F: std::future::Future>(fut: F) -> F::Output {
+        struct ThreadWake(std::thread::Thread);
+        impl std::task::Wake for ThreadWake {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = std::task::Waker::from(Arc::new(ThreadWake(std::thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(v) => return v,
+                std::task::Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    fn init_bench_gpu() -> Option<(eframe::wgpu::Device, eframe::wgpu::Queue)> {
+        use eframe::wgpu;
+        let instance = wgpu::Instance::default();
+        let adapter = match block_on_fut(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })) {
+            Ok(a) => a,
+            Err(_) => return None,
+        };
+        let desc = wgpu::DeviceDescriptor {
+            label: Some("crita-a4-bench-wgpu"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        };
+        block_on_fut(adapter.request_device(&desc)).ok()
     }
 
     #[test]
     #[ignore]
     fn a4_pipeline_bench() {
         let mut app = make_headless_app();
-        let baseline_active_data = app.document.active_layer().image.data.clone();
+        let baseline_active = app.document.active_layer().image.clone_cow();
 
         println!(
             "=== A4 2480x3508 @300dpi headless pipeline bench (5 layers, warm-up + median of 3) ==="
@@ -3663,24 +3794,51 @@ mod a4_pipeline_bench {
             },
         ];
 
-        println!("\n--- 1. engine (one diagonal stroke of {TIMED_DABS} painting dabs, 240px dab, +1 anchor, on active layer) ---");
+        let fresh_doc = Document::new(W, H, 300);
+        let dense_5_bytes = (5 * W * H * 16) as f64 / (1024.0 * 1024.0);
+        let mut partial_a4 = SparseImage::new(W, H);
+        for ty in (0..H.div_ceil(128)).step_by(3) {
+            for tx in (0..W.div_ceil(128)).step_by(3) {
+                partial_a4.set_pixel(tx * 128, ty * 128, Rgba::WHITE);
+            }
+        }
+        println!(
+            "Sparse RAM: fresh 1-layer A4 doc = {:.2} MiB (allocated {} B) vs 1 dense A4 layer = {:.2} MiB; ~12.5%-tile A4 layer = {:.2} MiB; dense 5-layer stack = {:.2} MiB vs fully-painted bench 5-layer sparse resident = {:.2} MiB (560 full 128x128 boxes/layer incl. edges)",
+            fresh_doc.pixel_bytes() as f64 / (1024.0 * 1024.0),
+            fresh_doc.pixel_bytes(),
+            (W * H * 16) as f64 / (1024.0 * 1024.0),
+            partial_a4.allocated_bytes() as f64 / (1024.0 * 1024.0),
+            dense_5_bytes,
+            app.document.pixel_bytes() as f64 / (1024.0 * 1024.0)
+        );
+
+        println!("\n--- 1. engine (one diagonal stroke of {TIMED_DABS} painting dabs, 240px dab, +1 anchor, on active layer, native dense scratch + SparseImage write-back) ---");
         let mut engine_dab_ms: Vec<f64> = Vec::new();
+        let mut writeback_ms_all: Vec<f64> = Vec::new();
         for case in &cases {
             configure_case(&mut app, case);
-            let _ = run_timed_stroke(&mut app, &baseline_active_data);
+            let _ = run_timed_stroke(&mut app, &baseline_active);
             let mut runs = [0.0f64; 3];
+            let mut wb_runs = [0.0f64; 3];
             let mut last_changed = 0usize;
             let mut last_bbox = String::new();
             for r in &mut runs {
-                let (ms, ch, bb) = run_timed_stroke(&mut app, &baseline_active_data);
-                *r = ms;
-                last_changed = ch;
-                last_bbox = bb;
+                let res = run_timed_stroke(&mut app, &baseline_active);
+                *r = res.engine_ms;
+                last_changed = res.changed;
+                last_bbox = res.bbox;
+            }
+            for r in &mut wb_runs {
+                let res = run_timed_stroke(&mut app, &baseline_active);
+                *r = res.writeback_ms;
             }
             runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            wb_runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let total_ms = runs[1];
             let dab_ms = total_ms / TIMED_DABS as f64;
+            let wb_ms = wb_runs[1];
             engine_dab_ms.push(dab_ms);
+            writeback_ms_all.push(wb_ms);
             if case.overlay {
                 let clone_ms = median3_of(|| {
                     let t0 = Instant::now();
@@ -3690,12 +3848,12 @@ mod a4_pipeline_bench {
                     ms
                 });
                 println!(
-                    "  {:<44} stroke_total_ms={:7.2}  ms/dab={:6.2}  changed_px={:7}  bbox={}  | clone={:6.3} ms (overlay_projection_snapshot_for, separate)",
+                    "  {:<44} stroke_total_ms={:7.2}  ms/dab={:6.2}  changed_px={:7}  bbox={}  | clone={:6.3} ms | full-A4 write_region={wb_ms:.3} ms",
                     case.label, total_ms, dab_ms, last_changed, last_bbox, clone_ms
                 );
             } else {
                 println!(
-                    "  {:<44} stroke_total_ms={:7.2}  ms/dab={:6.2}  changed_px={:7}  bbox={}",
+                    "  {:<44} stroke_total_ms={:7.2}  ms/dab={:6.2}  changed_px={:7}  bbox={}  | full-A4 write_region={wb_ms:.3} ms",
                     case.label, total_ms, dab_ms, last_changed, last_bbox
                 );
             }
@@ -3818,6 +3976,96 @@ mod a4_pipeline_bench {
             "  read full A4 2480x3508 factor=2 prefilter=2 ms={:7.3}  out={}x{}",
             read_full_f2, out.size[0], out.size[1]
         );
+
+        println!(
+            "\n--- 4. DuplicateLayer & GPU wgpu sparse upload (SparseImage-backed Document) ---"
+        );
+        let top_id = app.document.layers[4].id;
+        let cow_ms = median3_of(|| {
+            let t0 = Instant::now();
+            let dup = app
+                .document
+                .layer(top_id)
+                .unwrap()
+                .duplicated_with(crita_engine::LayerId(999_999), "dup".into());
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            black_box(dup.image.tile_count());
+            ms
+        });
+        let cmd_ms = median3_of(|| {
+            let before_n = app.document.layers.len();
+            let t0 = Instant::now();
+            app.dispatch(crate::app::commands::AppCommand::DuplicateLayer(top_id));
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let dup_id = app.document.active;
+            if app.document.layers.len() != before_n + 1 {
+                panic!("DuplicateLayer did not add a layer");
+            }
+            app.document.layers.retain(|l| l.id != dup_id);
+            app.document.active = top_id;
+            ms
+        });
+        println!("  DuplicateLayer CoW (duplicated_with only, 0 memcpy) ms = {cow_ms:.4}");
+        println!("  DuplicateLayer AppCommand (incl. full display recompose)  ms = {cmd_ms:.3}");
+
+        // Full-dirty vs single-128px-tile dirty GPU upload timing on SparseImage layers.
+        if let Some((device, queue)) = init_bench_gpu() {
+            use crita_render_wgpu::{GpuLayerCompositor, LayerPixels, LayerUpload};
+            let mut comp = GpuLayerCompositor::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            fn mk_uploads(doc: &Document) -> Vec<LayerUpload<'_>> {
+                doc.layers
+                    .iter()
+                    .map(|l| LayerUpload {
+                        id: l.id.0,
+                        image: LayerPixels::Sparse(&l.image),
+                    })
+                    .collect()
+            }
+            let t0 = Instant::now();
+            {
+                let uploads = mk_uploads(&app.document);
+                for l in &app.document.layers {
+                    comp.mark_layer_dirty(l.id.0, crita_render::PixelRect::of_size(W, H));
+                }
+                comp.upload_dirty_tiles(&device, &queue, &uploads);
+            }
+            let first_full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let full_upload_ms = median3_of(|| {
+                let t0 = Instant::now();
+                {
+                    let uploads = mk_uploads(&app.document);
+                    for l in &app.document.layers {
+                        comp.mark_layer_dirty(l.id.0, crita_render::PixelRect::of_size(W, H));
+                    }
+                    comp.upload_dirty_tiles(&device, &queue, &uploads);
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                ms
+            });
+            let small_upload_ms = median3_of(|| {
+                let t0 = Instant::now();
+                {
+                    let uploads = mk_uploads(&app.document);
+                    comp.mark_layer_dirty(
+                        app.document.layers[4].id.0,
+                        crita_render::PixelRect::new(1000, 1000, 1128, 1128),
+                    );
+                    comp.upload_dirty_tiles(&device, &queue, &uploads);
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                ms
+            });
+            println!("  wgpu first full sparse upload (5 layers)        ms = {first_full_ms:.3}");
+            println!(
+                "  wgpu warm full sparse upload (5 layers, incl. queue) ms = {full_upload_ms:.3}"
+            );
+            println!("  wgpu small dirty rect (128x128) upload         ms = {small_upload_ms:.4} (tiles_uploaded={})", comp.last_upload_stats().tiles_uploaded);
+        } else {
+            println!("  wgpu upload: adapter/device unavailable in this environment, skipped");
+        }
 
         // Re-measure Overlay clone cleanly (stored here for the overlay budget line).
         configure_case(&mut app, &cases[4]);

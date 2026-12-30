@@ -1,12 +1,13 @@
-//! Document and layer tree model (ADR-0024/0028 S2). GUI-free, dense `Image`
-//! layer buffers painted directly (native slice fast path). `layers` order is
-//! bottom-to-top (`layers[0]` is the bottom-most layer).
+//! Document and layer tree model (ADR-0024/0028 S2, ADR-0029 Phase 2). GUI-free,
+//! sparse copy-on-write tile layer buffers (`SparseImage`). Brush kernels still
+//! paint on dense `Image` staging scratch in the UI, copied back over dirty
+//! rects. `layers` order is bottom-to-top (`layers[0]` is bottom-most).
 
-use crita_brush_engine::{BrushCompositeOp, Image, Rgba};
+use crita_brush_engine::{BrushCompositeOp, Rgba, SparseImage};
 
 use crate::tile_patch::{Rect, TilePatch};
 
-/// Default RAM ceiling for a document's dense layer pixel buffers (4 GiB).
+/// Default RAM ceiling for a document's layer pixel buffers (4 GiB).
 pub const DEFAULT_MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024 * 1024;
 /// Maximum UTF-8 byte length of a layer name in `.crita` and layer commands.
 pub const MAX_LAYER_NAME_BYTES: usize = 65_536;
@@ -128,15 +129,14 @@ pub struct Layer {
     pub blend_mode: LayerBlendMode,
     /// Locks pixel edits (painting, erasing, Clear, Merge Down) on this layer.
     pub locked: bool,
-    pub image: Image,
+    pub image: SparseImage,
 }
 
 impl Layer {
-    /// Copies pixels and properties into a fresh layer with a new identity
-    /// (pixel buffer copied once at command time, never during undo/redo).
+    /// Copies pixels (CoW `Arc` tile refcount bump, zero pixel memcpy) and
+    /// properties into a fresh layer with a new identity.
     pub fn duplicated_with(&self, new_id: LayerId, name: String) -> Layer {
-        let mut image = Image::new(self.image.width, self.image.height, Rgba::TRANSPARENT);
-        image.data.copy_from_slice(&self.image.data);
+        let image = self.image.clone_cow();
         Layer {
             id: new_id,
             name,
@@ -180,7 +180,7 @@ impl LayerMeta {
             opacity: self.opacity,
             blend_mode: self.blend_mode,
             locked: self.locked,
-            image: Image::new(width, height, Rgba::TRANSPARENT),
+            image: SparseImage::new(width, height),
         }
     }
 }
@@ -210,7 +210,7 @@ impl Document {
             visible: true,
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
-            image: Image::new(w, h, Rgba::TRANSPARENT),
+            image: SparseImage::new(w, h),
         };
         Self {
             width: w,
@@ -289,15 +289,10 @@ impl Document {
         Rect::new([0, 0], [self.width as i32 - 1, self.height as i32 - 1])
     }
 
-    /// Total bytes of dense pixel storage across all layers (`Rgba` = 16 B/px).
+    /// Total bytes of resident sparse tile pixel storage across all layers.
     pub fn pixel_bytes(&self) -> usize {
         self.layers.iter().fold(0usize, |acc, l| {
-            acc.saturating_add(
-                l.image
-                    .data
-                    .len()
-                    .saturating_mul(std::mem::size_of::<Rgba>()),
-            )
+            acc.saturating_add(l.image.allocated_bytes())
         })
     }
 
@@ -510,7 +505,7 @@ impl LayerTreeEdit {
                     if let Some(pos) = doc.layer_index(*source_id) {
                         let removed = doc.layers.remove(pos);
                         if let Some(t) = doc.layer_mut(*target_id) {
-                            *target_patch = Some(TilePatch::merge_layers_patch(
+                            *target_patch = Some(TilePatch::merge_sparse_layers_patch(
                                 &mut t.image,
                                 &removed.image,
                                 removed.opacity,
@@ -522,7 +517,7 @@ impl LayerTreeEdit {
                     }
                 } else if let Some(patch) = target_patch.as_ref() {
                     if let Some(t) = doc.layer_mut(*target_id) {
-                        patch.restore_after(&mut t.image);
+                        patch.restore_after_sparse(&mut t.image);
                     }
                 }
                 if let Some(pos) = doc.layer_index(*source_id) {
@@ -646,7 +641,7 @@ impl LayerTreeEdit {
             } => {
                 if let Some(patch) = target_patch.as_ref() {
                     if let Some(t) = doc.layer_mut(*target_id) {
-                        patch.restore_before(&mut t.image);
+                        patch.restore_before_sparse(&mut t.image);
                     }
                 }
                 if doc.layer_index(*source_id).is_none() {
@@ -672,7 +667,11 @@ impl LayerTreeEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crita_brush_engine::Surface;
+    use crita_brush_engine::Image;
+
+    fn tile0_ptr(img: &SparseImage) -> *const Rgba {
+        img.tile(0, 0).expect("tile (0,0) resident").as_ptr()
+    }
 
     #[test]
     fn layer_ids_monotonic_and_layer_order_bottom_to_top() {
@@ -714,14 +713,14 @@ mod tests {
             visible: true,
             opacity: 0.7,
             blend_mode: LayerBlendMode::Multiply,
-            image: Image::new(16, 16, Rgba::TRANSPARENT),
+            image: SparseImage::new(16, 16),
         });
         doc.active = top_id;
         doc.active_layer_mut()
             .image
             .set_pixel(8, 8, Rgba::rgb(0.0, 1.0, 0.0));
 
-        let ptr_in_doc = doc.layers[1].image.data.as_ptr();
+        let ptr_in_doc = tile0_ptr(&doc.layers[1].image);
         let mut edit = LayerTreeEdit::RemoveLayer {
             layer_id: top_id,
             layer: None,
@@ -742,7 +741,7 @@ mod tests {
         assert_eq!(doc.layers.len(), 2);
         assert_eq!(doc.active, top_id);
         assert_eq!(
-            doc.layers[1].image.data.as_ptr(),
+            tile0_ptr(&doc.layers[1].image),
             ptr_in_doc,
             "same Vec pointer back in doc"
         );
@@ -759,7 +758,7 @@ mod tests {
             | LayerTreeEdit::DuplicateLayer { layer: Some(l), .. }
             | LayerTreeEdit::MergeDown {
                 source: Some(l), ..
-            } => l.image.data.as_ptr(),
+            } => tile0_ptr(&l.image),
             _ => std::ptr::null(),
         }
     }
@@ -778,7 +777,7 @@ mod tests {
                 visible: true,
                 opacity: 1.0,
                 blend_mode: LayerBlendMode::Normal,
-                image: Image::new(8, 8, Rgba::TRANSPARENT),
+                image: SparseImage::new(8, 8),
             });
         }
         doc.active = top;
@@ -816,7 +815,6 @@ mod tests {
             .layer(base_id)
             .unwrap()
             .duplicated_with(new_id, "Layer 1 copy".into());
-        let dup_ptr = dup.image.data.as_ptr();
         let mut edit = LayerTreeEdit::DuplicateLayer {
             layer_id: new_id,
             layer: Some(dup),
@@ -828,7 +826,7 @@ mod tests {
         assert_eq!(doc.active, new_id);
         assert_eq!(doc.layers[1].image.get(2, 3), Rgba::rgb(0.25, 0.5, 0.75));
 
-        // Mutating the duplicate leaves the original untouched.
+        // Mutating the duplicate leaves the original untouched (CoW tile split).
         doc.layer_mut(new_id)
             .unwrap()
             .image
@@ -841,6 +839,7 @@ mod tests {
             .unwrap()
             .image
             .set_pixel(2, 3, Rgba::rgb(0.25, 0.5, 0.75));
+        let dup_ptr = tile0_ptr(&doc.layer(new_id).unwrap().image);
 
         edit.revert(&mut doc);
         assert_eq!(doc.layers.len(), 1);
@@ -852,7 +851,7 @@ mod tests {
         );
         edit.apply(&mut doc);
         assert_eq!(
-            doc.layers[1].image.data.as_ptr(),
+            tile0_ptr(&doc.layers[1].image),
             dup_ptr,
             "redo reuses slot Vec"
         );
@@ -889,9 +888,13 @@ mod tests {
         let mut doc = Document::new(10, 10, 300);
         let one_layer = 10 * 10 * std::mem::size_of::<Rgba>();
         assert_eq!(doc.layer_pixel_bytes(), one_layer);
-        assert_eq!(doc.pixel_bytes(), one_layer);
-        assert!(doc.can_add_layer_within(one_layer * 2));
-        assert!(!doc.can_add_layer_within(one_layer * 2 - 1));
+        assert_eq!(
+            doc.pixel_bytes(),
+            0,
+            "empty sparse layer allocates 0 pixel bytes"
+        );
+        assert!(doc.can_add_layer_within(one_layer));
+        assert!(!doc.can_add_layer_within(one_layer - 1));
 
         let top = doc.allocate_layer_id();
         doc.layers.push(Layer {
@@ -901,22 +904,25 @@ mod tests {
             visible: true,
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
-            image: Image::new(10, 10, Rgba::TRANSPARENT),
+            image: SparseImage::new(10, 10),
         });
-        assert_eq!(doc.pixel_bytes(), one_layer * 2);
-        assert!(doc.can_add_layer_within(one_layer * 3));
-        assert!(!doc.can_add_layer_within(one_layer * 3 - 1));
+        assert_eq!(doc.pixel_bytes(), 0);
+        assert!(doc.can_add_layer_within(one_layer));
+        assert!(!doc.can_add_layer_within(one_layer - 1));
+
+        let one_tile_bytes = 128 * 128 * std::mem::size_of::<Rgba>();
+        doc.layers[0].image.set_pixel(1, 1, Rgba::WHITE);
+        assert_eq!(doc.pixel_bytes(), one_tile_bytes);
     }
 
-    fn copy_test_image(img: &Image) -> Image {
-        let mut out = Image::new(img.width, img.height, Rgba::TRANSPARENT);
-        out.data.copy_from_slice(&img.data);
-        out
+    fn copy_test_image(img: &SparseImage) -> Image {
+        img.to_dense()
     }
 
-    fn assert_image_bits_eq(a: &Image, b: &Image) {
-        assert_eq!(a.data.len(), b.data.len());
-        for (i, (x, y)) in a.data.iter().zip(&b.data).enumerate() {
+    fn assert_image_bits_eq(a: &SparseImage, b: &Image) {
+        let ad = a.to_dense();
+        assert_eq!(ad.data.len(), b.data.len());
+        for (i, (x, y)) in ad.data.iter().zip(&b.data).enumerate() {
             assert_eq!(x.r.to_bits(), y.r.to_bits(), "r at px {i}");
             assert_eq!(x.g.to_bits(), y.g.to_bits(), "g at px {i}");
             assert_eq!(x.b.to_bits(), y.b.to_bits(), "b at px {i}");
@@ -928,12 +934,17 @@ mod tests {
     fn merge_down_sparse_patch_is_small_and_bit_exact_multi_step() {
         let mut doc = Document::new(512, 512, 300);
         let a = doc.active;
-        doc.layer_mut(a).unwrap().image.data.fill(Rgba {
-            r: 0.1,
-            g: 0.2,
-            b: 0.3,
-            a: 0.5,
-        });
+        let fill_a = Image::new(
+            512,
+            512,
+            Rgba {
+                r: 0.1,
+                g: 0.2,
+                b: 0.3,
+                a: 0.5,
+            },
+        );
+        doc.layer_mut(a).unwrap().image = SparseImage::from_dense(&fill_a);
         let special_rgb = Rgba {
             r: 0.7,
             g: 0.3,
@@ -954,7 +965,7 @@ mod tests {
             opacity: 0.8,
             blend_mode: LayerBlendMode::Normal,
             locked: false,
-            image: Image::new(512, 512, Rgba::TRANSPARENT),
+            image: SparseImage::new(512, 512),
         });
         for y in 10..26 {
             for x in 10..26 {
@@ -979,7 +990,7 @@ mod tests {
         doc.active = b;
 
         let before_target = copy_test_image(&doc.layer(a).unwrap().image);
-        let source_ptr0 = doc.layer(b).unwrap().image.data.as_ptr();
+        let source_ptr0 = tile0_ptr(&doc.layer(b).unwrap().image);
         let mut edit = LayerTreeEdit::MergeDown {
             target_id: a,
             source_id: b,
@@ -1018,7 +1029,7 @@ mod tests {
         // Multi-step MergeDown -> undo -> redo -> undo bit-exact.
         edit.revert(&mut doc);
         assert_image_bits_eq(&doc.layer(a).unwrap().image, &before_target);
-        assert_eq!(doc.layer(b).unwrap().image.data.as_ptr(), source_ptr0);
+        assert_eq!(tile0_ptr(&doc.layer(b).unwrap().image), source_ptr0);
         assert_eq!(doc.layers.len(), 2);
         assert_eq!(doc.active, b);
 
@@ -1043,7 +1054,7 @@ mod tests {
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
             locked: false,
-            image: Image::new(300, 200, Rgba::TRANSPARENT),
+            image: SparseImage::new(300, 200),
         });
         let ghost = Rgba {
             r: 0.8,

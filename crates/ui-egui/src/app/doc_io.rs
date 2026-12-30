@@ -138,6 +138,7 @@ impl CritaApp {
         self.stroke = None;
         self.live_stroke = None;
         self.stroke_recorder = None;
+        self.stroke_scratch = None;
         self.stroke_brush = None;
         self.stroke_points.clear();
         self.stroke_sample = None;

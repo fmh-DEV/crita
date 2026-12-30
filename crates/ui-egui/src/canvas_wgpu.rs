@@ -210,7 +210,7 @@ impl CanvasGpuState {
                 if full_check && rev_changed {
                     comp.mark_layer_dirty(
                         l.id.0,
-                        crita_render::PixelRect::of_size(l.image.width, l.image.height),
+                        crita_render::PixelRect::of_size(l.image.width(), l.image.height()),
                     );
                 } else if let Some(pr) = dirty_pixel_rect {
                     if l.id == active_layer {
@@ -219,7 +219,7 @@ impl CanvasGpuState {
                         // A non-active layer's rev may reflect edits outside `pr`.
                         comp.mark_layer_dirty(
                             l.id.0,
-                            crita_render::PixelRect::of_size(l.image.width, l.image.height),
+                            crita_render::PixelRect::of_size(l.image.width(), l.image.height()),
                         );
                     }
                 }
@@ -231,7 +231,7 @@ impl CanvasGpuState {
             .iter()
             .map(|l| LayerUpload {
                 id: l.id.0,
-                image: LayerPixels::Dense(&l.image),
+                image: LayerPixels::Sparse(&l.image),
             })
             .collect();
         comp.upload_dirty_tiles(device, queue, &uploads);
@@ -341,7 +341,7 @@ pub(crate) fn paint_gpu_canvas_display(
                 .iter()
                 .map(|l| GpuLayerDesc {
                     id: l.id.0,
-                    image: LayerPixels::Dense(&l.image),
+                    image: LayerPixels::Sparse(&l.image),
                     opacity: l.opacity,
                     visible: l.visible,
                     blend: crate::app::layers::layer_blend_to_render(l.blend_mode),
@@ -373,16 +373,17 @@ mod tests {
 
         // Simulate a layer pixel change with GPU-skipped mirror update, then verify lazy sync.
         let w = app.document.width;
-        app.document
-            .active_layer_mut()
-            .image
-            .data
-            .fill(crita_brush_engine::Rgba {
-                r: 0.8,
-                g: 0.2,
-                b: 0.4,
-                a: 1.0,
-            });
+        app.document.active_layer_mut().image =
+            crita_brush_engine::SparseImage::from_dense(&crita_brush_engine::Image::new(
+                w,
+                app.document.height,
+                crita_brush_engine::Rgba {
+                    r: 0.8,
+                    g: 0.2,
+                    b: 0.4,
+                    a: 1.0,
+                },
+            ));
         app.gpu_canvas.mark_rect(crate::canvas::DirtyRect {
             min: [0, 0],
             max: [w - 1, app.document.height - 1],
@@ -425,7 +426,10 @@ mod tests {
             b: 0.2,
             a: 1.0,
         };
-        app.document.active_layer_mut().image.data[iy * w + ix] = target;
+        app.document
+            .active_layer_mut()
+            .image
+            .set_pixel(ix, iy, target);
         app.pick_at((ix as f32 + 0.5, iy as f32 + 0.5));
         assert!(
             app.gpu_canvas.cpu_stale,

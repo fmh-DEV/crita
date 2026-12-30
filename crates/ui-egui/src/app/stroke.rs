@@ -117,11 +117,12 @@ impl CritaApp {
         let radius = self.dirty_radius();
         let size = [self.document.width, self.document.height];
         let layer_idx = self.document.active_index();
+        self.stroke_scratch = Some(self.document.layers[layer_idx].image.to_dense());
         let mut dirty: Option<DirtyRect> = None;
         let mut last = pos;
         {
             let rec = self.stroke_recorder.as_mut();
-            let layer_img = &mut self.document.layers[layer_idx].image;
+            let layer_img = self.stroke_scratch.as_mut().expect("set above");
             if let Some(r) = rec {
                 let seg = DirtyRect::around(last, pos, radius, size);
                 r.capture(layer_img, dirty_to_rect(seg));
@@ -131,6 +132,14 @@ impl CritaApp {
                 dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
                 last = p.pos;
             });
+        }
+        if let Some(rect) = dirty {
+            let r = dirty_to_rect(rect);
+            if let Some(scratch) = self.stroke_scratch.as_ref() {
+                self.document.layers[layer_idx]
+                    .image
+                    .write_region(r.min[0], r.min[1], r.max[0], r.max[1], scratch);
+            }
         }
         self.stroke = Some(session);
         self.stroke_sample = Some(sample);
@@ -166,20 +175,37 @@ impl CritaApp {
         self.moves_this_frame = self.moves_this_frame.saturating_add(1);
         self.move_dist_window += f64::from((pos.0 - last.0).hypot(pos.1 - last.1));
         let mut dirty: Option<DirtyRect> = None;
-        if let Some(rec) = self.stroke_recorder.as_mut() {
-            let seg = DirtyRect::around(last, pos, radius, size);
-            rec.capture(&self.document.layers[layer_idx].image, dirty_to_rect(seg));
+        if self
+            .stroke_scratch
+            .as_ref()
+            .is_none_or(|s| s.width != size[0] || s.height != size[1])
+        {
+            self.stroke_scratch = Some(self.document.layers[layer_idx].image.to_dense());
         }
-        let mut painted = last;
-        let layer_img = &mut self.document.layers[layer_idx].image;
-        let session = self.stroke.as_mut().expect("checked above");
-        let t0 = Instant::now();
-        session.point_with(layer_img, input, |p| {
-            let rect = DirtyRect::around(painted, p.pos, radius, size);
-            dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
-            painted = p.pos;
-        });
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let ms = {
+            let scratch = self.stroke_scratch.as_mut().expect("just ensured");
+            if let Some(rec) = self.stroke_recorder.as_mut() {
+                let seg = DirtyRect::around(last, pos, radius, size);
+                rec.capture(scratch, dirty_to_rect(seg));
+            }
+            let mut painted = last;
+            let session = self.stroke.as_mut().expect("checked above");
+            let t0 = Instant::now();
+            session.point_with(scratch, input, |p| {
+                let rect = DirtyRect::around(painted, p.pos, radius, size);
+                dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
+                painted = p.pos;
+            });
+            t0.elapsed().as_secs_f32() * 1000.0
+        };
+        if let Some(rect) = dirty {
+            let r = dirty_to_rect(rect);
+            if let Some(scratch) = self.stroke_scratch.as_ref() {
+                self.document.layers[layer_idx]
+                    .image
+                    .write_region(r.min[0], r.min[1], r.max[0], r.max[1], scratch);
+            }
+        }
         self.line_ms_sum += ms;
         self.line_n += 1;
         if ms > self.line_ms_worst {
@@ -200,28 +226,51 @@ impl CritaApp {
         let layer_id = self.document.active;
         let mut dirty: Option<DirtyRect> = None;
         let last_pos = self.last_pos.unwrap_or((0.0, 0.0));
-        if let Some(rec) = self.stroke_recorder.as_mut() {
-            let seg = DirtyRect::around(last_pos, last_pos, radius, size);
-            rec.capture(&self.document.layers[layer_idx].image, dirty_to_rect(seg));
+        if self
+            .stroke_scratch
+            .as_ref()
+            .is_none_or(|s| s.width != size[0] || s.height != size[1])
+        {
+            self.stroke_scratch = Some(self.document.layers[layer_idx].image.to_dense());
         }
-        if let Some(session) = self.stroke.as_mut() {
-            let mut painted = last_pos;
-            let layer_img = &mut self.document.layers[layer_idx].image;
-            session.finish_with(layer_img, |p| {
-                let rect = DirtyRect::around(painted, p.pos, radius, size);
-                dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
-                painted = p.pos;
-            });
+        let mut finish_patch = None;
+        {
+            let scratch = self.stroke_scratch.as_mut().expect("just ensured");
+            if let Some(rec) = self.stroke_recorder.as_mut() {
+                let seg = DirtyRect::around(last_pos, last_pos, radius, size);
+                rec.capture(scratch, dirty_to_rect(seg));
+            }
+            if let Some(session) = self.stroke.as_mut() {
+                let mut painted = last_pos;
+                session.finish_with(scratch, |p| {
+                    let rect = DirtyRect::around(painted, p.pos, radius, size);
+                    dirty = Some(dirty.map_or(rect, |d| d.union(rect)));
+                    painted = p.pos;
+                });
+            }
+            if !self.stroke_points.is_empty() {
+                finish_patch = self
+                    .stroke_recorder
+                    .take()
+                    .and_then(|r| r.finish_patch(scratch));
+            }
         }
+        if let Some(rect) = dirty {
+            let r = dirty_to_rect(rect);
+            if let Some(scratch) = self.stroke_scratch.as_ref() {
+                self.document.layers[layer_idx]
+                    .image
+                    .write_region(r.min[0], r.min[1], r.max[0], r.max[1], scratch);
+            }
+        }
+        self.stroke_scratch = None;
         if let Some(rect) = dirty {
             self.mark_stroke_dirty(rect);
         }
         if !self.stroke_points.is_empty() {
             let points = std::mem::take(&mut self.stroke_points);
             self.stroke_brush = None;
-            let recorder = self.stroke_recorder.take();
-            let patch =
-                recorder.and_then(|r| r.finish_patch(&self.document.layers[layer_idx].image));
+            let patch = finish_patch;
             if let Some(patch) = patch {
                 let live = LiveStroke::new(patch.clone(), points).with_layer_id(layer_id);
                 match self.history.record_paint(layer_id, patch) {
@@ -279,7 +328,15 @@ impl CritaApp {
             let lidx = doc
                 .layer_index(live.layer_id)
                 .unwrap_or_else(|| doc.active_index());
-            live.rerender_with_op(&mut doc.layers[lidx].image, op, smoothing, reach)
+            let mut scratch = doc.layers[lidx].image.to_dense();
+            let patch = live.rerender_with_op(&mut scratch, op, smoothing, reach);
+            let b = patch.bounds();
+            if !b.is_empty() {
+                doc.layers[lidx]
+                    .image
+                    .write_region(b.min[0], b.min[1], b.max[0], b.max[1], &scratch);
+            }
+            patch
         };
         let bounds = after_patch.bounds();
         if !bounds.is_empty() {
@@ -335,18 +392,39 @@ impl CritaApp {
         let radius = self.dirty_radius();
         let size = [self.document.width, self.document.height];
         let layer_idx = self.document.active_index();
-        if let (Some(rec), Some(last)) = (self.stroke_recorder.as_mut(), self.last_pos) {
-            let rect = DirtyRect::around(last, last, radius, size);
-            rec.capture(&self.document.layers[layer_idx].image, dirty_to_rect(rect));
-        }
-        let Some(session) = self.stroke.as_mut() else {
-            return;
-        };
-        if let Some((min, max)) =
-            session.tick_airbrush(&mut self.document.layers[layer_idx].image, dt)
+        if self
+            .stroke_scratch
+            .as_ref()
+            .is_none_or(|s| s.width != size[0] || s.height != size[1])
         {
+            self.stroke_scratch = Some(self.document.layers[layer_idx].image.to_dense());
+        }
+        let mut air_dirty: Option<DirtyRect> = None;
+        {
+            let scratch = self.stroke_scratch.as_mut().expect("just ensured");
+            if let (Some(rec), Some(last)) = (self.stroke_recorder.as_mut(), self.last_pos) {
+                let rect = DirtyRect::around(last, last, radius, size);
+                rec.capture(scratch, dirty_to_rect(rect));
+            }
+            let Some(session) = self.stroke.as_mut() else {
+                return;
+            };
+            if let Some((min, max)) = session.tick_airbrush(scratch, dt) {
+                air_dirty = Some(DirtyRect { min, max });
+            }
+        }
+        if let Some(d) = air_dirty {
+            if let Some(scratch) = self.stroke_scratch.as_ref() {
+                self.document.layers[layer_idx].image.write_region(
+                    d.min[0] as i32,
+                    d.min[1] as i32,
+                    d.max[0] as i32,
+                    d.max[1] as i32,
+                    scratch,
+                );
+            }
             let lid = self.document.layers[layer_idx].id;
-            self.recompose_display_dirty(DirtyRect { min, max });
+            self.recompose_display_dirty(d);
             self.layers_ui.mark_thumb_dirty(lid);
         }
         // Keep animating while the stroke is alive (the pointer may be still).

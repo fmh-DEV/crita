@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crita_brush_engine::{blend_pixel_with_op, BrushCompositeOp, Image, PixelBrushParams, Rgba};
+use crita_brush_engine::{
+    blend_pixel_with_op, BrushCompositeOp, Image, PixelBrushParams, Rgba, SparseImage,
+};
 
 /// Tile edge in pixels.
 pub const TILE: i32 = 128;
@@ -141,6 +143,41 @@ impl Tile {
             let src = row * self.cols;
             img.data[dst_start..dst_start + count].copy_from_slice(&self.pixels[src..src + count]);
         }
+    }
+
+    pub fn read_from_sparse(img: &SparseImage, key: usize, tw: usize) -> Self {
+        let tx = key % tw;
+        let ty = key / tw;
+        let ts = TILE as usize;
+        let x0 = tx * ts;
+        let y0 = ty * ts;
+        let x1 = (x0 + ts).min(img.width());
+        let y1 = (y0 + ts).min(img.height());
+        let cols = x1.saturating_sub(x0);
+        let rows = y1.saturating_sub(y0);
+        let mut pixels = vec![Rgba::TRANSPARENT; cols * rows];
+        if let Some(t) = img.tile(tx as u32, ty as u32) {
+            for r in 0..rows {
+                pixels[r * cols..(r + 1) * cols].copy_from_slice(&t[r * ts..r * ts + cols]);
+            }
+        }
+        Self {
+            x0,
+            y0,
+            cols,
+            rows,
+            pixels,
+        }
+    }
+
+    pub fn write_to_sparse(&self, img: &mut SparseImage) {
+        img.write_tile_patch(
+            (self.x0 / TILE as usize) as u32,
+            (self.y0 / TILE as usize) as u32,
+            self.cols,
+            self.rows,
+            &self.pixels,
+        );
     }
 
     fn fill_transparent(img: &mut Image, key: usize, tw: usize) {
@@ -328,6 +365,173 @@ impl TilePatch {
         }
     }
 
+    pub fn restore_before_sparse(&self, img: &mut SparseImage) {
+        self.restore_sparse_inner(img, false);
+    }
+
+    pub fn restore_after_sparse(&self, img: &mut SparseImage) {
+        self.restore_sparse_inner(img, true);
+    }
+
+    fn restore_sparse_inner(&self, img: &mut SparseImage, forward: bool) {
+        let entries = if forward { &self.after } else { &self.before };
+        let ts = TILE as usize;
+        let (w, h) = (img.width(), img.height());
+        for (k, slot) in self.keys.iter().zip(entries.iter()) {
+            let tx = k % self.tw;
+            let ty = k / self.tw;
+            let x0 = tx * ts;
+            let y0 = ty * ts;
+            if x0 >= w || y0 >= h {
+                continue;
+            }
+            match slot {
+                Some(t) => t.write_to_sparse(img),
+                None => {
+                    if !img.has_tile(tx as u32, ty as u32) {
+                        continue;
+                    }
+                    let cols = (x0 + ts).min(w) - x0;
+                    let rows = (y0 + ts).min(h) - y0;
+                    img.write_tile_patch(
+                        tx as u32,
+                        ty as u32,
+                        cols,
+                        rows,
+                        &vec![Rgba::TRANSPARENT; cols * rows],
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn clear_patch_sparse(img: &SparseImage) -> Option<Self> {
+        let (w, h) = (img.width(), img.height());
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let ts = TILE as usize;
+        let tw = w.div_ceil(ts);
+        let mut keys = Vec::new();
+        let mut before = Vec::new();
+        let mut bounds = Rect::EMPTY;
+        for ty in 0..h.div_ceil(ts) {
+            for tx in 0..tw {
+                let key = ty * tw + tx;
+                let x0 = tx * ts;
+                let y0 = ty * ts;
+                if img.is_region_empty(x0, y0, (x0 + ts).min(w), (y0 + ts).min(h)) {
+                    continue;
+                }
+                let tile = Tile::read_from_sparse(img, key, tw);
+                if tile.pixels.iter().any(|p| p.a != 0.0) {
+                    bounds = bounds.union(tile_rect(w, h, tw, key));
+                    keys.push(key);
+                    before.push(Some(tile));
+                }
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        let after = vec![None; keys.len()];
+        Some(Self {
+            tw,
+            keys,
+            before,
+            after,
+            bounds,
+        })
+    }
+
+    /// Sparse counterpart of [`TilePatch::merge_layers_patch`] over `SparseImage`
+    /// layers; skips absent source tiles in O(1) without scanning blank tiles.
+    pub fn merge_sparse_layers_patch(
+        target: &mut SparseImage,
+        source: &SparseImage,
+        opacity: f32,
+        visible: bool,
+        op: BrushCompositeOp,
+    ) -> Self {
+        let (w, h) = (target.width(), target.height());
+        let ts = TILE as usize;
+        let tw = w.div_ceil(ts);
+        let th = h.div_ceil(ts);
+        let mut keys = Vec::new();
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let mut bounds = Rect::EMPTY;
+        if visible {
+            let op_alpha = opacity.clamp(0.0, 1.0);
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let x0 = tx * ts;
+                    let y0 = ty * ts;
+                    let x1 = ((tx + 1) * ts).min(w).min(source.width());
+                    let y1 = ((ty + 1) * ts).min(h).min(source.height());
+                    if x1 <= x0 || y1 <= y0 || source.is_region_empty(x0, y0, x1, y1) {
+                        continue;
+                    }
+                    let Some(src_tile) = source.tile(tx as u32, ty as u32) else {
+                        continue;
+                    };
+                    let cols = x1 - x0;
+                    let rows = y1 - y0;
+                    let mut active = false;
+                    'scan: for r in 0..rows {
+                        for p in &src_tile[r * ts..r * ts + cols] {
+                            if (p.a * op_alpha).clamp(0.0, 1.0) > 0.0 {
+                                active = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                    if !active {
+                        continue;
+                    }
+                    let key = ty * tw + tx;
+                    let orig = Tile::read_from_sparse(target, key, tw);
+                    let orig_zero = tile_is_all_zero(&orig);
+                    let mut work = orig.pixels.clone();
+                    for (r, row) in work.chunks_exact_mut(cols).enumerate().take(rows) {
+                        for (d, s_px) in row.iter_mut().zip(src_tile[r * ts..r * ts + cols].iter())
+                        {
+                            let sa = (s_px.a * op_alpha).clamp(0.0, 1.0);
+                            if sa > 0.0 {
+                                *d = blend_pixel_with_op(op, *d, *s_px, sa);
+                            }
+                        }
+                    }
+                    let aft_zero = work
+                        .iter()
+                        .all(|p| p.r == 0.0 && p.g == 0.0 && p.b == 0.0 && p.a == 0.0);
+                    target.write_tile_patch(tx as u32, ty as u32, cols, rows, &work);
+                    keys.push(key);
+                    before.push(if orig_zero { None } else { Some(orig) });
+                    after.push(if aft_zero {
+                        None
+                    } else {
+                        Some(Tile {
+                            x0,
+                            y0,
+                            cols,
+                            rows,
+                            pixels: work,
+                        })
+                    });
+                    bounds = bounds.union(tile_rect(w, h, tw, key));
+                }
+            }
+        }
+        Self {
+            tw,
+            keys,
+            before,
+            after,
+            bounds,
+        }
+    }
+
     /// Builds a patch restoring `before` for these keys with `after` cloned
     /// from the current `img` pixels for the exact same key set.
     pub fn from_before_entries(img: &Image, entries: &[(usize, Option<Tile>)]) -> Self {
@@ -490,6 +694,63 @@ mod tests {
         assert_eq!(img.get(240, 20), Rgba::WHITE);
         p.restore_after(&mut img);
         assert_eq!(img.get(240, 20), Rgba::TRANSPARENT);
+    }
+
+    #[test]
+    fn sparse_tile_patch_methods_match_dense_bit_exact() {
+        let mut target = SparseImage::new(300, 200);
+        for y in 0..200 {
+            for x in 0..300 {
+                if (x + y) % 3 != 0 {
+                    target.set_pixel(x, y, Rgba::rgb(0.2, 0.4, 0.6));
+                }
+            }
+        }
+        let mut dense = target.to_dense();
+        let clear = TilePatch::clear_patch_sparse(&target).unwrap();
+        clear.restore_after_sparse(&mut target);
+        assert!(target.is_empty());
+        clear.restore_before_sparse(&mut target);
+        assert_eq!(target.to_dense().data, dense.data);
+
+        let mut source = SparseImage::new(300, 200);
+        source.set_pixel(130, 20, Rgba::rgb(1.0, 0.5, 0.25));
+        for y in 140..160 {
+            for x in 20..40 {
+                source.set_pixel(
+                    x,
+                    y,
+                    Rgba {
+                        r: 0.5,
+                        g: 0.2,
+                        b: 0.8,
+                        a: 0.7,
+                    },
+                );
+            }
+        }
+        let dense_src = source.to_dense();
+        let before_merge_dense = dense.data.clone();
+        let p_dense = TilePatch::merge_layers_patch(
+            &mut dense,
+            &dense_src,
+            0.8,
+            true,
+            BrushCompositeOp::Multiply,
+        );
+        let p_sparse = TilePatch::merge_sparse_layers_patch(
+            &mut target,
+            &source,
+            0.8,
+            true,
+            BrushCompositeOp::Multiply,
+        );
+        assert_eq!(target.to_dense().data, dense.data);
+        assert_eq!(p_sparse.byte_size(), p_dense.byte_size());
+        p_sparse.restore_before_sparse(&mut target);
+        assert_eq!(target.to_dense().data, before_merge_dense);
+        p_sparse.restore_after_sparse(&mut target);
+        assert_eq!(target.to_dense().data, dense.data);
     }
 
     #[test]

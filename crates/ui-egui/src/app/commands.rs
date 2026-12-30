@@ -393,14 +393,11 @@ impl CritaApp {
         let lid = self.document.active;
         let full = self.document.full_rect();
         if let Some(patch) =
-            crita_engine::TilePatch::clear_patch(&self.document.active_layer().image)
+            crita_engine::TilePatch::clear_patch_sparse(&self.document.active_layer().image)
         {
             self.history.record_paint(lid, std::sync::Arc::new(patch));
-            self.document
-                .active_layer_mut()
-                .image
-                .data
-                .fill(crita_brush_engine::Rgba::TRANSPARENT);
+            self.document.active_layer_mut().image.clear();
+            self.stroke_scratch = None;
             self.recompose_display_rect(full);
             self.layers_ui.mark_thumb_dirty(lid);
             self.doc_io.dirty = true;

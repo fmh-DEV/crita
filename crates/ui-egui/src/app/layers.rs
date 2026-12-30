@@ -70,11 +70,13 @@ pub(crate) fn layer_blend_to_render(b: crita_engine::LayerBlendMode) -> crita_re
     }
 }
 
-pub(crate) fn layer_views<'a>(doc: &'a crita_engine::Document) -> Vec<crita_render::LayerView<'a>> {
+pub(crate) fn layer_views_src<'a>(
+    doc: &'a crita_engine::Document,
+) -> Vec<crita_render::LayerViewSrc<'a>> {
     doc.layers
         .iter()
-        .map(|l| crita_render::LayerView {
-            image: &l.image,
+        .map(|l| crita_render::LayerViewSrc {
+            image: crita_render::LayerSource::Sparse(&l.image),
             opacity: l.opacity,
             visible: l.visible,
             blend: layer_blend_to_render(l.blend_mode),
@@ -83,14 +85,14 @@ pub(crate) fn layer_views<'a>(doc: &'a crita_engine::Document) -> Vec<crita_rend
 }
 
 fn layer_thumbnail_image(layer: &crita_engine::Layer) -> egui::ColorImage {
-    let (w, h) = (layer.image.width, layer.image.height);
+    let (w, h) = (layer.image.width(), layer.image.height());
     let mut pixels = Vec::with_capacity(THUMB_SIDE * THUMB_SIDE);
     for y in 0..THUMB_SIDE {
         let sy = (y * h / THUMB_SIDE).min(h.saturating_sub(1));
         for x in 0..THUMB_SIDE {
             let sx = (x * w / THUMB_SIDE).min(w.saturating_sub(1));
             let p = if w > 0 && h > 0 {
-                layer.image.data[sy * w + sx]
+                layer.image.get(sx, sy)
             } else {
                 crita_brush_engine::Rgba::TRANSPARENT
             };
@@ -160,9 +162,9 @@ impl CritaApp {
     /// Fresh CPU composite of all layers into a new `Image` (does not mutate
     /// `self.canvas`; used by `&self` readers such as OverlayMode snapshot).
     pub(crate) fn compute_cpu_projection(&self) -> Image {
-        let views = layer_views(&self.document);
+        let views = layer_views_src(&self.document);
         let mut out = Image::new(self.canvas.width, self.canvas.height, Rgba::TRANSPARENT);
-        crita_render::composite_layers_rect_with_base(
+        crita_render::composite_layers_rect_src_with_base(
             &views,
             &mut out,
             crita_render::PixelRect::of_size(self.canvas.width, self.canvas.height),
@@ -180,9 +182,9 @@ impl CritaApp {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let views = layer_views(&self.document);
+        let views = layer_views_src(&self.document);
         let t0 = std::time::Instant::now();
-        crita_render::composite_layers_rect(
+        crita_render::composite_layers_rect_src(
             &views,
             &mut self.canvas,
             crita_render::PixelRect::new(x0, y0, x1, y1),
@@ -209,9 +211,9 @@ impl CritaApp {
 
     fn recompose_cpu_mirror_full(&mut self) {
         let (w, h) = (self.canvas.width, self.canvas.height);
-        let views = layer_views(&self.document);
+        let views = layer_views_src(&self.document);
         let t0 = std::time::Instant::now();
-        crita_render::composite_layers_rect(
+        crita_render::composite_layers_rect_src(
             &views,
             &mut self.canvas,
             crita_render::PixelRect::of_size(w, h),

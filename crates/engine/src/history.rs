@@ -5,15 +5,13 @@
 //! changes (`SetBrush`) are tool state and NEVER enter document Ctrl/Cmd+Z.
 //!
 //! Paint undo/redo installs `before`/`after` tile pixels from a shared
-//! `Arc<TilePatch>` onto the owning layer's `Image` — it NEVER replays a
+//! `Arc<TilePatch>` onto the owning layer's `SparseImage` — it NEVER replays a
 //! stroke, so redo is exact even for non-commutative engines like ColorSmudge.
 //! Bounded by entry count AND derived retained bytes (`entries` sum; no
 //! separately mutated byte counter that could drift). The newest entry is
 //! never evicted by byte pressure so its own Ctrl+Z always survives.
 
 use std::sync::Arc;
-
-use crita_brush_engine::Rgba;
 
 use crate::document::{Document, LayerTreeEdit};
 use crate::tile_patch::{Rect, TilePatch};
@@ -43,7 +41,7 @@ impl Entry {
             Entry::Tree { edit } => match edit {
                 LayerTreeEdit::RemoveLayer { layer: Some(l), .. }
                 | LayerTreeEdit::DuplicateLayer { layer: Some(l), .. } => {
-                    l.image.data.len() * std::mem::size_of::<Rgba>() + l.name.len()
+                    l.image.allocated_bytes() + l.name.len()
                 }
                 LayerTreeEdit::SetLayerName { before, after, .. } => {
                     before.len() + after.len() + std::mem::size_of::<usize>() * 4
@@ -58,13 +56,7 @@ impl Entry {
                         .map_or(0, TilePatch::byte_size)
                         .saturating_add(std::mem::size_of::<usize>() * 8);
                     if let Some(l) = source {
-                        n = n.saturating_add(
-                            l.image
-                                .data
-                                .len()
-                                .saturating_mul(std::mem::size_of::<Rgba>())
-                                + l.name.len(),
-                        );
+                        n = n.saturating_add(l.image.allocated_bytes() + l.name.len());
                     }
                     n
                 }
@@ -301,9 +293,9 @@ impl History {
             Entry::Paint(e) => {
                 if let Some(layer) = doc.layer_mut(e.layer_id) {
                     if forward {
-                        e.patch.restore_after(&mut layer.image);
+                        e.patch.restore_after_sparse(&mut layer.image);
                     } else {
-                        e.patch.restore_before(&mut layer.image);
+                        e.patch.restore_before_sparse(&mut layer.image);
                     }
                 }
                 HistoryDirty {
@@ -339,8 +331,13 @@ mod tests {
     use crate::tile_patch::TileCapture;
     use crate::ToolState;
     use crita_brush_engine::{
-        ColorSmudgeParams, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Surface,
+        ColorSmudgeParams, Image, PaintOp, PenSample, PixelBrush, PixelBrushParams, Rgba,
+        SparseImage,
     };
+
+    fn fill_layer(img: &mut SparseImage, c: Rgba) {
+        *img = SparseImage::from_dense(&Image::new(img.width(), img.height(), c));
+    }
 
     fn paint_into_doc_layer(
         doc: &mut Document,
@@ -363,24 +360,17 @@ mod tests {
         tool.brush.size = 30.0;
         tool.brush.spacing = 0.05;
         let mut rec = TileCapture::new();
-        {
-            let img = &doc.layer(layer_id).unwrap().image;
-            rec.capture(
-                img,
-                Rect::new([0, 0], [img.width as i32 - 1, img.height as i32 - 1]),
-            );
-        }
+        let mut dense = doc.layer(layer_id).unwrap().image.to_dense();
+        rec.capture(
+            &dense,
+            Rect::new([0, 0], [dense.width as i32 - 1, dense.height as i32 - 1]),
+        );
         let mut op = tool.build_paint_op(1.0);
-        {
-            let img = &mut doc.layer_mut(layer_id).unwrap().image;
-            for &(x, y) in pts {
-                op.line_to(img, &PenSample::mouse(x, y));
-            }
+        for &(x, y) in pts {
+            op.line_to(&mut dense, &PenSample::mouse(x, y));
         }
-        let patch = {
-            let img = &doc.layer(layer_id).unwrap().image;
-            rec.finish_patch(img).unwrap()
-        };
+        let patch = rec.finish_patch(&dense).unwrap();
+        doc.layer_mut(layer_id).unwrap().image = SparseImage::from_dense(&dense);
         hist.record_paint(layer_id, patch);
     }
 
@@ -396,7 +386,7 @@ mod tests {
                 }
             }
         }
-        let pristine = doc.layer(lid).unwrap().image.data.clone();
+        let pristine = doc.layer(lid).unwrap().image.to_dense().data.clone();
         let mut hist = History::default();
 
         paint_into_doc_layer(
@@ -406,7 +396,7 @@ mod tests {
             &[(40.0, 100.0), (90.0, 100.0), (140.0, 100.0)],
             Rgba::rgb(0.1, 0.2, 1.0),
         );
-        let after_one = doc.layer(lid).unwrap().image.data.clone();
+        let after_one = doc.layer(lid).unwrap().image.to_dense().data.clone();
         paint_into_doc_layer(
             &mut doc,
             lid,
@@ -414,27 +404,26 @@ mod tests {
             &[(140.0, 100.0), (190.0, 100.0), (240.0, 100.0)],
             Rgba::rgb(1.0, 0.0, 0.0),
         );
-        let after_two = doc.layer(lid).unwrap().image.data.clone();
+        let after_two = doc.layer(lid).unwrap().image.to_dense().data.clone();
         assert_ne!(after_two, after_one);
 
         assert!(hist.undo(&mut doc).is_some());
-        assert_eq!(doc.layer(lid).unwrap().image.data, after_one);
+        assert_eq!(doc.layer(lid).unwrap().image.to_dense().data, after_one);
         assert!(hist.undo(&mut doc).is_some());
-        assert_eq!(doc.layer(lid).unwrap().image.data, pristine);
+        assert_eq!(doc.layer(lid).unwrap().image.to_dense().data, pristine);
         assert!(hist.redo(&mut doc).is_some());
         assert!(hist.redo(&mut doc).is_some());
-        assert_eq!(doc.layer(lid).unwrap().image.data, after_two);
+        assert_eq!(doc.layer(lid).unwrap().image.to_dense().data, after_two);
     }
 
     #[test]
     fn stroke_undo_on_layer_b_leaves_layer_a_and_remove_layer_restores_both() {
         let mut doc = Document::new(120, 120, 300);
         let a = doc.active;
-        doc.active_layer_mut()
-            .image
-            .data
-            .iter_mut()
-            .for_each(|p| *p = Rgba::rgb(0.2, 0.3, 0.4));
+        fill_layer(
+            &mut doc.layer_mut(a).unwrap().image,
+            Rgba::rgb(0.2, 0.3, 0.4),
+        );
         let b = doc.allocate_layer_id();
         doc.layers.push(Layer {
             locked: false,
@@ -443,7 +432,7 @@ mod tests {
             visible: true,
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
-            image: Image::new(120, 120, Rgba::TRANSPARENT),
+            image: SparseImage::new(120, 120),
         });
         doc.active = b;
         let mut hist = History::default();
@@ -454,7 +443,7 @@ mod tests {
             &[(20.0, 20.0), (80.0, 80.0)],
             Rgba::rgb(1.0, 0.0, 0.0),
         );
-        let b_painted = doc.layer(b).unwrap().image.data.clone();
+        let b_painted = doc.layer(b).unwrap().image.to_dense().data.clone();
 
         doc.active = a;
         hist.undo(&mut doc);
@@ -462,6 +451,7 @@ mod tests {
             doc.layer(b)
                 .unwrap()
                 .image
+                .to_dense()
                 .data
                 .iter()
                 .filter(|p| p.a > 0.0)
@@ -469,7 +459,7 @@ mod tests {
             0
         );
         hist.redo(&mut doc);
-        assert_eq!(doc.layer(b).unwrap().image.data, b_painted);
+        assert_eq!(doc.layer(b).unwrap().image.to_dense().data, b_painted);
 
         let idx = doc.layer_index(b).unwrap();
         let mut edit = LayerTreeEdit::RemoveLayer {
@@ -485,7 +475,7 @@ mod tests {
         assert!(hist.undo(&mut doc).is_some());
         assert_eq!(doc.layers.len(), 2);
         assert_eq!(doc.active, b);
-        assert_eq!(doc.layer(b).unwrap().image.data, b_painted);
+        assert_eq!(doc.layer(b).unwrap().image.to_dense().data, b_painted);
         assert!(hist.redo(&mut doc).is_some());
         assert_eq!(doc.layers.len(), 1);
         hist.undo(&mut doc);
@@ -494,6 +484,7 @@ mod tests {
             doc.layer(b)
                 .unwrap()
                 .image
+                .to_dense()
                 .data
                 .iter()
                 .filter(|p| p.a > 0.0)
@@ -504,6 +495,7 @@ mod tests {
             .layer(a)
             .unwrap()
             .image
+            .to_dense()
             .data
             .iter()
             .all(|p| (p.r - 0.2).abs() < 1e-6));
@@ -537,14 +529,14 @@ mod tests {
             &[(10.0, 40.0), (70.0, 40.0)],
             Rgba::rgb(0.0, 0.0, 1.0),
         );
-        let b_after = doc.layer(id_b).unwrap().image.data.clone();
+        let b_after = doc.layer(id_b).unwrap().image.to_dense().data.clone();
         assert!(hist.undo(&mut doc).is_some());
         assert!(hist.undo(&mut doc).is_some());
         assert_eq!(doc.layers.len(), 1);
         assert!(hist.redo(&mut doc).is_some());
         assert_eq!(doc.layers.len(), 2);
         assert!(hist.redo(&mut doc).is_some());
-        assert_eq!(doc.layer(id_b).unwrap().image.data, b_after);
+        assert_eq!(doc.layer(id_b).unwrap().image.to_dense().data, b_after);
     }
 
     #[test]
@@ -618,10 +610,7 @@ mod tests {
     fn remove_layer_oversized_keeps_own_undo_and_moves_bytes_between_slot_and_doc() {
         let mut doc = Document::new(64, 64, 300);
         let lid = doc.active;
-        doc.active_layer_mut()
-            .image
-            .data
-            .fill(Rgba::rgb(0.5, 0.2, 0.1));
+        fill_layer(&mut doc.active_layer_mut().image, Rgba::rgb(0.5, 0.2, 0.1));
         doc.layers.push(Layer {
             locked: false,
             id: LayerId(2),
@@ -629,16 +618,22 @@ mod tests {
             visible: true,
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
-            image: Image::new(64, 64, Rgba::TRANSPARENT),
+            image: SparseImage::new(64, 64),
         });
         let b = LayerId(2);
-        doc.active_layer_mut()
-            .image
-            .data
-            .fill(Rgba::rgb(0.2, 0.6, 0.9));
+        fill_layer(
+            &mut doc.layer_mut(b).unwrap().image,
+            Rgba::rgb(0.2, 0.6, 0.9),
+        );
         doc.active = b;
-        let ptr_before = doc.layer(b).unwrap().image.data.as_ptr();
-        let layer_bytes = 64 * 64 * 16;
+        let ptr_before = doc
+            .layer(b)
+            .unwrap()
+            .image
+            .tile(0, 0)
+            .expect("tile 0,0")
+            .as_ptr();
+        let layer_bytes = 128 * 128 * 16; // one resident 128x128 sparse tile
 
         // Budget smaller than the removed layer's pixels: newest entry must still survive.
         let mut hist = History::with_cap_and_bytes(100, layer_bytes / 4);
@@ -667,7 +662,12 @@ mod tests {
         hist.undo(&mut doc);
         assert_eq!(doc.layers.len(), 2);
         assert_eq!(
-            doc.layer(b).unwrap().image.data.as_ptr(),
+            doc.layer(b)
+                .unwrap()
+                .image
+                .tile(0, 0)
+                .expect("tile 0,0")
+                .as_ptr(),
             ptr_before,
             "no pixel clone"
         );
@@ -678,7 +678,15 @@ mod tests {
         assert_eq!(doc.layers.len(), 1);
         hist.undo(&mut doc);
         assert_eq!(doc.layers.len(), 2);
-        assert_eq!(doc.layer(b).unwrap().image.data.as_ptr(), ptr_before);
+        assert_eq!(
+            doc.layer(b)
+                .unwrap()
+                .image
+                .tile(0, 0)
+                .expect("tile 0,0")
+                .as_ptr(),
+            ptr_before
+        );
     }
 
     #[test]
@@ -713,7 +721,7 @@ mod tests {
     fn high_scatter_undo_leaves_no_scattered_dabs() {
         let mut doc = Document::new(600, 600, 300);
         let lid = doc.active;
-        let pristine = doc.layer(lid).unwrap().image.data.clone();
+        let pristine = doc.layer(lid).unwrap().image.to_dense().data.clone();
         let mut p = PixelBrushParams {
             size: 24.0,
             spacing: 0.2,
@@ -729,28 +737,30 @@ mod tests {
         let mut hist = History::default();
         let mut cap = TileCapture::new();
         let reach = p.size * 0.5 + crate::max_scatter_reach_px(&p) + 4.0;
+        let mut dense = doc.layer(lid).unwrap().image.to_dense();
         cap.capture(
-            &doc.layer(lid).unwrap().image,
+            &dense,
             Rect::new(
                 [300 - reach as i32, 300 - reach as i32],
                 [300 + reach as i32, 300 + reach as i32],
             ),
         );
         {
-            let img = &mut doc.layer_mut(lid).unwrap().image;
             let mut brush = PixelBrush::new(p);
             for i in 0..25 {
-                brush.line_to(img, &PenSample::mouse(280.0 + i as f32 * 2.0, 300.0));
+                brush.line_to(&mut dense, &PenSample::mouse(280.0 + i as f32 * 2.0, 300.0));
             }
         }
-        let patch = cap.finish_patch(&doc.layer(lid).unwrap().image).unwrap();
+        let patch = cap.finish_patch(&dense).unwrap();
+        doc.layer_mut(lid).unwrap().image = SparseImage::from_dense(&dense);
         hist.record_paint(lid, patch);
-        assert_ne!(doc.layer(lid).unwrap().image.data, pristine);
+        assert_ne!(doc.layer(lid).unwrap().image.to_dense().data, pristine);
         hist.undo(&mut doc);
         let diffs = doc
             .layer(lid)
             .unwrap()
             .image
+            .to_dense()
             .data
             .iter()
             .zip(&pristine)
@@ -763,7 +773,7 @@ mod tests {
     fn set_layer_opacity_net_zero_pop_keeps_cursor_valid_for_undo_and_redo() {
         let mut doc = Document::new(120, 120, 300);
         let lid = doc.active;
-        let pristine = doc.layer(lid).unwrap().image.data.clone();
+        let pristine = doc.layer(lid).unwrap().image.to_dense().data.clone();
         let mut hist = History::default();
         paint_into_doc_layer(
             &mut doc,
@@ -773,7 +783,7 @@ mod tests {
             Rgba::rgb(0.2, 0.4, 1.0),
         );
         assert_eq!(hist.applied_len(), 1);
-        let after_stroke = doc.layer(lid).unwrap().image.data.clone();
+        let after_stroke = doc.layer(lid).unwrap().image.to_dense().data.clone();
 
         // Drag 1.0 -> 0.5 (pushes entry) then back 0.5 -> 1.0 (net-zero pops it).
         let mut e1 = LayerTreeEdit::SetLayerOpacity {
@@ -809,13 +819,13 @@ mod tests {
             .expect("undo after net-zero pop must not fail or panic");
         assert!(!d.tree_changed, "undo targets the preceding paint entry");
         assert_eq!(
-            doc.layer(lid).unwrap().image.data,
+            doc.layer(lid).unwrap().image.to_dense().data,
             pristine,
             "paint undone cleanly after net-zero pop"
         );
         assert!(hist.can_redo());
         hist.redo(&mut doc);
-        assert_eq!(doc.layer(lid).unwrap().image.data, after_stroke);
+        assert_eq!(doc.layer(lid).unwrap().image.to_dense().data, after_stroke);
     }
 
     #[test]
@@ -830,7 +840,7 @@ mod tests {
             visible: true,
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
-            image: Image::new(8, 8, Rgba::TRANSPARENT),
+            image: SparseImage::new(8, 8),
         });
         let mut hist = History::default();
 
@@ -878,7 +888,7 @@ mod tests {
             .set_pixel(1, 1, Rgba::rgb(0.8, 0.1, 0.2));
         let b = doc.allocate_layer_id();
         let dup = doc.layer(a).unwrap().duplicated_with(b, "copy".into());
-        let ptr = dup.image.data.as_ptr();
+        let ptr = dup.image.tile(0, 0).expect("tile 0,0").as_ptr();
         let mut edit = LayerTreeEdit::DuplicateLayer {
             layer_id: b,
             layer: Some(dup),
@@ -904,18 +914,25 @@ mod tests {
         assert!(parked_bytes > hist.retained_bytes());
         assert_eq!(doc.layers.len(), 2);
         assert_eq!(doc.active, b);
-        assert_eq!(doc.layer(b).unwrap().image.data.as_ptr(), ptr);
+        assert_eq!(
+            doc.layer(b)
+                .unwrap()
+                .image
+                .tile(0, 0)
+                .expect("tile 0,0")
+                .as_ptr(),
+            ptr
+        );
     }
 
     #[test]
     fn merge_down_history_bytes_track_sparse_patch_and_undo_redo_bit_exact() {
         let mut doc = Document::new(512, 512, 300);
         let a = doc.active;
-        doc.layer_mut(a)
-            .unwrap()
-            .image
-            .data
-            .fill(Rgba::rgb(0.2, 0.3, 0.4));
+        fill_layer(
+            &mut doc.layer_mut(a).unwrap().image,
+            Rgba::rgb(0.2, 0.3, 0.4),
+        );
         let b = doc.allocate_layer_id();
         doc.layers.push(Layer {
             id: b,
@@ -924,7 +941,7 @@ mod tests {
             opacity: 1.0,
             blend_mode: LayerBlendMode::Normal,
             locked: false,
-            image: Image::new(512, 512, Rgba::TRANSPARENT),
+            image: SparseImage::new(512, 512),
         });
         doc.layer_mut(b)
             .unwrap()
@@ -941,7 +958,7 @@ mod tests {
             prev_active: b,
         };
         edit.apply(&mut doc);
-        let after_pixels = doc.layer(a).unwrap().image.data.clone();
+        let after_pixels = doc.layer(a).unwrap().image.to_dense().data.clone();
         let patch_bytes = match &edit {
             LayerTreeEdit::MergeDown {
                 target_patch: Some(p),
@@ -956,7 +973,7 @@ mod tests {
         let mut hist = History::default();
         hist.record_layer_edit(edit);
         let applied_bytes = hist.retained_bytes();
-        let source_layer_bytes = 512 * 512 * std::mem::size_of::<Rgba>();
+        let source_layer_bytes = 128 * 128 * std::mem::size_of::<Rgba>();
         assert_eq!(
             applied_bytes,
             patch_bytes
@@ -970,14 +987,16 @@ mod tests {
         assert_eq!(d_undo.layer_id, Some(a));
         assert!(d_undo.tree_changed);
         let undone_bytes = hist.retained_bytes();
-        assert!(
-            undone_bytes < applied_bytes / 4,
-            "after undo source pixels leave History slot, leaving only tiny patch ({undone_bytes} vs {applied_bytes})"
+        assert_eq!(
+            undone_bytes,
+            applied_bytes - source_layer_bytes - "Sparse top".len(),
+            "after undo source pixels/name leave History slot, leaving only the patch"
         );
         assert!(doc
             .layer(a)
             .unwrap()
             .image
+            .to_dense()
             .data
             .iter()
             .all(|p| *p == Rgba::rgb(0.2, 0.3, 0.4)));
@@ -985,6 +1004,6 @@ mod tests {
         let d_redo = hist.redo(&mut doc).expect("redo merge");
         assert_eq!(d_redo.layer_id, Some(a));
         assert_eq!(hist.retained_bytes(), applied_bytes);
-        assert_eq!(doc.layer(a).unwrap().image.data, after_pixels);
+        assert_eq!(doc.layer(a).unwrap().image.to_dense().data, after_pixels);
     }
 }

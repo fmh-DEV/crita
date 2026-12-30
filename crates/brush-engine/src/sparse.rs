@@ -294,6 +294,59 @@ impl SparseImage {
         }
     }
 
+    /// Writes a local tile block of `cols × rows` pixels (row-major, `cols`
+    /// stride) at tile coordinates `(tx, ty)` without going through a dense
+    /// full-image buffer. Absent tiles are not allocated when the written block
+    /// is all `TRANSPARENT`; touched tiles that become all-`TRANSPARENT` are
+    /// pruned.
+    pub fn write_tile_patch(
+        &mut self,
+        tx: u32,
+        ty: u32,
+        cols: usize,
+        rows: usize,
+        pixels: &[Rgba],
+    ) {
+        if cols == 0 || rows == 0 || pixels.len() < cols.saturating_mul(rows) {
+            return;
+        }
+        let x0 = tx as usize * TILE_SIZE;
+        let y0 = ty as usize * TILE_SIZE;
+        if x0 >= self.width || y0 >= self.height {
+            return;
+        }
+        let cw = cols.min(self.width - x0);
+        let rh = rows.min(self.height - y0);
+        let key = (tx, ty);
+        match self.tiles.entry(key) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let all_trans = (0..rh).all(|r| {
+                    let s = r * cols;
+                    is_transparent(&pixels[s..s + cw])
+                });
+                if all_trans {
+                    return;
+                }
+                let mut tile = vec![Rgba::TRANSPARENT; TILE_PIXELS].into_boxed_slice();
+                for r in 0..rh {
+                    let row = &mut tile[r * TILE_SIZE..(r + 1) * TILE_SIZE];
+                    row[..cw].copy_from_slice(&pixels[r * cols..r * cols + cw]);
+                }
+                e.insert(Arc::new(tile));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let t = Arc::make_mut(e.get_mut());
+                for r in 0..rh {
+                    let row = &mut t[r * TILE_SIZE..(r + 1) * TILE_SIZE];
+                    row[..cw].copy_from_slice(&pixels[r * cols..r * cols + cw]);
+                }
+                if is_transparent(t) {
+                    e.remove_entry();
+                }
+            }
+        }
+    }
+
     pub fn clone_cow(&self) -> Self {
         Self {
             width: self.width,
@@ -478,6 +531,26 @@ mod tests {
         s.write_region(7, 13, 190, 119, &blank);
         assert_eq!(s.tile_count(), 0);
         assert!(s.is_region_empty(0, 0, 300, 200));
+    }
+
+    #[test]
+    fn write_tile_patch_local_block_prunes_and_skips_alloc() {
+        let mut s = SparseImage::new(300, 150);
+        s.write_tile_patch(0, 0, 16, 16, &[Rgba::TRANSPARENT; 256]);
+        assert!(s.is_empty());
+        let px = vec![Rgba::rgb(0.2, 0.4, 0.6); 16 * 16];
+        s.write_tile_patch(0, 0, 16, 16, &px);
+        assert!(s.has_tile(0, 0));
+        assert_eq!(s.get(5, 5), Rgba::rgb(0.2, 0.4, 0.6));
+        s.write_tile_patch(2, 1, 44, 22, &[Rgba::WHITE; 44 * 22]);
+        assert_eq!(s.get(256, 128), Rgba::WHITE);
+        assert_eq!(s.get(299, 149), Rgba::WHITE);
+        assert_eq!(s.get(300, 149), Rgba::TRANSPARENT);
+        s.write_tile_patch(0, 0, 16, 16, &[Rgba::TRANSPARENT; 256]);
+        assert!(!s.has_tile(0, 0));
+        s.write_tile_patch(2, 1, 44, 22, &[Rgba::TRANSPARENT; 44 * 22]);
+        assert!(s.is_empty());
+        assert_eq!(s.allocated_bytes(), 0);
     }
 
     #[test]
