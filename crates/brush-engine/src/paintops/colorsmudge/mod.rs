@@ -326,14 +326,17 @@ impl PaintOp for ColorSmudgeBrush {
             // AABB (`characteristicSize`) × `spacing` — anisotropic when
             // `Spacing/Isotropic` is off. Probe `dynamics` on a cloned `metrics`
             // so the live RNG/sensor accumulators are never advanced twice.
+            // Krita `KisBrushBasedPaintOp::effectiveSpacing` keeps `(sx, sy)` on
+            // the static brush-angle AABB and carries the dynamic Rotation angle
+            // separately in `KisSpacingInformation` (`line_to_aniso_rot`).
             let aniso_step = base.map(|b| {
                 if crate::paintops::pixel::dynamics::distance_spacing_enabled(&b.airbrush) {
                     let mut peek = self.state.metrics.clone();
                     let input = peek.register_dab(sample);
                     let dyn_ = crate::paintops::pixel::dynamics::dynamics(b, &input, &mut peek);
-                    crate::paintops::pixel::dynamics::spacing_for(b, &dyn_, &input, &peek)
+                    crate::paintops::pixel::dynamics::spacing_and_rot_for(b, &dyn_, &input, &peek)
                 } else {
-                    (1.0e9, 1.0e9)
+                    (1.0e9, 1.0e9, 0.0)
                 }
             });
             let ColorSmudgeState {
@@ -405,7 +408,9 @@ impl PaintOp for ColorSmudgeBrush {
                 );
             };
             match aniso_step {
-                Some((sx, sy)) => stroke.line_to_aniso(sx, sy, x, y, &mut paint_dab_at),
+                Some((sx, sy, rot)) => {
+                    stroke.line_to_aniso_rot(sx, sy, rot, x, y, &mut paint_dab_at)
+                }
                 None => stroke.line_to(step, x, y, &mut paint_dab_at),
             }
         } else {
@@ -1196,5 +1201,92 @@ mod cs_curve_tests {
         b2.line_to(&mut img2, &PenSample::mouse(160.0, 150.0));
         b2.line_to(&mut img2, &PenSample::mouse(160.0, 350.0));
         assert_eq!(b2.state.dab_index, h_dabs);
+    }
+
+    #[test]
+    fn colorsmudge_rotated_hose_spacing_uses_dynamic_rotation_frame() {
+        use crate::sensors::{CurveOption, SensorData, SensorId, StrokeMetrics};
+        let mut b = aniso_test_brush(160.0, 160, 93, 0.13, 4.712_39, false);
+        let mut ro = CurveOption::new("Rotation");
+        ro.is_checked = true;
+        ro.use_curve = true;
+        ro.use_same_curve = false;
+        ro.strength = 1.0;
+        ro.sensors = vec![SensorData {
+            id: SensorId::DrawingAngle,
+            curve: crate::curve::CubicCurve::from_points(&[
+                crate::curve::CurvePoint {
+                    x: 0.0,
+                    y: 0.0,
+                    is_corner: false,
+                },
+                crate::curve::CurvePoint {
+                    x: 1.0,
+                    y: 1.0,
+                    is_corner: false,
+                },
+            ]),
+            is_active: true,
+            length: 30,
+            is_periodic: false,
+            angle_offset: 0.0,
+            locked_angle_mode: false,
+            fan_corners: false,
+            fan_corners_step: 30,
+        }];
+        b.tip_base.as_mut().unwrap().rotation_option = ro;
+
+        // spacing_and_rot_for returns static-angle (sx, sy) for every direction.
+        let mut m = StrokeMetrics::new(7);
+        for (dx, dy) in [
+            (100.0f32, 0.0f32),
+            (0.0, 100.0),
+            (100.0, 100.0),
+            (100.0, -100.0),
+        ] {
+            let input = m.register_dab(&PenSample::mouse(dx, dy));
+            let dyn_ = crate::paintops::pixel::dynamics::dynamics(
+                b.tip_base.as_ref().unwrap(),
+                &input,
+                &mut m,
+            );
+            let (sx, sy, _rot) = crate::paintops::pixel::dynamics::spacing_and_rot_for(
+                b.tip_base.as_ref().unwrap(),
+                &dyn_,
+                &input,
+                &m,
+            );
+            assert!(
+                (sx - 12.09).abs() < 0.02 && (sy - 20.8).abs() < 0.02,
+                "got ({sx}, {sy})"
+            );
+        }
+
+        // End-to-end through ColorSmudgeBrush::line_to: H, V, D45, D-45 all use
+        // the short-axis step along the stroke -> equal dab counts on equal length.
+        let run = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            let mut brush = aniso_test_brush(160.0, 160, 93, 0.13, 4.712_39, false);
+            brush.tip_base.as_mut().unwrap().rotation_option =
+                b.tip_base.as_ref().unwrap().rotation_option.clone();
+            let mut img = crate::surface::Image::new(800, 800, Rgba::WHITE);
+            brush.reset_stroke();
+            brush.line_to(&mut img, &PenSample::mouse(x0, y0));
+            brush.line_to(&mut img, &PenSample::mouse(x1, y1));
+            brush.state.dab_index
+        };
+        let h = run(200.0, 400.0, 600.0, 400.0);
+        let v = run(400.0, 200.0, 400.0, 600.0);
+        let d45 = run(200.0, 200.0, 482.8427, 482.8427);
+        let dm45 = run(200.0, 600.0, 482.8427, 317.1573);
+        assert!(
+            (31..=35).contains(&h),
+            "H dab count ~33 (12.09 px step over 400px): {h}"
+        );
+        assert!(h.abs_diff(v) <= 1, "V count {v} vs H {h}");
+        assert!(
+            h.abs_diff(d45) <= 1,
+            "D45 count {d45} vs H {h} (was ~half before fix)"
+        );
+        assert!(h.abs_diff(dm45) <= 1, "D-45 count {dm45} vs H {h}");
     }
 }

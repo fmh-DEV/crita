@@ -195,6 +195,33 @@ pub(crate) fn spacing_for(
     )
 }
 
+/// Krita `effectiveSpacing` + `KisSpacingInformation` split: `(sx, sy)` from the
+/// STATIC tip geometry angle (`shape.rotation() == 0` inside
+/// `KisBrush::characteristicSize`, which adds `brush@angle`), and the dynamic
+/// Rotation option angle carried separately by `KisSpacingInformation` (the
+/// anisotropic walker rotates `diff` by this angle before the ellipse test).
+pub(crate) fn spacing_and_rot_for(
+    params: &PixelBrushParams,
+    dyn_: &DabDynamics,
+    input: &SensorInput,
+    metrics: &StrokeMetrics,
+) -> (f32, f32, f32) {
+    let spacing_val = option_scale(&params.spacing_option, input, metrics);
+    let (sx, sy) = effective_spacing_px_ratio_rot(
+        params,
+        dyn_.size,
+        spacing_val,
+        dyn_.geometry.ratio,
+        params.tip.angle,
+    );
+    let rot = if params.rotation_option.is_checked {
+        rotation_angle(&params.rotation_option, input, metrics)
+    } else {
+        0.0
+    };
+    (sx, sy, rot)
+}
+
 /// Marca (inclusive, px do documento) tocada por um dab na posição `pos`
 /// com a dinâmica `dyn_`. Mesmo `dab_grid_bounds` da máscara (grade
 /// rotacionada, spikes > 2 quadrada) e o deslocamento do scatter, com

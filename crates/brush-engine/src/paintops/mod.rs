@@ -171,6 +171,28 @@ impl StrokeState {
         step_y: f32,
         x: f32,
         y: f32,
+        dab: impl FnMut(f32, f32),
+    ) {
+        self.line_to_aniso_rot(step_x, step_y, 0.0, x, y, dab);
+    }
+
+    /// Like [`line_to_aniso`](Self::line_to_aniso), with the ellipse rotated by
+    /// `rot_rad` (Krita `KisSpacingInformation::rotation` =
+    /// `KisRotationOption::apply`, radians; `QTransform::rotateRadians` maps
+    /// `(vx, vy)` to `(vx·cos − vy·sin, vx·sin + vy·cos)`).
+    ///
+    /// `self.acc_xy` stays stored in world/canvas coordinates and is rotated into
+    /// the ellipse frame only for evaluating `gamma`/`alpha`/`beta`; emitted dab
+    /// positions and accumulated deltas remain in world coordinates, so
+    /// multi-segment walks stay consistent. With `rot_rad == 0.0` or isotropic
+    /// axes the original code path runs bit-identically.
+    pub fn line_to_aniso_rot(
+        &mut self,
+        step_x: f32,
+        step_y: f32,
+        rot_rad: f32,
+        x: f32,
+        y: f32,
         mut dab: impl FnMut(f32, f32),
     ) {
         // Krita: MIN_DISTANCE_SPACING = 0.5 (px de dispositivo).
@@ -191,8 +213,47 @@ impl StrokeState {
             Some(p) => p,
         };
         let (a_rev, b_rev) = (1.0 / sx, 1.0 / sy);
-        // Safety guard: a bounded number of dabs per segment.
         let mut guard = 0u32;
+
+        if rot_rad == 0.0 {
+            loop {
+                let dx = x - lx;
+                let dy = y - ly;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= 1e-6 || guard > 1_000_000 {
+                    break;
+                }
+                guard += 1;
+                let (ax, ay) = self.acc_xy;
+                let gamma = (ax * a_rev) * (ax * a_rev) + (ay * b_rev) * (ay * b_rev) - 1.0;
+                if gamma >= 0.0 {
+                    dab(lx, ly);
+                    self.acc_xy = (0.0, 0.0);
+                    continue;
+                }
+                let alpha = (dx * a_rev) * (dx * a_rev) + (dy * b_rev) * (dy * b_rev);
+                let beta = ax * dx * a_rev * a_rev + ay * dy * b_rev * b_rev;
+                let d4 = beta * beta - alpha * gamma;
+                if d4 < 0.0 || alpha <= 1e-12 {
+                    self.acc_xy = (ax + dx, ay + dy);
+                    break;
+                }
+                let k = (-beta + d4.sqrt()) / alpha;
+                if !(0.0..=1.0).contains(&k) {
+                    self.acc_xy = (ax + dx, ay + dy);
+                    break;
+                }
+                let (nx, ny) = (lx + dx * k, ly + dy * k);
+                dab(nx, ny);
+                self.acc_xy = (0.0, 0.0);
+                lx = nx;
+                ly = ny;
+            }
+            self.last = Some((x, y));
+            return;
+        }
+
+        let (sin, cos) = rot_rad.sin_cos();
         loop {
             let dx = x - lx;
             let dy = y - ly;
@@ -201,27 +262,28 @@ impl StrokeState {
                 break;
             }
             guard += 1;
-            // accumDistance = vetor do último dab até o ponto atual (lx, ly).
-            let (ax, ay) = self.acc_xy;
+            // Local ellipse frame: rotate world `acc_xy` and `(dx, dy)` by `rot_rad`.
+            let (wx, wy) = self.acc_xy;
+            let ax = cos * wx - sin * wy;
+            let ay = sin * wx + cos * wy;
+            let ldx = cos * dx - sin * dy;
+            let ldy = sin * dx + cos * dy;
             let gamma = (ax * a_rev) * (ax * a_rev) + (ay * b_rev) * (ay * b_rev) - 1.0;
             if gamma >= 0.0 {
-                // Já passou da elipse: pinta no ponto atual e recomeça (Krita
-                // devolve t = 0).
                 dab(lx, ly);
                 self.acc_xy = (0.0, 0.0);
                 continue;
             }
-            let alpha = (dx * a_rev) * (dx * a_rev) + (dy * b_rev) * (dy * b_rev);
-            let beta = ax * dx * a_rev * a_rev + ay * dy * b_rev * b_rev;
+            let alpha = (ldx * a_rev) * (ldx * a_rev) + (ldy * b_rev) * (ldy * b_rev);
+            let beta = ax * ldx * a_rev * a_rev + ay * ldy * b_rev * b_rev;
             let d4 = beta * beta - alpha * gamma;
             if d4 < 0.0 || alpha <= 1e-12 {
-                // Sem solução neste segmento: acumula e espera o próximo.
-                self.acc_xy = (ax + dx, ay + dy);
+                self.acc_xy = (wx + dx, wy + dy);
                 break;
             }
             let k = (-beta + d4.sqrt()) / alpha;
             if !(0.0..=1.0).contains(&k) {
-                self.acc_xy = (ax + dx, ay + dy);
+                self.acc_xy = (wx + dx, wy + dy);
                 break;
             }
             let (nx, ny) = (lx + dx * k, ly + dy * k);
@@ -234,7 +296,9 @@ impl StrokeState {
     }
 
     /// Como [`line_to_aniso`](Self::line_to_aniso), mas o espaçamento pode
-    /// **mudar a cada dab**: o callback devolve o `(step_x, step_y)` a usar
+    /// **mudar a cada dab**. Intentionally left on the unrotated walker (unlike
+    /// ColorSmudge's `line_to_aniso_rot`): Pixel/MaskedBrush opt-in would alter
+    /// the existing `stroke.ppm` goldens and needs its own parity verification. o callback devolve o `(step_x, step_y)` a usar
     /// dali para frente (Krita: `KisDistanceInformation` reavalia o spacing
     /// por dab, com a pressão do ponto atual). A elipse é resolvida a cada
     /// passo — com `step_x == step_y` vira o círculo (isotrópico).
@@ -394,5 +458,112 @@ mod tests {
             "alcança o fim: {:?}",
             xs.last()
         );
+    }
+
+    #[test]
+    fn aniso_rot_memileo_steps_short_axis_on_h_v_d45_dm45() {
+        // memileo 07: 160x93 tip at brush angle 270 deg -> (sx, sy) = (12.09, 20.8)
+        // Krita rotation_angle values: H=0, V=270 deg, D45=315 deg, D-45=45 deg.
+        let cases = [
+            ("H", 0.0, (600.0, 0.0), 12.09f32),
+            ("V", 1.5 * std::f32::consts::PI, (0.0, 600.0), 12.09f32),
+            (
+                "D45",
+                1.75 * std::f32::consts::PI,
+                (424.26407, 424.26407),
+                12.09f32,
+            ),
+            (
+                "D-45",
+                std::f32::consts::FRAC_PI_4,
+                (424.26407, -424.26407),
+                12.09f32,
+            ),
+            // Perpendicular to the ellipse's local X (long-axis step 20.8):
+            ("perp", 1.5 * std::f32::consts::PI, (600.0, 0.0), 20.8f32),
+        ];
+        for (label, rot, (x1, y1), want_step) in cases {
+            let mut s = StrokeState::default();
+            let mut pts = Vec::new();
+            s.line_to_aniso_rot(12.09, 20.8, rot, 0.0, 0.0, |x, y| pts.push((x, y)));
+            s.line_to_aniso_rot(12.09, 20.8, rot, x1, y1, |x, y| pts.push((x, y)));
+            assert!(pts.len() > 20, "{label}: enough dabs ({})", pts.len());
+            for w in pts.windows(2) {
+                let d = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+                assert!(
+                    (d - want_step).abs() < 0.02,
+                    "{label}: step {d} != expected {want_step} (pts {w:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aniso_rot_zero_is_bit_identical_and_isotropic_ignores_rot() {
+        let mut a = StrokeState::default();
+        let mut b = StrokeState::default();
+        let mut pa = Vec::new();
+        let mut pb = Vec::new();
+        let pts: Vec<(f32, f32)> = (0..=40)
+            .map(|i| (i as f32 * 7.3, (i as f32 * 0.37).sin() * 23.0))
+            .collect();
+        for &(x, y) in &pts {
+            a.line_to_aniso(9.0, 4.0, x, y, |px, py| pa.push((px, py)));
+            b.line_to_aniso_rot(9.0, 4.0, 0.0, x, y, |px, py| pb.push((px, py)));
+        }
+        assert_eq!(
+            pa, pb,
+            "rot_rad == 0 must be bit-identical to line_to_aniso"
+        );
+
+        let mut c = StrokeState::default();
+        let mut pc = Vec::new();
+        let mut iso = StrokeState::default();
+        let mut piso = Vec::new();
+        for &(x, y) in &pts {
+            c.line_to_aniso_rot(5.0, 5.0, 1.234, x, y, |px, py| pc.push((px, py)));
+            iso.line_to(5.0, x, y, |px, py| piso.push((px, py)));
+        }
+        assert_eq!(
+            pc, piso,
+            "equal axes must stay isotropic regardless of rotation"
+        );
+    }
+
+    #[test]
+    fn aniso_rot_multi_segment_accumulates_consistently() {
+        let rot = 1.75 * std::f32::consts::PI; // 315 deg, move along 45 deg
+        let mut one = StrokeState::default();
+        let mut many = StrokeState::default();
+        let mut p1 = Vec::new();
+        let mut p2 = Vec::new();
+        one.line_to_aniso_rot(12.09, 20.8, rot, 0.0, 0.0, |x, y| p1.push((x, y)));
+        one.line_to_aniso_rot(12.09, 20.8, rot, 424.26407, 424.26407, |x, y| {
+            p1.push((x, y))
+        });
+
+        // 37 uneven small segments along the exact same ray (last reaches same endpoint).
+        let total = 600.0f32;
+        many.line_to_aniso_rot(12.09, 20.8, rot, 0.0, 0.0, |x, y| p2.push((x, y)));
+        for i in 1..=37 {
+            let d = if i == 37 {
+                total
+            } else {
+                total * (i as f32 / 37.0) + (i as f32 * 0.13).sin() * 0.7
+            };
+            let s = d / 2.0f32.sqrt();
+            many.line_to_aniso_rot(12.09, 20.8, rot, s, s, |x, y| p2.push((x, y)));
+        }
+        assert_eq!(
+            p1.len(),
+            p2.len(),
+            "dab counts must match across multi-segment walk"
+        );
+        for (a, b) in p1.iter().zip(&p2) {
+            assert!(
+                (a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05,
+                "position drift {a:?} vs {b:?}"
+            );
+        }
     }
 }
