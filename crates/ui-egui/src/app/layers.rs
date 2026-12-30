@@ -247,64 +247,6 @@ impl CritaApp {
             }
         });
 
-        // Active-layer properties: blend mode, opacity, rename (committed on
-        // Enter/focus loss so typing never floods History).
-        let active_props = self
-            .document
-            .layer(active)
-            .map(|l| (l.blend_mode, l.opacity, l.name.clone()));
-        if let Some((cur_mode, cur_opacity, cur_name)) = active_props {
-            let mut mode = cur_mode;
-            egui::ComboBox::from_id_salt("layer_blend_mode")
-                .selected_text(crate::i18n::t(mode.label()))
-                .width(ui.available_width().max(80.0))
-                .show_ui(ui, |ui| {
-                    for m in crita_engine::LayerBlendMode::ALL {
-                        ui.selectable_value(&mut mode, m, crate::i18n::t(m.label()));
-                    }
-                });
-            if mode != cur_mode {
-                self.dispatch(AppCommand::SetLayerBlendMode(active, mode));
-            }
-
-            let mut opacity = cur_opacity;
-            if crate::widgets::slider_f32(
-                ui,
-                &mut opacity,
-                0.0..=1.0,
-                crate::i18n::t("Layer opacity"),
-                false,
-                true,
-            ) {
-                self.dispatch(AppCommand::SetLayerOpacity(active, opacity));
-            }
-
-            if self.layers_ui.rename_sync_id != Some(active) {
-                self.layers_ui.name_draft = cur_name.clone();
-                self.layers_ui.rename_sync_id = Some(active);
-            }
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.layers_ui.name_draft)
-                    .hint_text(crate::i18n::t("Layer name"))
-                    .desired_width(f32::INFINITY),
-            );
-            if resp.lost_focus() {
-                let next = self.layers_ui.name_draft.trim().to_owned();
-                if !next.is_empty() && next != cur_name {
-                    self.dispatch(AppCommand::SetLayerName(active, next));
-                }
-            }
-            if !resp.has_focus() {
-                self.layers_ui.name_draft = self
-                    .document
-                    .layer(active)
-                    .map(|l| l.name.clone())
-                    .unwrap_or_default();
-            }
-        }
-
-        ui.separator();
-
         // Keep cache bounded to live layer ids (no per-frame HashSet alloc).
         let layers = &self.document.layers;
         self.layers_ui
@@ -328,11 +270,80 @@ impl CritaApp {
         let mut clicked: Option<crita_engine::LayerId> = None;
         let mut toggled_vis: Option<(crita_engine::LayerId, bool)> = None;
 
+        // Reserve the footer (Paper row + separator + wrapped action bar) so a
+        // short dock panel scrolls the properties/layers list instead of pushing
+        // Paper or the action bar below the panel clip. The last frame's measured
+        // footer height refines the estimate for the current width.
+        let footer_h_id = ui.scope_id().with("layers_panel_footer_h");
+        let footer_est = footer_reserve_estimate(ui.available_width());
+        let footer_h = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(footer_h_id))
+            .map_or(footer_est, |m| m.max(footer_est));
+        let footer_reserve = footer_h + ui.spacing().item_spacing.y;
+        let list_max_h = (ui.available_height() - footer_reserve).max(60.0);
         egui::ScrollArea::vertical()
             .id_salt("layers_list_scroll")
-            .max_height(300.0)
-            .auto_shrink([false, false])
+            .max_height(list_max_h)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
+                // Active-layer properties: blend mode, opacity, rename (committed on
+                // Enter/focus loss so typing never floods History).
+                let active_props = self
+                    .document
+                    .layer(active)
+                    .map(|l| (l.blend_mode, l.opacity, l.name.clone()));
+                if let Some((cur_mode, cur_opacity, cur_name)) = active_props {
+                    let mut mode = cur_mode;
+                    egui::ComboBox::from_id_salt("layer_blend_mode")
+                        .selected_text(crate::i18n::t(mode.label()))
+                        .width(ui.available_width().max(80.0))
+                        .show_ui(ui, |ui| {
+                            for m in crita_engine::LayerBlendMode::ALL {
+                                ui.selectable_value(&mut mode, m, crate::i18n::t(m.label()));
+                            }
+                        });
+                    if mode != cur_mode {
+                        self.dispatch(AppCommand::SetLayerBlendMode(active, mode));
+                    }
+
+                    let mut opacity = cur_opacity;
+                    if crate::widgets::slider_f32(
+                        ui,
+                        &mut opacity,
+                        0.0..=1.0,
+                        crate::i18n::t("Layer opacity"),
+                        false,
+                        true,
+                    ) {
+                        self.dispatch(AppCommand::SetLayerOpacity(active, opacity));
+                    }
+
+                    if self.layers_ui.rename_sync_id != Some(active) {
+                        self.layers_ui.name_draft = cur_name.clone();
+                        self.layers_ui.rename_sync_id = Some(active);
+                    }
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.layers_ui.name_draft)
+                            .hint_text(crate::i18n::t("Layer name"))
+                            .desired_width(f32::INFINITY),
+                    );
+                    if resp.lost_focus() {
+                        let next = self.layers_ui.name_draft.trim().to_owned();
+                        if !next.is_empty() && next != cur_name {
+                            self.dispatch(AppCommand::SetLayerName(active, next));
+                        }
+                    }
+                    if !resp.has_focus() {
+                        self.layers_ui.name_draft = self
+                            .document
+                            .layer(active)
+                            .map(|l| l.name.clone())
+                            .unwrap_or_default();
+                    }
+                }
+
+                ui.separator();
                 for (id, name, visible, is_active) in &rows {
                     let want_rev = self.layers_ui.thumb_rev(*id);
                     let needs_thumb = self
@@ -412,6 +423,7 @@ impl CritaApp {
             self.dispatch(AppCommand::SelectLayer(id));
         }
 
+        let footer_cursor_top = ui.cursor().min.y;
         // Zero-buffer paper row at bottom of stack (no layer image, 0 MB RAM).
         ui.group(|ui| {
             ui.horizontal(|ui| {
@@ -522,5 +534,31 @@ impl CritaApp {
                 self.dispatch(AppCommand::RemoveLayer(active));
             }
         });
+        let measured_footer_h = ui.cursor().min.y - footer_cursor_top;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(footer_h_id, measured_footer_h));
     }
+}
+
+/// First-frame estimate of the wrapped action bar height at `width` (refined by
+/// the measured cursor delta stored in egui temp memory on subsequent frames).
+fn footer_reserve_estimate(width: f32) -> f32 {
+    // Rough button advance widths at default body font + horizontal padding;
+    // Paper group + separator + spacing ≈ 46 px, each wrapped button row ≈ 32 px.
+    let labels = [
+        "Add",
+        "Duplicate",
+        "Merge Down",
+        "Lock",
+        "Up",
+        "Down",
+        "Remove",
+    ];
+    let total_w: f32 = labels
+        .iter()
+        .map(|l| l.len() as f32 * 7.5 + 24.0)
+        .sum::<f32>()
+        + (labels.len() as f32 - 1.0) * 8.0;
+    let rows = (total_w / width.max(80.0)).ceil().max(1.0);
+    46.0 + rows * 32.0
 }

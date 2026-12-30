@@ -3817,3 +3817,61 @@ mod a4_pipeline_bench {
         println!("=== end a4_pipeline_bench ===");
     }
 }
+
+#[cfg(test)]
+mod layers_footer_layout_tests {
+    use crate::app::commands::AppCommand;
+    use crate::app::CritaApp;
+    use crita_brush_engine::{Image, Rgba};
+    use eframe::egui;
+    use egui_kittest::kittest::{By, Queryable};
+    use egui_kittest::Harness;
+
+    #[test]
+    fn paper_row_and_action_buttons_stay_inside_panel_clip() {
+        for (width, height, count) in [
+            (250.0f32, 220.0f32, 1usize),
+            (250.0, 220.0, 10),
+            (250.0, 320.0, 10),
+            (300.0, 600.0, 10),
+        ] {
+            let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+            let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+            app.document = crita_engine::Document::new(64, 64, 300);
+            app.canvas = Image::new(64, 64, Rgba::TRANSPARENT);
+            for _ in 1..count {
+                app.dispatch(AppCommand::AddLayer);
+            }
+            let clip = std::sync::Arc::new(std::sync::Mutex::new(egui::Rect::NOTHING));
+            let clip_out = clip.clone();
+            let mut h = Harness::builder()
+                .allow_missing_glyphs()
+                .with_accessibility_check(false)
+                .with_size(egui::vec2(width, height))
+                .build_ui_state(
+                    move |ui, app: &mut CritaApp| {
+                        *clip_out.lock().unwrap() = ui.clip_rect();
+                        app.layers_panel(ui);
+                    },
+                    app,
+                );
+            h.run();
+            h.run();
+            let clip = *clip.lock().unwrap();
+            for label in ["Paper", "Add", "Remove"] {
+                let rect = h
+                    .query_all(By::new().label(label))
+                    .next()
+                    .unwrap_or_else(|| panic!("missing {label} node for {width}x{height} x{count}"))
+                    .rect();
+                assert!(
+                    rect.bottom() <= clip.bottom() + 0.5
+                        && rect.top() >= clip.top()
+                        && rect.left() >= clip.left()
+                        && rect.right() <= clip.right() + 0.5,
+                    "{label} rect {rect:?} outside panel clip {clip:?} at {width}x{height} with {count} layers"
+                );
+            }
+        }
+    }
+}
