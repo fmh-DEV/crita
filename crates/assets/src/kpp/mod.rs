@@ -18,7 +18,7 @@ use std::path::Path;
 use crita_brush_engine::{
     BrushApplication, BrushTip, BrushType, ColorMixMode, CubicCurve, CurveOption, CutoffPolicy,
     MaskType, MaskingCompositeOp, PaintingMode, PixelBrushParams, SensorId, Stabilization,
-    TexturePattern, TexturingMode, TipShape,
+    TexturingMode, TipShape,
 };
 
 use crate::Catalog;

@@ -545,7 +545,10 @@ fn maps_pixel_fields_and_reports_unsupported() {
     assert_eq!(params.color_mix_mode, ColorMixMode::Spectral);
     assert!(params.size_option.is_checked);
     assert!(!params.size_option.sensors.is_empty());
-    assert!(params.texture.enabled);
+    assert!(
+        !params.texture.enabled,
+        "missing paper.pat must disable texture (no Checker fallback)"
+    );
     assert!((params.texture.strength - 0.4).abs() < 1e-6);
     assert!((params.texture.scale - 0.5).abs() < 1e-6);
     // No paper.pat in the (empty) catalog → a warning, texture not resolved.
@@ -1213,8 +1216,8 @@ fn sk2_06_imports_ratio_sensors_texture_and_masked_brush() {
     );
 
     // Texture: SUBTRACT (index 1), scale 1, contrast 1.53, neutral 0.41,
-    // cutoff right 254, disabled cutoff, pattern name kept.
-    assert!(p.texture.enabled);
+    // cutoff right 254, disabled cutoff; missing pattern in empty catalog disables texture.
+    assert!(!p.texture.enabled);
     assert_eq!(
         p.texture.mode,
         crita_brush_engine::TexturingMode::Subtract,
@@ -2191,8 +2194,8 @@ fn real_krita_param_xml_maps_core_fields() {
     // Size dynamics from prefix params.
     assert!(p.size_option.use_curve);
     assert!(!p.size_option.sensors.is_empty(), "PressureSize sensor");
-    // Texture params (no paper.pat in empty catalog → warning).
-    assert!(p.texture.enabled);
+    // Texture params map, but missing paper.pat in empty catalog disables texture (no Checker).
+    assert!(!p.texture.enabled);
     assert!((p.texture.strength - 0.4).abs() < 1e-6);
     assert!((p.texture.scale - 0.98).abs() < 1e-6);
     // All Texture/Pattern/* options map faithfully. Index 12 == HEIGHT in
@@ -2469,7 +2472,11 @@ fn texture_resolves_by_pattern_md5_base64_and_hex() {
             <param name="Texture/Pattern/Enabled" type="bool">true</param>
             <param name="Texture/Pattern/PatternMD5" type="string">AAAAAAAAAAAAAAAAAAAAAA==</param>
         </Preset>"#;
-    let (_p3, rep3) = map_preset_xml(xml3, &mut cat, None).unwrap();
+    let (p3, rep3) = map_preset_xml(xml3, &mut cat, None).unwrap();
+    assert!(
+        !p3.texture.enabled,
+        "unknown MD5 must disable texture instead of Checker"
+    );
     assert!(
         rep3.warnings
             .iter()

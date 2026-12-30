@@ -203,18 +203,20 @@ pub(super) fn map_texture(
             }
         }
         if !resolved {
-            // Honest: never silently paint with the Checker placeholder — warn
-            // so a missing/empty texture reference is visible (UI banner shows it).
+            // Honest: never silently paint with the Checker placeholder — disable
+            // texturing and warn so the missing reference is visible in the UI.
             let what = match (&md5_b64, &md5_hex, &name) {
                 (Some(m), _, _) if !m.is_empty() => format!("md5 {m}"),
                 (_, Some(h), _) if !h.is_empty() => format!("md5sum {h}"),
                 (_, _, n) if !n.is_empty() => format!("'{n}'"),
                 _ => "empty reference".to_owned(),
             };
-            p.texture.pattern = TexturePattern::Checker;
+            // Do not substitute the visual Checker placeholder (looks like
+            // canvas transparency). Disable texturing and keep the warning loud.
+            p.texture.enabled = false;
             report
                 .warnings
-                .push(format!("texture not found ({what}); using Checker"));
+                .push(format!("texture not found ({what}); texture disabled"));
         }
     }
 }

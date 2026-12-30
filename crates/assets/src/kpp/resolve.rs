@@ -289,28 +289,50 @@ pub(super) fn find_asset_by_name(
     kind_ok: impl Fn(crate::AssetKind) -> bool,
 ) -> Option<crate::AssetMetadata> {
     let want_full = filename.to_ascii_lowercase();
-    let want_stem = Path::new(filename)
-        .file_stem()
-        .and_then(|s| s.to_str())
+    let want_file = filename
+        .rsplit(['/', '\\'])
+        .next()
         .unwrap_or(filename)
         .to_ascii_lowercase();
+    let want_stem = Path::new(&want_file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&want_file)
+        .to_ascii_lowercase();
+    let want_inner_stem = Path::new(&want_stem)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|s| s != &want_stem);
     // Does the request spell an extension explicitly? Then prefer the asset
     // whose source/name carries that exact extension, so a `foo.png` request
     // does not resolve to a byte-colliding `foo.gbr`.
-    let want_ext = Path::new(filename)
+    let want_ext = Path::new(&want_file)
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase());
 
     let name_matches = |m: &crate::AssetMetadata| -> bool {
         let n = m.name.to_ascii_lowercase();
+        let inner = want_inner_stem.as_deref();
         n == want_stem
+            || n == want_file
             || n == want_full
-            || m.aliases.iter().any(|a| a == &want_stem || a == &want_full)
+            || inner.is_some_and(|s| n == s)
+            || m.aliases.iter().any(|a| {
+                let al = a.to_ascii_lowercase();
+                al == want_stem
+                    || al == want_file
+                    || al == want_full
+                    || inner.is_some_and(|s| al == s)
+            })
             || m.source
                 .file_name()
                 .and_then(|s| s.to_str())
-                .map(|f| f.eq_ignore_ascii_case(filename))
+                .map(|f| {
+                    let fl = f.to_ascii_lowercase();
+                    fl == want_file || fl == want_stem
+                })
                 .unwrap_or(false)
     };
     let candidates: Vec<&crate::AssetMetadata> = catalog
@@ -501,5 +523,84 @@ mod tests {
 
     fn prepare_tip_local(p: &Path, seed: usize) -> crate::PreparedBrushTip {
         crate::prepare_tip(crate::AssetId::from_raw("x"), format!("tip{seed}"), p).unwrap()
+    }
+
+    fn texture_meta(id: &str, name: &str, file_name: &str) -> crate::AssetMetadata {
+        crate::AssetMetadata {
+            id: crate::AssetId::from_raw(id),
+            name: name.to_owned(),
+            kind: crate::AssetKind::Pattern,
+            format: crate::AssetFormat::Png,
+            width: 16,
+            height: 16,
+            suggested_spacing: None,
+            library_id: crate::LibraryId::from_raw("test-lib"),
+            origin: crate::AssetOrigin::External,
+            virtual_folder: "patterns".to_owned(),
+            default_tags: Vec::new(),
+            user_tags: Vec::new(),
+            favorite: false,
+            last_used_at: None,
+            source: PathBuf::from("/catalog/patterns").join(file_name),
+            paintop_id: None,
+            aliases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn find_asset_matches_posix_foreign_absolute_and_double_ext() {
+        let mut cat = Catalog::default();
+        cat.insert(texture_meta(
+            "id1",
+            "4-flathack-black55.png",
+            "4-flathack-black55.png",
+        ));
+        let got = find_asset_by_name(
+            &cat,
+            "/home/deevad/.local/share/krita/patterns/4-flathack-black55.png.pat",
+            |k| k.is_texture(),
+        )
+        .expect("foreign posix path with .png.pat resolves catalog entry");
+        assert_eq!(got.id, crate::AssetId::from_raw("id1"));
+
+        // Also catalog stem-style entry (`4-flathack-black55`) resolves via inner stem.
+        let mut cat2 = Catalog::default();
+        cat2.insert(texture_meta(
+            "id2",
+            "4-flathack-black55",
+            "4-flathack-black55.png",
+        ));
+        let got2 = find_asset_by_name(
+            &cat2,
+            "/home/deevad/.local/share/krita/patterns/4-flathack-black55.png.pat",
+            |k| k.is_texture(),
+        )
+        .expect("double-ext stem resolves catalog stem entry");
+        assert_eq!(got2.id, crate::AssetId::from_raw("id2"));
+    }
+
+    #[test]
+    fn find_asset_matches_windows_path_and_double_ext_to_stem() {
+        let mut cat = Catalog::default();
+        cat.insert(texture_meta("idw", "foo", "foo.png"));
+        let got = find_asset_by_name(&cat, r"C:\krita\patterns\foo.png.pat", |k| k.is_texture())
+            .expect("windows path foo.png.pat resolves catalog entry foo");
+        assert_eq!(got.id, crate::AssetId::from_raw("idw"));
+    }
+
+    #[test]
+    fn find_asset_exact_extension_still_preferred() {
+        let mut cat = Catalog::default();
+        // Insert `.gbr` first so order alone would pick it on tie.
+        let mut gbr = texture_meta("gbr1", "foo", "foo.gbr");
+        gbr.kind = crate::AssetKind::BrushTip;
+        gbr.format = crate::AssetFormat::Gbr;
+        cat.insert(gbr);
+        cat.insert(texture_meta("png1", "foo.png", "foo.png"));
+
+        let got_png = find_asset_by_name(&cat, "foo.png", |_| true).expect("png match");
+        assert_eq!(got_png.id, crate::AssetId::from_raw("png1"));
+        let got_gbr = find_asset_by_name(&cat, "foo.gbr", |_| true).expect("gbr match");
+        assert_eq!(got_gbr.id, crate::AssetId::from_raw("gbr1"));
     }
 }
