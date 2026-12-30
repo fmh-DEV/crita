@@ -50,6 +50,10 @@ fn render_pass_only(
     target: &wgpu::Texture,
     wait: bool,
 ) {
+    let offscreen = frame.offscreen_buffers(device);
+    if !offscreen.is_empty() {
+        queue.submit(offscreen);
+    }
     let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("crita-render-wgpu-pass"),
@@ -1082,4 +1086,199 @@ fn gpu_all_23_layer_blends_parity_vs_cpu_oracle() {
         global_lsb_round <= 1 && global_lsb_trunc <= 1,
         "global 8-bit LSB diff > 1"
     );
+}
+
+#[test]
+fn gpu_18_layer_multi_pass_parity_vs_cpu_oracle() {
+    let Some((device, queue)) = init_gpu() else {
+        return;
+    };
+    let (cw, ch) = (256usize, 192usize);
+    let blends = [
+        LayerBlend::Normal,
+        LayerBlend::Multiply,
+        LayerBlend::Screen,
+        LayerBlend::Overlay,
+        LayerBlend::Erase,
+        LayerBlend::ColorDodge,
+        LayerBlend::Hue,
+        LayerBlend::Normal,
+        LayerBlend::Multiply,
+        LayerBlend::Screen,
+        LayerBlend::Overlay,
+        LayerBlend::Erase,
+        LayerBlend::ColorDodge,
+        LayerBlend::Hue,
+        LayerBlend::Normal,
+        LayerBlend::Overlay,
+        LayerBlend::Screen,
+        LayerBlend::Lighten,
+    ];
+    assert_eq!(blends.len(), 18);
+
+    let mut images = Vec::with_capacity(18);
+    for (i, &blend) in blends.iter().enumerate() {
+        let (w, h) = if i % 5 == 4 {
+            (cw - 24, ch - 20)
+        } else {
+            (cw, ch)
+        };
+        let mut img = varied_layer_image(w, h, (i as u32 + 1) * 19, true);
+        // Semi-transparent coverage bias (0.25..0.85) except explicit 0/1 edge pixels.
+        for (k, p) in img.data.iter_mut().enumerate() {
+            p.a = (p.a * 0.65).clamp(0.0, 0.9);
+            if k % 131 == 0 {
+                p.r = 0.0;
+            } else if k % 137 == 0 {
+                p.r = 1.0;
+            }
+        }
+        let _ = blend;
+        images.push(img);
+    }
+
+    let opacities = [1.0f32, 0.5, 0.8, 0.35, 0.65];
+    let descs: Vec<GpuLayerDesc<'_>> = images
+        .iter()
+        .enumerate()
+        .map(|(i, image)| GpuLayerDesc {
+            id: (i + 1) as u64,
+            image,
+            opacity: opacities[i % opacities.len()],
+            visible: true,
+            blend: blends[i],
+        })
+        .collect();
+
+    let mut comp = GpuLayerCompositor::new(&device, wgpu::TextureFormat::Rgba32Float);
+    for i in 0..images.len() {
+        comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(cw, ch));
+    }
+    let uploads: Vec<LayerUpload<'_>> = images
+        .iter()
+        .enumerate()
+        .map(|(i, image)| LayerUpload {
+            id: (i + 1) as u64,
+            image,
+        })
+        .collect();
+    comp.upload_dirty_tiles(&device, &queue, &uploads);
+
+    let views = to_layer_views(&descs);
+    let mut cpu_base = Image::new(cw, ch, Rgba::TRANSPARENT);
+    crita_render::composite_layers_rect(&views, &mut cpu_base, PixelRect::of_size(cw, ch));
+
+    for paper in [Some(Rgba::WHITE), None] {
+        let mut view =
+            GpuViewParams::for_1to1_target(wgpu::TextureFormat::Rgba32Float, cw as u32, ch as u32);
+        view.paper = paper;
+        let frame = comp
+            .prepare_frame(&device, &queue, &descs, &view)
+            .expect("prepare_frame 18 active layers");
+        assert_eq!(
+            frame.offscreen_pass_count(),
+            1,
+            "18 layers = 2 chunks -> 1 intermediate ping-pong pass"
+        );
+
+        let bytes = render_and_read_bytes(
+            &device,
+            &queue,
+            &frame,
+            wgpu::TextureFormat::Rgba32Float,
+            cw as u32,
+            ch as u32,
+        );
+        let mut max_err = 0.0f32;
+        for i in 0..(cw * ch) {
+            let px = cpu_base.data[i];
+            let (bg_r, bg_g, bg_b) = match paper {
+                Some(p) => (p.r, p.g, p.b),
+                None => {
+                    let (x, y) = (i % cw, i / cw);
+                    if (x / 8 + y / 8) % 2 == 0 {
+                        (0.88, 0.88, 0.88)
+                    } else {
+                        (0.78, 0.78, 0.78)
+                    }
+                }
+            };
+            let want = [
+                (px.r * px.a + bg_r * (1.0 - px.a)).clamp(0.0, 1.0),
+                (px.g * px.a + bg_g * (1.0 - px.a)).clamp(0.0, 1.0),
+                (px.b * px.a + bg_b * (1.0 - px.a)).clamp(0.0, 1.0),
+            ];
+            let got = decode_pixel_f32(
+                wgpu::TextureFormat::Rgba32Float,
+                &bytes[i * 16..(i + 1) * 16],
+            );
+            for c in 0..3 {
+                max_err = max_err.max((got[c] - want[c]).abs());
+            }
+        }
+
+        let mut max_lsb_trunc = 0i32;
+        let mut max_lsb_round = 0i32;
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            view.target_format = format;
+            let f = comp
+                .prepare_frame(&device, &queue, &descs, &view)
+                .expect("prepare 8bit 18 layers");
+            let raw = render_and_read_bytes(&device, &queue, &f, format, cw as u32, ch as u32);
+            for i in 0..(cw * ch) {
+                let px = cpu_base.data[i];
+                let (bg_r, bg_g, bg_b) = match paper {
+                    Some(p) => (p.r, p.g, p.b),
+                    None => {
+                        let (x, y) = (i % cw, i / cw);
+                        let v = if (x / 8 + y / 8) % 2 == 0 { 0.88 } else { 0.78 };
+                        (v, v, v)
+                    }
+                };
+                let wf = [
+                    (px.r * px.a + bg_r * (1.0 - px.a)).clamp(0.0, 1.0),
+                    (px.g * px.a + bg_g * (1.0 - px.a)).clamp(0.0, 1.0),
+                    (px.b * px.a + bg_b * (1.0 - px.a)).clamp(0.0, 1.0),
+                ];
+                let wt = [
+                    (wf[0] * 255.0) as u8,
+                    (wf[1] * 255.0) as u8,
+                    (wf[2] * 255.0) as u8,
+                ];
+                let wr = [
+                    ((wf[0] * 255.0) + 0.5) as u8,
+                    ((wf[1] * 255.0) + 0.5) as u8,
+                    ((wf[2] * 255.0) + 0.5) as u8,
+                ];
+                let b = &raw[i * 4..(i + 1) * 4];
+                let got: [u8; 3] = if format == wgpu::TextureFormat::Bgra8UnormSrgb {
+                    [b[2], b[1], b[0]]
+                } else {
+                    [b[0], b[1], b[2]]
+                };
+                for c in 0..3 {
+                    max_lsb_trunc = max_lsb_trunc.max((got[c] as i32 - wt[c] as i32).abs());
+                    max_lsb_round = max_lsb_round.max((got[c] as i32 - wr[c] as i32).abs());
+                }
+            }
+        }
+        println!(
+            "18-layer multi-pass paper={:?}: max float err = {:.6} (<= 2e-3), 8-bit max LSB trunc = {}, round = {}",
+            paper.map(|_| "WHITE").unwrap_or("checkerboard"),
+            max_err,
+            max_lsb_trunc,
+            max_lsb_round
+        );
+        assert!(
+            max_err <= 2e-3,
+            "18-layer float parity error {max_err} > 2e-3"
+        );
+        assert!(
+            max_lsb_round <= 1 && max_lsb_trunc <= 2,
+            "18-layer LSB diff too high: round {max_lsb_round} trunc {max_lsb_trunc}"
+        );
+    }
 }

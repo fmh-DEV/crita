@@ -14,6 +14,9 @@
 //! consomem as mesmas funcoes — o resultado tem de ser identico nos dois
 //! caminhos, e o mesmo codigo e o oraculo do futuro kernel WGSL.
 
+//! Nota SIMD: kernels AVX2/SSE4.1 para `x86_64` devem ser adicionados e verificados
+//! em CI ou hardware `x86_64` real (nunca testar `unsafe` SIMD apenas via emulacao).
+
 pub mod gradient;
 pub mod lightness;
 pub mod pbm;

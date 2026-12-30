@@ -13,10 +13,11 @@
 //! - Dirty uploads write only the `512x512` tiles intersecting dirty rects.
 //! - Layer opacity / visibility / blend / z-order changes update ONLY uniform
 //!   buffers (`prepare_frame`) — zero texture uploads.
-//! - At most [`MAX_GPU_LAYERS`] visible layers are composited in one pass (binds
+//! - Up to [`MAX_GPU_LAYERS`] (12) visible layers are composited in one pass (binds
 //!   12 `texture_2d_array` textures, under the default 16-texture stage limit).
-//!   Callers with more active layers get `Err` from `prepare_frame` and fall back
-//!   to the CPU `crita-render` oracle path.
+//!   More active layers run as ordered chunks of 12 in an intermediate ping-pong
+//!   pass chain (`Rgba16Float` offscreen textures, lazily allocated only when
+//!   `active.len() > MAX_GPU_LAYERS`) followed by the final pass on the target.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -106,14 +107,78 @@ impl GpuViewParams {
 pub struct GpuFrame {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
+    offscreen: Vec<GpuOffscreenPass>,
+}
+
+#[derive(Clone)]
+struct GpuOffscreenPass {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    target_view: wgpu::TextureView,
 }
 
 impl GpuFrame {
+    /// Draws ONLY the final pass into the caller's render pass (intermediate
+    /// passes run beforehand via `encode_offscreen` / `offscreen_buffers`).
     pub fn draw(&self, render_pass: &mut wgpu::RenderPass<'_>) {
         render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
         render_pass.draw(0..3, 0..1);
     }
+
+    /// Encodes intermediate ping-pong passes (`0` commands for `<= 12` layers).
+    pub fn encode_offscreen(&self, encoder: &mut wgpu::CommandEncoder) {
+        for p in &self.offscreen {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("crita-layer-composite-pingpong"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &p.target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&p.pipeline);
+            pass.set_bind_group(0, &p.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// Ready-to-submit command buffers for all intermediate passes (`egui_wgpu`
+    /// `CallbackTrait::prepare` contract). Empty when single-pass.
+    pub fn offscreen_buffers(&self, device: &wgpu::Device) -> Vec<wgpu::CommandBuffer> {
+        if self.offscreen.is_empty() {
+            return Vec::new();
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("crita-layer-composite-pingpong-enc"),
+        });
+        self.encode_offscreen(&mut encoder);
+        vec![encoder.finish()]
+    }
+
+    pub fn offscreen_pass_count(&self) -> usize {
+        self.offscreen.len()
+    }
+}
+
+struct PingPongGpu {
+    w: u32,
+    h: u32,
+    _textures: [wgpu::Texture; 2],
+    views: [wgpu::TextureView; 2],
 }
 
 struct LayerTileGpu {
@@ -130,6 +195,11 @@ pub struct GpuLayerCompositor {
     bgl: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    bgl_multi: wgpu::BindGroupLayout,
+    pipeline_layout_multi: wgpu::PipelineLayout,
+    pipelines_multi: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    base_dummy_view: wgpu::TextureView,
+    pingpong: Option<PingPongGpu>,
     globals_buffer: wgpu::Buffer,
     layers_buffer: wgpu::Buffer,
     _dummy_texture: wgpu::Texture,
@@ -190,6 +260,59 @@ impl GpuLayerCompositor {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
+        let mut multi_entries = Vec::new();
+        multi_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        multi_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        for b in 2..(2 + MAX_GPU_LAYERS as u32) {
+            multi_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: b,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
+        multi_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 14,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        });
+        let bgl_multi = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("crita-layer-composite-bgl-multi"),
+            entries: &multi_entries,
+        });
+        let pipeline_layout_multi =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("crita-layer-composite-pl-multi"),
+                bind_group_layouts: &[Some(&bgl_multi)],
+                immediate_size: 0,
+            });
 
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("crita-layer-composite-globals"),
@@ -236,6 +359,31 @@ impl GpuLayerCompositor {
             bgl,
             pipeline_layout,
             pipelines: HashMap::new(),
+            bgl_multi,
+            pipeline_layout_multi,
+            pipelines_multi: HashMap::new(),
+            base_dummy_view: device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("crita-layer-composite-base-dummy"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("crita-layer-composite-base-dummy-view"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    ..Default::default()
+                }),
+            pingpong: None,
             globals_buffer,
             layers_buffer,
             _dummy_texture: dummy_texture,
@@ -314,6 +462,87 @@ impl GpuLayerCompositor {
         });
         self.pipelines.insert(format, pipeline.clone());
         pipeline
+    }
+
+    fn pipeline_multi_for(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        if let Some(p) = self.pipelines_multi.get(&format) {
+            return p.clone();
+        }
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("crita-layer-composite-pipeline-multi"),
+            layout: Some(&self.pipeline_layout_multi),
+            vertex: wgpu::VertexState {
+                module: &self.module,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.module,
+                entry_point: Some("fs_main_multi"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipelines_multi.insert(format, pipeline.clone());
+        pipeline
+    }
+
+    fn ensure_pingpong(&mut self, device: &wgpu::Device, w: u32, h: u32) -> [wgpu::TextureView; 2] {
+        let need_new = match &self.pingpong {
+            Some(pp) => pp.w != w || pp.h != h,
+            None => true,
+        };
+        if need_new {
+            let make_tex = |label: &str| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+            };
+            let t0 = make_tex("crita-pingpong-0");
+            let t1 = make_tex("crita-pingpong-1");
+            let v0 = t0.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                ..Default::default()
+            });
+            let v1 = t1.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                ..Default::default()
+            });
+            self.pingpong = Some(PingPongGpu {
+                w,
+                h,
+                _textures: [t0, t1],
+                views: [v0, v1],
+            });
+        }
+        let pp = self.pingpong.as_ref().expect("pingpong just ensured");
+        [pp.views[0].clone(), pp.views[1].clone()]
     }
 
     /// Queues dirty rect (`PixelRect` exclusive `x1`/`y1`, document pixels) for a layer.
@@ -522,11 +751,7 @@ impl GpuLayerCompositor {
             .filter(|l| l.visible && l.opacity > 0.0)
             .collect();
         if active.len() > MAX_GPU_LAYERS {
-            return Err(format!(
-                "{} active layers exceeds MAX_GPU_LAYERS {}",
-                active.len(),
-                MAX_GPU_LAYERS
-            ));
+            return self.prepare_frame_multi(device, queue, &active, view);
         }
 
         let is_srgb = view.target_format.is_srgb();
@@ -638,6 +863,230 @@ impl GpuLayerCompositor {
         Ok(GpuFrame {
             pipeline,
             bind_group,
+            offscreen: Vec::new(),
+        })
+    }
+
+    fn prepare_frame_multi(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        active: &[&GpuLayerDesc<'_>],
+        view: &GpuViewParams,
+    ) -> Result<GpuFrame, String> {
+        // Map document corners into target `@builtin(position)` space via inverse of `frag_to_doc`.
+        let f = view.frag_to_doc;
+        let det = f[0] * f[3] - f[1] * f[2];
+        let (origin_x, origin_y, tw, th) = if det.abs() > 1e-12 {
+            let (a, b, c, d) = (f[3] / det, -f[1] / det, -f[2] / det, f[0] / det);
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for (dx, dy) in [
+                (0.0, 0.0),
+                (view.doc_w as f32, 0.0),
+                (0.0, view.doc_h as f32),
+                (view.doc_w as f32, view.doc_h as f32),
+            ] {
+                let rx = a * (dx - f[4]) + b * (dy - f[5]);
+                let ry = c * (dx - f[4]) + d * (dy - f[5]);
+                min_x = min_x.min(rx);
+                max_x = max_x.max(rx);
+                min_y = min_y.min(ry);
+                max_y = max_y.max(ry);
+            }
+            let ox = min_x - 0.5;
+            let oy = min_y - 0.5;
+            let w = (max_x - min_x).ceil().max(1.0) as u32;
+            let h = (max_y - min_y).ceil().max(1.0) as u32;
+            (ox, oy, w, h)
+        } else {
+            (0.0, 0.0, view.doc_w.max(1), view.doc_h.max(1))
+        };
+
+        let ping_views = self.ensure_pingpong(device, tw, th);
+        let dummy_base = self.base_dummy_view.clone();
+        let chunk_count = active.len().div_ceil(MAX_GPU_LAYERS);
+        let last_idx = chunk_count - 1;
+        let is_srgb = view.target_format.is_srgb();
+        let off_pipe = self.pipeline_multi_for(device, wgpu::TextureFormat::Rgba16Float);
+        let final_pipe = self.pipeline_multi_for(device, view.target_format);
+
+        let mut offscreen = Vec::with_capacity(last_idx);
+        let mut final_bg = None;
+
+        for p in 0..chunk_count {
+            let chunk = &active[p * MAX_GPU_LAYERS..((p + 1) * MAX_GPU_LAYERS).min(active.len())];
+            let is_final = p == last_idx;
+            let has_base = p > 0;
+
+            let mut flags = u32::from(is_srgb);
+            if has_base {
+                flags |= 2;
+            }
+            if !is_final {
+                flags |= 4;
+            }
+
+            let mut gb = Vec::with_capacity(96);
+            push_u32(&mut gb, view.doc_w);
+            push_u32(&mut gb, view.doc_h);
+            push_u32(&mut gb, chunk.len() as u32);
+            push_u32(&mut gb, flags);
+            push_u32(&mut gb, view.tap_n.max(1));
+            push_u32(&mut gb, 0);
+            push_u32(&mut gb, 0);
+            push_u32(&mut gb, 0);
+            push_f32(&mut gb, view.footprint.max(0.001));
+            push_f32(&mut gb, F32_EPSILON);
+            push_f32(&mut gb, 0.0);
+            push_f32(&mut gb, 0.0);
+            for &m in &view.frag_to_doc[..4] {
+                push_f32(&mut gb, m);
+            }
+            if is_final {
+                push_f32(&mut gb, view.frag_to_doc[4]);
+                push_f32(&mut gb, view.frag_to_doc[5]);
+            } else {
+                // Offscreen frag_pos is local (origin 0): doc = M * (frag_local + origin) + t
+                let ox = origin_x;
+                let oy = origin_y;
+                push_f32(&mut gb, view.frag_to_doc[4] + f[0] * ox + f[1] * oy);
+                push_f32(&mut gb, view.frag_to_doc[5] + f[2] * ox + f[3] * oy);
+            }
+            if is_final {
+                // Final pass reads base texel at (frag_pos - origin).
+                push_f32(&mut gb, origin_x);
+                push_f32(&mut gb, origin_y);
+            } else {
+                push_f32(&mut gb, 0.0);
+                push_f32(&mut gb, 0.0);
+            }
+            if let Some(pr) = view.paper {
+                push_f32(&mut gb, pr.r);
+                push_f32(&mut gb, pr.g);
+                push_f32(&mut gb, pr.b);
+                push_f32(&mut gb, 1.0);
+            } else {
+                push_f32(&mut gb, 0.0);
+                push_f32(&mut gb, 0.0);
+                push_f32(&mut gb, 0.0);
+                push_f32(&mut gb, 0.0);
+            }
+            debug_assert_eq!(gb.len(), 96);
+
+            let mut lb = Vec::with_capacity(MAX_GPU_LAYERS * 48);
+            let mut texture_views: Vec<wgpu::TextureView> = Vec::with_capacity(MAX_GPU_LAYERS);
+            for i in 0..MAX_GPU_LAYERS {
+                if let Some(l) = chunk.get(i) {
+                    let lw = l.image.width as u32;
+                    let lh = l.image.height as u32;
+                    if let Some(g) = self.layer_tiles.get(&l.id) {
+                        push_u32(&mut lb, lw);
+                        push_u32(&mut lb, lh);
+                        push_u32(&mut lb, g.tile_cols);
+                        push_u32(&mut lb, 0);
+                        texture_views.push(g.view.clone());
+                    } else {
+                        push_u32(&mut lb, 0);
+                        push_u32(&mut lb, 0);
+                        push_u32(&mut lb, 1);
+                        push_u32(&mut lb, 0);
+                        texture_views.push(self.dummy_view.clone());
+                    }
+                    push_u32(&mut lb, op_code(l.blend));
+                    push_u32(&mut lb, 0);
+                    push_u32(&mut lb, 0);
+                    push_u32(&mut lb, 0);
+                    push_f32(&mut lb, l.opacity.clamp(0.0, 1.0));
+                    push_f32(&mut lb, 0.0);
+                    push_f32(&mut lb, 0.0);
+                    push_f32(&mut lb, 0.0);
+                } else {
+                    for _ in 0..8 {
+                        push_u32(&mut lb, 0);
+                    }
+                    for _ in 0..4 {
+                        push_f32(&mut lb, 0.0);
+                    }
+                    texture_views.push(self.dummy_view.clone());
+                }
+            }
+            debug_assert_eq!(lb.len(), MAX_GPU_LAYERS * 48);
+
+            let gb_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("crita-multi-globals"),
+                size: gb.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&gb_buf, 0, &gb);
+            let lb_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("crita-multi-layers"),
+                size: lb.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&lb_buf, 0, &lb);
+
+            let base_view = if !has_base {
+                dummy_base.clone()
+            } else {
+                ping_views[(p - 1) % 2].clone()
+            };
+
+            let mut entries = Vec::with_capacity(3 + MAX_GPU_LAYERS);
+            entries.push(wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &gb_buf,
+                    offset: 0,
+                    size: None,
+                }),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &lb_buf,
+                    offset: 0,
+                    size: None,
+                }),
+            });
+            for (i, tv) in texture_views.iter().enumerate() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: (2 + i) as u32,
+                    resource: wgpu::BindingResource::TextureView(tv),
+                });
+            }
+            entries.push(wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(&base_view),
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("crita-layer-composite-bg-multi"),
+                layout: &self.bgl_multi,
+                entries: &entries,
+            });
+
+            if is_final {
+                final_bg = Some(bg);
+            } else {
+                // Pass p writes ping texture p % 2; next pass reads it.
+                let target_view = ping_views[p % 2].clone();
+                let pipe = off_pipe.clone();
+                offscreen.push(GpuOffscreenPass {
+                    pipeline: pipe,
+                    bind_group: bg,
+                    target_view,
+                });
+            }
+        }
+
+        Ok(GpuFrame {
+            pipeline: final_pipe,
+            bind_group: final_bg.expect("chunk_count >= 2 always has final pass"),
+            offscreen,
         })
     }
 }

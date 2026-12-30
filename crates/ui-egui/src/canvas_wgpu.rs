@@ -15,9 +15,7 @@ use craft::behavior::PixelSize;
 use craft::ui::canvas::RasterDisplay;
 use craft::ui::contract::Show as _;
 use crita_engine::Document;
-use crita_render_wgpu::{
-    GpuFrame, GpuLayerCompositor, GpuLayerDesc, GpuViewParams, LayerUpload, MAX_GPU_LAYERS,
-};
+use crita_render_wgpu::{GpuFrame, GpuLayerCompositor, GpuLayerDesc, GpuViewParams, LayerUpload};
 use eframe::{egui, egui_wgpu, wgpu};
 
 use crate::app::layers::LayersUiState;
@@ -31,6 +29,17 @@ struct GpuCanvasCallback {
 }
 
 impl egui_wgpu::CallbackTrait for GpuCanvasCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        _callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        self.frame.offscreen_buffers(device)
+    }
+
     fn paint(
         &self,
         _info: egui::PaintCallbackInfo,
@@ -126,16 +135,9 @@ impl CanvasGpuState {
         RUNTIME_GPU_TOGGLE.store(on, Ordering::Relaxed);
     }
 
-    pub(crate) fn gpu_active_layer_count(&self, doc: &Document) -> usize {
-        doc.layers
-            .iter()
-            .filter(|l| l.visible && l.opacity > 0.0)
-            .count()
-    }
-
-    /// Can GPU draw this frame without exceeding uniform/texture slot budget?
-    pub(crate) fn gpu_usable_for_doc(&self, doc: &Document) -> bool {
-        self.is_gpu_enabled() && self.gpu_active_layer_count(doc) <= MAX_GPU_LAYERS
+    /// Can GPU draw this frame (`>12` layers use multi-pass ping-pong chunking)?
+    pub(crate) fn gpu_usable_for_doc(&self, _doc: &Document) -> bool {
+        self.is_gpu_enabled()
     }
 
     pub(crate) fn mark_rect(&mut self, r: DirtyRect) {

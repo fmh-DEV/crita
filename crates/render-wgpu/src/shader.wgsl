@@ -27,6 +27,7 @@ struct LayerParams {
 @group(0) @binding(11) var t9: texture_2d_array<f32>;
 @group(0) @binding(12) var t10: texture_2d_array<f32>;
 @group(0) @binding(13) var t11: texture_2d_array<f32>;
+@group(0) @binding(14) var base_tex: texture_2d<f32>;
 
 const TILE_SIZE: i32 = 512;
 const EPS: f32 = 1.1920929e-7;
@@ -350,5 +351,51 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     // Linear/non-sRGB target (Rgba8Unorm / Bgra8Unorm / Rgba32Float): store gamma values directly
     // (identical convention to egui_wgpu's fs_main_gamma_framebuffer).
+    return vec4<f32>(ow, 1.0);
+}
+
+// Multi-pass chunk entry point (`prepare_frame_multi`, active layers > 12).
+// flags in globals.info.w: bit0 = sRGB target, bit1 = has_base, bit2 = raw_out.
+@fragment
+fn fs_main_multi(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let m0 = globals.mat0;
+    let m1 = globals.mat1;
+    let doc_x = m0.x * frag_pos.x + m0.y * frag_pos.y + m1.x;
+    let doc_y = m0.z * frag_pos.x + m0.w * frag_pos.y + m1.y;
+    let dw = f32(globals.info.x);
+    let dh = f32(globals.info.y);
+    if (doc_x < 0.0 || doc_y < 0.0 || doc_x >= dw || doc_y >= dh) {
+        discard;
+    }
+    let doc_xy = vec2<f32>(doc_x, doc_y);
+    let flags = globals.info.w;
+    var acc = vec4<f32>(0.0);
+    if ((flags & 2u) != 0u) {
+        acc = textureLoad(base_tex, vec2<i32>(frag_pos.xy - m1.zw), 0);
+    }
+    let n = globals.info.z;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let lp = layers[i];
+        let src = sample_layer(i, doc_xy, lp);
+        let sa = clamp(src.a * lp.opac.x, 0.0, 1.0);
+        if (sa <= 0.0) {
+            continue;
+        }
+        acc = blend_pixel(lp.style.x, acc, src, sa);
+    }
+    if ((flags & 4u) != 0u) {
+        return acc;
+    }
+    var ow: vec3<f32>;
+    if (globals.paper.a > 0.5) {
+        ow = clamp(acc.rgb * acc.a + globals.paper.rgb * (1.0 - acc.a), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else {
+        let chk = (i32(floor(doc_x / 8.0)) + i32(floor(doc_y / 8.0))) & 1;
+        let bg = select(vec3<f32>(0.88), vec3<f32>(0.78), chk != 0);
+        ow = clamp(acc.rgb * acc.a + bg * (1.0 - acc.a), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if ((flags & 1u) != 0u) {
+        return vec4<f32>(linear_from_gamma(ow.r), linear_from_gamma(ow.g), linear_from_gamma(ow.z), 1.0);
+    }
     return vec4<f32>(ow, 1.0);
 }
