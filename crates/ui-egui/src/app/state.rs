@@ -5,34 +5,28 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use craft::behavior::dock::Workspace;
-use craft::behavior::kurbo::{Point, Size};
+use craft::behavior::kurbo::Point;
 use craft::behavior::CanvasView;
 use craft::host::target::{Backend, ShellInfo};
-use craft::ui::canvas::{
-    tool_pass, Canvas, NavigationOptions, PasteboardColor, RasterDisplay, ToolHost,
-};
-use craft::ui::contract::{Bind, Show as _, ShowContainer as _, Tracked};
+use craft::ui::contract::Tracked;
 use craft::ui::fonts::{I18nScripts, UiFonts};
 use craft::ui::runtime::{InstallError, InstallSpec};
 use craft::ui::shell::embed::{self};
 use craft::window::system::SystemWindows;
 use crita_brush_engine::{
-    registry, Image, PaintOp, PenSample, PixelBrushParams, Rgba, StrokeSample, StrokeSession,
-    Surface, TipType,
+    Image, PaintOp, PenSample, PixelBrushParams, Rgba, StrokeSample, StrokeSession, Surface,
+    TipType,
 };
 use crita_engine::{max_scatter_reach_px, History, LiveStroke, TileCapture, ToolState};
 use crita_input::TabletSample;
 use eframe::egui;
 
 use crate::brush_editor::BrushEditor;
-use crate::canvas::{CanvasDamage, CanvasSource, DirtyRect};
+use crate::canvas::{CanvasDamage, DirtyRect};
 use crate::color_panel::ColorPanelCtx;
-use crate::panels::{self, Specs, CANVAS};
+use crate::panels::{self, Specs};
 use craft::theme::Srgba;
 use craft::ui::runtime::env::Label;
-
-use super::commands::AppCommand;
-use super::tool::BrushTool;
 
 const PALETTE: [[f32; 3]; 16] = [
     [0.0, 0.0, 0.0],
@@ -226,7 +220,7 @@ pub struct CritaApp {
     /// Cached brush-editor preview: `(source draft, paint colour, recoloured
     /// preview)`. The panel rebuilds only when the draft or colour changed, so
     /// an idle frame does zero clones and zero recolours.
-    preview_cache: Option<(PixelBrushParams, Srgba, PixelBrushParams)>,
+    pub(super) preview_cache: Option<(PixelBrushParams, Srgba, PixelBrushParams)>,
     /// Latest tablet feed sample (Some = pen in use, None = mouse). An `Arc` +
     /// `Mutex` because craft-tablet's X11 reader calls the sink from a
     /// background thread (the sink must be `Send + Sync`); reads take the lock
@@ -478,7 +472,7 @@ impl CritaApp {
     /// Takes the zoom of the pass being drawn (after craft applies a fit or a
     /// zoom command) so the prefilter reflects the current view in the same
     /// frame, with no one-frame stale (sharp) render.
-    fn update_prefilter(&mut self, zoom: f64) {
+    pub(super) fn update_prefilter(&mut self, zoom: f64) {
         let p = zoom * f64::from(self.pixels_per_point.max(1.0));
         // Quantize the desired window to powers of two (1,2,4,8,16). Small zoom
         // steps then keep the same prefilter, so a full-document
@@ -807,89 +801,6 @@ impl CritaApp {
         }
     }
 
-    /// Runs any native-import request the brush editor queued this frame (its
-    /// pickers' Import buttons, the Predefined tab's Import…) through the
-    /// craft::dialogs service, recording the ticket to collect later.
-    pub(crate) fn service_import_requests(&mut self) {
-        use crate::app::file_import::{queue_pick, ImportTarget};
-        // Requests raised by the brush editor's pickers (a tip/texture import).
-        if let Some(req) = self.brush_editor.pending_import.take() {
-            let target = ImportTarget::BrushPicker(req.kind);
-            let id = queue_pick(self.file_service.as_ref(), target);
-            self.import_picks.push((id, target));
-        }
-        // Requests raised by the Asset Manager panel.
-        for target in self.asset_manager.take_import_requests() {
-            let id = queue_pick(self.file_service.as_ref(), target);
-            self.import_picks.push((id, target));
-        }
-    }
-
-    /// Collects answered import picks: indexes each file with the catalog and
-    /// selects it in the editor (or shows the failure inline on its picker).
-    pub(crate) fn collect_import_answers(&mut self) {
-        if self.import_picks.is_empty() {
-            return;
-        }
-        use crate::app::file_import::ImportTarget;
-        let answers =
-            crate::app::file_import::collect(self.file_service.as_ref(), &mut self.import_picks);
-        for (target, result) in answers {
-            match (target, result) {
-                (ImportTarget::File, Ok(path)) => match self.brush_editor.assets.import_file(&path)
-                {
-                    Some(id) => {
-                        self.asset_manager.select_imported(&id);
-                        self.asset_manager.refresh(&self.brush_editor.assets);
-                    }
-                    None => self
-                        .asset_manager
-                        .set_status(format!("Could not read {}", path.display())),
-                },
-                (ImportTarget::BrushPicker(kind), Ok(path)) => {
-                    // Force the picked kind so a tip/texture import classifies
-                    // correctly regardless of its folder.
-                    let hint = match kind {
-                        crita_assets::AssetKind::Pattern
-                        | crita_assets::AssetKind::PaperTexture => {
-                            crate::brush_assets::CatalogKind::Pattern
-                        }
-                        _ => kind,
-                    };
-                    match self.brush_editor.assets.import_file_as(&path, Some(hint)) {
-                        Some(id) => {
-                            // Apply to the active brush immediately + select in
-                            // the Asset Manager.
-                            self.apply_brush_picker_import(kind, &id);
-                            self.asset_manager.select_imported(&id);
-                            self.asset_manager.refresh(&self.brush_editor.assets);
-                        }
-                        None => self.brush_editor.report_picker_import_error(
-                            kind,
-                            format!("Could not read {}", path.display()),
-                        ),
-                    }
-                }
-                (ImportTarget::Bundle, Ok(path)) => {
-                    match self.brush_editor.assets.import_bundle(&path) {
-                        Ok(slug) => {
-                            self.asset_manager
-                                .set_status(format!("Imported pack '{slug}'"));
-                            self.asset_manager.refresh(&self.brush_editor.assets);
-                        }
-                        Err(e) => self
-                            .asset_manager
-                            .set_status(format!("Bundle import failed: {e}")),
-                    }
-                }
-                (ImportTarget::BrushPicker(kind), Err(msg)) => {
-                    self.brush_editor.report_picker_import_error(kind, msg)
-                }
-                (_, Err(msg)) => self.asset_manager.set_status(msg),
-            }
-        }
-    }
-
     pub(crate) fn tick_stats(&mut self, ctx: &egui::Context) {
         self.brush_editor.assets.flush_user_meta_if_due();
         // Runs once per frame from dock end-of-frame: track active frame
@@ -991,185 +902,6 @@ impl CritaApp {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
-    pub(crate) fn top_bar(&mut self, ui: &mut egui::Ui) {
-        // macOS integrated frame: the native title bar is hidden (full-size
-        // content view), so the app's bar IS the title bar. It has to be a
-        // window-drag region: drag to move, double-click to maximize/restore.
-        // (The previous code only sent StartDrag on the panel's own
-        // `drag_started`, which never fired for a drag over the bar's widgets,
-        // so the window could not be moved or maximized.)
-        let inset = match &self.frame {
-            crate::window::Frame::Inset(inset) => Some(*inset),
-            _ => None,
-        };
-        let is_inset = inset.is_some();
-        let panel = egui::Panel::top("top_bar").show(ui, |ui| {
-            let bar_rect = ui.max_rect();
-            // A window-drag surface over the whole bar, registered BEFORE the
-            // widgets: egui picks the last (topmost) hit, so the menus and
-            // buttons drawn afterwards win the pointer where they sit, and the
-            // bar only sees the empty area (icon, title spacing).
-            let drag = ui.interact(
-                bar_rect,
-                ui.scope_id().with("titlebar_drag"),
-                egui::Sense::click_and_drag(),
-            );
-            ui.horizontal(|ui| {
-                if let Some(inset) = &inset {
-                    ui.add_space(inset.leading);
-                }
-                ui.strong(if self.doc_io.dirty {
-                    "Crita *"
-                } else {
-                    "Crita"
-                });
-                ui.separator();
-                ui.menu_button(crate::i18n::t("File"), |ui| {
-                    if ui.button(crate::i18n::t("New")).clicked() {
-                        self.dispatch(AppCommand::NewDocument);
-                        ui.close();
-                    }
-                    if ui.button(crate::i18n::t("Open...")).clicked() {
-                        self.dispatch(AppCommand::OpenDocument);
-                        ui.close();
-                    }
-                    if ui.button(crate::i18n::t("Save")).clicked() {
-                        self.dispatch(AppCommand::SaveDocument);
-                        ui.close();
-                    }
-                    if ui.button(crate::i18n::t("Save As...")).clicked() {
-                        self.dispatch(AppCommand::SaveDocumentAs);
-                        ui.close();
-                    }
-                });
-                ui.separator();
-                if self.doc_io.pending_discard.is_some() {
-                    ui.label(
-                        egui::RichText::new(crate::i18n::t("Unsaved changes — discard?"))
-                            .color(egui::Color32::from_rgb(215, 110, 20))
-                            .strong(),
-                    );
-                    if ui.button(crate::i18n::t("Discard")).clicked() {
-                        self.dispatch(AppCommand::ConfirmDiscard);
-                    }
-                    if ui.button(crate::i18n::t("Cancel")).clicked() {
-                        self.dispatch(AppCommand::CancelDiscard);
-                    }
-                    ui.separator();
-                }
-                ui.menu_button(crate::i18n::t("Window"), |ui| {
-                    for (id, label) in panels::ALL {
-                        if id == CANVAS {
-                            continue;
-                        }
-                        let shown = self.dock.layout().contains(&id.to_string());
-                        if ui.selectable_label(shown, crate::i18n::t(label)).clicked() {
-                            self.dispatch(AppCommand::TogglePanel(id.to_string()));
-                            ui.close();
-                        }
-                    }
-                });
-                ui.separator();
-                ui.menu_button(crate::i18n::t("Language"), |ui| {
-                    for (lang, name) in crate::i18n::languages() {
-                        let selected = lang == self.lang;
-                        if ui.selectable_label(selected, &name).clicked() {
-                            self.language = crate::i18n::code(lang).to_string();
-                            ui.close();
-                        }
-                    }
-                });
-            });
-            if is_inset {
-                if drag.drag_started() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if drag.double_clicked() {
-                    let maximized = ui.ctx().input(|i| i.viewport().maximized).unwrap_or(false);
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                }
-            }
-        });
-        let _ = panel;
-    }
-
-    /// Color panel: composited craft pieces (ADRs 0009) — persistent wheel,
-    /// channel rows and swatch palette.
-    pub(crate) fn color_panel(&mut self, ui: &mut egui::Ui) {
-        self.color_ctx.show(
-            ui,
-            &mut self.brush_color,
-            &self.palette,
-            &self.color_history,
-        );
-        // The core owns the paint state; the UI panel only reflects/edits it.
-        self.tools.foreground = Rgba {
-            r: self.brush_color.r,
-            g: self.brush_color.g,
-            b: self.brush_color.b,
-            a: 1.0,
-        };
-        let bg = self.color_ctx.background();
-        self.tools.background = Rgba {
-            r: bg.r,
-            g: bg.g,
-            b: bg.b,
-            a: 1.0,
-        };
-        self.tools.transparent_erase = self.color_ctx.no_color();
-    }
-
-    pub(crate) fn brush_editor_panel(&mut self, ui: &mut egui::Ui) {
-        // The preview strip is a logical-space thumbnail (1 px ≈ 1 point), so
-        // it keeps the logical `brush_size`; the real canvas below paints in
-        // physical pixels via `physical_brush_size`.
-        //
-        // Rebuild the recoloured preview params only when the draft or the paint
-        // colour changed (an idle frame reuses the cache, no clone).
-        // Compare the cached preview's brush AND colour against the current
-        // draft/content. `preview.color` was set to the paint colour, so we must
-        // compare against `opts` with that same colour applied (a raw
-        // `*brush != opts` always differed because `opts.color` is BLACK — the
-        // stroke colour comes from `foreground`/the picker, not `opts.color`).
-        // Compare the cached *source* draft + colour against the current ones:
-        // no clone when unchanged (an idle frame is a cheap struct compare). The
-        // earlier version compared the recoloured preview against `opts` and
-        // always differed, rebuilding every frame.
-        let need = match &self.preview_cache {
-            Some((draft, color, _)) => {
-                *draft != self.brush_editor.opts || *color != self.brush_color
-            }
-            None => true,
-        };
-        if need {
-            let mut preview = self.brush_editor.opts.clone();
-            preview.color = Rgba {
-                r: self.brush_color.r,
-                g: self.brush_color.g,
-                b: self.brush_color.b,
-                a: 1.0,
-            };
-            self.preview_cache = Some((self.brush_editor.opts.clone(), self.brush_color, preview));
-        }
-        let preview = &self.preview_cache.as_ref().expect("built above").2;
-        // Color Smudge: the editor renders the smudge section only for that
-        // engine, and mirrors `ToolState::colorsmudge` unless it has pending
-        // (dirty) edits of its own.
-        self.brush_editor.is_colorsmudge = self.tools.engine_id == "colorsmudge";
-        if self.brush_editor.is_colorsmudge && !self.brush_editor.colorsmudge_dirty {
-            self.brush_editor.colorsmudge =
-                self.tools
-                    .colorsmudge
-                    .unwrap_or(crita_brush_engine::ColorSmudgeParams {
-                        krita_engine: true,
-                        ..Default::default()
-                    });
-        }
-        self.brush_editor.show(ui, preview);
-        self.flush_brush_editor_colorsmudge();
-    }
-
     pub(crate) fn flush_brush_editor_colorsmudge(&mut self) {
         if self.brush_editor.colorsmudge_dirty {
             self.tools.colorsmudge = Some(self.brush_editor.colorsmudge);
@@ -1177,312 +909,6 @@ impl CritaApp {
             let gates = std::mem::take(&mut self.brush_editor.colorsmudge_dirty_flags);
             self.reactivate_colorsmudge_gates(gates);
         }
-    }
-
-    /// The CSP-style Asset Manager panel: browse/filter libraries, apply tips /
-    /// textures / presets to the active brush. Applies the selection into the
-    /// `ToolState` + `BrushEditor` (the same fields the brush editor commits).
-    pub(crate) fn asset_manager_panel(&mut self, ui: &mut egui::Ui) {
-        let active_engine = self.tools.engine_id.clone();
-        let apply = crate::asset_manager::show(
-            ui,
-            &mut self.asset_manager,
-            &mut self.brush_editor.assets,
-            &active_engine,
-        );
-        self.take_pending_engine_switch();
-
-        // A `.kpp` preset mapped by the panel is installed into the active brush.
-        if let Some((params, colorsmudge, colorsmudge_curves, unsupported, name)) =
-            self.asset_manager.preset_to_apply.take()
-        {
-            self.preset_strategy_notice =
-                super::tool_settings::strategy_fallback_notice(&unsupported);
-            // Preserve the current colour (foreground comes from the picker).
-            let color = self.brush_editor.opts.color;
-            self.brush_editor.opts = params;
-            self.brush_editor.opts.color = color;
-            // Color Smudge: the preset's smudge-specific params ride alongside
-            // the shared brush (size/opacity/spacing/colour/mix/tip/texture).
-            self.tools.colorsmudge = colorsmudge;
-            self.tools.colorsmudge_curves = colorsmudge_curves;
-            self.brush_editor.colorsmudge_dirty = false;
-            self.brush_editor.colorsmudge_dirty_flags =
-                crate::brush_editor::ColorSmudgeDirty::default();
-            // Keep the editor's mirror in step so the panel never shows stale
-            // values from the preset applied before this one.
-            if let Some(cs) = colorsmudge {
-                self.brush_editor.colorsmudge = cs;
-            }
-            // A preset's texture is resolved by filename inside the engine; the
-            // display name is only known for picker/manager selections, so clear
-            // it here to avoid showing a stale name.
-            self.brush_editor.texture_name.clear();
-            // Name the applied preset (or the resolved tip), cleared for Auto.
-            self.brush_editor.selected_tip_id = None;
-            self.brush_editor.predefined_name =
-                if self.brush_editor.opts.brush_type == crita_brush_engine::BrushType::Auto {
-                    String::new()
-                } else {
-                    name
-                };
-            // The dock's end-of-frame commit (`set_brush`) installs it.
-        }
-
-        if let crate::asset_manager::AssetApply::Applied { id } = apply {
-            self.apply_asset_to_brush(&id);
-        }
-    }
-
-    /// Applies a freshly imported (picker) file to the active brush: a tip is
-    /// bound as the sampled tip, a texture as the texture bitmap.
-    fn apply_brush_picker_import(
-        &mut self,
-        kind: crita_assets::AssetKind,
-        id: &crita_assets::AssetId,
-    ) {
-        match kind {
-            crita_assets::AssetKind::Gradient => {
-                if let Some(grad) = self.brush_editor.assets.load_gradient(id) {
-                    self.brush_editor.opts.gradient = Some(grad);
-                }
-            }
-            crita_assets::AssetKind::Pattern
-            | crita_assets::AssetKind::PaperTexture
-            | crita_assets::AssetKind::Tone => {
-                if let Some(tile) = self.brush_editor.assets.load_texture(id) {
-                    self.brush_editor.opts.texture.bitmap = Some(tile);
-                    self.brush_editor.opts.texture.enabled = true;
-                    if let Some(name) = self.brush_editor.assets.name_of(id) {
-                        self.brush_editor.texture_name = name;
-                    }
-                }
-            }
-            _ => {
-                let spacing = self.brush_editor.assets.suggested_spacing(id);
-                let name = self
-                    .brush_editor
-                    .assets
-                    .name_of(id)
-                    .unwrap_or_else(|| "Imported".to_owned());
-                self.brush_editor.apply_picked_tip(id, &name, spacing);
-            }
-        }
-    }
-
-    /// Applies an asset id from the Asset Manager to the active brush: a tip
-    /// becomes the sampled tip, a texture becomes the texture bitmap, a
-    /// `.ggr` gradient becomes `PixelBrushParams::gradient` (Krita `CurrentGradient`
-    /// binding for `GradientMap` / gradient texturing; `.kpp` presets never
-    /// store a gradient name — `kis_brush_option.cpp:50-58`).
-    pub(crate) fn apply_asset_to_brush(&mut self, id: &crita_assets::AssetId) {
-        let Some(entry) = self.brush_editor.assets.entry(id) else {
-            return;
-        };
-        match entry.kind {
-            crita_assets::AssetKind::Gradient => {
-                if let Some(grad) = self.brush_editor.assets.load_gradient(id) {
-                    self.brush_editor.opts.gradient = Some(grad);
-                    let name = entry.name.clone();
-                    self.asset_manager
-                        .set_status(format!("Gradient applied: {name}"));
-                } else {
-                    self.asset_manager
-                        .set_status(format!("Could not load gradient '{}'", entry.name));
-                }
-            }
-            crita_assets::AssetKind::BrushTip => {
-                let spacing = self.brush_editor.assets.suggested_spacing(id);
-                let name = entry.name.clone();
-                self.brush_editor.apply_picked_tip(id, &name, spacing);
-                // `brush_editor.opts.sampled` is committed by the dock next frame.
-            }
-            crita_assets::AssetKind::PaperTexture | crita_assets::AssetKind::Pattern => {
-                if let Some(tile) = self.brush_editor.assets.load_texture(id) {
-                    self.brush_editor.opts.texture.bitmap = Some(tile);
-                    self.brush_editor.opts.texture.enabled = true;
-                    if let Some(name) = self.brush_editor.assets.name_of(id) {
-                        self.brush_editor.texture_name = name;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// The left tool bar (ADR-0026): a frame-responsive palette of `craft` SVG
-    /// icons that selects on the primary press, inside the panel's live room.
-    pub(crate) fn tools_panel(&mut self, ui: &mut egui::Ui) {
-        let items: Vec<_> = Tool::ICONS
-            .iter()
-            .map(|(tool, _)| (tool.icon_id(), *tool))
-            .collect();
-        let mut palette = crate::widgets::ToolPalette::new(&items, self.tool);
-        if let Some(tool) = palette.show(ui) {
-            self.dispatch(AppCommand::SelectTool(tool));
-        }
-    }
-
-    pub(crate) fn take_pending_engine_switch(&mut self) {
-        let Some((target_engine, preset_id)) = self.asset_manager.take_engine_switch_request()
-        else {
-            return;
-        };
-        self.tools.engine_id = target_engine.clone();
-        let mut apply = crate::asset_manager::AssetApply::None;
-        crate::asset_manager::apply_asset(
-            &preset_id,
-            &mut self.brush_editor.assets,
-            &mut self.asset_manager,
-            &mut apply,
-            &target_engine,
-        );
-        if let crate::asset_manager::AssetApply::Applied { id } = apply {
-            self.apply_asset_to_brush(&id);
-        }
-    }
-
-    pub(crate) fn select_brush_engine(&mut self, engine_id: &str) {
-        self.tools.engine_id = engine_id.to_string();
-        if engine_id == "colorsmudge" {
-            // Entering Color Smudge without ever applying a `.kpp` must already
-            // paint (scalars apply directly when `colorsmudge_curves` is None),
-            // and re-entering must keep the user's last smudge preset.
-            if self.tools.colorsmudge.is_none() {
-                self.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
-                    krita_engine: true,
-                    ..Default::default()
-                });
-                self.tools.colorsmudge_curves = None;
-            }
-            if let Some(cs) = self.tools.colorsmudge {
-                self.brush_editor.colorsmudge = cs;
-                self.brush_editor.colorsmudge_dirty = false;
-                self.brush_editor.colorsmudge_dirty_flags =
-                    crate::brush_editor::ColorSmudgeDirty::default();
-            }
-        }
-    }
-
-    pub(crate) fn tool_group_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.label(crate::i18n::t("Brushes"));
-        ui.separator();
-        for factory in registry() {
-            if ui
-                .selectable_label(self.tools.engine_id == factory.id, factory.name)
-                .clicked()
-            {
-                self.select_brush_engine(factory.id);
-            }
-        }
-    }
-
-    /// Status bar: latency telemetry and the live tablet readout (the
-    /// "early tablet debugger" from ADR-0003).
-    pub(crate) fn status_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(s) = &self.doc_io.status {
-                    ui.label(s);
-                    ui.separator();
-                }
-                ui.label(&self.stats);
-                ui.separator();
-                let tablet_current = *self
-                    .tablet
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let tablet_info = match tablet_current {
-                    Some(t) => format!(
-                        "pen: p={:.4} tilt=({:.2}, {:.2}) rot={:.0}°{}",
-                        t.pressure,
-                        t.tilt.0,
-                        t.tilt.1,
-                        t.rotation.to_degrees(),
-                        if t.eraser { " [eraser]" } else { "" }
-                    ),
-                    None => "tablet: mouse".to_string(),
-                };
-                ui.label(tablet_info);
-            });
-        });
-    }
-
-    /// Re-upload the region touched by the segment `a`→`b`. The pad uses the
-    /// slider size (the maximum the engine can dab) inflated by the tip's
-    /// rotated support, so rectangle corners are never clipped; accurate
-    /// dirty rects come with the compositor.
-    pub(crate) fn canvas_body(&mut self, ui: &mut egui::Ui) {
-        // craft owns the view/zoom/pan and the display cache; the ToolHost
-        // turns the canvas's background press into CanvasTool calls, and the
-        // picture is shown after the tool ran, in the same pass (no lag).
-        let rect = ui.available_rect_before_wrap();
-        let doc = self.physical_size();
-        let document = Size::new(doc[0] as f64, doc[1] as f64);
-        let ctx = ui.ctx().clone();
-        let mut new_view = self.canvas_view;
-        {
-            let app = &mut *self;
-            let canvas = Canvas::new("canvas")
-                .view(Bind::bound(&mut new_view))
-                .document(document)
-                .navigation(NavigationOptions::default())
-                .pasteboard(PasteboardColor::Default);
-            let _ = canvas.show_at(ui, rect, |ui, body| {
-                if let Some(pass) = tool_pass(&body.env) {
-                    app.defer_stroke_recompose = true;
-                    let mut tool = BrushTool {
-                        app,
-                        ctx: ctx.clone(),
-                    };
-                    let _ = ToolHost::new().run(ui, &pass, &mut tool);
-                    app.defer_stroke_recompose = false;
-                    app.flush_stroke_dirty();
-                }
-                // Airbrush timer: while the stroke is active, feed the elapsed
-                // frame time to the engine, which emits the time-based dabs
-                // (even if the pointer is still). The engine computes the dirty
-                // bbox; the UI only re-uploads it. Skipped (fast path) unless
-                // the active stroke's brush has Airbrush enabled.
-                app.airbrush_step(&ctx);
-                // The prefilter is derived from the view craft is showing this
-                // pass (after any fit/zoom command), so it never lags a frame.
-                let zoom = craft::ui::canvas::canvas_space(&body.env)
-                    .map_or(app.canvas_view.zoom, |space| space.view.zoom);
-                app.update_prefilter(zoom);
-                let prefilter = app.prefilter;
-                // The tool painted into the canvas above: the display reads the
-                // same pass's pixels with this pass's prefilter.
-                if app.gpu_canvas.gpu_usable_for_doc(&app.document) {
-                    let ms = app
-                        .gpu_canvas
-                        .sync_uploads_for_frame(&app.document, &app.layers_ui);
-                    app.comp_ms_window += ms;
-                    let doc = &app.document;
-                    let gpu = &mut app.gpu_canvas;
-                    crate::canvas_wgpu::paint_gpu_canvas_display(
-                        ui,
-                        body.rect,
-                        doc,
-                        gpu,
-                        app.pixels_per_point.max(1.0),
-                    );
-                } else {
-                    if app.gpu_canvas.cpu_stale {
-                        app.sync_cpu_canvas_mirror();
-                    }
-                    let source = CanvasSource::new(&app.canvas, &app.canvas_damage, prefilter)
-                        .with_paper(app.document.paper);
-                    let display = RasterDisplay::new(
-                        "canvas-display",
-                        &source as &dyn craft::ui::canvas::RasterSource,
-                    );
-                    let _ = display.show_at(ui, body.rect);
-                }
-            });
-        }
-        self.canvas_view = new_view;
     }
 }
 

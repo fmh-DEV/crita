@@ -2,12 +2,14 @@
 //! wiring (`dock`), diagnostic dumps (`diagnostics`), the command catalog
 //! (`commands`, ADR-0026) and tests.
 
+mod assets_io;
 mod commands;
 mod diagnostics;
 mod doc_io;
 mod dock;
 pub(crate) mod file_import;
 pub(crate) mod layers;
+mod panels;
 mod state;
 mod stroke;
 #[cfg(test)]
