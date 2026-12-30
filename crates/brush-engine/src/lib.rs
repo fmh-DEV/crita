@@ -18,6 +18,7 @@ pub mod paintops;
 pub mod pen;
 pub mod preset;
 pub mod sensors;
+pub mod sparse;
 pub mod stabilization;
 pub mod stroke;
 pub mod surface;
@@ -46,6 +47,7 @@ pub use sensors::{
     CurveMode, CurveOption, MirrorOption, SensorData, SensorId, SensorInput, StrokeMetrics,
     ValueComponents,
 };
+pub use sparse::{SparseImage, SPARSE_TILE_SIZE};
 pub use stabilization::{Stabilization, StabilizationFilter, StabilizationMode, StrokeSample};
 pub use stroke::{finish_smoothed, paint_smoothed, StrokeCommand, StrokeSession};
 pub use surface::{Image, Rgba, SampleMode, Surface};
