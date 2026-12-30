@@ -3095,3 +3095,516 @@ mod stroke_coalesce_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod a4_pipeline_bench {
+    use crate::app::state::CritaApp;
+    use crate::canvas::CanvasSource;
+    use craft::ui::canvas::{PixelRect as CraftPixelRect, RasterSource};
+    use crita_brush_engine::{
+        BrushApplication, BrushType, ColorMixMode, ColorSmudgeBrush, ColorSmudgeParams, GrayTile,
+        Image, Rgba, RgbaTile, SampledTip, SmudgeMode, TipKind,
+    };
+    use crita_engine::{Document, LayerBlendMode, LayerMeta};
+    use eframe::egui;
+    use std::hint::black_box;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    const W: usize = 2480;
+    const H: usize = 3508;
+    const TIMED_DABS: usize = 20;
+
+    fn median3_of(mut run_once: impl FnMut() -> f64) -> f64 {
+        let _ = run_once();
+        let mut v = [run_once(), run_once(), run_once()];
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[1]
+    }
+
+    fn make_headless_app() -> CritaApp {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+
+        let mut doc = Document::new(W, H, 300);
+        let blend_modes = [
+            LayerBlendMode::Normal,
+            LayerBlendMode::Multiply,
+            LayerBlendMode::Screen,
+            LayerBlendMode::Normal,
+            LayerBlendMode::Normal,
+        ];
+        let opacities = [1.0f32, 0.85, 0.75, 0.9, 0.95];
+        let fills = [
+            Rgba {
+                r: 0.96,
+                g: 0.95,
+                b: 0.92,
+                a: 1.0,
+            },
+            Rgba {
+                r: 0.72,
+                g: 0.22,
+                b: 0.18,
+                a: 0.85,
+            },
+            Rgba {
+                r: 0.16,
+                g: 0.42,
+                b: 0.78,
+                a: 0.65,
+            },
+            Rgba {
+                r: 0.88,
+                g: 0.62,
+                b: 0.14,
+                a: 0.75,
+            },
+            Rgba {
+                r: 0.55,
+                g: 0.35,
+                b: 0.62,
+                a: 0.8,
+            },
+        ];
+        for i in 1..5 {
+            let id = doc.allocate_layer_id();
+            let meta = LayerMeta {
+                id,
+                name: format!("Bench Layer {i}"),
+                visible: true,
+                opacity: opacities[i],
+                blend_mode: blend_modes[i],
+                locked: false,
+            };
+            let mut layer = meta.to_layer(W, H);
+            fill_layer_varied(&mut layer.image, fills[i], i);
+            doc.layers.push(layer);
+        }
+        doc.layers[0].opacity = opacities[0];
+        doc.layers[0].blend_mode = blend_modes[0];
+        fill_layer_varied(&mut doc.layers[0].image, fills[0], 0);
+        let top_id = doc.layers[4].id;
+        doc.active = top_id;
+        app.document = doc;
+        app.canvas = Image::new(W, H, Rgba::TRANSPARENT);
+        app.history.clear();
+        app.recompose_display_full();
+        app
+    }
+
+    fn fill_layer_varied(img: &mut Image, base: Rgba, seed: usize) {
+        const PIGMENTS: [[f32; 3]; 8] = [
+            [0.96, 0.80, 0.04],
+            [0.04, 0.16, 0.86],
+            [0.88, 0.08, 0.06],
+            [0.05, 0.64, 0.24],
+            [0.05, 0.72, 0.80],
+            [0.78, 0.10, 0.62],
+            [0.97, 0.97, 0.97],
+            [0.95, 0.42, 0.05],
+        ];
+        let w = img.width;
+        let h = img.height;
+        for y in 0..h {
+            for x in 0..w {
+                let band = (x / 150 + y / 210 + seed * 3) % PIGMENTS.len();
+                let c = PIGMENTS[band];
+                let jitter = ((y * 31 + x * 17 + seed * 13) % 17) as f32 / 17.0 * 0.1 - 0.05;
+                let alpha = (0.75 + 0.25 * ((x / 97 + y / 89) % 2) as f32)
+                    * (0.85 + 0.03 * seed as f32).min(1.0);
+                img.data[y * w + x] = Rgba {
+                    r: (c[0] + jitter).clamp(0.0, 1.0),
+                    g: (c[1] - jitter).clamp(0.0, 1.0),
+                    b: (c[2] + jitter * 0.5).clamp(0.0, 1.0),
+                    a: if seed == 0 { base.a } else { alpha.min(1.0) },
+                };
+            }
+        }
+    }
+
+    fn bench_sampled(app_kind: BrushApplication, gray_rgb: bool) -> SampledTip {
+        let (tw, th) = (128u32, 128u32);
+        let cx = (tw as f32 - 1.0) * 0.5;
+        let cy = (th as f32 - 1.0) * 0.5;
+        let rad = tw.min(th) as f32 * 0.5;
+        let alpha_at = |x: u32, y: u32| {
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt() / rad;
+            (1.0 - (d * 1.05 - 0.85).max(0.0) / 0.25).clamp(0.0, 1.0)
+        };
+        let bitmap = GrayTile::from_fn(tw, th, alpha_at);
+        let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
+        for y in 0..th {
+            for x in 0..tw {
+                let t = x as f32 / (tw - 1) as f32;
+                let r = (0.15 + 0.8 * t) * 255.0;
+                let g = (0.25 + 0.45 * (1.0 - t)) * 255.0;
+                let b = (0.85 - 0.65 * t) * 255.0;
+                let a = alpha_at(x, y) * 255.0;
+                if gray_rgb {
+                    let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) as u8;
+                    rgba.extend_from_slice(&[lum, lum, lum, a as u8]);
+                } else {
+                    rgba.extend_from_slice(&[r as u8, g as u8, b as u8, a as u8]);
+                }
+            }
+        }
+        SampledTip {
+            bitmap,
+            color_bitmap: Some(RgbaTile {
+                width: tw,
+                height: th,
+                data: Arc::from(rgba),
+            }),
+            kind: TipKind::Image,
+            application: app_kind,
+            auto_midpoint: false,
+            midpoint: 127,
+            ..SampledTip::default()
+        }
+    }
+
+    struct EngineCase {
+        label: &'static str,
+        app_kind: BrushApplication,
+        mix: ColorMixMode,
+        overlay: bool,
+    }
+
+    fn configure_case(app: &mut CritaApp, case: &EngineCase) {
+        let mut cs = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            mode: SmudgeMode::Smearing,
+            smear_alpha: true,
+            smudge_rate: 0.7,
+            color_rate: 0.6,
+            smudge_radius: 1.0,
+            opacity: 1.0,
+            color_mix_mode: case.mix,
+            overlay_mode: case.overlay,
+            color: Rgba::rgb(0.95, 0.42, 0.05),
+            ..ColorSmudgeParams::default()
+        };
+        let mut brush = app.tools.brush.clone();
+        brush.size = 240.0;
+        brush.opacity = 1.0;
+        brush.spacing = 0.25;
+        brush.size_option.is_checked = false;
+        brush.color_mix_mode = case.mix;
+        brush.color = cs.color;
+        brush.brush_type = BrushType::Predefined;
+        brush.sampled = bench_sampled(
+            case.app_kind,
+            case.app_kind == BrushApplication::LightnessMap,
+        );
+        brush.sampled.application = case.app_kind;
+        cs.size = brush.size;
+        cs.opacity = brush.opacity;
+        cs.spacing = brush.spacing;
+        app.tools.engine_id = "colorsmudge".to_owned();
+        app.tools.set_brush(brush);
+        app.tools.colorsmudge = Some(cs);
+        app.tools.transparent_erase = false;
+        app.tool = crate::app::state::Tool::Brush;
+    }
+
+    fn build_case_brush(app: &mut CritaApp) -> ColorSmudgeBrush {
+        let phys = app.tools.physical_brush_params(1.0);
+        let cs = app.tools.colorsmudge.unwrap_or_default();
+        let mut b = ColorSmudgeBrush::new(cs).with_base(Box::new(phys));
+        if cs.overlay_mode {
+            if let Some(snap) = app.overlay_projection_snapshot_for(&app.tools) {
+                b = b.with_overlay_source(snap);
+            }
+        }
+        b
+    }
+
+    fn run_timed_stroke(app: &mut CritaApp, baseline_active_data: &[Rgba]) -> (f64, usize, String) {
+        app.document
+            .active_layer_mut()
+            .image
+            .data
+            .copy_from_slice(baseline_active_data);
+        app.recompose_display_rect(crita_engine::Rect {
+            min: [470, 770],
+            max: [2820, 3120],
+        });
+        let mut brush = build_case_brush(app);
+        let x0 = 600.0;
+        let y0 = 900.0;
+        let dx = 110.0;
+        let dy = 110.0;
+        brush.dab(
+            &mut app.document.active_layer_mut().image,
+            x0 - dx,
+            y0 - dy,
+            1.0,
+        );
+        let layer_img = &mut app.document.active_layer_mut().image;
+        let t0 = Instant::now();
+        for i in 0..TIMED_DABS {
+            let x = x0 + i as f32 * dx;
+            let y = y0 + i as f32 * dy;
+            brush.dab(layer_img, x, y, 1.0);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(&layer_img.data[0]);
+        let mut changed = 0usize;
+        let (mut x0b, mut y0b, mut x1b, mut y1b) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        for y in 700..3250 {
+            for x in 400..2900 {
+                let i = y * W + x;
+                let a = layer_img.data[i];
+                let b = baseline_active_data[i];
+                if (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs() > 1e-4 {
+                    changed += 1;
+                    x0b = x0b.min(x);
+                    y0b = y0b.min(y);
+                    x1b = x1b.max(x);
+                    y1b = y1b.max(y);
+                }
+            }
+        }
+        let bbox = if changed > 0 {
+            format!("{}x{}", x1b - x0b + 1, y1b - y0b + 1)
+        } else {
+            "0x0".to_owned()
+        };
+        (ms, changed, bbox)
+    }
+
+    #[test]
+    #[ignore]
+    fn a4_pipeline_bench() {
+        let mut app = make_headless_app();
+        let baseline_active_data = app.document.active_layer().image.data.clone();
+
+        println!(
+            "=== A4 2480x3508 @300dpi headless pipeline bench (5 layers, warm-up + median of 3) ==="
+        );
+        println!(
+            "Buffer: RGBA f32, {:.1} MiB per layer buffer | blend stack bottom->top: Normal(1.0) Multiply(0.85) Screen(0.75) Normal(0.9) Normal(0.95 active)",
+            (W * H * 16) as f64 / (1024.0 * 1024.0)
+        );
+
+        let cases = [
+            EngineCase {
+                label: "CS Mask Smearing Spectral",
+                app_kind: BrushApplication::AlphaMask,
+                mix: ColorMixMode::Spectral,
+                overlay: false,
+            },
+            EngineCase {
+                label: "CS Mask Smearing Pbm",
+                app_kind: BrushApplication::AlphaMask,
+                mix: ColorMixMode::Pbm,
+                overlay: false,
+            },
+            EngineCase {
+                label: "CS LightnessMap Spectral (Smearing)",
+                app_kind: BrushApplication::LightnessMap,
+                mix: ColorMixMode::Spectral,
+                overlay: false,
+            },
+            EngineCase {
+                label: "CS Stamp ColorImage Spectral (Smearing)",
+                app_kind: BrushApplication::ColorImage,
+                mix: ColorMixMode::Spectral,
+                overlay: false,
+            },
+            EngineCase {
+                label: "CS Mask Smearing Spectral + OverlayMode ON",
+                app_kind: BrushApplication::AlphaMask,
+                mix: ColorMixMode::Spectral,
+                overlay: true,
+            },
+        ];
+
+        println!("\n--- 1. engine (one diagonal stroke of {TIMED_DABS} painting dabs, 240px dab, +1 anchor, on active layer) ---");
+        let mut engine_dab_ms: Vec<f64> = Vec::new();
+        for case in &cases {
+            configure_case(&mut app, case);
+            let _ = run_timed_stroke(&mut app, &baseline_active_data);
+            let mut runs = [0.0f64; 3];
+            let mut last_changed = 0usize;
+            let mut last_bbox = String::new();
+            for r in &mut runs {
+                let (ms, ch, bb) = run_timed_stroke(&mut app, &baseline_active_data);
+                *r = ms;
+                last_changed = ch;
+                last_bbox = bb;
+            }
+            runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let total_ms = runs[1];
+            let dab_ms = total_ms / TIMED_DABS as f64;
+            engine_dab_ms.push(dab_ms);
+            if case.overlay {
+                let clone_ms = median3_of(|| {
+                    let t0 = Instant::now();
+                    let snap = app.overlay_projection_snapshot_for(&app.tools);
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    black_box(snap.is_some());
+                    ms
+                });
+                println!(
+                    "  {:<44} stroke_total_ms={:7.2}  ms/dab={:6.2}  changed_px={:7}  bbox={}  | clone={:6.3} ms (overlay_projection_snapshot_for, separate)",
+                    case.label, total_ms, dab_ms, last_changed, last_bbox, clone_ms
+                );
+            } else {
+                println!(
+                    "  {:<44} stroke_total_ms={:7.2}  ms/dab={:6.2}  changed_px={:7}  bbox={}",
+                    case.label, total_ms, dab_ms, last_changed, last_bbox
+                );
+            }
+        }
+
+        // Restore canvas mirror to clean multi-layer composite for comp/read benches.
+        app.recompose_display_full();
+
+        println!(
+            "\n--- 2. comp (recompose_display_rect / recompose_display_full over 5 layers) ---"
+        );
+        println!("  note: crita-render parallel threshold = 262,144 px (max 8 threads) -> 300x300 (90,000 px) runs serial; 800x400 (320,000 px) and full A4 run parallel.");
+        let comp_300 = median3_of(|| {
+            let t0 = Instant::now();
+            app.recompose_display_rect(crita_engine::Rect {
+                min: [1000, 1500],
+                max: [1299, 1799],
+            });
+            t0.elapsed().as_secs_f64() * 1000.0
+        });
+        let comp_800x400 = median3_of(|| {
+            let t0 = Instant::now();
+            app.recompose_display_rect(crita_engine::Rect {
+                min: [900, 1400],
+                max: [1699, 1799],
+            });
+            t0.elapsed().as_secs_f64() * 1000.0
+        });
+        let comp_full = median3_of(|| {
+            let t0 = Instant::now();
+            app.recompose_display_full();
+            t0.elapsed().as_secs_f64() * 1000.0
+        });
+        println!(
+            "  comp dirty 300x300  (single dab)              ms={:7.3}",
+            comp_300
+        );
+        println!(
+            "  comp dirty 800x400  (fast stroke)              ms={:7.3}",
+            comp_800x400
+        );
+        println!(
+            "  comp full A4 2480x3508 (recompose_display_full) ms={:7.3}",
+            comp_full
+        );
+
+        println!("\n--- 3. read (CanvasSource::new + RasterSource::read into reusable egui::ColorImage) ---");
+        let mut out = egui::ColorImage::default();
+        let read_300_f1 = median3_of(|| {
+            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 1);
+            let t0 = Instant::now();
+            src.read(CraftPixelRect::new(1000, 1500, 1300, 1800), 1, &mut out);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            black_box(out.size);
+            ms
+        });
+        println!(
+            "  read dirty 300x300 factor=1 prefilter=1   ms={:7.3}  out={}x{}",
+            read_300_f1, out.size[0], out.size[1]
+        );
+
+        let read_300_f2 = median3_of(|| {
+            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 2);
+            let t0 = Instant::now();
+            src.read(CraftPixelRect::new(1000, 1500, 1300, 1800), 2, &mut out);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            black_box(out.size);
+            ms
+        });
+        println!(
+            "  read dirty 300x300 factor=2 prefilter=2   ms={:7.3}  out={}x{}",
+            read_300_f2, out.size[0], out.size[1]
+        );
+
+        let read_800_f4 = median3_of(|| {
+            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 4);
+            let t0 = Instant::now();
+            src.read(CraftPixelRect::new(900, 1400, 1700, 1800), 4, &mut out);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            black_box(out.size);
+            ms
+        });
+        println!(
+            "  read dirty 800x400 factor=4 prefilter=4   ms={:7.3}  out={}x{}",
+            read_800_f4, out.size[0], out.size[1]
+        );
+
+        let read_300_f4 = median3_of(|| {
+            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 4);
+            let t0 = Instant::now();
+            src.read(CraftPixelRect::new(1000, 1500, 1300, 1800), 4, &mut out);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            black_box(out.size);
+            ms
+        });
+        println!("  read dirty 300x300 factor=4 prefilter=4   ms={:7.3}  out={}x{} (extra row for dab budget)", read_300_f4, out.size[0], out.size[1]);
+
+        let read_full_f4 = median3_of(|| {
+            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 4);
+            let t0 = Instant::now();
+            src.read(CraftPixelRect::new(0, 0, W as i32, H as i32), 4, &mut out);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            black_box(out.size);
+            ms
+        });
+        println!(
+            "  read full A4 2480x3508 factor=4 prefilter=4 ms={:7.3}  out={}x{}",
+            read_full_f4, out.size[0], out.size[1]
+        );
+
+        let read_full_f2 = median3_of(|| {
+            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 2);
+            let t0 = Instant::now();
+            src.read(CraftPixelRect::new(0, 0, W as i32, H as i32), 2, &mut out);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            black_box(out.size);
+            ms
+        });
+        println!(
+            "  read full A4 2480x3508 factor=2 prefilter=2 ms={:7.3}  out={}x{}",
+            read_full_f2, out.size[0], out.size[1]
+        );
+
+        // Re-measure Overlay clone cleanly (stored here for the overlay budget line).
+        configure_case(&mut app, &cases[4]);
+        let overlay_clone_ms = median3_of(|| {
+            let t0 = Instant::now();
+            let snap = app.overlay_projection_snapshot_for(&app.tools);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            black_box(snap.is_some());
+            ms
+        });
+
+        println!("\n=== Frame budget summary (60 fps frame budget = 16.60 ms) ===");
+        let b_paint = engine_dab_ms[0] + comp_300 + read_300_f4;
+        println!(
+            "  Paint 1 dab (engine Mask Spectral {:.3} + comp 300x300 {:.3} + read 300x300 f=4 {:.3}) = {:.3} ms ({:.1}% of 16.6 ms)",
+            engine_dab_ms[0], comp_300, read_300_f4, b_paint, b_paint / 16.6 * 100.0
+        );
+        let b_ov = overlay_clone_ms + engine_dab_ms[4] + comp_300 + read_300_f4;
+        println!(
+            "  Paint 1 dab w/ OverlayMode (clone {:.3} + engine Overlay {:.3} + comp 300x300 {:.3} + read 300x300 f=4 {:.3}) = {:.3} ms ({:.1}% of 16.6 ms)",
+            overlay_clone_ms, engine_dab_ms[4], comp_300, read_300_f4, b_ov, b_ov / 16.6 * 100.0
+        );
+        let b_toggle = comp_full + read_full_f4;
+        println!(
+            "  Layer opacity/blend toggle (comp full {:.3} + read full factor=4 {:.3}) = {:.3} ms ({:.1}% of 16.6 ms)",
+            comp_full, read_full_f4, b_toggle, b_toggle / 16.6 * 100.0
+        );
+        println!("=== end a4_pipeline_bench ===");
+    }
+}
