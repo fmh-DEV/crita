@@ -57,6 +57,7 @@ struct ManifestOut {
     foreground: [f32; 4],
     background: [f32; 4],
     active_layer: u64,
+    paper: Option<[f32; 4]>,
     layers: Vec<LayerMetaOut>,
 }
 
@@ -80,6 +81,8 @@ struct ManifestIn {
     foreground: [f32; 4],
     background: [f32; 4],
     active_layer: u64,
+    #[serde(default = "default_paper")]
+    paper: Option<[f32; 4]>,
     layers: Vec<LayerMetaIn>,
 }
 
@@ -104,6 +107,10 @@ enum BlendIn {
     Overlay,
     Darken,
     Lighten,
+}
+
+fn default_paper() -> Option<[f32; 4]> {
+    Some([1.0, 1.0, 1.0, 1.0])
 }
 
 fn rgba_arr(c: Rgba) -> [f32; 4] {
@@ -227,6 +234,7 @@ pub fn save_document(
         foreground: rgba_arr(foreground),
         background: rgba_arr(background),
         active_layer: doc.active.0,
+        paper: doc.paper.map(rgba_arr),
         layers: meta_out,
     };
     let manifest_json = serde_json::to_vec(&manifest)
@@ -563,8 +571,12 @@ pub(crate) fn read_zip_from_reader<R: Read + std::io::Seek>(
         });
     }
 
-    let document = Document::from_loaded_parts(w, h, manifest.dpi, layers, active_layer)
+    let mut document = Document::from_loaded_parts(w, h, manifest.dpi, layers, active_layer)
         .map_err(DocumentIoError::BadFormat)?;
+    document.paper = match manifest.paper {
+        Some(arr) => Some(arr_rgba(arr)?),
+        None => None,
+    };
     Ok(LoadedDocument {
         document,
         foreground: arr_rgba(manifest.foreground)?,
@@ -834,5 +846,84 @@ mod tests {
         let loaded_legacy = load_document(&legacy).unwrap();
         assert!(!loaded_legacy.document.layer(LayerId(1)).unwrap().locked);
         let _ = fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn paper_roundtrip_white_tint_transparent_and_legacy_manifest() {
+        let dir = std::env::temp_dir().join(format!("crita_paper_io_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // Default Document::new has white paper.
+        let (mut doc, fg, bg) = sample_doc();
+        assert_eq!(doc.paper, Some(Rgba::WHITE));
+
+        for (tag, paper) in [
+            ("white", Some(Rgba::WHITE)),
+            (
+                "tint",
+                Some(Rgba {
+                    r: 0.95,
+                    g: 0.85,
+                    b: 0.75,
+                    a: 1.0,
+                }),
+            ),
+            ("transparent", None),
+        ] {
+            doc.paper = paper;
+            let path = dir.join(format!("{tag}.crita"));
+            save_document(&path, &doc, fg, bg).unwrap();
+            let loaded = load_document(&path).unwrap();
+            let got = loaded.document.paper;
+            match (got, paper) {
+                (Some(g), Some(p)) => {
+                    assert_eq!(
+                        (g.r.to_bits(), g.g.to_bits(), g.b.to_bits(), g.a.to_bits()),
+                        (p.r.to_bits(), p.g.to_bits(), p.b.to_bits(), p.a.to_bits())
+                    );
+                }
+                (None, None) => {}
+                other => panic!("paper mismatch: {other:?} vs {paper:?}"),
+            }
+            let _ = fs::remove_file(&path);
+        }
+
+        // Legacy manifest (missing `paper` key) -> default Some(WHITE); explicit null -> None.
+        for (tag, omit_paper, raw_paper, expected) in [
+            ("legacy", true, serde_json::Value::Null, Some(Rgba::WHITE)),
+            ("explicit_null", false, serde_json::Value::Null, None),
+        ] {
+            let mut manifest = serde_json::json!({
+                "format_version": 1,
+                "width": 4,
+                "height": 4,
+                "dpi": 300,
+                "foreground": [0.1, 0.2, 0.3, 1.0],
+                "background": [1.0, 1.0, 1.0, 1.0],
+                "active_layer": 1,
+                "layers": [{
+                    "id": 1, "name": "L", "visible": true, "opacity": 1.0,
+                    "blend_mode": "normal", "tiles_non_empty_count": 0
+                }]
+            });
+            if !omit_paper {
+                manifest["paper"] = raw_paper;
+            }
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            let path = dir.join(format!("{tag}.crita"));
+            {
+                let f = File::create(&path).unwrap();
+                let mut z = zip::ZipWriter::new(f);
+                let opts = zip::write::FileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                z.start_file("manifest.json", opts).unwrap();
+                std::io::Write::write_all(&mut z, &bytes).unwrap();
+                z.finish().unwrap();
+            }
+            let loaded = load_document(&path).unwrap();
+            assert_eq!(loaded.document.paper, expected, "case {tag}");
+            let _ = fs::remove_file(&path);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

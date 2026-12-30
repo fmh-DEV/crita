@@ -567,6 +567,97 @@ fn view_inc(v: &GpuViewParams) -> GpuViewParams {
     }
 }
 
+#[test]
+fn gpu_paper_white_tint_and_checkerboard_parity() {
+    let Some((device, queue)) = init_gpu() else {
+        return;
+    };
+    let (cw, ch) = (72usize, 65usize); // non-multiple of 8 checker size to test alignment
+    let images: Vec<Image> = (0..4)
+        .map(|i| varied_layer_image(cw, ch, (i as u32 + 1) * 11, true))
+        .collect();
+    let blends = [
+        LayerBlend::Normal,
+        LayerBlend::Multiply,
+        LayerBlend::Screen,
+        LayerBlend::Overlay,
+    ];
+    let mut comp = GpuLayerCompositor::new(&device, wgpu::TextureFormat::Rgba32Float);
+    for i in 0..images.len() {
+        comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(cw, ch));
+    }
+    let uploads = make_uploads(&images);
+    comp.upload_dirty_tiles(&device, &queue, &uploads);
+    let descs: Vec<GpuLayerDesc<'_>> = images
+        .iter()
+        .zip(blends.iter())
+        .enumerate()
+        .map(|(i, (image, &blend))| GpuLayerDesc {
+            id: (i + 1) as u64,
+            image,
+            opacity: 0.85,
+            visible: true,
+            blend,
+        })
+        .collect();
+
+    let acc_cpu = crita_render::composite_layers(&to_layer_views(&descs), cw, ch);
+    let cases: Vec<(&str, Option<Rgba>)> = vec![
+        ("white", Some(Rgba::WHITE)),
+        (
+            "tint",
+            Some(Rgba {
+                r: 0.92,
+                g: 0.78,
+                b: 0.64,
+                a: 1.0,
+            }),
+        ),
+        ("checkerboard", None),
+    ];
+    for (label, paper) in cases {
+        let mut view =
+            GpuViewParams::for_1to1_target(wgpu::TextureFormat::Rgba32Float, cw as u32, ch as u32);
+        view.paper = paper;
+        let frame = comp
+            .prepare_frame(&device, &queue, &descs, &view)
+            .expect("paper frame");
+        let format = wgpu::TextureFormat::Rgba32Float;
+        let raw = render_and_read_bytes(&device, &queue, &frame, format, cw as u32, ch as u32);
+        let mut max_err = 0.0f32;
+        for i in 0..(cw * ch) {
+            let x = i % cw;
+            let y = i / cw;
+            let px = acc_cpu.data[i];
+            let ow = match paper {
+                Some(p) => [
+                    (px.r * px.a + p.r * (1.0 - px.a)).clamp(0.0, 1.0),
+                    (px.g * px.a + p.g * (1.0 - px.a)).clamp(0.0, 1.0),
+                    (px.b * px.a + p.b * (1.0 - px.a)).clamp(0.0, 1.0),
+                ],
+                None => {
+                    let odd = ((x / 8) + (y / 8)) % 2 == 1;
+                    let bg = if odd { 0.78f32 } else { 0.88f32 };
+                    [
+                        (px.r * px.a + bg * (1.0 - px.a)).clamp(0.0, 1.0),
+                        (px.g * px.a + bg * (1.0 - px.a)).clamp(0.0, 1.0),
+                        (px.b * px.a + bg * (1.0 - px.a)).clamp(0.0, 1.0),
+                    ]
+                }
+            };
+            let got = decode_pixel_f32(format, &raw[i * 16..(i + 1) * 16]);
+            for c in 0..3 {
+                max_err = max_err.max((got[c] - ow[c]).abs());
+            }
+        }
+        println!("paper {label} parity max abs error: {max_err:.6}");
+        assert!(
+            max_err <= 2e-3,
+            "{label} paper parity error {max_err} > 2e-3"
+        );
+    }
+}
+
 fn a4_fill(img: &mut Image, seed: usize) {
     const PIGMENTS: [[f32; 3]; 8] = [
         [0.96, 0.80, 0.04],

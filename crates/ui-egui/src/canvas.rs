@@ -149,6 +149,7 @@ impl CanvasDamage {
 /// texel — the 2 px AA ramp survives instead of collapsing into a hard step.
 pub struct CanvasSource<'a> {
     image: &'a Image,
+    paper: Option<Rgba>,
     damage: &'a CanvasDamage,
     /// Box window, in physical pixels, each texel is averaged over during a
     /// minified read. 1 = no prefilter (100 % or zoomed in).
@@ -159,9 +160,16 @@ impl<'a> CanvasSource<'a> {
     pub fn new(image: &'a Image, damage: &'a CanvasDamage, prefilter: u32) -> Self {
         CanvasSource {
             image,
+            paper: Some(Rgba::WHITE),
             damage,
             prefilter: prefilter.max(1),
         }
+    }
+
+    /// Sets document paper (`Some` opaque paper color, `None` checkerboard preview).
+    pub fn with_paper(mut self, paper: Option<Rgba>) -> Self {
+        self.paper = paper;
+        self
     }
 
     /// Reads `region` 1:1 (no reduction/prefilter) directly into `out`, applying
@@ -187,7 +195,9 @@ impl<'a> CanvasSource<'a> {
                     .iter()
                     .enumerate()
                 {
-                    pixels[dst_start + i] = over_white(*px);
+                    let doc_x = inside.x0 as usize + i;
+                    let doc_y = sy;
+                    pixels[dst_start + i] = over_paper(*px, self.paper, doc_x, doc_y);
                 }
             }
         }
@@ -253,7 +263,7 @@ impl<'a> CanvasSource<'a> {
     }
 
     fn read_prefiltered(&self, region: RenderPixelRect, out: &mut egui::ColorImage) {
-        *out = prefilter_to_color_image(self.image, region, self.prefilter);
+        *out = prefilter_to_color_image(self.image, region, self.prefilter, self.paper);
     }
 }
 
@@ -267,6 +277,7 @@ fn prefilter_to_color_image(
     image: &Image,
     region: RenderPixelRect,
     window: u32,
+    paper: Option<Rgba>,
 ) -> egui::ColorImage {
     let radius = (window.max(1) as i32 / 2).max(1);
     let (iw, ih) = (image.width as i32, image.height as i32);
@@ -299,7 +310,9 @@ fn prefilter_to_color_image(
         let src = (sy + y) * sub.width + sx;
         let dst = (oy + y) * w.max(1) + ox;
         for (i, px) in sub.data[src..src + iw2].iter().enumerate() {
-            pixels[dst + i] = over_white(*px);
+            let doc_x = inside.x0 as usize + i;
+            let doc_y = inside.y0 as usize + y;
+            pixels[dst + i] = over_paper(*px, paper, doc_x, doc_y);
         }
     }
     egui::ColorImage::new([w.max(1), h.max(1)], pixels)
@@ -307,6 +320,24 @@ fn prefilter_to_color_image(
 
 /// Canvas pixels composited over white for display — makes flow build-up
 /// (alpha) and the opacity ceiling visible.
+/// Composites `px` over document paper `p` (or 8x8 doc-space checkerboard when `None`).
+/// Formula matches `render-wgpu` `shader.wgsl`: `v*a + bg*(1-a)` with `0.88`/`0.78` squares.
+fn over_paper(px: Rgba, paper: Option<Rgba>, doc_x: usize, doc_y: usize) -> egui::Color32 {
+    let (br, bg, bb) = match paper {
+        Some(p) => (p.r, p.g, p.b),
+        None => {
+            let odd = ((doc_x / 8) + (doc_y / 8)) % 2 == 1;
+            if odd {
+                (0.78, 0.78, 0.78)
+            } else {
+                (0.88, 0.88, 0.88)
+            }
+        }
+    };
+    let c = |v: f32, b: f32| ((v * px.a + b * (1.0 - px.a)).clamp(0.0, 1.0) * 255.0) as u8;
+    egui::Color32::from_rgb(c(px.r, br), c(px.g, bg), c(px.b, bb))
+}
+
 fn over_white(px: Rgba) -> egui::Color32 {
     let c = |v: f32| ((v * px.a + (1.0 - px.a)).clamp(0.0, 1.0) * 255.0) as u8;
     egui::Color32::from_rgb(c(px.r), c(px.g), c(px.b))
@@ -667,7 +698,7 @@ mod detail_ppp_tests {
             RenderPixelRect::new(3, 3, 19, 15),
         ] {
             for window in [1u32, 2, 4, 8] {
-                let got = prefilter_to_color_image(&img, region, window);
+                let got = prefilter_to_color_image(&img, region, window, Some(Rgba::WHITE));
                 let r = (window.max(1) as i32 / 2).max(1);
                 let (rw, rh) = (region.width() as usize, region.height() as usize);
                 assert_eq!(got.size, [rw.max(1), rh.max(1)]);
@@ -723,5 +754,54 @@ mod detail_ppp_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod paper_tests {
+    use super::*;
+    use craft::ui::canvas::RasterSource;
+
+    #[test]
+    fn canvas_source_paper_white_vs_checkerboard_and_zero_extra_ram() {
+        let w = 24;
+        let h = 24;
+        let img = Image::new(w, h, Rgba::TRANSPARENT);
+        let damage = CanvasDamage::new();
+        let mut out = egui::ColorImage::default();
+
+        CanvasSource::new(&img, &damage, 1).read(
+            craft::ui::canvas::PixelRect::new(0, 0, w as i32, h as i32),
+            1,
+            &mut out,
+        );
+        for p in &out.pixels {
+            assert_eq!(
+                *p,
+                egui::Color32::from_rgb(255, 255, 255),
+                "white paper default"
+            );
+        }
+
+        CanvasSource::new(&img, &damage, 1).with_paper(None).read(
+            craft::ui::canvas::PixelRect::new(0, 0, w as i32, h as i32),
+            1,
+            &mut out,
+        );
+        assert_eq!(
+            out.pixels[0],
+            egui::Color32::from_rgb(224, 224, 224),
+            "0.88 checker square"
+        );
+        assert_eq!(
+            out.pixels[8],
+            egui::Color32::from_rgb(198, 198, 198),
+            "0.78 checker square (x=8,y=0)"
+        );
+        assert_eq!(
+            out.pixels[8 * w + 8],
+            egui::Color32::from_rgb(224, 224, 224),
+            "even 2x2 square repeats 0.88"
+        );
     }
 }

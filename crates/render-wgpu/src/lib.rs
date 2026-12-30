@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crita_brush_engine::Image;
+use crita_brush_engine::{Image, Rgba};
 use crita_render::{LayerBlend, PixelRect};
 
 pub mod wgpu_types_reexport {
@@ -67,6 +67,8 @@ pub struct GpuViewParams {
     /// Document pixels per target pixel (1.0 for 1:1 sampling, >1 for minified area filter).
     pub footprint: f32,
     pub tap_n: u32,
+    /// Document paper: `Some` opaque color fill, `None` checkerboard preview.
+    pub paper: Option<Rgba>,
 }
 
 impl GpuViewParams {
@@ -80,6 +82,7 @@ impl GpuViewParams {
             frag_to_doc: [1.0, 0.0, 0.0, 1.0, -0.5, -0.5],
             footprint: 1.0,
             tap_n: 1,
+            paper: Some(Rgba::WHITE),
         }
     }
 
@@ -190,7 +193,7 @@ impl GpuLayerCompositor {
 
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("crita-layer-composite-globals"),
-            size: 80,
+            size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -528,7 +531,7 @@ impl GpuLayerCompositor {
 
         let is_srgb = view.target_format.is_srgb();
         let flags: u32 = u32::from(is_srgb);
-        let mut gb = Vec::with_capacity(80);
+        let mut gb = Vec::with_capacity(96);
         push_u32(&mut gb, view.doc_w);
         push_u32(&mut gb, view.doc_h);
         push_u32(&mut gb, active.len() as u32);
@@ -548,7 +551,18 @@ impl GpuLayerCompositor {
         push_f32(&mut gb, view.frag_to_doc[5]);
         push_f32(&mut gb, 0.0);
         push_f32(&mut gb, 0.0);
-        debug_assert_eq!(gb.len(), 80);
+        if let Some(p) = view.paper {
+            push_f32(&mut gb, p.r);
+            push_f32(&mut gb, p.g);
+            push_f32(&mut gb, p.b);
+            push_f32(&mut gb, 1.0);
+        } else {
+            push_f32(&mut gb, 0.0);
+            push_f32(&mut gb, 0.0);
+            push_f32(&mut gb, 0.0);
+            push_f32(&mut gb, 0.0);
+        }
+        debug_assert_eq!(gb.len(), 96);
         queue.write_buffer(&self.globals_buffer, 0, &gb);
 
         let mut lb = Vec::with_capacity(MAX_GPU_LAYERS * 48);

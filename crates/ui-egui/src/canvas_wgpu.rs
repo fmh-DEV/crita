@@ -287,6 +287,7 @@ fn view_params_for_canvas_view(
             frag_to_doc: [m00, m01, m10, m11, tx, ty],
             footprint,
             tap_n: 1,
+            paper: Some(crita_brush_engine::Rgba::WHITE),
         }
         .area_filter(),
     )
@@ -315,7 +316,7 @@ pub(crate) fn paint_gpu_canvas_display(
         "",
         size,
         craft::ui::canvas::AppPaint::new(move |painter, view| {
-            let Some(vparams) = view_params_for_canvas_view(
+            let Some(mut vparams) = view_params_for_canvas_view(
                 target_format,
                 &view,
                 doc.width as u32,
@@ -324,6 +325,7 @@ pub(crate) fn paint_gpu_canvas_display(
             ) else {
                 return;
             };
+            vparams.paper = doc.paper;
             let descs: Vec<GpuLayerDesc<'_>> = doc
                 .layers
                 .iter()

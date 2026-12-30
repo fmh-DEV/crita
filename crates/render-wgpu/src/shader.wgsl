@@ -4,6 +4,7 @@ struct Globals {
     ff: vec4<f32>,        // x=footprint (doc px per target px), y=eps
     mat0: vec4<f32>,      // m00, m01, m10, m11 (frag_px -> doc)
     mat1: vec4<f32>,      // tx, ty
+    paper: vec4<f32>,     // rgb, a (1.0 opaque paper, 0.0 checkerboard)
 };
 
 struct LayerParams {
@@ -195,8 +196,14 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
         acc = blend_pixel(lp.style.x, acc, src, sa);
     }
-    // over_white: v * a + (1 - a), paper alpha opaque 1.0 (matches ui-egui CanvasSource).
-    let ow = clamp(acc.rgb * acc.a + vec3<f32>(1.0 - acc.a), vec3<f32>(0.0), vec3<f32>(1.0));
+    var ow: vec3<f32>;
+    if (globals.paper.a > 0.5) {
+        ow = clamp(acc.rgb * acc.a + globals.paper.rgb * (1.0 - acc.a), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else {
+        let chk = (i32(floor(doc_x / 8.0)) + i32(floor(doc_y / 8.0))) & 1;
+        let bg = select(vec3<f32>(0.88), vec3<f32>(0.78), chk != 0);
+        ow = clamp(acc.rgb * acc.a + bg * (1.0 - acc.a), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     if ((globals.info.w & 1u) != 0u) {
         // Target is *Srgb: hardware OETF applies sRGB encode on write, so feed linear
         // (identical convention to egui_wgpu's fs_main_linear_framebuffer).

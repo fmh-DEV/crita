@@ -742,17 +742,32 @@ impl CritaApp {
             return;
         }
         let (ix, iy) = (x as usize, y as usize);
-        let px = if self.gpu_canvas.cpu_stale {
+        // Read layer composite directly when stale (zero full-A4 recompute) and
+        // apply the document paper once — identical to what `CanvasSource` shows.
+        let layer_px = if self.gpu_canvas.cpu_stale {
             let views = super::layers::layer_views(&self.document);
             crita_render::composite_pixel_at(&views, ix, iy)
         } else {
             self.canvas.get(ix, iy)
         };
-        let over = |v: f32| (v * px.a + (1.0 - px.a)).clamp(0.0, 1.0);
+        // With `paper == None` (transparent paper) sample over the same 8x8
+        // checkerboard squares shown on canvas, so eyedropper matches visuals.
+        let (br, bg, bb) = match self.document.paper {
+            Some(p) => (p.r, p.g, p.b),
+            None => {
+                let odd = ((ix / 8) + (iy / 8)) % 2 == 1;
+                if odd {
+                    (0.78, 0.78, 0.78)
+                } else {
+                    (0.88, 0.88, 0.88)
+                }
+            }
+        };
+        let over = |v: f32, b: f32| (v * layer_px.a + b * (1.0 - layer_px.a)).clamp(0.0, 1.0);
         self.brush_color = Srgba {
-            r: over(px.r),
-            g: over(px.g),
-            b: over(px.b),
+            r: over(layer_px.r, br),
+            g: over(layer_px.g, bg),
+            b: over(layer_px.b, bb),
             a: 1.0,
         };
     }
@@ -1422,7 +1437,8 @@ impl CritaApp {
                     if app.gpu_canvas.cpu_stale {
                         app.sync_cpu_canvas_mirror();
                     }
-                    let source = CanvasSource::new(&app.canvas, &app.canvas_damage, prefilter);
+                    let source = CanvasSource::new(&app.canvas, &app.canvas_damage, prefilter)
+                        .with_paper(app.document.paper);
                     let display = RasterDisplay::new(
                         "canvas-display",
                         &source as &dyn craft::ui::canvas::RasterSource,

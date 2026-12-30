@@ -157,12 +157,18 @@ fn composite_rows(
     y_start: usize,
     x0: usize,
     x1: usize,
+    base: Rgba,
 ) {
+    let base_fill = if base.a <= f32::EPSILON {
+        Rgba::TRANSPARENT
+    } else {
+        base
+    };
     for (r, row) in rows.chunks_exact_mut(stride).enumerate() {
         let y = y_start + r;
         let dst_row = &mut row[x0..x1];
-        dst_row.fill(Rgba::TRANSPARENT);
-        let mut first_drawn = false;
+        dst_row.fill(base_fill);
+        let mut first_drawn = base.a > f32::EPSILON;
         for l in layers {
             if y >= l.image.height {
                 continue;
@@ -189,6 +195,18 @@ fn composite_rows(
 /// runs the exact same per-pixel `composite_pixel_at`, so output is bit-identical
 /// to the serial loop regardless of thread count.
 pub fn composite_layers_rect(layers: &[LayerView<'_>], out: &mut Image, region: PixelRect) {
+    composite_layers_rect_with_base(layers, out, region, Rgba::TRANSPARENT);
+}
+
+/// Same as [`composite_layers_rect`], but starting over `base` (a zero-buffer
+/// opaque paper fill when `base.a == 1.0`) instead of transparent. With
+/// `base == Rgba::TRANSPARENT` output is bit-identical to `composite_layers_rect`.
+pub fn composite_layers_rect_with_base(
+    layers: &[LayerView<'_>],
+    out: &mut Image,
+    region: PixelRect,
+    base: Rgba,
+) {
     let x0 = region.x0.max(0).min(out.width as i32) as usize;
     let y0 = region.y0.max(0).min(out.height as i32) as usize;
     let x1 = region.x1.max(0).min(out.width as i32) as usize;
@@ -208,8 +226,8 @@ pub fn composite_layers_rect(layers: &[LayerView<'_>], out: &mut Image, region: 
 
     let slice_h = y1 - y0;
     let w = out.width;
-    let base = y0 * w;
-    let sub = &mut out.data[base..base + slice_h * w];
+    let base_offset = y0 * w;
+    let sub = &mut out.data[base_offset..base_offset + slice_h * w];
     let total_px = (x1 - x0).saturating_mul(slice_h);
     #[cfg(feature = "parallel")]
     {
@@ -220,13 +238,13 @@ pub fn composite_layers_rect(layers: &[LayerView<'_>], out: &mut Image, region: 
                 .enumerate()
                 .for_each(|(b, chunk)| {
                     let y_start = y0 + b * band_rows;
-                    composite_rows(&active, chunk, w, y_start, x0, x1);
+                    composite_rows(&active, chunk, w, y_start, x0, x1, base);
                 });
             return;
         }
     }
     let _ = total_px;
-    composite_rows(&active, sub, w, y0, x0, x1);
+    composite_rows(&active, sub, w, y0, x0, x1, base);
 }
 
 #[cfg(test)]
@@ -602,5 +620,73 @@ mod tests {
                 assert_px_bits_eq(out.data[y * cw + x], want, "hidden layer case");
             }
         }
+    }
+
+    #[test]
+    fn with_white_base_matches_opaque_white_bottom_layer_bit_exact() {
+        let (w, h) = (640usize, 96usize); // above parallel threshold area when large region
+        let white_img = Image::new(w, h, Rgba::WHITE);
+        let modes = [
+            LayerBlend::Normal,
+            LayerBlend::Multiply,
+            LayerBlend::Screen,
+            LayerBlend::Overlay,
+            LayerBlend::Darken,
+            LayerBlend::Lighten,
+        ];
+        for &mode in &modes {
+            for op in [0.0f32, 0.5, 1.0] {
+                let mut top_img = textured(w, h, 42);
+                for p in &mut top_img.data {
+                    p.a *= 0.8;
+                }
+                let top = LayerView {
+                    image: &top_img,
+                    opacity: op,
+                    visible: true,
+                    blend: mode,
+                };
+                let bottom = LayerView {
+                    image: &white_img,
+                    opacity: 1.0,
+                    visible: true,
+                    blend: LayerBlend::Normal,
+                };
+                let stack = [bottom, top];
+                let mut want = Image::new(w, h, Rgba::TRANSPARENT);
+                composite_layers_rect(
+                    &stack,
+                    &mut want,
+                    PixelRect::new(7, 3, w as i32 - 5, h as i32 - 2),
+                );
+
+                let only_top = [top];
+                let mut got = Image::new(w, h, Rgba::TRANSPARENT);
+                composite_layers_rect_with_base(
+                    &only_top,
+                    &mut got,
+                    PixelRect::new(7, 3, w as i32 - 5, h as i32 - 2),
+                    Rgba::WHITE,
+                );
+                for i in 0..(w * h) {
+                    assert_eq!(
+                        (
+                            got.data[i].r.to_bits(),
+                            got.data[i].g.to_bits(),
+                            got.data[i].b.to_bits(),
+                            got.data[i].a.to_bits()
+                        ),
+                        (
+                            want.data[i].r.to_bits(),
+                            want.data[i].g.to_bits(),
+                            want.data[i].b.to_bits(),
+                            want.data[i].a.to_bits()
+                        ),
+                        "mode {mode:?} op {op} idx {i}"
+                    );
+                }
+            }
+        }
+        let _ = textured(w, h, 42);
     }
 }

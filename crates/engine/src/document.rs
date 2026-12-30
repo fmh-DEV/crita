@@ -152,6 +152,10 @@ pub struct Document {
     pub layers: Vec<Layer>,
     pub active: LayerId,
     pub(crate) next_layer_id: u64,
+    /// Zero-buffer background paper: `Some(color)` paints an opaque paper fill,
+    /// `None` keeps the document transparent. Defaults to `Some(Rgba::WHITE)`;
+    /// never allocates a pixel layer buffer.
+    pub paper: Option<Rgba>,
 }
 
 impl Document {
@@ -174,6 +178,7 @@ impl Document {
             layers: vec![first],
             active: LayerId(1),
             next_layer_id: 2,
+            paper: Some(Rgba::WHITE),
         }
     }
 
@@ -235,6 +240,7 @@ impl Document {
             layers,
             active,
             next_layer_id: max_id.saturating_add(1).max(1),
+            paper: Some(Rgba::WHITE),
         })
     }
 

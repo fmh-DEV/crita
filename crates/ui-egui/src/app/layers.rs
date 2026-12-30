@@ -145,10 +145,11 @@ impl CritaApp {
     pub(crate) fn compute_cpu_projection(&self) -> Image {
         let views = layer_views(&self.document);
         let mut out = Image::new(self.canvas.width, self.canvas.height, Rgba::TRANSPARENT);
-        crita_render::composite_layers_rect(
+        crita_render::composite_layers_rect_with_base(
             &views,
             &mut out,
             crita_render::PixelRect::of_size(self.canvas.width, self.canvas.height),
+            self.document.paper.unwrap_or(Rgba::TRANSPARENT),
         );
         out
     }
@@ -410,6 +411,24 @@ impl CritaApp {
         if let Some(id) = clicked {
             self.dispatch(AppCommand::SelectLayer(id));
         }
+
+        // Zero-buffer paper row at bottom of stack (no layer image, 0 MB RAM).
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                let mut has_paper = self.document.paper.is_some();
+                let label = crate::i18n::t("Paper");
+                if ui.checkbox(&mut has_paper, label).changed() {
+                    self.document.paper = if has_paper {
+                        Some(crita_brush_engine::Rgba::WHITE)
+                    } else {
+                        None
+                    };
+                    self.recompose_display_full();
+                    self.doc_io.dirty = true;
+                }
+                ui.weak("0 MB");
+            });
+        });
 
         ui.separator();
 
