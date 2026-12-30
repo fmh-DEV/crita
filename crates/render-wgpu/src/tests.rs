@@ -277,7 +277,7 @@ fn make_descs<'a>(images: &'a [Image], cfg: &[Cfg]) -> Vec<GpuLayerDesc<'a>> {
         .zip(cfg.iter())
         .map(|(image, c)| GpuLayerDesc {
             id: c.id,
-            image,
+            image: LayerPixels::Dense(image),
             opacity: c.opacity,
             visible: c.visible,
             blend: c.blend,
@@ -291,7 +291,7 @@ fn make_uploads(images: &[Image]) -> Vec<LayerUpload<'_>> {
         .enumerate()
         .map(|(i, image)| LayerUpload {
             id: (i + 1) as u64,
-            image,
+            image: LayerPixels::Dense(image),
         })
         .collect()
 }
@@ -300,7 +300,7 @@ fn to_layer_views<'a>(descs: &[GpuLayerDesc<'a>]) -> Vec<crita_render::LayerView
     descs
         .iter()
         .map(|d| crita_render::LayerView {
-            image: d.image,
+            image: d.image.as_dense().expect("dense layer view in test"),
             opacity: d.opacity,
             visible: d.visible,
             blend: d.blend,
@@ -598,7 +598,7 @@ fn gpu_paper_white_tint_and_checkerboard_parity() {
         .enumerate()
         .map(|(i, (image, &blend))| GpuLayerDesc {
             id: (i + 1) as u64,
-            image,
+            image: LayerPixels::Dense(image),
             opacity: 0.85,
             visible: true,
             blend,
@@ -967,7 +967,7 @@ fn gpu_all_23_layer_blends_parity_vs_cpu_oracle() {
         .enumerate()
         .map(|(i, image)| LayerUpload {
             id: (i + 1) as u64,
-            image,
+            image: LayerPixels::Dense(image),
         })
         .collect();
     comp.upload_dirty_tiles(&device, &queue, &uploads);
@@ -978,7 +978,7 @@ fn gpu_all_23_layer_blends_parity_vs_cpu_oracle() {
             .iter()
             .map(|&(pi, blend, opacity)| GpuLayerDesc {
                 id: (pi + 1) as u64,
-                image: &pool[pi],
+                image: LayerPixels::Dense(&pool[pi]),
                 opacity,
                 visible: true,
                 blend,
@@ -1143,7 +1143,7 @@ fn gpu_18_layer_multi_pass_parity_vs_cpu_oracle() {
         .enumerate()
         .map(|(i, image)| GpuLayerDesc {
             id: (i + 1) as u64,
-            image,
+            image: LayerPixels::Dense(image),
             opacity: opacities[i % opacities.len()],
             visible: true,
             blend: blends[i],
@@ -1159,7 +1159,7 @@ fn gpu_18_layer_multi_pass_parity_vs_cpu_oracle() {
         .enumerate()
         .map(|(i, image)| LayerUpload {
             id: (i + 1) as u64,
-            image,
+            image: LayerPixels::Dense(image),
         })
         .collect();
     comp.upload_dirty_tiles(&device, &queue, &uploads);
@@ -1367,7 +1367,7 @@ fn gpu_18_layer_multi_pass_fractional_pan_zoom_parity() {
         .enumerate()
         .map(|(i, image)| GpuLayerDesc {
             id: (i + 1) as u64,
-            image,
+            image: LayerPixels::Dense(image),
             opacity: [1.0, 0.55, 0.8, 0.4][i % 4],
             visible: true,
             blend: blends[i],
@@ -1384,7 +1384,7 @@ fn gpu_18_layer_multi_pass_fractional_pan_zoom_parity() {
         .enumerate()
         .map(|(i, image)| LayerUpload {
             id: (i + 1) as u64,
-            image,
+            image: LayerPixels::Dense(image),
         })
         .collect();
     comp.upload_dirty_tiles(&device, &queue, &uploads);
@@ -1469,7 +1469,7 @@ fn gpu_14_layer_high_zoom_8x_clip_allocates_bounded_pingpong() {
         .enumerate()
         .map(|(i, image)| GpuLayerDesc {
             id: (i + 1) as u64,
-            image,
+            image: LayerPixels::Dense(image),
             opacity: 0.8,
             visible: true,
             blend: LayerBlend::Normal,
@@ -1485,7 +1485,7 @@ fn gpu_14_layer_high_zoom_8x_clip_allocates_bounded_pingpong() {
         .enumerate()
         .map(|(i, image)| LayerUpload {
             id: (i + 1) as u64,
-            image,
+            image: LayerPixels::Dense(image),
         })
         .collect();
     comp.upload_dirty_tiles(&device, &queue, &uploads);
@@ -1536,4 +1536,243 @@ fn gpu_14_layer_high_zoom_8x_clip_allocates_bounded_pingpong() {
             println!("unclipped 8x guard returned expected Err: {e}");
         }
     }
+}
+
+#[test]
+fn gpu_sparse_layers_parity_zero_alloc_empty_and_subtile_upload() {
+    let Some((device, queue)) = init_gpu() else {
+        return;
+    };
+    use crita_brush_engine::sparse::TILE_SIZE as SPT;
+    let (cw, ch) = (400usize, 320usize);
+
+    // 0: empty sparse, 1: 10% sparse, 2: full-ish sparse, 3: 10% sparse, 4: empty sparse
+    let mut sparse_layers: Vec<SparseImage> = Vec::new();
+    for i in 0..5usize {
+        let mut s = SparseImage::new(cw, ch);
+        if i != 0 && i != 4 {
+            let dense = varied_layer_image(cw, ch, (i as u32 + 1) * 41, true);
+            if i == 2 {
+                s = SparseImage::from_dense(&dense);
+            } else {
+                // Write just ~10% of the 128 tiles (a few 128x128 patches).
+                let fill = Image::new(cw, ch, Rgba::rgb(0.2 + 0.1 * i as f32, 0.5, 0.7));
+                let cols = cw.div_ceil(SPT);
+                let total = cols * ch.div_ceil(SPT);
+                let want = (total as f32 * 0.12).max(1.0) as usize;
+                for k in 0..want {
+                    let tx = k % cols;
+                    let ty = k / cols;
+                    let x0 = (tx * SPT) as i32;
+                    let y0 = (ty * SPT) as i32;
+                    let x1 = ((tx + 1) * SPT).min(cw) as i32 - 1;
+                    let y1 = ((ty + 1) * SPT).min(ch) as i32 - 1;
+                    s.write_region(x0, y0, x1, y1, &fill);
+                }
+            }
+        }
+        sparse_layers.push(s);
+    }
+    assert_eq!(sparse_layers[0].tile_count(), 0);
+    assert!(sparse_layers[1].tile_count() > 0 && sparse_layers[1].tile_count() < 15);
+
+    const BLENDS: [LayerBlend; 5] = [
+        LayerBlend::Normal,
+        LayerBlend::Normal,
+        LayerBlend::Multiply,
+        LayerBlend::Screen,
+        LayerBlend::Overlay,
+    ];
+    fn mk_descs<'a>(ls: &'a [SparseImage]) -> Vec<GpuLayerDesc<'a>> {
+        ls.iter()
+            .enumerate()
+            .map(|(i, s)| GpuLayerDesc {
+                id: (i + 1) as u64,
+                image: LayerPixels::Sparse(s),
+                opacity: [1.0, 0.85, 0.7, 0.6, 0.9][i],
+                visible: true,
+                blend: BLENDS[i],
+            })
+            .collect()
+    }
+    fn mk_uploads<'a>(ls: &'a [SparseImage]) -> Vec<LayerUpload<'a>> {
+        ls.iter()
+            .enumerate()
+            .map(|(i, s)| LayerUpload {
+                id: (i + 1) as u64,
+                image: LayerPixels::Sparse(s),
+            })
+            .collect()
+    }
+    fn cpu_oracle(ls: &[SparseImage], cw: usize, ch: usize) -> Image {
+        let views: Vec<crita_render::LayerViewSrc<'_>> = ls
+            .iter()
+            .enumerate()
+            .map(|(i, s)| crita_render::LayerViewSrc {
+                image: crita_render::LayerSource::Sparse(s),
+                opacity: [1.0, 0.85, 0.7, 0.6, 0.9][i],
+                visible: true,
+                blend: BLENDS[i],
+            })
+            .collect();
+        crita_render::composite_layers_src(&views, cw, ch)
+    }
+
+    let mut comp = GpuLayerCompositor::new(&device, wgpu::TextureFormat::Rgba32Float);
+    for i in 0..sparse_layers.len() {
+        comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(cw, ch));
+    }
+    comp.upload_dirty_tiles(&device, &queue, &mk_uploads(&sparse_layers));
+    assert!(
+        !comp.has_layer_cache(1),
+        "empty SparseImage layer 0 must NOT allocate GPU tiles"
+    );
+    assert!(
+        !comp.has_layer_cache(5),
+        "empty SparseImage layer 4 must NOT allocate GPU tiles"
+    );
+    assert_eq!(
+        comp.allocated_layer_tile_arrays(),
+        3,
+        "only the 3 non-empty layers allocate arrays"
+    );
+
+    let descs = mk_descs(&sparse_layers);
+    let view =
+        GpuViewParams::for_1to1_target(wgpu::TextureFormat::Rgba32Float, cw as u32, ch as u32);
+    let frame = comp.prepare_frame(&device, &queue, &descs, &view).unwrap();
+    assert_eq!(frame.offscreen_pass_count(), 0, "5 layers run single-pass");
+    let cpu_full = cpu_oracle(&sparse_layers, cw, ch);
+    let max_err = max_error_over_cpu(&device, &queue, &frame, cw, ch, &cpu_full);
+    println!("sparse single-pass max float err vs CPU oracle: {max_err:.6} (<= 0.0003)");
+    assert!(
+        max_err <= 0.0003,
+        "sparse single-pass error {max_err} > 0.0003"
+    );
+
+    // Incremental edit touching ONE 128 sub-tile inside a 512 GPU tile: uploads only small sub-tiles.
+    let painted_before = sparse_layers[1].to_dense();
+    sparse_layers[1].set_pixel(140, 140, Rgba::rgb(0.95, 0.1, 0.05));
+    comp.mark_layer_dirty(2, PixelRect::new(138, 138, 146, 146));
+    comp.upload_dirty_tiles(&device, &queue, &mk_uploads(&sparse_layers));
+    let st = comp.last_upload_stats();
+    println!(
+        "sub-tile incremental upload: tiles_written={} bytes={} (< full 512 tile {})",
+        st.tiles_uploaded,
+        st.bytes_uploaded,
+        512 * 512 * 8
+    );
+    assert!(
+        st.bytes_uploaded > 0 && st.bytes_uploaded < (512 * 512 * 8) as u64,
+        "uploaded only sub-tile slice(s), bytes={}",
+        st.bytes_uploaded
+    );
+    let frame2 = comp
+        .prepare_frame(&device, &queue, &mk_descs(&sparse_layers), &view)
+        .unwrap();
+    let cpu2 = cpu_oracle(&sparse_layers, cw, ch);
+    let err2 = max_error_over_cpu(&device, &queue, &frame2, cw, ch, &cpu2);
+    assert!(err2 <= 0.0003, "post-subtile-edit GPU error {err2}");
+    let _ = painted_before;
+
+    // Multi-pass with 16 layers mixing empty, 10% and full sparse layers -> <= 2e-3 vs CPU oracle.
+    let mut mp_layers: Vec<SparseImage> = Vec::new();
+    for i in 0..16usize {
+        if i % 4 == 0 {
+            mp_layers.push(SparseImage::new(cw, ch)); // 4 empty sparse layers
+        } else if i % 4 == 1 {
+            let mut s = SparseImage::new(cw, ch);
+            let fill = Image::new(
+                cw,
+                ch,
+                Rgba {
+                    r: 0.2 + 0.03 * i as f32,
+                    g: 0.5,
+                    b: 0.8 - 0.02 * i as f32,
+                    a: 0.7,
+                },
+            );
+            s.write_region(10, 10, 150, 150, &fill);
+            mp_layers.push(s);
+        } else {
+            mp_layers.push(SparseImage::from_dense(&varied_layer_image(
+                cw,
+                ch,
+                (i as u32 + 1) * 7,
+                true,
+            )));
+        }
+    }
+    let mp_blends = [
+        LayerBlend::Normal,
+        LayerBlend::Multiply,
+        LayerBlend::Screen,
+        LayerBlend::Normal,
+        LayerBlend::Overlay,
+        LayerBlend::Normal,
+        LayerBlend::Darken,
+        LayerBlend::Screen,
+        LayerBlend::Normal,
+        LayerBlend::Multiply,
+        LayerBlend::Normal,
+        LayerBlend::Lighten,
+        LayerBlend::Overlay,
+        LayerBlend::Normal,
+        LayerBlend::Screen,
+        LayerBlend::Multiply,
+    ];
+    let mp_descs: Vec<GpuLayerDesc<'_>> = mp_layers
+        .iter()
+        .enumerate()
+        .map(|(i, s)| GpuLayerDesc {
+            id: (i + 1) as u64,
+            image: LayerPixels::Sparse(s),
+            opacity: [1.0, 0.6, 0.8][i % 3],
+            visible: true,
+            blend: mp_blends[i],
+        })
+        .collect();
+    for (i, l) in mp_layers.iter().enumerate() {
+        if !l.is_empty() {
+            comp.mark_layer_dirty((i + 1) as u64, PixelRect::of_size(cw, ch));
+        }
+    }
+    let mp_uploads: Vec<LayerUpload<'_>> = mp_layers
+        .iter()
+        .enumerate()
+        .map(|(i, s)| LayerUpload {
+            id: (i + 1) as u64,
+            image: LayerPixels::Sparse(s),
+        })
+        .collect();
+    comp.upload_dirty_tiles(&device, &queue, &mp_uploads);
+    for i in [0usize, 4, 8, 12] {
+        assert!(
+            !comp.has_layer_cache((i + 1) as u64),
+            "empty sparse layer {i} has no GPU tiles"
+        );
+    }
+    let mp_view =
+        GpuViewParams::for_1to1_target(wgpu::TextureFormat::Rgba32Float, cw as u32, ch as u32);
+    let mp_frame = comp
+        .prepare_frame(&device, &queue, &mp_descs, &mp_view)
+        .unwrap();
+    assert!(
+        mp_frame.offscreen_pass_count() >= 1,
+        "16 active layers run multi-pass"
+    );
+    let mp_views: Vec<crita_render::LayerViewSrc<'_>> = mp_layers
+        .iter()
+        .enumerate()
+        .map(|(i, s)| crita_render::LayerViewSrc {
+            image: crita_render::LayerSource::Sparse(s),
+            opacity: [1.0, 0.6, 0.8][i % 3],
+            visible: true,
+            blend: mp_blends[i],
+        })
+        .collect();
+    let mp_cpu = crita_render::composite_layers_src(&mp_views, cw, ch);
+    let mp_err = max_error_over_cpu(&device, &queue, &mp_frame, cw, ch, &mp_cpu);
+    println!("sparse multi-pass 16 layers max float err vs CPU oracle: {mp_err:.6} (<= 2e-3)");
+    assert!(mp_err <= 2e-3, "sparse multi-pass error {mp_err} > 2e-3");
 }

@@ -21,6 +21,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use crita_brush_engine::sparse::{SparseImage, TILE_SIZE as SPARSE_TILE};
 use crita_brush_engine::{Image, Rgba};
 use crita_render::{LayerBlend, PixelRect};
 
@@ -34,10 +35,52 @@ const BYTES_PER_F16_TEXEL: usize = 8;
 const F32_EPSILON: f32 = f32::EPSILON;
 
 /// Layer metadata + image reference for uniform preparation.
+/// Layer pixel reference for GPU composition (dense `Image` or `SparseImage`).
+#[derive(Clone, Copy)]
+pub enum LayerPixels<'a> {
+    Dense(&'a Image),
+    Sparse(&'a SparseImage),
+}
+
+impl<'a> LayerPixels<'a> {
+    pub fn width(self) -> usize {
+        match self {
+            LayerPixels::Dense(i) => i.width,
+            LayerPixels::Sparse(s) => s.width(),
+        }
+    }
+
+    pub fn height(self) -> usize {
+        match self {
+            LayerPixels::Dense(i) => i.height,
+            LayerPixels::Sparse(s) => s.height(),
+        }
+    }
+
+    pub fn as_dense(self) -> Option<&'a Image> {
+        match self {
+            LayerPixels::Dense(i) => Some(i),
+            LayerPixels::Sparse(_) => None,
+        }
+    }
+}
+
+impl<'a> From<&'a Image> for LayerPixels<'a> {
+    fn from(v: &'a Image) -> Self {
+        LayerPixels::Dense(v)
+    }
+}
+
+impl<'a> From<&'a SparseImage> for LayerPixels<'a> {
+    fn from(v: &'a SparseImage) -> Self {
+        LayerPixels::Sparse(v)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct GpuLayerDesc<'a> {
     pub id: u64,
-    pub image: &'a Image,
+    pub image: LayerPixels<'a>,
     pub opacity: f32,
     pub visible: bool,
     pub blend: LayerBlend,
@@ -47,7 +90,7 @@ pub struct GpuLayerDesc<'a> {
 #[derive(Clone, Copy)]
 pub struct LayerUpload<'a> {
     pub id: u64,
-    pub image: &'a Image,
+    pub image: LayerPixels<'a>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -597,7 +640,7 @@ impl GpuLayerCompositor {
                 Some(r) if !r.is_empty() => r,
                 _ => continue,
             };
-            let (iw, ih) = (l.image.width as u32, l.image.height as u32);
+            let (iw, ih) = (l.image.width() as u32, l.image.height() as u32);
             if iw == 0 || ih == 0 {
                 continue;
             }
@@ -642,9 +685,24 @@ impl GpuLayerCompositor {
             let mut upload_all_nonempty = false;
             if needs_new {
                 // Only allocate a texture array when at least one dirty tile has alpha > 0.
-                let any_alpha = tiles.iter().any(|&(tx, ty)| {
-                    tile_has_alpha(l.image, tx * TILE_SIZE, ty * TILE_SIZE, iw, ih)
-                });
+                let any_alpha = match l.image {
+                    LayerPixels::Dense(img) => tiles.iter().any(|&(tx, ty)| {
+                        tile_has_alpha(img, tx * TILE_SIZE, ty * TILE_SIZE, iw, ih)
+                    }),
+                    LayerPixels::Sparse(s) => {
+                        !s.is_empty()
+                            && tiles.iter().any(|&(tx, ty)| {
+                                let x0 = (tx * TILE_SIZE) as usize;
+                                let y0 = (ty * TILE_SIZE) as usize;
+                                !s.is_region_empty(
+                                    x0,
+                                    y0,
+                                    (x0 + TILE_SIZE as usize).min(iw as usize),
+                                    (y0 + TILE_SIZE as usize).min(ih as usize),
+                                )
+                            })
+                    }
+                };
                 if !any_alpha {
                     continue;
                 }
@@ -700,16 +758,37 @@ impl GpuLayerCompositor {
                 Some(g) => g,
                 None => continue,
             };
+            let mut zero_sub_cache: Option<Vec<u8>> = None;
             for (tx, ty) in tiles {
+                if let LayerPixels::Sparse(s) = l.image {
+                    let (wcnt, wbytes) = write_sparse_gpu_tile(
+                        queue,
+                        &gpu.texture,
+                        gpu.tile_cols,
+                        s,
+                        tx,
+                        ty,
+                        iw,
+                        ih,
+                        upload_all_nonempty,
+                        &mut zero_sub_cache,
+                    );
+                    self.stats.tiles_uploaded += wcnt;
+                    self.stats.bytes_uploaded += wbytes;
+                    continue;
+                }
+                let LayerPixels::Dense(img) = l.image else {
+                    continue;
+                };
                 let x0 = tx * TILE_SIZE;
                 let y0 = ty * TILE_SIZE;
                 let w = (iw - x0).min(TILE_SIZE);
                 let h = (ih - y0).min(TILE_SIZE);
-                if upload_all_nonempty && !tile_has_alpha(l.image, x0, y0, iw, ih) {
+                if upload_all_nonempty && !tile_has_alpha(img, x0, y0, iw, ih) {
                     // Fresh array textures are zero-initialized (transparent), so skip empty tiles.
                     continue;
                 }
-                let raw_bytes = pack_tile_f16(l.image, x0, y0, w, h);
+                let raw_bytes = pack_tile_f16(img, x0, y0, w, h);
                 let bpr = (w as usize * BYTES_PER_F16_TEXEL).div_ceil(256) as u32 * 256;
                 let data = align_rows_256(
                     &raw_bytes,
@@ -805,8 +884,8 @@ impl GpuLayerCompositor {
         let mut texture_views: Vec<wgpu::TextureView> = Vec::with_capacity(MAX_GPU_LAYERS);
         for i in 0..MAX_GPU_LAYERS {
             if let Some(l) = active.get(i) {
-                let lw = l.image.width as u32;
-                let lh = l.image.height as u32;
+                let lw = l.image.width() as u32;
+                let lh = l.image.height() as u32;
                 if let Some(g) = self.layer_tiles.get(&l.id) {
                     push_u32(&mut lb, lw);
                     push_u32(&mut lb, lh);
@@ -1014,8 +1093,8 @@ impl GpuLayerCompositor {
             let mut texture_views: Vec<wgpu::TextureView> = Vec::with_capacity(MAX_GPU_LAYERS);
             for i in 0..MAX_GPU_LAYERS {
                 if let Some(l) = chunk.get(i) {
-                    let lw = l.image.width as u32;
-                    let lh = l.image.height as u32;
+                    let lw = l.image.width() as u32;
+                    let lh = l.image.height() as u32;
                     if let Some(g) = self.layer_tiles.get(&l.id) {
                         push_u32(&mut lb, lw);
                         push_u32(&mut lb, lh);
@@ -1171,6 +1250,140 @@ fn tile_has_alpha(img: &Image, x0: u32, y0: u32, iw: u32, ih: u32) -> bool {
         }
     }
     false
+}
+
+fn pack_sparse_rows_f16(t: &[Rgba], y0: usize, cols: usize, rows: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(cols * rows * BYTES_PER_F16_TEXEL);
+    for y in 0..rows {
+        for p in &t[(y0 + y) * SPARSE_TILE..(y0 + y) * SPARSE_TILE + cols] {
+            push_u16(&mut out, f32_to_f16_bits(p.r));
+            push_u16(&mut out, f32_to_f16_bits(p.g));
+            push_u16(&mut out, f32_to_f16_bits(p.b));
+            push_u16(&mut out, f32_to_f16_bits(p.a));
+        }
+    }
+    out
+}
+
+/// Uploads only the resident 128×128 sub-tiles inside a dirty 512×512 GPU tile
+/// via `queue.write_texture` into the matching slice region (zero full 512×512
+/// staging buffer). Absent 128 sub-tiles are skipped on a fresh texture and
+/// zeroed on an existing texture so erased pixels never survive.
+#[allow(clippy::too_many_arguments)]
+fn write_sparse_gpu_tile(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    tile_cols: u32,
+    s: &SparseImage,
+    tx: u32,
+    ty: u32,
+    iw: u32,
+    ih: u32,
+    skip_absent: bool,
+    zero_sub_cache: &mut Option<Vec<u8>>,
+) -> (usize, u64) {
+    let mut written_count = 0usize;
+    let mut written_bytes = 0u64;
+    let gx0 = tx * TILE_SIZE;
+    let gy0 = ty * TILE_SIZE;
+    if skip_absent
+        && s.is_region_empty(
+            gx0 as usize,
+            gy0 as usize,
+            gx0 as usize + TILE_SIZE as usize,
+            gy0 as usize + TILE_SIZE as usize,
+        )
+    {
+        return (0, 0);
+    }
+    let sub_per_gpu = (TILE_SIZE / SPARSE_TILE as u32).max(1);
+    let z = ty * tile_cols + tx;
+    for ly in 0..sub_per_gpu {
+        for lx in 0..sub_per_gpu {
+            let ux0 = gx0 + lx * SPARSE_TILE as u32;
+            let uy0 = gy0 + ly * SPARSE_TILE as u32;
+            if ux0 >= iw || uy0 >= ih {
+                continue;
+            }
+            let key_x = ux0 / SPARSE_TILE as u32;
+            let key_y = uy0 / SPARSE_TILE as u32;
+            let sw = (iw - ux0).min(SPARSE_TILE as u32);
+            let sh = (ih - uy0).min(SPARSE_TILE as u32);
+            let origin = wgpu::Origin3d {
+                x: ux0 - gx0,
+                y: uy0 - gy0,
+                z,
+            };
+            if let Some(t) = s.tile(key_x, key_y) {
+                let raw = pack_sparse_rows_f16(t, 0, sw as usize, sh as usize);
+                let tight = (sw as usize) * BYTES_PER_F16_TEXEL;
+                let bpr = tight.div_ceil(256) as u32 * 256;
+                let data = align_rows_256(&raw, tight, sh as usize, bpr);
+                write_sub_f16(queue, texture, origin, &data, sw, sh, bpr);
+                written_count += 1;
+                written_bytes += (sw as u64) * (sh as u64) * (BYTES_PER_F16_TEXEL as u64);
+            } else {
+                if skip_absent {
+                    continue;
+                }
+                if sw as usize == SPARSE_TILE {
+                    let zero = zero_sub_cache.get_or_insert_with(|| {
+                        let bpr = (SPARSE_TILE * BYTES_PER_F16_TEXEL).div_ceil(256) as u32 * 256;
+                        align_rows_256(
+                            &vec![0u8; SPARSE_TILE * SPARSE_TILE * BYTES_PER_F16_TEXEL],
+                            SPARSE_TILE * BYTES_PER_F16_TEXEL,
+                            SPARSE_TILE,
+                            bpr,
+                        )
+                    });
+                    let bpr = (SPARSE_TILE * BYTES_PER_F16_TEXEL).div_ceil(256) as u32 * 256;
+                    let need = (bpr as usize) * sh as usize;
+                    write_sub_f16(queue, texture, origin, &zero[..need], sw, sh, bpr);
+                    written_count += 1;
+                    written_bytes += (sw as u64) * (sh as u64) * (BYTES_PER_F16_TEXEL as u64);
+                } else {
+                    let tight = (sw as usize) * BYTES_PER_F16_TEXEL;
+                    let bpr = tight.div_ceil(256) as u32 * 256;
+                    let zeros = vec![0u8; tight * sh as usize];
+                    let data = align_rows_256(&zeros, tight, sh as usize, bpr);
+                    write_sub_f16(queue, texture, origin, &data, sw, sh, bpr);
+                    written_count += 1;
+                    written_bytes += (sw as u64) * (sh as u64) * (BYTES_PER_F16_TEXEL as u64);
+                }
+            }
+        }
+    }
+    (written_count, written_bytes)
+}
+
+fn write_sub_f16(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    origin: wgpu::Origin3d,
+    data: &[u8],
+    w: u32,
+    h: u32,
+    bpr: u32,
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bpr),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 fn pack_tile_f16(img: &Image, x0: u32, y0: u32, w: u32, h: u32) -> Vec<u8> {

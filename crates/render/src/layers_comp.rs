@@ -7,7 +7,8 @@
 //! share one pixel function so a region composite always equals the full
 //! composite cropped to that region, and never touches pixels outside `region`.
 
-use crita_brush_engine::{blend_pixel_with_op, BrushCompositeOp, Image, Rgba};
+use crita_brush_engine::sparse::TILE_SIZE as SPARSE_TILE;
+use crita_brush_engine::{blend_pixel_with_op, BrushCompositeOp, Image, Rgba, SparseImage};
 
 use crate::reduced::PixelRect;
 
@@ -105,6 +106,68 @@ pub struct LayerView<'a> {
     pub blend: LayerBlend,
 }
 
+/// Pixel source backing a layer view: dense `Image` or `SparseImage` tiles.
+#[derive(Clone, Copy)]
+pub enum LayerSource<'a> {
+    Dense(&'a Image),
+    Sparse(&'a SparseImage),
+}
+
+impl<'a> LayerSource<'a> {
+    #[inline]
+    pub fn width(self) -> usize {
+        match self {
+            LayerSource::Dense(i) => i.width,
+            LayerSource::Sparse(s) => s.width(),
+        }
+    }
+
+    #[inline]
+    pub fn height(self) -> usize {
+        match self {
+            LayerSource::Dense(i) => i.height,
+            LayerSource::Sparse(s) => s.height(),
+        }
+    }
+
+    #[inline]
+    pub fn pixel_at(self, x: usize, y: usize) -> Rgba {
+        match self {
+            LayerSource::Dense(i) => i.data[y * i.width + x],
+            LayerSource::Sparse(s) => s.get(x, y),
+        }
+    }
+
+    /// Half-open `[x0, x1)` × `[y0, y1)` emptiness check. Sparse is an O(tile
+    /// count) residency check; Dense scans row slices conservatively.
+    pub fn is_region_empty(self, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
+        match self {
+            LayerSource::Sparse(s) => s.is_region_empty(x0, y0, x1, y1),
+            LayerSource::Dense(i) => {
+                let cx1 = x1.min(i.width);
+                let cy1 = y1.min(i.height);
+                if cx1 <= x0 || cy1 <= y0 {
+                    return true;
+                }
+                (y0..cy1).all(|y| {
+                    i.data[y * i.width + x0..y * i.width + cx1]
+                        .iter()
+                        .all(|p| *p == Rgba::TRANSPARENT)
+                })
+            }
+        }
+    }
+}
+
+/// Borrowed view of one layer backed by a `LayerSource`.
+#[derive(Clone, Copy)]
+pub struct LayerViewSrc<'a> {
+    pub image: LayerSource<'a>,
+    pub opacity: f32,
+    pub visible: bool,
+    pub blend: LayerBlend,
+}
+
 /// Composites a single pixel `(x, y)` bottom-to-top using the exact same math
 /// as `composite_layers_rect` with zero heap allocation (ideal for eyedropper).
 #[inline]
@@ -129,6 +192,35 @@ pub fn composite_pixel_at(layers: &[LayerView<'_>], x: usize, y: usize) -> Rgba 
     acc
 }
 
+/// Single-pixel composite over `LayerViewSrc` sources (zero allocation).
+#[inline]
+pub fn composite_pixel_at_src(layers: &[LayerViewSrc<'_>], x: usize, y: usize) -> Rgba {
+    let mut acc = Rgba::TRANSPARENT;
+    for l in layers {
+        if !l.visible || l.opacity <= 0.0 || x >= l.image.width() || y >= l.image.height() {
+            continue;
+        }
+        let src = l.image.pixel_at(x, y);
+        let sa = (src.a * l.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        if sa <= 0.0 {
+            continue;
+        }
+        let op = l.blend.brush_op();
+        acc = if op == BrushCompositeOp::Erase {
+            erase_dest_out(acc, sa)
+        } else {
+            blend_pixel_with_op(op, acc, src, sa)
+        };
+    }
+    acc
+}
+
+pub fn composite_layers_src(layers: &[LayerViewSrc<'_>], width: usize, height: usize) -> Image {
+    let mut out = Image::new(width, height, Rgba::TRANSPARENT);
+    composite_layers_rect_src(layers, &mut out, PixelRect::of_size(width, height));
+    out
+}
+
 /// Composites all visible layers (bottom-to-top) into a new transparent-based image.
 pub fn composite_layers(layers: &[LayerView<'_>], width: usize, height: usize) -> Image {
     let mut out = Image::new(width, height, Rgba::TRANSPARENT);
@@ -144,8 +236,8 @@ const PARALLEL_MIN_PIXELS: usize = 16_384;
 const MAX_PARALLEL_THREADS: usize = 8;
 
 #[derive(Clone, Copy)]
-struct ActiveLayer<'a> {
-    image: &'a Image,
+struct ActiveLayerSrc<'a> {
+    src: LayerSource<'a>,
     opacity: f32,
     op: BrushCompositeOp,
 }
@@ -242,9 +334,10 @@ fn apply_layer_row(op: BrushCompositeOp, dst: &mut [Rgba], src: &[Rgba], opacity
 
 /// Streams row-by-row over a contiguous row-major band (`rows.len()` is a
 /// multiple of `stride`), touching each source row once per layer instead of
-/// visiting layers inner-per-pixel.
+/// visiting layers inner-per-pixel. Resident `SparseImage` 128×128 tile rows are
+/// contiguous slices and run through the exact same row kernels with zero copy.
 fn composite_rows(
-    layers: &[ActiveLayer<'_>],
+    layers: &[ActiveLayerSrc<'_>],
     rows: &mut [Rgba],
     stride: usize,
     y_start: usize,
@@ -263,60 +356,67 @@ fn composite_rows(
         dst_row.fill(base_fill);
         let mut first_drawn = base.a > f32::EPSILON;
         for l in layers {
-            if y >= l.image.height {
+            if y >= l.src.height() {
                 continue;
             }
-            let cx1 = x1.min(l.image.width);
+            let cx1 = x1.min(l.src.width());
             if cx1 <= x0 {
                 continue;
             }
-            let lw = l.image.width;
-            let src_row = &l.image.data[y * lw + x0..y * lw + cx1];
-            let n = cx1 - x0;
-            if !first_drawn && l.op != BrushCompositeOp::Erase {
-                first_layer_row(&mut dst_row[..n], src_row, l.opacity);
+            let use_first = !first_drawn && l.op != BrushCompositeOp::Erase;
+            match l.src {
+                LayerSource::Dense(img) => {
+                    let lw = img.width;
+                    let src_row = &img.data[y * lw + x0..y * lw + cx1];
+                    if use_first {
+                        first_layer_row(dst_row, src_row, l.opacity);
+                    } else {
+                        apply_layer_row(l.op, dst_row, src_row, l.opacity);
+                    }
+                }
+                LayerSource::Sparse(s) => {
+                    if s.is_region_empty(x0, y, cx1, y + 1) {
+                        if use_first {
+                            first_drawn = true;
+                        }
+                        continue;
+                    }
+                    let mut cx = x0;
+                    while cx < cx1 {
+                        let tx = cx / SPARSE_TILE;
+                        let span_end = ((tx + 1) * SPARSE_TILE).min(cx1);
+                        if let Some(t) = s.tile(tx as u32, (y / SPARSE_TILE) as u32) {
+                            let lx0 = cx % SPARSE_TILE;
+                            let off = (y % SPARSE_TILE) * SPARSE_TILE + lx0;
+                            let n = span_end - cx;
+                            let dst_sub = &mut dst_row[cx - x0..cx - x0 + n];
+                            let src_sub = &t[off..off + n];
+                            if use_first {
+                                first_layer_row(dst_sub, src_sub, l.opacity);
+                            } else {
+                                apply_layer_row(l.op, dst_sub, src_sub, l.opacity);
+                            }
+                        }
+                        cx = span_end;
+                    }
+                }
+            }
+            if use_first {
                 first_drawn = true;
-            } else {
-                apply_layer_row(l.op, &mut dst_row[..n], src_row, l.opacity);
             }
         }
     }
 }
 
-/// Recomputes `out` pixels inside `region` (exclusive `x1`/`y1`) from the layer
-/// stack; pixels outside `region` are left untouched. Parallel band evaluation
-/// runs the exact same per-pixel `composite_pixel_at`, so output is bit-identical
-/// to the serial loop regardless of thread count.
-pub fn composite_layers_rect(layers: &[LayerView<'_>], out: &mut Image, region: PixelRect) {
-    composite_layers_rect_with_base(layers, out, region, Rgba::TRANSPARENT);
-}
-
-/// Same as [`composite_layers_rect`], but starting over `base` (a zero-buffer
-/// opaque paper fill when `base.a == 1.0`) instead of transparent. With
-/// `base == Rgba::TRANSPARENT` output is bit-identical to `composite_layers_rect`.
-pub fn composite_layers_rect_with_base(
-    layers: &[LayerView<'_>],
+fn run_active_rect(
+    active: &[ActiveLayerSrc<'_>],
     out: &mut Image,
-    region: PixelRect,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
     base: Rgba,
 ) {
-    let x0 = region.x0.max(0).min(out.width as i32) as usize;
-    let y0 = region.y0.max(0).min(out.height as i32) as usize;
-    let x1 = region.x1.max(0).min(out.width as i32) as usize;
-    let y1 = region.y1.max(0).min(out.height as i32) as usize;
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let active: Vec<ActiveLayer<'_>> = layers
-        .iter()
-        .filter(|l| l.visible && l.opacity > 0.0 && l.image.width > x0 && l.image.height > y0)
-        .map(|l| ActiveLayer {
-            image: l.image,
-            opacity: l.opacity.clamp(0.0, 1.0),
-            op: l.blend.brush_op(),
-        })
-        .collect();
-
     let slice_h = y1 - y0;
     let w = out.width;
     let base_offset = y0 * w;
@@ -331,13 +431,80 @@ pub fn composite_layers_rect_with_base(
                 .enumerate()
                 .for_each(|(b, chunk)| {
                     let y_start = y0 + b * band_rows;
-                    composite_rows(&active, chunk, w, y_start, x0, x1, base);
+                    composite_rows(active, chunk, w, y_start, x0, x1, base);
                 });
             return;
         }
     }
     let _ = total_px;
-    composite_rows(&active, sub, w, y0, x0, x1, base);
+    composite_rows(active, sub, w, y0, x0, x1, base);
+}
+
+/// Recomputes `out` pixels inside `region` (exclusive `x1`/`y1`) from the layer
+/// stack; pixels outside `region` are left untouched. Parallel band evaluation
+/// runs the exact same per-pixel math, so output is bit-identical to the serial
+/// loop regardless of thread count.
+pub fn composite_layers_rect(layers: &[LayerView<'_>], out: &mut Image, region: PixelRect) {
+    composite_layers_rect_with_base(layers, out, region, Rgba::TRANSPARENT);
+}
+
+/// Same as [`composite_layers_rect`], but starting over `base` instead of
+/// transparent. With `base == Rgba::TRANSPARENT` output is bit-identical to
+/// `composite_layers_rect`.
+pub fn composite_layers_rect_with_base(
+    layers: &[LayerView<'_>],
+    out: &mut Image,
+    region: PixelRect,
+    base: Rgba,
+) {
+    let x0 = region.x0.max(0).min(out.width as i32) as usize;
+    let y0 = region.y0.max(0).min(out.height as i32) as usize;
+    let x1 = region.x1.max(0).min(out.width as i32) as usize;
+    let y1 = region.y1.max(0).min(out.height as i32) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let active: Vec<ActiveLayerSrc<'_>> = layers
+        .iter()
+        .filter(|l| l.visible && l.opacity > 0.0 && l.image.width > x0 && l.image.height > y0)
+        .map(|l| ActiveLayerSrc {
+            src: LayerSource::Dense(l.image),
+            opacity: l.opacity.clamp(0.0, 1.0),
+            op: l.blend.brush_op(),
+        })
+        .collect();
+    run_active_rect(&active, out, x0, y0, x1, y1, base);
+}
+
+pub fn composite_layers_rect_src(layers: &[LayerViewSrc<'_>], out: &mut Image, region: PixelRect) {
+    composite_layers_rect_src_with_base(layers, out, region, Rgba::TRANSPARENT);
+}
+
+/// `LayerViewSrc` variant of [`composite_layers_rect_with_base`] supporting
+/// `SparseImage` layer sources with zero per-tile-row scratch copies.
+pub fn composite_layers_rect_src_with_base(
+    layers: &[LayerViewSrc<'_>],
+    out: &mut Image,
+    region: PixelRect,
+    base: Rgba,
+) {
+    let x0 = region.x0.max(0).min(out.width as i32) as usize;
+    let y0 = region.y0.max(0).min(out.height as i32) as usize;
+    let x1 = region.x1.max(0).min(out.width as i32) as usize;
+    let y1 = region.y1.max(0).min(out.height as i32) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let active: Vec<ActiveLayerSrc<'_>> = layers
+        .iter()
+        .filter(|l| l.visible && l.opacity > 0.0 && l.image.width() > x0 && l.image.height() > y0)
+        .map(|l| ActiveLayerSrc {
+            src: l.image,
+            opacity: l.opacity.clamp(0.0, 1.0),
+            op: l.blend.brush_op(),
+        })
+        .collect();
+    run_active_rect(&active, out, x0, y0, x1, y1, base);
 }
 
 #[cfg(test)]
@@ -856,5 +1023,93 @@ mod tests {
         let stack2 = [hidden, erase_view(0.75)];
         let out2 = composite_layers(&stack2, 2, 1);
         assert_eq!(out2.data, vec![Rgba::TRANSPARENT; 2]);
+    }
+
+    #[test]
+    fn sparse_sources_bit_exact_vs_dense_all_23_modes_and_bases() {
+        let (cw, ch) = (360usize, 180usize); // 64,800 px > parallel threshold 16,384
+        let dims = [
+            (360, 180),
+            (257, 129),
+            (128, 90),
+            (333, 61),
+            (360, 180), // will be kept empty sparse
+        ];
+        let dense_imgs: Vec<Image> = dims
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| {
+                if i == 4 {
+                    Image::new(w, h, Rgba::TRANSPARENT)
+                } else {
+                    weird_textured(w, h, (i as u32 + 3) * 19)
+                }
+            })
+            .collect();
+        let sparse_imgs: Vec<SparseImage> =
+            dense_imgs.iter().map(SparseImage::from_dense).collect();
+        assert_eq!(
+            sparse_imgs[4].tile_count(),
+            0,
+            "empty source layer has zero tiles"
+        );
+        assert!(sparse_imgs[1].tile_count() > 0 && sparse_imgs[1].tile_count() < 9);
+
+        let regions = [
+            PixelRect::new(0, 0, cw as i32, ch as i32), // parallel-sized
+            PixelRect::new(13, 7, 129, 133),            // small serial, crosses 128 boundary
+            PixelRect::new(120, 120, 259, 179),         // partial bottom tiles
+        ];
+        for &region in &regions {
+            for &base in &[Rgba::TRANSPARENT, Rgba::WHITE, Rgba::rgb(0.25, 0.5, 0.75)] {
+                // Rotate 23 modes across several stacks so all 23 run in multiple positions.
+                for rot in 0..LayerBlend::ALL.len() {
+                    let d_views: Vec<LayerView<'_>> = dense_imgs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, img)| LayerView {
+                            image: img,
+                            opacity: [1.0, 0.5, 0.75, 0.3, 0.0][(i + rot) % 5],
+                            visible: (i + rot) % 4 != 3,
+                            blend: LayerBlend::ALL[(i + rot) % 23],
+                        })
+                        .collect();
+                    let s_views: Vec<LayerViewSrc<'_>> = sparse_imgs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| LayerViewSrc {
+                            image: LayerSource::Sparse(s),
+                            opacity: [1.0, 0.5, 0.75, 0.3, 0.0][(i + rot) % 5],
+                            visible: (i + rot) % 4 != 3,
+                            blend: LayerBlend::ALL[(i + rot) % 23],
+                        })
+                        .collect();
+                    let mut d_out = Image::new(cw, ch, Rgba::TRANSPARENT);
+                    let mut s_out = Image::new(cw, ch, Rgba::TRANSPARENT);
+                    composite_layers_rect_with_base(&d_views, &mut d_out, region, base);
+                    composite_layers_rect_src_with_base(&s_views, &mut s_out, region, base);
+                    for y in 0..ch {
+                        for x in 0..cw {
+                            let idx = y * cw + x;
+                            assert_px_bits_eq(
+                                s_out.data[idx],
+                                d_out.data[idx],
+                                &format!("{region:?} base {base:?} rot {rot} ({x},{y})"),
+                            );
+                        }
+                        // Also check composite_pixel_at_src on sample positions:
+                        if y % 17 == 0 {
+                            let xx = (y * 7) % cw;
+                            let p = composite_pixel_at_src(&s_views, xx, y);
+                            assert_px_bits_eq(
+                                p,
+                                composite_pixel_at(&d_views, xx, y),
+                                "pixel_at_src parity",
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

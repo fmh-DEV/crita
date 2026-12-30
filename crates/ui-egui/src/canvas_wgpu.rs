@@ -15,7 +15,9 @@ use craft::behavior::PixelSize;
 use craft::ui::canvas::RasterDisplay;
 use craft::ui::contract::Show as _;
 use crita_engine::Document;
-use crita_render_wgpu::{GpuFrame, GpuLayerCompositor, GpuLayerDesc, GpuViewParams, LayerUpload};
+use crita_render_wgpu::{
+    GpuFrame, GpuLayerCompositor, GpuLayerDesc, GpuViewParams, LayerPixels, LayerUpload,
+};
 use eframe::{egui, egui_wgpu, wgpu};
 
 use crate::app::layers::LayersUiState;
@@ -229,7 +231,7 @@ impl CanvasGpuState {
             .iter()
             .map(|l| LayerUpload {
                 id: l.id.0,
-                image: &l.image,
+                image: LayerPixels::Dense(&l.image),
             })
             .collect();
         comp.upload_dirty_tiles(device, queue, &uploads);
@@ -339,7 +341,7 @@ pub(crate) fn paint_gpu_canvas_display(
                 .iter()
                 .map(|l| GpuLayerDesc {
                     id: l.id.0,
-                    image: &l.image,
+                    image: LayerPixels::Dense(&l.image),
                     opacity: l.opacity,
                     visible: l.visible,
                     blend: crate::app::layers::layer_blend_to_render(l.blend_mode),
