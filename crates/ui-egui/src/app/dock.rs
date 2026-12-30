@@ -7,6 +7,7 @@ use eframe::egui;
 use craft::ui::contract::{Bind, BodyCx};
 use craft::ui::docking::{DockConfig, DockPanels};
 use craft::ui::patterns::dock::DockArea;
+use craft::ui::runtime::egui::style::EguiStyle;
 use craft::ui::runtime::env::RootEnv;
 use craft::ui::runtime::frame::FrameInput;
 use craft::ui::shell::embed::{self, CloseDecision};
@@ -39,6 +40,12 @@ impl DockPanels<String> for Bodies<'_> {
     }
 }
 
+fn crita_root_env() -> RootEnv {
+    let mut root = RootEnv::new();
+    root.values.set(EguiStyle::Theme);
+    root
+}
+
 impl eframe::App for CritaApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // Pen tablet first (ADR-0003): craft-tablet adds the pen to this frame's
@@ -48,7 +55,7 @@ impl eframe::App for CritaApp {
             tablet.raw_input_hook(ctx, raw_input);
         }
         let host = Arc::clone(&self.host);
-        embed::before_input(ctx, move |_| FrameInput::new(RootEnv::new()).host(host));
+        embed::before_input(ctx, move |_| FrameInput::new(crita_root_env()).host(host));
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -203,5 +210,37 @@ impl eframe::App for CritaApp {
         self.collect_import_answers();
         self.collect_document_pick_answers();
         self.tick_stats(ui.ctx());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rel_luminance(c: egui::Color32) -> f32 {
+        let lin = |v: u8| {
+            let s = v as f32 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let (la, lb) = (rel_luminance(a), rel_luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn root_env_enables_egui_theme_style_matching_light_chrome() {
+        let root = crita_root_env();
+        assert!(!root.values.is_empty());
+
+        let v = egui::Visuals::light();
+        assert!(contrast(v.text_color(), v.panel_fill) >= 4.5);
+        assert!(contrast(v.widgets.noninteractive.text_color(), v.panel_fill) >= 4.5);
     }
 }

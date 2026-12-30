@@ -384,7 +384,7 @@ pub(crate) fn show(
         }
     });
     if let Some(status) = &state.status {
-        ui.label(egui::RichText::new(status).small().weak());
+        ui.label(egui::RichText::new(status).small());
     }
     if let Some((_, target_engine, preset_name)) = state.engine_mismatch.clone() {
         let target_label = crita_brush_engine::factory_for(&target_engine)
