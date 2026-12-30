@@ -16,7 +16,9 @@ pub use document::{
     DEFAULT_MAX_DOCUMENT_BYTES, MAX_LAYER_NAME_BYTES,
 };
 mod live_stroke;
+pub mod sparse_image;
 pub use live_stroke::LiveStroke;
+pub use sparse_image::SparseImage;
 mod tile_patch;
 pub use tile_patch::{
     max_scatter_reach_px, Rect, Rect as UndoRect, Tile, TileCapture, TilePatch, TILE,
