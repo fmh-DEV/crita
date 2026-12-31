@@ -462,6 +462,9 @@ impl SparseImage {
         if y_origin >= band_end {
             return;
         }
+        if x1 < x0 || y1 < y0 || x1 < 0 || y1 < 0 {
+            return;
+        }
         let doc_y0 = y0.max(0) as usize;
         let doc_y1 = (y1.max(0) as usize).saturating_add(1).min(band_end);
         let sy_start = doc_y0.max(y_origin);
@@ -490,6 +493,14 @@ impl SparseImage {
                 let key = (tx as u32, ty as u32);
                 match self.tiles.entry(key) {
                     std::collections::hash_map::Entry::Occupied(mut e) => {
+                        let differs = (ly0..ly1).any(|y| {
+                            let src_off = (y - y_origin) * band.width + bx0;
+                            let dst_off = (y - tile_y0) * TILE_SIZE + (bx0 - tile_x0);
+                            e.get()[dst_off..dst_off + cols] != band.data[src_off..src_off + cols]
+                        });
+                        if !differs {
+                            continue;
+                        }
                         let t = Arc::make_mut(e.get_mut());
                         for y in ly0..ly1 {
                             let src_off = (y - y_origin) * band.width + bx0;
@@ -623,7 +634,7 @@ impl BandScratch {
         BandSurface {
             scratch: self,
             layer,
-            oob_writes: Vec::new(),
+            oob_writes: HashMap::new(),
         }
     }
 }
@@ -637,12 +648,15 @@ impl BandScratch {
 pub struct BandSurface<'a> {
     scratch: &'a mut BandScratch,
     layer: &'a SparseImage,
-    oob_writes: Vec<(usize, usize, Rgba)>,
+    oob_writes: HashMap<(usize, usize), Rgba>,
 }
 
 impl BandSurface<'_> {
     pub fn take_oob_writes(self) -> Vec<(usize, usize, Rgba)> {
         self.oob_writes
+            .into_iter()
+            .map(|((x, y), c)| (x, y, c))
+            .collect()
     }
 
     #[inline]
@@ -669,12 +683,8 @@ impl Surface for BandSurface<'_> {
         if self.in_band(y) {
             return self.scratch.buf.get(x, y - self.scratch.y_origin);
         }
-        if !self.oob_writes.is_empty() {
-            for &(ox, oy, c) in self.oob_writes.iter().rev() {
-                if ox == x && oy == y {
-                    return c;
-                }
-            }
+        if let Some(&c) = self.oob_writes.get(&(x, y)) {
+            return c;
         }
         self.layer.get(x, y)
     }
@@ -684,13 +694,12 @@ impl Surface for BandSurface<'_> {
             return;
         }
         if self.in_band(y) {
-            let full_w = self.scratch.full_w;
             self.scratch
-                .mark_dirty(0, y as i32, full_w as i32 - 1, y as i32);
+                .mark_dirty(x as i32, y as i32, x as i32, y as i32);
             let ly = y - self.scratch.y_origin;
             self.scratch.buf.set_pixel(x, ly, c);
         } else {
-            self.oob_writes.push((x, y, c));
+            self.oob_writes.insert((x, y), c);
         }
     }
 
@@ -1208,13 +1217,87 @@ mod tests {
             s.set_pixel(10, 20, Rgba::rgb(0.1, 0.8, 0.2));
             s.take_oob_writes()
         };
-        assert_eq!(oob.len(), 2);
+        assert_eq!(oob.len(), 1);
+        assert_eq!(oob[0], (10, 20, Rgba::rgb(0.1, 0.8, 0.2)));
         assert_eq!(layer.get(10, 20), base);
         for (x, y, c) in oob {
             layer.set_pixel(x, y, c);
         }
         layer.prune_tile(0, 0);
         assert_eq!(layer.get(10, 20), Rgba::rgb(0.1, 0.8, 0.2));
+    }
+
+    #[test]
+    fn write_band_ignores_negative_and_inverted_rects() {
+        let mut layer = SparseImage::new(256, 256);
+        let known = Rgba::rgb(0.25, 0.5, 0.75);
+        layer.set_pixel(0, 0, known);
+        let snapshot = layer.to_dense().data;
+        let tiles_before = layer.tile_count();
+        let band = Image::new(256, 256, Rgba::rgb(1.0, 0.1, 0.2));
+
+        for (x0, y0, x1, y1) in [
+            (-5, -5, -1, -1),
+            (0, -5, 10, -1),
+            (-5, 0, -1, 10),
+            (10, 5, 5, 5),
+            (5, 10, 5, 5),
+        ] {
+            layer.write_band(0, x0, y0, x1, y1, &band);
+            assert_eq!(layer.get(0, 0), known);
+            assert_eq!(layer.to_dense().data, snapshot, "rect {x0},{y0},{x1},{y1}");
+            assert_eq!(layer.tile_count(), tiles_before, "no new tiles allocated");
+        }
+    }
+
+    #[test]
+    fn write_band_skips_cow_clone_on_unchanged_occupied_tiles() {
+        let w = 512usize;
+        let mut layer = SparseImage::new(w, 128);
+        layer.set_pixel(10, 10, Rgba::rgb(0.3, 0.4, 0.5)); // tile (0, 0)
+        layer.set_pixel(200, 10, Rgba::rgb(0.6, 0.2, 0.1)); // tile (1, 0)
+        let orig = layer.clone_cow();
+
+        let mut band = Image::new(w, 128, Rgba::TRANSPARENT);
+        layer.read_band(0, &mut band);
+        let new_c = Rgba::rgb(0.9, 0.8, 0.1);
+        band.set_pixel(0, 10, new_c);
+        layer.write_band(0, 0, 10, (w - 1) as i32, 10, &band);
+
+        assert_eq!(layer.get(0, 10), new_c);
+        assert_ne!(
+            layer.tile(0, 0).unwrap().as_ptr(),
+            orig.tile(0, 0).unwrap().as_ptr(),
+            "modified tile (0,0) must be CoW-cloned"
+        );
+        assert_eq!(
+            layer.tile(1, 0).unwrap().as_ptr(),
+            orig.tile(1, 0).unwrap().as_ptr(),
+            "unchanged tile (1,0) must keep sharing the same Arc allocation"
+        );
+        assert_eq!(orig.get(10, 10), Rgba::rgb(0.3, 0.4, 0.5));
+        assert_eq!(orig.get(0, 10), Rgba::TRANSPARENT);
+    }
+
+    #[test]
+    fn band_surface_set_pixel_marks_single_pixel_dirty() {
+        let mut layer = SparseImage::new(300, 300);
+        let mut band = BandScratch::new(300, 300);
+        let y = 140i32;
+        band.prepare(&mut layer, y - 20, y + 20);
+        let c = Rgba::rgb(0.4, 0.7, 0.9);
+        {
+            let mut surf = band.surface(&layer);
+            surf.set_pixel(15, y as usize, c);
+        }
+        assert_eq!(band.dirty, Some((15, y, 15, y)));
+        band.flush(&mut layer);
+        assert_eq!(layer.get(15, y as usize), c);
+        assert_eq!(layer.get(14, y as usize), Rgba::TRANSPARENT);
+        assert_eq!(layer.get(16, y as usize), Rgba::TRANSPARENT);
+        assert_eq!(layer.get(15, (y - 1) as usize), Rgba::TRANSPARENT);
+        assert_eq!(layer.get(15, (y + 1) as usize), Rgba::TRANSPARENT);
+        assert_eq!(layer.get(255, y as usize), Rgba::TRANSPARENT);
     }
 
     fn apply_oob(layer: &mut SparseImage, oob: Vec<(usize, usize, Rgba)>) {
