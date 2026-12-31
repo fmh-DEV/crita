@@ -388,18 +388,7 @@ impl TilePatch {
             match slot {
                 Some(t) => t.write_to_sparse(img),
                 None => {
-                    if !img.has_tile(tx as u32, ty as u32) {
-                        continue;
-                    }
-                    let cols = (x0 + ts).min(w) - x0;
-                    let rows = (y0 + ts).min(h) - y0;
-                    img.write_tile_patch(
-                        tx as u32,
-                        ty as u32,
-                        cols,
-                        rows,
-                        &vec![Rgba::TRANSPARENT; cols * rows],
-                    );
+                    img.remove_tile(tx as u32, ty as u32);
                 }
             }
         }
@@ -751,6 +740,44 @@ mod tests {
         assert_eq!(target.to_dense().data, before_merge_dense);
         p_sparse.restore_after_sparse(&mut target);
         assert_eq!(target.to_dense().data, dense.data);
+    }
+
+    #[test]
+    fn sparse_restore_removes_absent_tiles() {
+        let mut target = SparseImage::new(300, 260);
+        target.set_pixel(10, 10, Rgba::rgb(0.3, 0.4, 0.5)); // tile (0, 0)
+        target.set_pixel(260, 240, Rgba::rgb(0.1, 0.2, 0.3)); // partial border tile (2, 1)
+        assert!(target.has_tile(0, 0) && target.has_tile(2, 1));
+
+        let clear = TilePatch::clear_patch_sparse(&target).unwrap();
+        clear.restore_after_sparse(&mut target);
+        assert!(!target.has_tile(0, 0));
+        assert!(!target.has_tile(2, 1));
+        assert!(target.is_empty());
+        clear.restore_before_sparse(&mut target);
+        assert!(target.has_tile(0, 0) && target.has_tile(2, 1));
+
+        let mut empty_target = SparseImage::new(300, 260);
+        let mut source = SparseImage::new(300, 260);
+        source.set_pixel(130, 20, Rgba::rgb(1.0, 0.5, 0.25)); // tile (1, 0)
+        source.set_pixel(260, 240, Rgba::rgb(0.2, 0.9, 0.4)); // tile (2, 1)
+        let merge = TilePatch::merge_sparse_layers_patch(
+            &mut empty_target,
+            &source,
+            1.0,
+            true,
+            BrushCompositeOp::Normal,
+        );
+        assert!(empty_target.has_tile(1, 0) && empty_target.has_tile(2, 1));
+        merge.restore_before_sparse(&mut empty_target);
+        assert!(!empty_target.has_tile(1, 0));
+        assert!(!empty_target.has_tile(2, 1));
+        assert!(empty_target.is_empty());
+        merge.restore_after_sparse(&mut empty_target);
+        assert!(empty_target.has_tile(1, 0) && empty_target.has_tile(2, 1));
+
+        assert!(empty_target.remove_tile(1, 0));
+        assert!(!empty_target.remove_tile(1, 0));
     }
 
     #[test]

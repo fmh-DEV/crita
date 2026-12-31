@@ -153,7 +153,7 @@ pub struct CritaApp {
     /// Dense staging buffer for the active layer during an in-progress stroke
     /// (ADR-0029 Phase 2): brush kernels paint at native `Image` slice speed,
     /// then dirty rects are written back into the layer `SparseImage`.
-    pub(crate) stroke_scratch: Option<Image>,
+    pub(crate) stroke_scratch: Option<(crita_engine::LayerId, Image)>,
 
     /// Physical scale factor (Retina/HiDPI): canvas dimensions are multiplied
     /// by this, pointer coordinates are divided by it (golden rule 3: the

@@ -1776,3 +1776,168 @@ fn gpu_sparse_layers_parity_zero_alloc_empty_and_subtile_upload() {
     println!("sparse multi-pass 16 layers max float err vs CPU oracle: {mp_err:.6} (<= 2e-3)");
     assert!(mp_err <= 2e-3, "sparse multi-pass error {mp_err} > 2e-3");
 }
+
+#[test]
+fn gpu_sparse_small_dirty_rect_uploads_only_intersecting_subtiles() {
+    let Some((device, queue)) = init_gpu() else {
+        return;
+    };
+    let (cw, ch) = (1536usize, 1536usize);
+    let mut s = SparseImage::new(cw, ch);
+    // Populate many 128x128 sub-tiles inside each of the four 512x512 tiles
+    // meeting at (1024, 1024), plus some inside [1000, 1000, 1128, 1128].
+    for &(px, py) in &[
+        (600usize, 600usize),
+        (800, 800),
+        (960, 960),
+        (1100, 600),
+        (1300, 800),
+        (960, 1100),
+        (600, 1300),
+        (800, 800 + 200),
+        (1050, 1050),
+        (1010, 1010),
+        (1050, 1010),
+        (1010, 1050),
+    ] {
+        s.set_pixel(px, py, Rgba::rgb(0.9, 0.2, 0.1));
+    }
+
+    let mut comp = GpuLayerCompositor::new(&device, wgpu::TextureFormat::Rgba32Float);
+    comp.mark_layer_dirty(1, PixelRect::of_size(cw, ch));
+    comp.upload_dirty_tiles(
+        &device,
+        &queue,
+        &[LayerUpload {
+            id: 1,
+            image: LayerPixels::Sparse(&s),
+        }],
+    );
+    assert!(comp.has_layer_cache(1));
+
+    s.set_pixel(1055, 1055, Rgba::rgb(0.1, 0.8, 0.3));
+    comp.mark_layer_dirty(1, PixelRect::new(1000, 1000, 1128, 1128));
+    comp.upload_dirty_tiles(
+        &device,
+        &queue,
+        &[LayerUpload {
+            id: 1,
+            image: LayerPixels::Sparse(&s),
+        }],
+    );
+    let st = comp.last_upload_stats();
+    println!(
+        "dirty [1000,1000,1128,1128] sub-tiles written: {} (was 64)",
+        st.tiles_uploaded
+    );
+    assert_eq!(
+        st.tiles_uploaded, 4,
+        "only the 4 sub-tiles intersecting the dirty rect upload (2x2 straddling 1024)"
+    );
+}
+
+#[test]
+fn gpu_sparse_removed_subtile_is_zeroed_in_dirty_rect() {
+    let Some((device, queue)) = init_gpu() else {
+        return;
+    };
+    let (cw, ch) = (1200usize, 1200usize);
+    let mut s = SparseImage::new(cw, ch);
+    let painted = Rgba {
+        r: 0.8,
+        g: 0.2,
+        b: 0.4,
+        a: 1.0,
+    };
+    for y in 1024..1152 {
+        for x in 1024..1152 {
+            s.set_pixel(x, y, painted); // sub-tile (8, 8) -> removed below
+        }
+    }
+    // Neighbour sub-tile (7, 8) outside the removal dirty rect stays painted.
+    for y in 1024..1152 {
+        for x in 896..1024 {
+            s.set_pixel(x, y, painted);
+        }
+    }
+
+    let mut comp = GpuLayerCompositor::new(&device, wgpu::TextureFormat::Rgba32Float);
+    comp.mark_layer_dirty(1, PixelRect::of_size(cw, ch));
+    comp.upload_dirty_tiles(
+        &device,
+        &queue,
+        &[LayerUpload {
+            id: 1,
+            image: LayerPixels::Sparse(&s),
+        }],
+    );
+
+    let view =
+        GpuViewParams::for_1to1_target(wgpu::TextureFormat::Rgba32Float, cw as u32, ch as u32);
+    fn mk_descs(s: &SparseImage) -> Vec<GpuLayerDesc<'_>> {
+        vec![GpuLayerDesc {
+            id: 1,
+            image: LayerPixels::Sparse(s),
+            opacity: 1.0,
+            visible: true,
+            blend: LayerBlend::Normal,
+        }]
+    }
+    let frame_before = comp
+        .prepare_frame(&device, &queue, &mk_descs(&s), &view)
+        .unwrap();
+    let err_before = max_error_over_cpu(&device, &queue, &frame_before, cw, ch, &s.to_dense());
+    assert!(err_before <= 0.0003, "pre-removal parity err {err_before}");
+
+    assert!(s.remove_tile(8, 8));
+    comp.mark_layer_dirty(1, PixelRect::new(1040, 1040, 1060, 1060));
+    comp.upload_dirty_tiles(
+        &device,
+        &queue,
+        &[LayerUpload {
+            id: 1,
+            image: LayerPixels::Sparse(&s),
+        }],
+    );
+    let st = comp.last_upload_stats();
+    assert_eq!(
+        st.tiles_uploaded, 1,
+        "absent sub-tile inside dirty rect must be zeroed on GPU, not skipped"
+    );
+
+    let frame_after = comp
+        .prepare_frame(&device, &queue, &mk_descs(&s), &view)
+        .unwrap();
+    let bytes = render_and_read_bytes(
+        &device,
+        &queue,
+        &frame_after,
+        wgpu::TextureFormat::Rgba32Float,
+        cw as u32,
+        ch as u32,
+    );
+    let px = |x: usize, y: usize| {
+        decode_pixel_f32(
+            wgpu::TextureFormat::Rgba32Float,
+            &bytes[(y * cw + x) * 16..(y * cw + x + 1) * 16],
+        )
+    };
+    let white = cpu_over_white_float(Rgba::TRANSPARENT);
+    let kept = cpu_over_white_float(painted);
+    for (x, y) in [(1050usize, 1050usize), (1100, 1100), (1130, 1130)] {
+        let got = px(x, y);
+        for c in 0..3 {
+            assert!(
+                (got[c] - white[c]).abs() < 1e-3,
+                "removed sub-tile pixel ({x},{y}) still ghosted: {got:?} vs {white:?}"
+            );
+        }
+    }
+    let neighbour = px(950, 1100);
+    for c in 0..3 {
+        assert!(
+            (neighbour[c] - kept[c]).abs() < 0.0003,
+            "neighbour sub-tile outside dirty rect must stay painted: {neighbour:?} vs {kept:?}"
+        );
+    }
+}

@@ -111,7 +111,10 @@ impl CritaApp {
             AppCommand::SelectTool(tool) => self.tool = tool,
             AppCommand::TogglePanel(id) => self.toggle_panel(&id),
             AppCommand::SelectLayer(id) => {
-                if self.document.layer(id).is_some() {
+                if self.document.layer(id).is_some() && self.document.active != id {
+                    self.stroke = None;
+                    self.stroke_recorder = None;
+                    self.stroke_scratch = None;
                     self.document.active = id;
                 }
             }
@@ -358,6 +361,9 @@ impl CritaApp {
 
     fn undo(&mut self) {
         self.live_stroke = None;
+        self.stroke = None;
+        self.stroke_recorder = None;
+        self.stroke_scratch = None;
         if let Some(d) = self.history.undo(&mut self.document) {
             self.apply_history_dirty(d);
         }
@@ -365,6 +371,9 @@ impl CritaApp {
 
     fn redo(&mut self) {
         self.live_stroke = None;
+        self.stroke = None;
+        self.stroke_recorder = None;
+        self.stroke_scratch = None;
         if let Some(d) = self.history.redo(&mut self.document) {
             self.apply_history_dirty(d);
         }
@@ -390,6 +399,7 @@ impl CritaApp {
         self.stroke = None;
         self.live_stroke = None;
         self.stroke_recorder = None;
+        self.stroke_scratch = None;
         let lid = self.document.active;
         let full = self.document.full_rect();
         if let Some(patch) =
@@ -397,7 +407,6 @@ impl CritaApp {
         {
             self.history.record_paint(lid, std::sync::Arc::new(patch));
             self.document.active_layer_mut().image.clear();
-            self.stroke_scratch = None;
             self.recompose_display_rect(full);
             self.layers_ui.mark_thumb_dirty(lid);
             self.doc_io.dirty = true;

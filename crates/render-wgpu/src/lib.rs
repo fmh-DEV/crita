@@ -759,6 +759,11 @@ impl GpuLayerCompositor {
                 None => continue,
             };
             let mut zero_sub_cache: Option<Vec<u8>> = None;
+            let dirty_filter = if upload_all_nonempty {
+                None
+            } else {
+                Some(rects.as_slice())
+            };
             for (tx, ty) in tiles {
                 if let LayerPixels::Sparse(s) = l.image {
                     let (wcnt, wbytes) = write_sparse_gpu_tile(
@@ -771,6 +776,7 @@ impl GpuLayerCompositor {
                         iw,
                         ih,
                         upload_all_nonempty,
+                        dirty_filter,
                         &mut zero_sub_cache,
                     );
                     self.stats.tiles_uploaded += wcnt;
@@ -1280,6 +1286,7 @@ fn write_sparse_gpu_tile(
     iw: u32,
     ih: u32,
     skip_absent: bool,
+    dirty_rects: Option<&[PixelRect]>,
     zero_sub_cache: &mut Option<Vec<u8>>,
 ) -> (usize, u64) {
     let mut written_count = 0usize;
@@ -1305,10 +1312,20 @@ fn write_sparse_gpu_tile(
             if ux0 >= iw || uy0 >= ih {
                 continue;
             }
-            let key_x = ux0 / SPARSE_TILE as u32;
-            let key_y = uy0 / SPARSE_TILE as u32;
             let sw = (iw - ux0).min(SPARSE_TILE as u32);
             let sh = (ih - uy0).min(SPARSE_TILE as u32);
+            if let Some(rects) = dirty_rects {
+                let ux1 = (ux0 + sw) as i32;
+                let uy1 = (uy0 + sh) as i32;
+                let hits = rects
+                    .iter()
+                    .any(|r| r.x0 < ux1 && r.x1 > ux0 as i32 && r.y0 < uy1 && r.y1 > uy0 as i32);
+                if !hits {
+                    continue;
+                }
+            }
+            let key_x = ux0 / SPARSE_TILE as u32;
+            let key_y = uy0 / SPARSE_TILE as u32;
             let origin = wgpu::Origin3d {
                 x: ux0 - gx0,
                 y: uy0 - gy0,

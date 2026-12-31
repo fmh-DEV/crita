@@ -67,6 +67,10 @@ impl SparseImage {
         self.tiles.clear();
     }
 
+    pub fn remove_tile(&mut self, tx: u32, ty: u32) -> bool {
+        self.tiles.remove(&(tx, ty)).is_some()
+    }
+
     pub fn has_tile(&self, tx: u32, ty: u32) -> bool {
         self.tiles.contains_key(&(tx, ty))
     }

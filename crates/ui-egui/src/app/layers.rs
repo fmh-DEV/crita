@@ -241,6 +241,7 @@ impl CritaApp {
         self.live_stroke = None;
         self.stroke = None;
         self.stroke_recorder = None;
+        self.stroke_scratch = None;
         self.stroke_points.clear();
         if !no_pixel_change {
             self.recompose_display_full();

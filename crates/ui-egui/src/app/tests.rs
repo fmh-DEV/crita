@@ -1645,6 +1645,66 @@ mod incremental_undo_tests {
         assert_eq!(app.canvas.data, pristine, "undo restaura tudo");
         assert_eq!(app.canvas.get(w - 3, h - 3), corner, "canto intacto");
     }
+
+    #[test]
+    fn undo_redo_and_select_layer_clear_stroke_scratch() {
+        use crate::app::commands::AppCommand;
+
+        let mut app = make();
+        app.tool = Tool::Brush;
+        app.pressure_sim = 100.0;
+        let mut draft = app.tools.brush.clone();
+        draft.size = 18.0;
+        draft.stabilization = Stabilization::off();
+        app.tools.set_brush(draft);
+
+        let ctx = egui::Context::default();
+        paint_line(&mut app, &ctx);
+        assert!(app.stroke_scratch.is_none());
+
+        let h = app.canvas.height as f32;
+        let cx = app.canvas.width as f32 / 2.0;
+
+        app.begin_stroke((cx - 20.0, h / 2.0), 10.0);
+        assert!(app.stroke_scratch.is_some());
+        app.dispatch(AppCommand::Undo);
+        assert!(
+            app.stroke_scratch.is_none(),
+            "undo during an active stroke clears stroke_scratch"
+        );
+
+        assert!(app.history.can_redo());
+        app.begin_stroke((cx - 20.0, h / 2.0 + 20.0), 20.0);
+        assert!(app.stroke_scratch.is_some());
+        app.dispatch(AppCommand::Redo);
+        assert!(
+            app.stroke_scratch.is_none(),
+            "redo during an active stroke clears stroke_scratch"
+        );
+
+        let first_id = app.document.active;
+        app.dispatch(AppCommand::AddLayer);
+        let second_id = app.document.active;
+        assert_ne!(first_id, second_id);
+        app.dispatch(AppCommand::SelectLayer(first_id));
+
+        app.begin_stroke((cx - 20.0, h / 2.0 - 20.0), 30.0);
+        assert_eq!(
+            app.stroke_scratch.as_ref().map(|(id, _)| *id),
+            Some(first_id)
+        );
+        app.dispatch(AppCommand::SelectLayer(first_id));
+        assert!(
+            app.stroke_scratch.is_some(),
+            "re-selecting the active layer is a no-op and keeps the scratch"
+        );
+        app.dispatch(AppCommand::SelectLayer(second_id));
+        assert!(
+            app.stroke_scratch.is_none(),
+            "SelectLayer to another layer clears stroke_scratch"
+        );
+        assert_eq!(app.document.active, second_id);
+    }
 }
 
 mod craft_choice_tests {
