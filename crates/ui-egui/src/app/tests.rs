@@ -1647,7 +1647,7 @@ mod incremental_undo_tests {
     }
 
     #[test]
-    fn undo_redo_and_select_layer_clear_stroke_scratch() {
+    fn undo_redo_select_layer_and_clear_clear_stroke_band() {
         use crate::app::commands::AppCommand;
 
         let mut app = make();
@@ -1660,26 +1660,26 @@ mod incremental_undo_tests {
 
         let ctx = egui::Context::default();
         paint_line(&mut app, &ctx);
-        assert!(app.stroke_scratch.is_none());
+        assert!(app.stroke_band.is_none());
 
         let h = app.canvas.height as f32;
         let cx = app.canvas.width as f32 / 2.0;
 
         app.begin_stroke((cx - 20.0, h / 2.0), 10.0);
-        assert!(app.stroke_scratch.is_some());
+        assert!(app.stroke_band.is_some());
         app.dispatch(AppCommand::Undo);
         assert!(
-            app.stroke_scratch.is_none(),
-            "undo during an active stroke clears stroke_scratch"
+            app.stroke_band.is_none(),
+            "undo during an active stroke clears stroke_band"
         );
 
         assert!(app.history.can_redo());
         app.begin_stroke((cx - 20.0, h / 2.0 + 20.0), 20.0);
-        assert!(app.stroke_scratch.is_some());
+        assert!(app.stroke_band.is_some());
         app.dispatch(AppCommand::Redo);
         assert!(
-            app.stroke_scratch.is_none(),
-            "redo during an active stroke clears stroke_scratch"
+            app.stroke_band.is_none(),
+            "redo during an active stroke clears stroke_band"
         );
 
         let first_id = app.document.active;
@@ -1689,21 +1689,115 @@ mod incremental_undo_tests {
         app.dispatch(AppCommand::SelectLayer(first_id));
 
         app.begin_stroke((cx - 20.0, h / 2.0 - 20.0), 30.0);
-        assert_eq!(
-            app.stroke_scratch.as_ref().map(|(id, _)| *id),
-            Some(first_id)
-        );
+        assert_eq!(app.stroke_band.as_ref().map(|(id, _)| *id), Some(first_id));
         app.dispatch(AppCommand::SelectLayer(first_id));
         assert!(
-            app.stroke_scratch.is_some(),
-            "re-selecting the active layer is a no-op and keeps the scratch"
+            app.stroke_band.is_some(),
+            "re-selecting the active layer is a no-op and keeps the band"
         );
         app.dispatch(AppCommand::SelectLayer(second_id));
         assert!(
-            app.stroke_scratch.is_none(),
-            "SelectLayer to another layer clears stroke_scratch"
+            app.stroke_band.is_none(),
+            "SelectLayer to another layer clears stroke_band"
         );
         assert_eq!(app.document.active, second_id);
+
+        app.begin_stroke((cx - 20.0, h / 2.0 + 40.0), 40.0);
+        assert!(app.stroke_band.is_some());
+        app.dispatch(AppCommand::ClearCanvas);
+        assert!(
+            app.stroke_band.is_none(),
+            "ClearCanvas during an active stroke clears stroke_band"
+        );
+    }
+
+    #[test]
+    fn interactive_band_stroke_matches_dense_session_across_bands_and_undo_redo() {
+        use crate::app::commands::AppCommand;
+        use crita_brush_engine::ColorSmudgeParams;
+
+        for engine in ["defaultbrush", "colorsmudge"] {
+            let mut app = make();
+            app.tool = Tool::Brush;
+            app.pressure_sim = 100.0;
+            if engine == "colorsmudge" {
+                app.tools.engine_id = "colorsmudge".to_owned();
+                app.tools.colorsmudge = Some(ColorSmudgeParams {
+                    krita_engine: true,
+                    use_new_engine: true,
+                    color: Rgba::rgb(0.2, 0.75, 0.3),
+                    ..ColorSmudgeParams::default()
+                });
+            }
+            let mut draft = app.tools.brush.clone();
+            draft.size = 40.0;
+            draft.stabilization = Stabilization::off();
+            app.tools.set_brush(draft);
+            app.brush_editor.opts = app.tools.brush.clone();
+            app.sync_tools_color();
+
+            let lidx = app.document.active_index();
+            let base_layer = app.document.layers[lidx].image.to_dense();
+            let mut ref_dense = Image::new(base_layer.width, base_layer.height, Rgba::TRANSPARENT);
+            ref_dense.data.copy_from_slice(&base_layer.data);
+
+            let op = app.current_brush();
+            let smoothing = app.physical_smoothing();
+            let ctx = egui::Context::default();
+            let (x0, y0) = (70.0f32, 60.0f32);
+            let (x1, y1) = (x0 + 520.0, y0 + 780.0);
+            app.begin_stroke((x0, y0), 0.0);
+            for i in 1..=32 {
+                let t = i as f32 / 32.0;
+                let wobble = ((i % 3) as f32 - 1.0) * 12.0;
+                app.continue_stroke(
+                    (x0 + (x1 - x0) * t + wobble, y0 + (y1 - y0) * t),
+                    i as f64 * 16.0,
+                );
+            }
+            app.end_stroke(&ctx);
+            assert!(app.stroke_band.is_none());
+
+            let points = app
+                .live_stroke
+                .as_ref()
+                .expect("finished stroke becomes live stroke")
+                .points
+                .clone();
+            let mut session = crita_brush_engine::StrokeSession::new(op, smoothing);
+            for &p in &points {
+                session.point(&mut ref_dense, p);
+            }
+            session.finish(&mut ref_dense);
+
+            let painted_layer = app.document.layers[lidx].image.to_dense();
+            for (i, (got, want)) in painted_layer.data.iter().zip(&ref_dense.data).enumerate() {
+                assert!(
+                    got.r.to_bits() == want.r.to_bits()
+                        && got.g.to_bits() == want.g.to_bits()
+                        && got.b.to_bits() == want.b.to_bits()
+                        && got.a.to_bits() == want.a.to_bits(),
+                    "{engine} band stroke differs from dense session at pixel {i}: {got:?} vs {want:?}"
+                );
+            }
+            assert!(
+                painted_layer.data != base_layer.data,
+                "{engine} painted pixels"
+            );
+
+            app.dispatch(AppCommand::Undo);
+            let after_undo = app.document.layers[lidx].image.to_dense();
+            assert_eq!(
+                after_undo.data, base_layer.data,
+                "{engine} undo across band tiles restores exact pixels"
+            );
+            app.dispatch(AppCommand::Redo);
+            let after_redo = app.document.layers[lidx].image.to_dense();
+            assert_eq!(
+                after_redo.data, painted_layer.data,
+                "{engine} redo restores exact pixels"
+            );
+        }
     }
 }
 
@@ -4067,6 +4161,32 @@ mod a4_pipeline_bench {
         });
         println!("  DuplicateLayer CoW (duplicated_with only, 0 memcpy) ms = {cow_ms:.4}");
         println!("  DuplicateLayer AppCommand (incl. full display recompose)  ms = {cmd_ms:.3}");
+
+        // BandScratch staging RAM vs full-canvas dense staging (ADR-0029 Phase 2.5).
+        {
+            use crita_brush_engine::BandScratch;
+            let dense_layer_mib = (W * H * std::mem::size_of::<crita_brush_engine::Rgba>()) as f64
+                / (1024.0 * 1024.0);
+            let lidx_idx = 4usize;
+            let mut band = BandScratch::new(W, H);
+            let r = (120.0f32).ceil() as i32 + 5;
+            band.prepare(&mut app.document.layers[lidx_idx].image, 1000 - r, 1000 + r);
+            let dab_band_mib = band.allocated_bytes() as f64 / (1024.0 * 1024.0);
+            let mut peak_bytes = band.allocated_bytes();
+            let mut y = 100i32;
+            while y < H as i32 - 100 {
+                band.prepare(&mut app.document.layers[lidx_idx].image, y - r, y + r);
+                peak_bytes = peak_bytes.max(band.allocated_bytes());
+                y += 32;
+            }
+            let diag_peak_mib = peak_bytes as f64 / (1024.0 * 1024.0);
+            println!(
+                "  BandScratch RAM (240px dab band)                = {dab_band_mib:.2} MiB vs dense A4 {dense_layer_mib:.2} MiB"
+            );
+            println!(
+                "  BandScratch RAM (A4 diagonal stroke peak)       = {diag_peak_mib:.2} MiB vs dense A4 {dense_layer_mib:.2} MiB"
+            );
+        }
 
         // Full-dirty vs single-128px-tile dirty GPU upload timing on SparseImage layers.
         if let Some((device, queue)) = init_bench_gpu() {

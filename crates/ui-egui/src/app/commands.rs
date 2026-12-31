@@ -114,7 +114,7 @@ impl CritaApp {
                 if self.document.layer(id).is_some() && self.document.active != id {
                     self.stroke = None;
                     self.stroke_recorder = None;
-                    self.stroke_scratch = None;
+                    self.stroke_band = None;
                     self.document.active = id;
                 }
             }
@@ -363,7 +363,7 @@ impl CritaApp {
         self.live_stroke = None;
         self.stroke = None;
         self.stroke_recorder = None;
-        self.stroke_scratch = None;
+        self.stroke_band = None;
         if let Some(d) = self.history.undo(&mut self.document) {
             self.apply_history_dirty(d);
         }
@@ -373,7 +373,7 @@ impl CritaApp {
         self.live_stroke = None;
         self.stroke = None;
         self.stroke_recorder = None;
-        self.stroke_scratch = None;
+        self.stroke_band = None;
         if let Some(d) = self.history.redo(&mut self.document) {
             self.apply_history_dirty(d);
         }
@@ -399,7 +399,7 @@ impl CritaApp {
         self.stroke = None;
         self.live_stroke = None;
         self.stroke_recorder = None;
-        self.stroke_scratch = None;
+        self.stroke_band = None;
         let lid = self.document.active;
         let full = self.document.full_rect();
         if let Some(patch) =

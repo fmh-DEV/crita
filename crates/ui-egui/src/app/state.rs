@@ -17,7 +17,7 @@ use crita_brush_engine::{
     Image, PaintOp, PenSample, PixelBrushParams, Rgba, StrokeSample, StrokeSession, Surface,
     TipType,
 };
-use crita_engine::{max_scatter_reach_px, History, LiveStroke, TileCapture, ToolState};
+use crita_engine::{max_scatter_reach_px, History, LiveStroke, SparseTileCapture, ToolState};
 use crita_input::TabletSample;
 use eframe::egui;
 
@@ -148,12 +148,13 @@ pub struct CritaApp {
     /// Unified document undo/redo history (`TilePatch` strokes and reversible
     /// layer tree edits; `SetBrush` slider changes never enter it, ADR-0028 §3).
     pub(crate) history: History,
-    /// Per-stroke `before` tile backup accumulator over `canvas`.
-    pub(crate) stroke_recorder: Option<TileCapture>,
-    /// Dense staging buffer for the active layer during an in-progress stroke
-    /// (ADR-0029 Phase 2): brush kernels paint at native `Image` slice speed,
-    /// then dirty rects are written back into the layer `SparseImage`.
-    pub(crate) stroke_scratch: Option<(crita_engine::LayerId, Image)>,
+    /// Per-stroke sparse `before` tile backup accumulator over the active layer.
+    pub(crate) stroke_recorder: Option<SparseTileCapture>,
+    /// Sliding 128-row-aligned band staging for the active layer during an
+    /// in-progress stroke (ADR-0029 Phase 2.5): brush kernels paint on native
+    /// `Image` slices inside `BandScratch` without a full-canvas `to_dense()`,
+    /// flushing dirty rows back into the layer `SparseImage` per segment.
+    pub(crate) stroke_band: Option<(crita_engine::LayerId, crita_brush_engine::BandScratch)>,
 
     /// Physical scale factor (Retina/HiDPI): canvas dimensions are multiplied
     /// by this, pointer coordinates are divided by it (golden rule 3: the
@@ -375,7 +376,7 @@ impl CritaApp {
             tools,
             history: History::default(),
             stroke_recorder: None,
-            stroke_scratch: None,
+            stroke_band: None,
             pixels_per_point,
             doc,
             canvas_scale: pixels_per_point,
@@ -579,7 +580,7 @@ impl CritaApp {
         self.history.clear();
         self.stroke = None;
         self.live_stroke = None;
-        self.stroke_scratch = None;
+        self.stroke_band = None;
         self.last_pos = None;
         self.stroke_sample = None;
         self.canvas_damage.mark_all(self.physical_size());

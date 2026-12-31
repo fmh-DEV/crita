@@ -127,9 +127,10 @@ the current scope. Open questions live in docs/decisions/ (ADRs).
   photo-editor flows or render shortcuts. Rule of thumb: "the artist sees it
   on the pixel?" → Krita/Crita-native; "Rust systems plumbing?" → PhotoCraft.
 - Document/Layers/Undo/Save (ADR-0028): layer storage is sparse CoW 128-px
-  `SparseImage` (ADR-0029 Phase 2); paint runs on a stroke-local dense `Image`
-  staging scratch (`stroke_scratch`, keeps `row_mut` slice fast path) written
-  back over dirty rects; undo/redo stores 128-px `TilePatch` before/after
+  `SparseImage` (ADR-0029 Phase 2); paint runs on a stroke-local 128-row-aligned
+  `BandScratch`/`BandSurface` staging band (`stroke_band` keyed by `LayerId`,
+  keeps `row_mut` slice fast path without full-canvas `to_dense()`) flushed back
+  over dirty rows per segment; undo/redo stores 128-px `TilePatch` before/after
   snapshots applied to `SparseImage`
   with `max_scatter_reach_px` capture bound, in one `History` journal (undo +
   redo) for DOCUMENT edits only (never `SetBrush` sliders, never replay
