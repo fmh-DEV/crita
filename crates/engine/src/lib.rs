@@ -21,7 +21,8 @@ pub use live_stroke::LiveStroke;
 pub use sparse_image::SparseImage;
 mod tile_patch;
 pub use tile_patch::{
-    max_scatter_reach_px, Rect, Rect as UndoRect, Tile, TileCapture, TilePatch, TILE,
+    max_scatter_reach_px, Rect, Rect as UndoRect, SparseTileCapture, Tile, TileCapture, TilePatch,
+    TILE,
 };
 
 use crita_brush_engine::{

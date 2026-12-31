@@ -47,7 +47,7 @@ pub use sensors::{
     CurveMode, CurveOption, MirrorOption, SensorData, SensorId, SensorInput, StrokeMetrics,
     ValueComponents,
 };
-pub use sparse::{SparseImage, SPARSE_TILE_SIZE};
+pub use sparse::{BandScratch, BandSurface, SparseImage, SPARSE_TILE_SIZE};
 pub use stabilization::{Stabilization, StabilizationFilter, StabilizationMode, StrokeSample};
 pub use stroke::{finish_smoothed, paint_smoothed, StrokeCommand, StrokeSession};
 pub use surface::{Image, Rgba, SampleMode, Surface};

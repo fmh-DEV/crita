@@ -288,9 +288,11 @@ pub(super) fn paint_wash_span<S: ?Sized + Surface>(
     }
     // Upload changed pixels: one row slice at a time when available.
     if !out.is_empty() {
-        if let Some((slice, stride)) = surface.rows_mut(0, surface.height()) {
+        let min_y = out.iter().map(|&(_, y, _)| y).min().unwrap_or(0);
+        let max_y = out.iter().map(|&(_, y, _)| y).max().unwrap_or(0);
+        if let Some((slice, stride)) = surface.rows_mut(min_y, max_y + 1) {
             for &(ux, uy, c) in out.iter() {
-                slice[uy * stride + ux] = c;
+                slice[(uy - min_y) * stride + ux] = c;
             }
         } else {
             for &(ux, uy, c) in out.iter() {

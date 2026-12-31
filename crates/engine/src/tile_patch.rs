@@ -527,6 +527,49 @@ impl TilePatch {
         Self::from_maps(img, entries.to_vec())
     }
 
+    /// Sparse counterpart of [`TilePatch::from_before_entries`]: `after` tiles
+    /// are read from `SparseImage` and stored as `None` when the tile is absent
+    /// or all-zero, so restore uses `remove_tile` instead of zeroing allocations.
+    pub fn from_before_entries_sparse(
+        img: &SparseImage,
+        entries: Vec<(usize, Option<Tile>)>,
+    ) -> Self {
+        let (w, h) = (img.width(), img.height());
+        let tw = w.div_ceil(TILE as usize);
+        let th = h.div_ceil(TILE as usize);
+        let mut keys = Vec::with_capacity(entries.len());
+        let mut before = Vec::with_capacity(entries.len());
+        let mut after = Vec::with_capacity(entries.len());
+        let mut bounds = Rect::EMPTY;
+        for (k, orig) in entries {
+            if tw == 0 || k >= tw * th {
+                continue;
+            }
+            let (tx, ty) = ((k % tw) as u32, (k / tw) as u32);
+            let aft = if !img.has_tile(tx, ty) {
+                None
+            } else {
+                let t = Tile::read_from_sparse(img, k, tw);
+                if tile_is_all_zero(&t) {
+                    None
+                } else {
+                    Some(t)
+                }
+            };
+            keys.push(k);
+            before.push(orig);
+            after.push(aft);
+            bounds = bounds.union(tile_rect(w, h, tw, k));
+        }
+        Self {
+            tw,
+            keys,
+            before,
+            after,
+            bounds,
+        }
+    }
+
     pub fn from_maps(img: &Image, entries: Vec<(usize, Option<Tile>)>) -> Self {
         let tw = img.width.div_ceil(TILE as usize);
         let mut keys = Vec::with_capacity(entries.len());
@@ -644,6 +687,111 @@ impl TileCapture {
             before,
             after,
             bounds: self.bounds,
+        }))
+    }
+}
+
+/// Accumulates pristine `before` tiles from a `SparseImage` layer BEFORE
+/// segments paint. Absent tiles are stored as `None` (no 256 KiB zero-tile
+/// allocation per blank tile).
+#[derive(Clone, Debug, Default)]
+pub struct SparseTileCapture {
+    tw: usize,
+    tiles: BTreeMap<usize, Option<Tile>>,
+    bounds: Rect,
+}
+
+impl SparseTileCapture {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Saves any tile overlapping `rect` not yet backed up. Must run BEFORE
+    /// painting on `rect`.
+    pub fn capture(&mut self, img: &SparseImage, rect: Rect) {
+        let (w, h) = (img.width(), img.height());
+        if w == 0 || h == 0 {
+            return;
+        }
+        let tw = w.div_ceil(TILE as usize);
+        self.tw = tw;
+        let r = rect.clamp_to(w as i32, h as i32);
+        if r.is_empty() {
+            return;
+        }
+        let tx0 = r.min[0].div_euclid(TILE);
+        let tx1 = r.max[0].div_euclid(TILE);
+        let ty0 = r.min[1].div_euclid(TILE);
+        let ty1 = r.max[1].div_euclid(TILE);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let key = ty as usize * tw + tx as usize;
+                if self.tiles.contains_key(&key) {
+                    continue;
+                }
+                let entry = if img.has_tile(tx as u32, ty as u32) {
+                    Some(Tile::read_from_sparse(img, key, tw))
+                } else {
+                    None
+                };
+                self.bounds = self.bounds.union(tile_rect(w, h, tw, key));
+                self.tiles.insert(key, entry);
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    pub fn into_before_entries(self) -> Vec<(usize, Option<Tile>)> {
+        self.tiles.into_iter().collect()
+    }
+
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    /// Builds the stroke's `TilePatch` over `SparseImage`: `before` from the
+    /// saved `Option<Tile>` originals and `after` as `None` for tiles now absent
+    /// or all-zero (preserving exact undo/redo tile allocation).
+    pub fn finish_patch(self, img: &SparseImage) -> Option<Arc<TilePatch>> {
+        if self.tiles.is_empty() {
+            return None;
+        }
+        let (w, h) = (img.width(), img.height());
+        let tw = w.div_ceil(TILE as usize);
+        let th = h.div_ceil(TILE as usize);
+        let mut keys = Vec::with_capacity(self.tiles.len());
+        let mut before = Vec::with_capacity(self.tiles.len());
+        let mut after = Vec::with_capacity(self.tiles.len());
+        let mut bounds = Rect::EMPTY;
+        for (k, orig) in self.tiles {
+            if tw == 0 || k >= tw * th {
+                continue;
+            }
+            let (tx, ty) = ((k % tw) as u32, (k / tw) as u32);
+            let aft = if !img.has_tile(tx, ty) {
+                None
+            } else {
+                let t = Tile::read_from_sparse(img, k, tw);
+                if tile_is_all_zero(&t) {
+                    None
+                } else {
+                    Some(t)
+                }
+            };
+            keys.push(k);
+            before.push(orig);
+            after.push(aft);
+            bounds = bounds.union(tile_rect(w, h, tw, k));
+        }
+        Some(Arc::new(TilePatch {
+            tw,
+            keys,
+            before,
+            after,
+            bounds,
         }))
     }
 }
@@ -778,6 +926,48 @@ mod tests {
 
         assert!(empty_target.remove_tile(1, 0));
         assert!(!empty_target.remove_tile(1, 0));
+    }
+
+    #[test]
+    fn sparse_tile_capture_keeps_absent_none_and_undo_redo_exact() {
+        let mut img = SparseImage::new(300, 200);
+        img.set_pixel(10, 10, Rgba::rgb(0.4, 0.2, 0.6)); // only tile (0,0) resident
+        let before_dense = img.to_dense().data;
+        let mut cap = SparseTileCapture::new();
+        assert!(cap.is_empty());
+        cap.capture(&img, Rect::new([0, 0], [299, 199]));
+        let entries = cap.clone().into_before_entries();
+        assert_eq!(entries.len(), 3 * 2);
+        assert!(entries.iter().filter(|(_, t)| t.is_none()).count() >= 4);
+
+        // Paint into previously absent tiles AND erase the originally painted one.
+        img.set_pixel(200, 150, Rgba::rgb(1.0, 0.5, 0.2)); // tile (1,1) was None
+        img.remove_tile(0, 0);
+        let painted_dense = img.to_dense().data;
+
+        let patch = cap.finish_patch(&img).unwrap();
+        patch.restore_before_sparse(&mut img);
+        assert_eq!(img.to_dense().data, before_dense);
+        assert!(!img.has_tile(1, 1), "absent-before tile removed on undo");
+        assert!(img.has_tile(0, 0));
+
+        patch.restore_after_sparse(&mut img);
+        assert_eq!(img.to_dense().data, painted_dense);
+        assert!(img.has_tile(1, 1));
+        assert!(!img.has_tile(0, 0), "removed tile stays absent on redo");
+
+        // Re-capturing does not overwrite the original None with a painted tile.
+        let mut cap2 = SparseTileCapture::new();
+        cap2.capture(&img, Rect::new([128, 128], [255, 255]));
+        let orig_at_200 = img.get(200, 150);
+        img.remove_tile(1, 1);
+        cap2.capture(&img, Rect::new([128, 128], [255, 255]));
+        img.set_pixel(130, 130, Rgba::WHITE);
+        let p2 = cap2.finish_patch(&img).unwrap();
+        p2.restore_before_sparse(&mut img);
+        assert!(img.has_tile(1, 1));
+        assert_eq!(img.get(200, 150), orig_at_200);
+        assert_eq!(img.get(130, 130), Rgba::TRANSPARENT);
     }
 
     #[test]
