@@ -88,7 +88,7 @@ impl BrushEditor {
         ));
         let image = || self.current_tip_preview();
         ui.vertical_centered(|ui| {
-            Picture::new("", 0xC71A7B5, &image)
+            Picture::new("", 0xC71A7B5, image)
                 .revision(revision)
                 .extent(PictureSize::Thumb(ThumbSize::Large))
                 .show(ui);
