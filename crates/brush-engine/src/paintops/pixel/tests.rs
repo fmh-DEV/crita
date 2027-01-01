@@ -208,14 +208,52 @@ mod core_tests {
     }
 
     #[test]
-    fn auto_spacing_ignores_the_spacing_option_value() {
-        // Krita: com autoSpacingActive o valor da opção Spacing não multiplica.
+    fn auto_spacing_multiplies_extra_scale_from_spacing_option() {
+        // kis_paintop_utils.cpp:23-24,42 — calcAutoSpacing is computed first and
+        // `spacing *= extraScale` multiplies it afterwards (also in auto mode).
         let mut p = PixelBrushParams::default();
         auto(&mut p, 64.0, 1.0, 1.0);
-        assert_eq!(
-            effective_spacing_px(&p, 1.0, 1.0),
-            effective_spacing_px(&p, 1.0, 4.0)
+        assert_eq!(effective_spacing_px(&p, 1.0, 1.0), (8.0, 8.0));
+        assert_eq!(effective_spacing_px(&p, 1.0, 4.0), (32.0, 32.0));
+    }
+
+    #[test]
+    fn spacing_for_applies_spacing_option_extra_scale_on_auto_spacing() {
+        use crate::sensors::{CurveOption, SensorInput, StrokeMetrics};
+        let mut p = PixelBrushParams {
+            size: 100.0,
+            spacing: 0.1,
+            ..PixelBrushParams::default()
+        };
+        auto(&mut p, 100.0, 0.32, 1.0);
+        p.tip.auto_spacing_coeff = 0.63;
+        p.spacing_option = CurveOption::new("Spacing");
+        p.spacing_option.is_checked = true;
+        p.spacing_option.use_curve = false;
+        p.spacing_option.strength = 0.5;
+        p.spacing_option.strength_min = 0.5;
+        p.spacing_option.strength_max = 0.5;
+        let mut metrics = StrokeMetrics::new(1);
+        let input: SensorInput = metrics.register_dab(&crate::PenSample::mouse(0.0, 0.0));
+        let dyn_ = dynamics(&p, &input, &mut metrics);
+        let extra = option_scale(&p.spacing_option, &input, &metrics);
+        let (sx, sy) = spacing_for(&p, &dyn_, &input, &metrics);
+        let base_x = auto_spacing_coeff(100.0, 0.63);
+        let base_y = auto_spacing_coeff(100.0 * dyn_.geometry.ratio, 0.63);
+        assert!(
+            (sx - base_x * extra).abs() < 1e-4,
+            "sx={sx} vs {}",
+            base_x * extra
         );
+        assert!(
+            (sy - base_y * extra).abs() < 1e-4,
+            "sy={sy} vs {}",
+            base_y * extra
+        );
+        // With spacing_option unchecked, extraScale = 1.0 (kis_paintop_plugin_utils.h:59).
+        p.spacing_option.is_checked = false;
+        let (sx_off, sy_off) = spacing_for(&p, &dyn_, &input, &metrics);
+        assert!((sx_off - base_x).abs() < 1e-4 && (sy_off - base_y).abs() < 1e-4);
     }
 
     // ---- A/B/C coverage: composição em espaçamento denso e realocação ----

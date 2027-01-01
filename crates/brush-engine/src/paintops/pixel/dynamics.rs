@@ -130,9 +130,12 @@ pub(crate) fn effective_spacing_px_ratio_rot(
     } else {
         None
     };
+    // Krita `KisPaintOpUtils::effectiveSpacing` (kis_paintop_utils.cpp:23-24, 42):
+    // under `autoSpacing` the base step is calcAutoSpacing(d, coeff) (the base
+    // `spacing` value does not multiply it), and `extraScale` =
+    // spacingOption->apply(pi) multiplies AFTERWARDS (`spacing *= extraScale`),
+    // just as it does on the non-auto branch below.
     let (wx_doc, wy_doc) = if let Some(short_frac) = bitmap_aspect {
-        // Pre-rotation tip extents: long axis = full diameter, short axis =
-        // diameter * (short/long), the dynamic Ratio squeezing the vertical.
         let (w0, h0) = if params.sampled.bitmap.width >= params.sampled.bitmap.height {
             (width_doc, width_doc * short_frac * ratio.clamp(0.0, 1.0))
         } else {
@@ -148,11 +151,9 @@ pub(crate) fn effective_spacing_px_ratio_rot(
         (width_doc, width_doc * ratio.clamp(0.0, 1.0))
     };
     let (base_x, base_y) = if params.tip.auto_spacing {
-        // Krita: em auto spacing o valor da opção Spacing não se aplica
-        // (`calcAutoSpacing` já devolve a distância em px de documento).
         (
-            auto_spacing_coeff(wx_doc, params.tip.auto_spacing_coeff),
-            auto_spacing_coeff(wy_doc, params.tip.auto_spacing_coeff),
+            auto_spacing_coeff(wx_doc, params.tip.auto_spacing_coeff) * spacing_val,
+            auto_spacing_coeff(wy_doc, params.tip.auto_spacing_coeff) * spacing_val,
         )
     } else {
         (
