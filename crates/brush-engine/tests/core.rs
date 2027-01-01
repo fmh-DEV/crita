@@ -1107,6 +1107,7 @@ fn paintop_ids_batem_com_krita() {
     // os ids do registry são os paintopids dos presets .kpp (ADR-0002)
     assert!(factory_for("defaultbrush").is_some());
     assert!(factory_for("colorsmudge").is_some());
+    assert!(factory_for("deformbrush").is_some());
     assert!(
         factory_for("mypaintbrush").is_none(),
         "engine ainda não portada"

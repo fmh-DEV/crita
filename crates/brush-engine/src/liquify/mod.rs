@@ -18,3 +18,4 @@ mod tests;
 pub use field::{apply_liquify_dab, DisplacementField, FIELD_CELL_SIZE, FIELD_TILE_NODES};
 pub use params::{LiquifyMode, LiquifyParams, ResampleFilter};
 pub use resample::resample_rect;
+pub(crate) use resample::resample_rect_into_surface;

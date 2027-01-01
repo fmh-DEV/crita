@@ -14,9 +14,11 @@
 //!   - `pixel`       — defaultpaintops (KisBrushOp)          [portado]
 //!   - `colorsmudge` — colorsmudge (KisColorSmudgeOp): Mask, MaskLegacy, LightnessMap
 //!     e Stamp portados + OverlayMode (`MergedPaint`); ver ADR-0027
+//!   - `deformbrush` — deform / Liquify em campo de deslocamento (ADR-0030) [core]
 //!   - mypaint, sketch, spray...                              [a portar]
 
 pub mod colorsmudge;
+pub mod deform;
 pub mod pixel;
 pub mod shared;
 
@@ -27,6 +29,7 @@ pub use colorsmudge::{
     ColorSmudgeBrush, ColorSmudgeCurves, ColorSmudgeParams, OverlayProjectionProvider,
     PaintThicknessMode, SmudgeMode,
 };
+pub use deform::DeformBrush;
 pub use pixel::{
     Airbrush, AutoMix, ColorDynamics, PaintingMode, PixelBrush, PixelBrushParams, PrecisionMode,
     SourceMode, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
@@ -81,7 +84,7 @@ pub struct PaintOpFactory {
 
 /// Todas as engines registradas, na ordem de exibição da UI.
 pub fn registry() -> &'static [PaintOpFactory] {
-    &[pixel::FACTORY, colorsmudge::FACTORY]
+    &[pixel::FACTORY, colorsmudge::FACTORY, deform::FACTORY]
 }
 
 /// Resolve o `paintopid` de um preset. `None` = engine ainda não portada —

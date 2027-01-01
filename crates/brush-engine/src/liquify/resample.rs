@@ -310,3 +310,72 @@ pub(crate) fn resample_rect_inner(
     }
     apply_patches(dst, patches);
 }
+
+/// Resamples `src` through `field` straight into a `Surface` over the tiles
+/// intersecting `rect`, reusing the exact `compute_tile` kernel (no destination
+/// read, no intermediate `SparseImage` allocation).
+pub(crate) fn resample_rect_into_surface(
+    src: &SparseImage,
+    field: &DisplacementField,
+    dst: &mut dyn crate::surface::Surface,
+    rect: [i32; 4],
+    filter: ResampleFilter,
+    editing_bounds: Option<[i32; 4]>,
+) {
+    let w = src.width().min(dst.width()) as i32;
+    let h = src.height().min(dst.height()) as i32;
+    let x0 = rect[0].clamp(0, w);
+    let y0 = rect[1].clamp(0, h);
+    let x1 = rect[2].clamp(0, w);
+    let y1 = rect[3].clamp(0, h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let tx0 = x0 as usize / SPARSE_TILE_SIZE;
+    let tx1 = (x1 as usize - 1) / SPARSE_TILE_SIZE;
+    let ty0 = y0 as usize / SPARSE_TILE_SIZE;
+    let ty1 = (y1 as usize - 1) / SPARSE_TILE_SIZE;
+
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let (_, _, patch) =
+                compute_tile(src, field, tx as u32, ty as u32, filter, editing_bounds);
+            let base_x = tx * SPARSE_TILE_SIZE;
+            let base_y = ty * SPARSE_TILE_SIZE;
+            let cw = SPARSE_TILE_SIZE
+                .min(src.width() - base_x)
+                .min(dst.width() - base_x);
+            let rh = SPARSE_TILE_SIZE
+                .min(src.height() - base_y)
+                .min(dst.height() - base_y);
+            match patch {
+                Some((cols, _, pixels)) => {
+                    for r in 0..rh {
+                        let src_row = r * cols;
+                        let dy = base_y + r;
+                        if let Some(row) = dst.row_mut(dy) {
+                            row[base_x..base_x + cw]
+                                .copy_from_slice(&pixels[src_row..src_row + cw]);
+                        } else {
+                            for (c, &px) in pixels[src_row..src_row + cw].iter().enumerate() {
+                                dst.set_pixel(base_x + c, dy, px);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for r in 0..rh {
+                        let dy = base_y + r;
+                        if let Some(row) = dst.row_mut(dy) {
+                            row[base_x..base_x + cw].fill(Rgba::TRANSPARENT);
+                        } else {
+                            for c in 0..cw {
+                                dst.set_pixel(base_x + c, dy, Rgba::TRANSPARENT);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
