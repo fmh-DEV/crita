@@ -13,6 +13,7 @@ pub mod blend;
 pub mod color;
 pub mod composite;
 pub mod curve;
+pub mod liquify;
 pub mod mask;
 pub mod paintops;
 pub mod pen;
@@ -30,6 +31,10 @@ pub use color::spectral::spectral_mix;
 pub use color::{mix_colors, mix_colors_stable, ColorGradient, ColorMixMode, GradientStop};
 pub use composite::{BlendCategory, BrushCompositeOp};
 pub use curve::{CubicCurve, CurvePoint};
+pub use liquify::{
+    apply_liquify_dab, resample_rect, DisplacementField, LiquifyMode, LiquifyParams,
+    ResampleFilter, FIELD_CELL_SIZE, FIELD_TILE_NODES,
+};
 pub use mask::{
     dab_bounds, dab_grid_bounds, dab_mask_size, AutoBrushMask, BrushTip, DabGeometry, MaskType,
     TipShape,
