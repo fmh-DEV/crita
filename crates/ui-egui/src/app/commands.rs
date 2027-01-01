@@ -108,10 +108,17 @@ impl CritaApp {
             AppCommand::Undo => self.undo(),
             AppCommand::Redo => self.redo(),
             AppCommand::ClearCanvas => self.clear_canvas(),
-            AppCommand::SelectTool(tool) => self.tool = tool,
+            AppCommand::SelectTool(tool) => {
+                if self.tool == Tool::Brush && tool != Tool::Brush && self.liquify_session.is_some()
+                {
+                    self.commit_liquify_session();
+                }
+                self.tool = tool;
+            }
             AppCommand::TogglePanel(id) => self.toggle_panel(&id),
             AppCommand::SelectLayer(id) => {
                 if self.document.layer(id).is_some() && self.document.active != id {
+                    self.commit_liquify_session();
                     self.stroke = None;
                     self.stroke_recorder = None;
                     self.stroke_band = None;
@@ -360,6 +367,9 @@ impl CritaApp {
     }
 
     fn undo(&mut self) {
+        if self.liquify_session.is_some() {
+            self.commit_liquify_session();
+        }
         self.live_stroke = None;
         self.stroke = None;
         self.stroke_recorder = None;
@@ -370,6 +380,9 @@ impl CritaApp {
     }
 
     fn redo(&mut self) {
+        if self.liquify_session.is_some() {
+            self.commit_liquify_session();
+        }
         self.live_stroke = None;
         self.stroke = None;
         self.stroke_recorder = None;
@@ -396,6 +409,7 @@ impl CritaApp {
             self.doc_io.status = Some(crate::i18n::t("Layer is locked"));
             return;
         }
+        self.cancel_liquify_session();
         self.stroke = None;
         self.live_stroke = None;
         self.stroke_recorder = None;

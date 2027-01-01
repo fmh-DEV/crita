@@ -73,5 +73,6 @@ mod command_tests;
 mod core_shell;
 mod layers_merge_review;
 mod layers_stack;
+mod liquify;
 mod strokes_undo;
 mod tools_ui;

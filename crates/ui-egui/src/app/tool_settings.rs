@@ -2,6 +2,8 @@
 //! Tool-only UI; no document `History` writes (SetBrush is tool state).
 
 use super::commands::AppCommand;
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Props as _, Show as _};
 use eframe::egui;
 
 use super::{CritaApp, DocPreset};
@@ -74,7 +76,118 @@ impl CritaApp {
         self.reactivate_colorsmudge_gates(gates);
     }
 
+    fn liquify_settings_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::i18n::t;
+        use crate::widgets::{checkbox_sm, select, slider_f32_unit, Unit};
+        use crita_brush_engine::LiquifyMode;
+
+        ui.add_space(4.0);
+        ui.label(crate::i18n::t("Liquify"));
+        ui.separator();
+
+        ui.label(t("Size"));
+        slider_f32_unit(
+            ui,
+            &mut self.tools.liquify.size,
+            1.0..=1000.0,
+            t("Size"),
+            Unit::Px,
+            0,
+            false,
+            true,
+        );
+
+        ui.label(t("Mode"));
+        let mode_options = [
+            (LiquifyMode::Push, t("Push")),
+            (LiquifyMode::Expand, t("Expand")),
+            (LiquifyMode::Pinch, t("Pinch")),
+            (LiquifyMode::PushLeft, t("PushLeft")),
+            (LiquifyMode::PushRight, t("PushRight")),
+            (LiquifyMode::TwirlCw, t("TwirlCw")),
+            (LiquifyMode::TwirlCcw, t("TwirlCcw")),
+            (LiquifyMode::Reconstruct, t("Reconstruct")),
+            (LiquifyMode::Smooth, t("Smooth")),
+        ];
+        select(
+            ui,
+            &mut self.tools.liquify.mode,
+            &mode_options,
+            "liquify_mode",
+        );
+
+        ui.label(t("Strength"));
+        ui.horizontal(|ui| {
+            slider_f32_unit(
+                ui,
+                &mut self.tools.liquify.strength,
+                0.0..=100.0,
+                t("Strength"),
+                Unit::Percent,
+                0,
+                false,
+                true,
+            );
+            checkbox_sm(
+                ui,
+                &mut self.tools.liquify.strength_option.is_checked,
+                t("Pressure"),
+            );
+        });
+        ui.label(t("Hardness"));
+        slider_f32_unit(
+            ui,
+            &mut self.tools.liquify.hardness,
+            0.0..=100.0,
+            t("Hardness"),
+            Unit::Percent,
+            0,
+            false,
+            true,
+        );
+
+        checkbox_sm(
+            ui,
+            &mut self.tools.liquify.anti_aliasing,
+            t("Anti-aliasing"),
+        );
+        checkbox_sm(
+            ui,
+            &mut self.tools.liquify.only_refer_to_editing_area,
+            t("Only refer to editing area"),
+        );
+
+        let session_open = self.liquify_session.is_some();
+        ui.horizontal(|ui| {
+            if Button::new(t("Apply"))
+                .enabled(session_open)
+                .show(ui)
+                .clicked()
+            {
+                self.commit_liquify_session();
+            }
+            if Button::new(t("Reset"))
+                .enabled(session_open)
+                .show(ui)
+                .clicked()
+            {
+                self.reset_liquify_session();
+            }
+            if Button::new(t("Cancel"))
+                .enabled(session_open)
+                .show(ui)
+                .clicked()
+            {
+                self.cancel_liquify_session();
+            }
+        });
+    }
+
     pub(crate) fn tool_settings_panel(&mut self, ui: &mut egui::Ui) {
+        if self.tools.engine_id == "deformbrush" {
+            self.liquify_settings_panel(ui);
+            return;
+        }
         if self.tools.engine_id != "defaultbrush" && self.tools.engine_id != "colorsmudge" {
             ui.label(crate::i18n::t("No editable parameters for this engine yet"));
             return;

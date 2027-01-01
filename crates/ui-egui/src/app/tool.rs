@@ -29,6 +29,14 @@ impl CanvasTool for BrushTool<'_> {
         let Some(pos) = self.pos(cx, pointer) else {
             return ToolAction::Ignored;
         };
+        if self.app.tool == Tool::Brush && self.app.is_liquify_active() {
+            if self.app.document.active_layer().locked {
+                self.app.doc_io.status = Some(crate::i18n::t("Layer is locked"));
+                return ToolAction::Ignored;
+            }
+            self.app.begin_liquify_drag(pos);
+            return ToolAction::Claimed;
+        }
         match self.app.tool {
             Tool::Eyedropper => {
                 self.app.pick_at(pos);
@@ -47,7 +55,11 @@ impl CanvasTool for BrushTool<'_> {
 
     fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         if let Some(pos) = self.pos(cx, pointer) {
-            self.app.continue_stroke(pos, pointer.time);
+            if self.app.tool == Tool::Brush && self.app.is_liquify_active() {
+                self.app.continue_liquify_drag(pos);
+            } else {
+                self.app.continue_stroke(pos, pointer.time);
+            }
         }
     }
 
@@ -61,6 +73,13 @@ impl CanvasTool for BrushTool<'_> {
     }
 
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        if self.app.tool == Tool::Brush && self.app.is_liquify_active() {
+            if let Some(pos) = self.pos(cx, pointer) {
+                self.app.continue_liquify_drag(pos);
+            }
+            self.app.end_liquify_drag();
+            return;
+        }
         if let Some(pos) = self.pos(cx, pointer) {
             // The release sample is the final point of the stroke.
             self.app.continue_stroke(pos, pointer.time);
@@ -71,6 +90,10 @@ impl CanvasTool for BrushTool<'_> {
     }
 
     fn cancel(&mut self, _reason: craft::behavior::CancelReason, _cx: &mut ToolContext<'_>) {
+        if self.app.tool == Tool::Brush && self.app.is_liquify_active() {
+            self.app.end_liquify_drag();
+            return;
+        }
         if self.app.stroke.is_some() {
             self.app.end_stroke(&self.ctx);
         }

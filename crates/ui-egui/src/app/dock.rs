@@ -119,6 +119,7 @@ impl eframe::App for CritaApp {
         } else if redo_key {
             self.dispatch(crate::app::commands::AppCommand::Redo);
         }
+        self.liquify_session_shortcuts(ui);
         // Layer shortcuts (Cmd/Ctrl+J duplicate, Cmd/Ctrl+E merge down,
         // Cmd/Ctrl+[ move down, Cmd/Ctrl+] move up). Skipped while typing in a
         // text field so '[' / ']' in names never reorder layers.

@@ -32,6 +32,7 @@ pub(crate) struct DocIoState {
 
 impl CritaApp {
     pub(crate) fn command_new_document(&mut self) {
+        self.cancel_liquify_session();
         let (w, h) = self.doc.size();
         self.document = crita_engine::Document::new(w, h, self.doc.dpi());
         self.reset_canvas_and_history_for_new_doc(w, h);
@@ -104,6 +105,7 @@ impl CritaApp {
                 if let Some(p) = DocPreset::ALL.iter().find(|p| p.size() == (w, h)) {
                     self.doc = *p;
                 }
+                self.cancel_liquify_session();
                 self.document = loaded.document;
                 self.brush_color = craft::theme::Srgba::rgb(
                     loaded.foreground.r,

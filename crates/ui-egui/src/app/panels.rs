@@ -338,6 +338,7 @@ impl CritaApp {
                     let _ = ToolHost::new().run(ui, &pass, &mut tool);
                     app.defer_stroke_recompose = false;
                     app.flush_stroke_dirty();
+                    app.flush_liquify_preview();
                 }
                 // Airbrush timer: while the stroke is active, feed the elapsed
                 // frame time to the engine, which emits the time-based dabs

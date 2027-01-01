@@ -9,6 +9,7 @@ mod doc_io;
 mod dock;
 pub(crate) mod file_import;
 pub(crate) mod layers;
+mod liquify;
 mod panels;
 mod state;
 mod stroke;

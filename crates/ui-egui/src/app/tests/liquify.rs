@@ -1,0 +1,293 @@
+//! Headless tests for the `deformbrush` Liquify panel and multi-stroke session workflow.
+
+use super::prelude::*;
+use crate::app::state::Tool;
+use crita_brush_engine::{LiquifyMode, Rgba};
+use eframe::egui::{self, Vec2};
+use egui_kittest::kittest::{By, Queryable as _};
+use egui_kittest::Harness;
+
+fn install_runtime(ctx: &egui::Context) {
+    use craft::host::target::{Backend, ShellInfo};
+    use craft::ui::fonts::{I18nScripts, UiFonts};
+    use craft::ui::runtime::{InstallError, InstallSpec};
+    use craft::window::system::SystemWindows;
+    use std::sync::Arc;
+    let spec = InstallSpec::new(
+        ShellInfo::default().backend(Backend::from_env()),
+        Arc::new(SystemWindows),
+    );
+    match craft::ui::shell::embed::install(ctx, spec, &UiFonts::new(&I18nScripts)) {
+        Ok(_) | Err(InstallError::AlreadyInstalled) => {}
+        Err(e) => panic!("craft runtime: {e}"),
+    }
+}
+
+fn seeded_liquify_app() -> (CritaApp, Vec<Rgba>) {
+    let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+    let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+    app.tool = Tool::Brush;
+    app.select_brush_engine("deformbrush");
+
+    let (pw, ph) = (420usize, 420usize);
+    let mut img = Image::new(pw, ph, Rgba::TRANSPARENT);
+    for y in 0..ph {
+        for x in 0..pw {
+            let band = (x / 9 + y / 13) % 5;
+            img.data[y * pw + x] = Rgba {
+                r: 0.2 + 0.14 * band as f32,
+                g: 0.7 - 0.1 * band as f32,
+                b: 0.4 + 0.05 * x as f32 / pw as f32,
+                a: 1.0,
+            };
+        }
+    }
+    {
+        let layer = app.document.active_layer_mut();
+        layer
+            .image
+            .write_region(60, 60, 60 + pw as i32, 60 + ph as i32, &img);
+    }
+    app.tools.liquify.size = 60.0;
+    app.tools.liquify.strength = 80.0;
+    let original = app.document.active_layer().image.to_dense().data;
+    (app, original)
+}
+
+fn do_drag(app: &mut CritaApp, start: (f32, f32), steps: &[(f32, f32)]) {
+    app.begin_liquify_drag(start);
+    for &(x, y) in steps {
+        app.continue_liquify_drag((x, y));
+    }
+    app.end_liquify_drag();
+}
+
+fn layer_pixels(app: &CritaApp) -> Vec<Rgba> {
+    app.document.active_layer().image.to_dense().data
+}
+
+#[test]
+fn liquify_panel_renders_with_deformbrush_and_zero_raw_controls() {
+    let (app, _) = seeded_liquify_app();
+    let mut h = Harness::builder()
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_size(Vec2::new(420.0, 1200.0))
+        .with_context_setup(install_runtime)
+        .build_ui_state(
+            |ui, app: &mut CritaApp| {
+                app.tool_settings_panel(ui);
+            },
+            app,
+        );
+    h.run();
+
+    assert!(
+        h.query_all(By::new().label("Liquify")).count() >= 1,
+        "Liquify title shown"
+    );
+    for label in ["Size", "Strength", "Hardness"] {
+        assert!(
+            h.query_all(By::new().label_contains(label)).count() >= 1,
+            "{label} control rendered"
+        );
+    }
+    assert_eq!(
+        h.query_all(By::new().role(egui::accesskit::Role::ComboBox))
+            .count(),
+        1,
+        "exactly the craft Select mode dropdown (no raw extra combos)"
+    );
+    for name in ["Apply", "Reset", "Cancel"] {
+        assert_eq!(
+            h.query_all(By::new().role(egui::accesskit::Role::Button).label(name))
+                .count(),
+            1,
+            "craft Button {name} rendered"
+        );
+    }
+
+    // ToolState-driven parameter updates reflect in the panel.
+    h.state_mut().tools.liquify.mode = LiquifyMode::Pinch;
+    h.state_mut().tools.liquify.strength = 55.0;
+    h.run();
+    assert!(
+        h.query_all(By::new().label("Pinch")).count() >= 1,
+        "Select face shows Pinch after ToolState update"
+    );
+
+    // Craft checkbox toggles anti_aliasing without raw egui checkboxes.
+    assert!(h.state().tools.liquify.anti_aliasing);
+    h.query_all(
+        By::new()
+            .role(egui::accesskit::Role::CheckBox)
+            .label("Anti-aliasing"),
+    )
+    .next()
+    .expect("Anti-aliasing craft checkbox")
+    .click();
+    h.run();
+    assert!(
+        !h.state().tools.liquify.anti_aliasing,
+        "AA toggled via craft widget"
+    );
+}
+
+#[test]
+fn liquify_multi_drag_coalesces_and_apply_records_one_undo() {
+    let (mut app, original) = seeded_liquify_app();
+
+    do_drag(
+        &mut app,
+        (180.0, 200.0),
+        &[(195.0, 208.0), (215.0, 218.0), (235.0, 228.0)],
+    );
+    do_drag(&mut app, (220.0, 245.0), &[(238.0, 255.0), (258.0, 268.0)]);
+    assert!(
+        app.liquify_session.is_some(),
+        "session stays open across drags"
+    );
+
+    app.flush_liquify_preview();
+    assert!(!app.liquify_session.as_ref().unwrap().has_pending_preview());
+    app.commit_liquify_session();
+
+    assert!(app.liquify_session.is_none());
+    assert_eq!(
+        app.history.applied_len(),
+        1,
+        "Apply records exactly one undo"
+    );
+    let committed = layer_pixels(&app);
+    assert_ne!(committed, original, "commit changed pixels from original");
+    assert!(app.tools.liquify.anti_aliasing, "commit filter is Bicubic");
+
+    assert!(app.history.undo(&mut app.document).is_some());
+    assert_eq!(
+        layer_pixels(&app),
+        original,
+        "undo restores original bit-exact"
+    );
+    assert!(app.history.redo(&mut app.document).is_some());
+    assert_eq!(
+        layer_pixels(&app),
+        committed,
+        "redo restores Bicubic commit bit-exact"
+    );
+}
+
+#[test]
+fn liquify_cancel_and_reset_leave_zero_history() {
+    let (mut app, original) = seeded_liquify_app();
+
+    do_drag(&mut app, (180.0, 200.0), &[(210.0, 215.0), (235.0, 230.0)]);
+    app.flush_liquify_preview();
+    assert_ne!(layer_pixels(&app), original);
+    app.reset_liquify_session();
+    assert_eq!(
+        layer_pixels(&app),
+        original,
+        "Reset restores original without History"
+    );
+    assert_eq!(app.history.applied_len(), 0);
+    assert!(app.liquify_session.as_ref().is_some_and(|s| s.is_empty()));
+
+    do_drag(&mut app, (200.0, 220.0), &[(230.0, 235.0), (250.0, 245.0)]);
+    app.flush_liquify_preview();
+    assert_ne!(layer_pixels(&app), original);
+    app.cancel_liquify_session();
+    assert_eq!(
+        layer_pixels(&app),
+        original,
+        "Cancel restores original without History"
+    );
+    assert_eq!(app.history.applied_len(), 0);
+    assert!(app.liquify_session.is_none());
+}
+
+#[test]
+fn liquify_engine_switch_commits_pending_session() {
+    let (mut app, original) = seeded_liquify_app();
+    do_drag(&mut app, (180.0, 200.0), &[(210.0, 215.0), (230.0, 230.0)]);
+    app.flush_liquify_preview();
+
+    app.select_brush_engine("defaultbrush");
+    assert_eq!(app.tools.engine_id, "defaultbrush");
+    assert!(
+        app.liquify_session.is_none(),
+        "session committed and closed on engine switch"
+    );
+    assert_eq!(app.history.applied_len(), 1);
+    assert_ne!(layer_pixels(&app), original);
+}
+
+#[test]
+fn liquify_gpu_mode_keeps_cpu_mirror_none() {
+    let (mut app, _) = seeded_liquify_app();
+    app.gpu_canvas.set_force_gpu_for_test(true);
+    app.canvas = None;
+
+    do_drag(&mut app, (180.0, 200.0), &[(210.0, 215.0), (230.0, 230.0)]);
+    app.flush_liquify_preview();
+    app.commit_liquify_session();
+
+    assert!(app.canvas.is_none(), "CPU mirror stays None in GPU mode");
+    assert_eq!(app.history.applied_len(), 1);
+}
+
+#[test]
+fn liquify_enter_applies_and_escape_cancels_when_canvas_focused() {
+    let (mut app, original) = seeded_liquify_app();
+    do_drag(&mut app, (180.0, 200.0), &[(210.0, 215.0), (230.0, 230.0)]);
+    app.flush_liquify_preview();
+
+    let mut h = Harness::builder()
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_size(Vec2::new(320.0, 240.0))
+        .build_ui_state(
+            |ui, app: &mut CritaApp| {
+                app.liquify_session_shortcuts(ui);
+            },
+            app,
+        );
+    h.run();
+
+    let clear_focus = |h: &mut Harness<'static, CritaApp>| {
+        if let Some(fid) = h.ctx.memory(|m| m.focused()) {
+            h.ctx.memory_mut(|m| m.surrender_focus(fid));
+        }
+    };
+    clear_focus(&mut h);
+    h.run();
+    assert!(!h.ctx.egui_wants_keyboard_input());
+
+    // Escape cancels: no undo entry, pixels restored.
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.state().liquify_session.is_none());
+    assert_eq!(layer_pixels(h.state()), original);
+    assert_eq!(h.state().history.applied_len(), 0);
+
+    // New session then Enter applies: one undo entry.
+    do_drag(
+        h.state_mut(),
+        (180.0, 200.0),
+        &[(210.0, 215.0), (230.0, 230.0)],
+    );
+    h.state_mut().flush_liquify_preview();
+    h.run();
+    clear_focus(&mut h);
+    h.run();
+    assert!(!h.ctx.egui_wants_keyboard_input());
+
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(h.state().liquify_session.is_none());
+    assert_eq!(
+        h.state().history.applied_len(),
+        1,
+        "Enter committed one undo entry"
+    );
+    assert_ne!(layer_pixels(h.state()), original);
+}

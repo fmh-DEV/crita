@@ -182,6 +182,9 @@ impl CritaApp {
     }
 
     pub(crate) fn select_brush_engine(&mut self, engine_id: &str) {
+        if self.liquify_session.is_some() && engine_id != "deformbrush" {
+            self.commit_liquify_session();
+        }
         self.tools.engine_id = engine_id.to_string();
         if engine_id == "colorsmudge" {
             // Entering Color Smudge without ever applying a `.kpp` must already

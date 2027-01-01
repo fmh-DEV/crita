@@ -196,6 +196,10 @@ pub struct CritaApp {
     pub(crate) pending_stroke_dirty: Option<DirtyRect>,
     /// Active stroke: path filter + paint op (created per stroke, like Krita).
     pub(crate) stroke: Option<StrokeSession>,
+    /// Active multi-stroke CSP-style Liquify session (non-destructive).
+    pub(crate) liquify_session: Option<crita_engine::LiquifySession>,
+    pub(crate) liquify_stroke: crita_brush_engine::StrokeState,
+    pub(crate) liquify_last_pos: Option<[f32; 2]>,
     /// Wall-clock instant of the last Airbrush tick, for the per-frame `dt`
     /// fed to the engine (Airbrush dabs by time). Reset each stroke start.
     pub(crate) airbrush_clock: Option<Instant>,
@@ -394,6 +398,9 @@ impl CritaApp {
             defer_stroke_recompose: false,
             pending_stroke_dirty: None,
             stroke: None,
+            liquify_session: None,
+            liquify_stroke: crita_brush_engine::StrokeState::default(),
+            liquify_last_pos: None,
             airbrush_clock: None,
             last_input: None,
             stroke_points: Vec::new(),
@@ -456,6 +463,9 @@ impl CritaApp {
     /// dab's AA width).
     pub(crate) fn physical_brush_size(&self) -> f32 {
         // The backing buffer is the physical document, so dpi_scale = 1.
+        if self.tools.engine_id == "deformbrush" {
+            return self.tools.physical_liquify_params(1.0).size;
+        }
         self.tools.physical_brush_params(1.0).size
     }
 
@@ -573,6 +583,7 @@ impl CritaApp {
     /// Rebuilds the canvas for a new document preset (A4 300/450/600 dpi),
     /// clearing undo (old snapshots were a different size).
     pub(crate) fn set_document(&mut self, preset: DocPreset) {
+        self.cancel_liquify_session();
         let (w, h) = preset.size();
         let (w, h) = (w.max(1), h.max(1));
         self.doc = preset;
