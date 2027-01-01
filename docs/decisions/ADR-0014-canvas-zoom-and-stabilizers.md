@@ -1,5 +1,5 @@
 # ADR-0014: Canvas zoom/downsampling and Krita stabilizers (next steps)
-- Date: 2026-12-04 | Status: Proposed | Related: ADR-0013, ADR-0003
+- Date: 2026-12-04 | Status: Superseded by ADR-0016 and ADR-0017 (implemented; rev. 2026-12-31) | Related: ADR-0013, ADR-0003, ADR-0016, ADR-0017
 
 ## Context
 

@@ -1,5 +1,5 @@
 # ADR-0017: Stroke stabilization no core, POR BRUSH (estilo CSP)
-- Date: 2026-12-05 (rev. 2026-12-07) | Status: Accepted | Related: ADR-0002, ADR-0003, ADR-0015
+- Date: 2026-12-05 (rev. 2026-12-31) | Status: Accepted | Related: ADR-0002, ADR-0003, ADR-0015
 
 ## Context
 
@@ -15,7 +15,9 @@ sabe que existe smoothing, e a UI não calcula posições suavizadas.
 
 ## Decision
 
-Novo módulo `crates/brush-engine/src/smoothing.rs`:
+Novo módulo `crates/brush-engine/src/smoothing.rs` *(renomeado no código atual para
+`crates/brush-engine/src/stabilization.rs`: `StabilizationMode`, `Stabilization`,
+`StrokeSample`, `StabilizationFilter`)*:
 
 - `SmoothingMode` — `None`, `Basic`, `Weighted`, `Stabilizer`, `Pixel`
   (nomes do enum do Krita: NO_SMOOTHING, SIMPLE_SMOOTHING,

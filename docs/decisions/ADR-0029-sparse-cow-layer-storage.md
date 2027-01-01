@@ -72,3 +72,12 @@ delivers only a standalone, tested storage primitive plus this ADR.
 - `allocated_bytes()` counts fixed tile payload bytes only; callers budgeting RAM
   should allow small HashMap/`Arc` overhead (~5–10% worst-case partial-edge padding
   on full A4 layers as measured above).
+
+## Implementation status (2026-12-31)
+
+- `a893c9c`: `SparseImage` movido para `crates/brush-engine/src/sparse.rs` com IO por row slices.
+- `b7bcf36`: `crita-render` (`LayerSource`/`LayerViewSrc`) e `crita-render-wgpu` (`LayerPixels::Sparse`, `write_sparse_gpu_tile` zero-alloc em tiles vazios).
+- `3ab6c42`: `Document.layers` migrado para `SparseImage` (`.crita` v1 compatível, CoW em duplicação, patches esparsos em History).
+- `4fc12b0`: guarda de `stroke_scratch` por `LayerId`, recorte de sub-tiles GPU contra `dirty_rects`, `remove_tile`.
+- `b18040b` / `60dbc72` / `5d725a1`: `BandScratch`/`BandSurface` (14.53 MiB constante em A4 diagonal, zero `to_dense()` em `stroke.rs`), `SparseTileCapture`, `LiveStroke::rerender_with_op_sparse`, dedup `HashMap` em `oob_writes`, guarda negativa/CoW em `write_band`.
+- `04d19f9` / `14ac4f8` / `4c82d4b`: `OverlayProjectionProvider` CoW preguiçoso + `OverlayDevice` paralelo (`ensure_rect` paralelo, `OverlayReadCursor`, `step3_blit_overlay` por tiles disjuntos): `OverlayMode` A4 caiu de `83.811 ms` para `3.630 ms` warm / `5.107 ms` cold (`--features parallel`, snapshot CoW `0.0052 ms`).

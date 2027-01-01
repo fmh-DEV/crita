@@ -1,5 +1,5 @@
 # ADR-0015: Brush Tip fidelity (spacing, fade, spikes, dirty rect, Retina)
-- Date: 2026-12-05 | Status: Accepted (working tree, uncommitted) | Related: ADR-0002, ADR-0010, ADR-0014
+- Date: 2026-12-05 | Status: Accepted (rev. 2026-12-31) | Related: ADR-0002, ADR-0010, ADR-0014
 
 ## Context
 

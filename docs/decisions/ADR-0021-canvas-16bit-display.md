@@ -1,6 +1,11 @@
 # ADR-0021: Apresentação do canvas em 16 bits (RGBA16F) vs. 8 bits + dither
 
-- Date: 2026-12-09 | Status: Proposed (análise; nenhum código alterado) | Related: ADR-0009, ADR-0016, ADR-0018, ADR-0020
+- Date: 2026-12-09 (rev. 2026-12-31) | Status: Accepted (partially implemented — compositor GPU em Rgba16Float) | Related: ADR-0009, ADR-0016, ADR-0018, ADR-0020
+
+> Nota de revisão (2026-12-31): o compositor tiled em `crates/render-wgpu/src/lib.rs` já usa
+> `wgpu::TextureFormat::Rgba16Float` (8 B/texel) para tiles de camada e cadeia offscreen.
+> O dither determinístico no motor de pintura continua ativo no `PixelBrush`
+> (`crates/brush-engine/src/paintops/pixel/op.rs`).
 
 > Nota de numeração: o pedido citou “ADR-0018”, mas esse número já está em uso
 > (craft-first architecture). Este documento é o **ADR-0021**. O assunto é a

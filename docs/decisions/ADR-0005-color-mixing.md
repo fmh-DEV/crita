@@ -1,5 +1,10 @@
 # ADR-0005: Mistura de cores — Oklab padrão + modo espectral (Kubelka-Munk)
-- Date: 2026-11-26 | Status: Proposed
+- Date: 2026-11-26 | Status: Accepted (revised 2026-12-31 — implementado como None/Spectral/Pbm, sem Oklab)
+
+> Nota de revisão (2026-12-31): o código atual em `crates/brush-engine/src/color/mod.rs`
+> define `ColorMixMode::{None (default), Spectral, Pbm}` — Kubelka-Munk físico de 38 bandas
+> (`Spectral`) e K-M analítico + camada corretiva em sRGB (`Pbm`). Oklab não foi adotado como
+> default.
 
 ## Context
 

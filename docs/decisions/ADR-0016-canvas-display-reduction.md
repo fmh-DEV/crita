@@ -1,5 +1,8 @@
 # ADR-0016: Canvas display reduction (Engine First)
-- Date: 2026-12-05 | Status: Accepted (fase 1 no working tree) | Related: ADR-0002, ADR-0007, ADR-0014, ADR-0015
+- Date: 2026-12-05 | Status: Accepted (rev. 2026-12-31 — implementado em crita-render e crita-render-wgpu) | Related: ADR-0002, ADR-0007, ADR-0014, ADR-0015
+
+> Nota de revisão (2026-12-31): `reduce_by_factor` vive em `crates/render/` (oráculo CPU) e o
+> compositor/display em GPU vive em `crates/render-wgpu/` (tiles `Rgba16Float` esparsos).
 
 ## Context
 
