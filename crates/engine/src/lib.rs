@@ -212,31 +212,62 @@ impl ToolState {
         overlay_projection: Option<crita_brush_engine::Image>,
     ) -> Box<dyn PaintOp> {
         if self.engine_id == "colorsmudge" {
-            // Krita `KisColorSmudgeOp`: the smudge-specific params come from the
-            // preset (`colorsmudge`), while size/opacity/spacing/colour/mix and
-            // the real brush tip (`.kpp` `base`) come from the shared brush.
-            let phys = self.physical_brush_params(dpi_scale);
-            let mut cs = self.colorsmudge.unwrap_or(ColorSmudgeParams {
-                krita_engine: true,
-                ..ColorSmudgeParams::default()
-            });
-            cs.krita_engine = true;
-            cs.size = phys.size;
-            cs.opacity = phys.opacity;
-            cs.spacing = phys.spacing;
-            cs.color = phys.color;
-            cs.color_mix_mode = phys.color_mix_mode;
-            let mut brush = ColorSmudgeBrush::new(cs).with_base(Box::new(phys));
-            if let Some(curves) = self.colorsmudge_curves.clone() {
-                brush = brush.with_curves(curves);
-            }
-            if cs.overlay_mode {
+            let (brush, overlay_on) = self.build_colorsmudge_brush(dpi_scale);
+            let mut brush = brush;
+            if overlay_on {
                 if let Some(proj) = overlay_projection {
                     brush = brush.with_overlay_source(proj);
                 }
             }
             return Box::new(brush);
         }
+        self.build_non_colorsmudge_paint_op(dpi_scale)
+    }
+
+    /// `build_paint_op` variant that attaches a lazy
+    /// `OverlayProjectionProvider` for ColorSmudge `OverlayMode` instead of a
+    /// full-canvas dense snapshot. The provider is attached only when
+    /// `overlay_mode` is true.
+    pub fn build_paint_op_with_overlay_provider(
+        &self,
+        dpi_scale: f32,
+        overlay_provider: Option<std::sync::Arc<dyn crita_brush_engine::OverlayProjectionProvider>>,
+    ) -> Box<dyn PaintOp> {
+        if self.engine_id == "colorsmudge" {
+            let (mut brush, overlay_on) = self.build_colorsmudge_brush(dpi_scale);
+            if overlay_on {
+                if let Some(provider) = overlay_provider {
+                    brush = brush.with_overlay_provider(provider);
+                }
+            }
+            return Box::new(brush);
+        }
+        self.build_non_colorsmudge_paint_op(dpi_scale)
+    }
+
+    fn build_colorsmudge_brush(&self, dpi_scale: f32) -> (ColorSmudgeBrush, bool) {
+        // Krita `KisColorSmudgeOp`: the smudge-specific params come from the
+        // preset (`colorsmudge`), while size/opacity/spacing/colour/mix and
+        // the real brush tip (`.kpp` `base`) come from the shared brush.
+        let phys = self.physical_brush_params(dpi_scale);
+        let mut cs = self.colorsmudge.unwrap_or(ColorSmudgeParams {
+            krita_engine: true,
+            ..ColorSmudgeParams::default()
+        });
+        cs.krita_engine = true;
+        cs.size = phys.size;
+        cs.opacity = phys.opacity;
+        cs.spacing = phys.spacing;
+        cs.color = phys.color;
+        cs.color_mix_mode = phys.color_mix_mode;
+        let mut brush = ColorSmudgeBrush::new(cs).with_base(Box::new(phys));
+        if let Some(curves) = self.colorsmudge_curves.clone() {
+            brush = brush.with_curves(curves);
+        }
+        (brush, cs.overlay_mode)
+    }
+
+    fn build_non_colorsmudge_paint_op(&self, dpi_scale: f32) -> Box<dyn PaintOp> {
         if self.engine_id != "defaultbrush" {
             return factory_for(&self.engine_id)
                 .map(|f| (f.create)())

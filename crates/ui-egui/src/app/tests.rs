@@ -1025,6 +1025,7 @@ mod command_tests {
 
     #[test]
     fn current_brush_attaches_canvas_projection_only_when_overlay_mode_on() {
+        use crate::app::commands::AppCommand;
         use crita_brush_engine::{Image, Rgba};
         let mut app = make();
         app.tools.engine_id = "colorsmudge".to_owned();
@@ -1039,24 +1040,34 @@ mod command_tests {
             ..crita_brush_engine::ColorSmudgeParams::default()
         };
         app.tools.colorsmudge = Some(cs);
-        // Put a strong red marker in the display projection mirror (`self.canvas`)
-        // that is NOT on the active layer: if `current_brush` passes `canvas` as
-        // the overlay source, ColorSmudge smearing with `color_rate = 0` pulls
-        // that red onto a fresh transparent surface.
-        for px in &mut app.canvas.data {
-            *px = Rgba::rgb(0.9, 0.1, 0.05);
-        }
 
-        assert!(app.overlay_projection_snapshot_for(&app.tools).is_some());
+        // Bottom layer painted solid red; fresh top layer active and transparent.
+        let bottom_id = app.document.layers[0].id;
+        app.dispatch(AppCommand::AddLayer);
+        let top_id = app.document.active;
+        assert_ne!(bottom_id, top_id);
+        let bidx = app.document.layer_index(bottom_id).unwrap();
+        for y in 0..320 {
+            for x in 0..320 {
+                app.document.layers[bidx]
+                    .image
+                    .set_pixel(x, y, Rgba::rgb(0.9, 0.1, 0.05));
+            }
+        }
+        let tidx = app.document.layer_index(top_id).unwrap();
+        app.document.layers[tidx].image.clear();
+        // Stale display mirror must not matter: provider snapshots layers directly.
+        app.gpu_canvas.cpu_stale = true;
+
+        assert!(app.overlay_projection_provider_for(&app.tools).is_some());
         let mut off_cs = cs;
         off_cs.overlay_mode = false;
         app.tools.colorsmudge = Some(off_cs);
         assert!(
-            app.overlay_projection_snapshot_for(&app.tools).is_none(),
-            "no snapshot when overlay_mode is false"
+            app.overlay_projection_provider_for(&app.tools).is_none(),
+            "no projection provider when overlay_mode is false"
         );
 
-        // With overlay_mode ON, build via current_brush and dab on empty surface.
         app.tools.colorsmudge = Some(cs);
         let mut op = app.current_brush();
         let mut target = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
@@ -1070,8 +1081,122 @@ mod command_tests {
         );
         assert!(
             target.data.iter().any(|p| p.a > 0.01 && p.r > p.b * 1.5),
-            "projection from canvas reaches ColorSmudgeBrush"
+            "projection from bottom layer red reaches ColorSmudgeBrush"
         );
+    }
+
+    #[test]
+    fn overlay_provider_matches_snapshot_and_is_frozen_against_layer_edits() {
+        use crita_brush_engine::OverlayProjectionProvider;
+        use crita_engine::LayerBlendMode;
+        let mut app = make();
+        app.tools.engine_id = "colorsmudge".to_owned();
+        app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
+            krita_engine: true,
+            overlay_mode: true,
+            ..crita_brush_engine::ColorSmudgeParams::default()
+        });
+
+        for (i, layer) in app.document.layers.iter_mut().enumerate() {
+            for y in 0..320usize {
+                for x in 0..320usize {
+                    if (x + y + i) % 3 != 0 {
+                        layer.image.set_pixel(
+                            x,
+                            y,
+                            Rgba::rgb(
+                                ((x * 7 + i * 40) % 255) as f32 / 255.0,
+                                ((y * 11 + i * 30) % 255) as f32 / 255.0,
+                                0.45,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        let _ = app.tools.build_paint_op(1.0); // tools state only
+        let _ = &app.tools;
+
+        let blends = [
+            LayerBlendMode::Normal,
+            LayerBlendMode::Multiply,
+            LayerBlendMode::Overlay,
+            LayerBlendMode::Screen,
+        ];
+        let tints = [None, Some(Rgba::WHITE), Some(Rgba::rgb(0.85, 0.75, 0.55))];
+        let rects = [
+            (0usize, 0usize, 128usize, 128usize),
+            (13usize, 29usize, 301usize, 277usize),
+            (100usize, 120usize, 290usize, 310usize),
+        ];
+        let mut first_provider = None;
+        for (bi, blend) in blends.iter().enumerate() {
+            for (li, layer) in app.document.layers.iter_mut().enumerate() {
+                layer.blend_mode = blends[(bi + li) % blends.len()];
+            }
+            for paper in tints {
+                app.document.paper = paper;
+                app.gpu_canvas.cpu_stale = true;
+                let provider = app
+                    .overlay_projection_provider_for(&app.tools)
+                    .expect("overlay provider attached");
+                let snap = app
+                    .overlay_projection_snapshot_for(&app.tools)
+                    .expect("snapshot oracle attached");
+                for &(x0, y0, x1, y1) in &rects {
+                    let mut dst = vec![Rgba::BLACK; (x1 - x0) * (y1 - y0)];
+                    provider.render_rect(x0, y0, x1, y1, &mut dst);
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let got = dst[(y - y0) * (x1 - x0) + (x - x0)];
+                            let want = snap.data[y * snap.width + x];
+                            assert!(
+                                got.r.to_bits() == want.r.to_bits()
+                                    && got.g.to_bits() == want.g.to_bits()
+                                    && got.b.to_bits() == want.b.to_bits()
+                                    && got.a.to_bits() == want.a.to_bits(),
+                                "provider vs snapshot mismatch at ({x},{y}) paper={paper:?} blend={blend:?}"
+                            );
+                        }
+                    }
+                }
+                if first_provider.is_none() {
+                    first_provider = Some(provider);
+                }
+            }
+        }
+
+        // Freeze check: editing layers/paper after provider creation never mutates
+        // the pre-stroke projection seen by that provider.
+        let provider = first_provider.unwrap();
+        let (x0, y0, x1, y1) = rects[1];
+        let mut frozen_before = vec![Rgba::BLACK; (x1 - x0) * (y1 - y0)];
+        provider.render_rect(x0, y0, x1, y1, &mut frozen_before);
+
+        for layer in app.document.layers.iter_mut() {
+            layer.image.clear();
+        }
+        app.document.paper = None;
+        for layer in app.document.layers.iter_mut() {
+            layer.image.set_pixel(150, 150, Rgba::rgb(0.1, 0.2, 0.9));
+        }
+        let mut frozen_after = vec![Rgba::BLACK; (x1 - x0) * (y1 - y0)];
+        provider.render_rect(x0, y0, x1, y1, &mut frozen_after);
+        assert_eq!(
+            frozen_before, frozen_after,
+            "CoW provider must stay frozen against subsequent layer edits"
+        );
+
+        app.gpu_canvas.cpu_stale = true;
+        let fresh_provider = app.overlay_projection_provider_for(&app.tools).unwrap();
+        let mut fresh_rect = vec![Rgba::BLACK; (x1 - x0) * (y1 - y0)];
+        fresh_provider.render_rect(x0, y0, x1, y1, &mut fresh_rect);
+        assert_ne!(
+            frozen_before, fresh_rect,
+            "sanity: fresh provider reflects the post-edit cleared layers"
+        );
+        // Keep OverlayProjectionProvider import used via trait objects above.
+        let _: &dyn OverlayProjectionProvider = provider.as_ref();
     }
 
     #[test]
@@ -3782,8 +3907,8 @@ mod a4_pipeline_bench {
         let cs = app.tools.colorsmudge.unwrap_or_default();
         let mut b = ColorSmudgeBrush::new(cs).with_base(Box::new(phys));
         if cs.overlay_mode {
-            if let Some(snap) = app.overlay_projection_snapshot_for(&app.tools) {
-                b = b.with_overlay_source(snap);
+            if let Some(prov) = app.overlay_projection_provider_for(&app.tools) {
+                b = b.with_overlay_provider(prov);
             }
         }
         b
@@ -3994,16 +4119,16 @@ mod a4_pipeline_bench {
             engine_dab_ms.push(dab_ms);
             writeback_ms_all.push(wb_ms);
             if case.overlay {
-                let clone_ms = median3_of(|| {
+                let provider_ms = median3_of(|| {
                     let t0 = Instant::now();
-                    let snap = app.overlay_projection_snapshot_for(&app.tools);
+                    let prov = app.overlay_projection_provider_for(&app.tools);
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    black_box(snap.is_some());
+                    black_box(prov.is_some());
                     ms
                 });
                 println!(
-                    "  {:<44} stroke_total_ms={:7.2}  ms/dab={:6.2}  changed_px={:7}  bbox={}  | clone={:6.3} ms | full-A4 write_region={wb_ms:.3} ms",
-                    case.label, total_ms, dab_ms, last_changed, last_bbox, clone_ms
+                    "  {:<44} stroke_total_ms={:7.2}  ms/dab={:6.2}  changed_px={:7}  bbox={}  | provider={:6.4} ms (CoW lazy) | full-A4 write_region={wb_ms:.3} ms",
+                    case.label, total_ms, dab_ms, last_changed, last_bbox, provider_ms
                 );
             } else {
                 println!(
@@ -4247,13 +4372,13 @@ mod a4_pipeline_bench {
             println!("  wgpu upload: adapter/device unavailable in this environment, skipped");
         }
 
-        // Re-measure Overlay clone cleanly (stored here for the overlay budget line).
+        // Re-measure Overlay CoW provider cleanly (stored for the overlay budget line).
         configure_case(&mut app, &cases[4]);
-        let overlay_clone_ms = median3_of(|| {
+        let overlay_provider_ms = median3_of(|| {
             let t0 = Instant::now();
-            let snap = app.overlay_projection_snapshot_for(&app.tools);
+            let prov = app.overlay_projection_provider_for(&app.tools);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            black_box(snap.is_some());
+            black_box(prov.is_some());
             ms
         });
 
@@ -4263,10 +4388,10 @@ mod a4_pipeline_bench {
             "  Paint 1 dab (engine Mask Spectral {:.3} + comp 300x300 {:.3} + read 300x300 f=4 {:.3}) = {:.3} ms ({:.1}% of 16.6 ms)",
             engine_dab_ms[0], comp_300, read_300_f4, b_paint, b_paint / 16.6 * 100.0
         );
-        let b_ov = overlay_clone_ms + engine_dab_ms[4] + comp_300 + read_300_f4;
+        let b_ov = overlay_provider_ms + engine_dab_ms[4] + comp_300 + read_300_f4;
         println!(
-            "  Paint 1 dab w/ OverlayMode (clone {:.3} + engine Overlay {:.3} + comp 300x300 {:.3} + read 300x300 f=4 {:.3}) = {:.3} ms ({:.1}% of 16.6 ms)",
-            overlay_clone_ms, engine_dab_ms[4], comp_300, read_300_f4, b_ov, b_ov / 16.6 * 100.0
+            "  Paint 1 dab w/ OverlayMode (provider {:.4} + engine Overlay {:.3} + comp 300x300 {:.3} + read 300x300 f=4 {:.3}) = {:.3} ms ({:.1}% of 16.6 ms)",
+            overlay_provider_ms, engine_dab_ms[4], comp_300, read_300_f4, b_ov, b_ov / 16.6 * 100.0
         );
         let b_toggle = comp_full + read_full_f4;
         println!(

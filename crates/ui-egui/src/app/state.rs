@@ -613,17 +613,62 @@ impl CritaApp {
                     curves.smudge_rate.is_checked = false;
                 }
             }
-            let overlay_proj = self.overlay_projection_snapshot_for(&tools);
-            return tools.build_paint_op_with_overlay(1.0, overlay_proj);
+            let overlay_provider = self.overlay_projection_provider_for(&tools);
+            return tools.build_paint_op_with_overlay_provider(1.0, overlay_provider);
         }
-        let overlay_proj = self.overlay_projection_snapshot_for(&self.tools);
-        self.tools.build_paint_op_with_overlay(1.0, overlay_proj)
+        let overlay_provider = self.overlay_projection_provider_for(&self.tools);
+        self.tools
+            .build_paint_op_with_overlay_provider(1.0, overlay_provider)
+    }
+
+    /// Zero-copy CoW snapshot of the visible layer stack + paper for lazy
+    /// OverlayMode projection reads. Cloning `SparseImage` shares tile `Arc`s,
+    /// so later layer edits never mutate the pre-stroke projection.
+    pub(crate) fn overlay_projection_provider_for(
+        &self,
+        tools: &crita_engine::ToolState,
+    ) -> Option<std::sync::Arc<dyn crita_brush_engine::OverlayProjectionProvider>> {
+        if tools.engine_id == "colorsmudge"
+            && tools
+                .colorsmudge
+                .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
+        {
+            let t0 = perf_log_enabled().then(Instant::now);
+            let layers = self
+                .document
+                .layers
+                .iter()
+                .filter(|l| l.visible && l.opacity > 0.0)
+                .map(|l| DocLayerSnapshot {
+                    image: l.image.clone_cow(),
+                    opacity: l.opacity,
+                    blend: super::layers::layer_blend_to_render(l.blend_mode),
+                })
+                .collect();
+            let prov = std::sync::Arc::new(DocProjectionProvider {
+                width: self.document.width,
+                height: self.document.height,
+                paper: self.document.paper.unwrap_or(Rgba::TRANSPARENT),
+                layers,
+            });
+            if let Some(t0) = t0 {
+                eprintln!(
+                    "[perf] overlay provider snapshot: {:.3}ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Some(prov)
+        } else {
+            None
+        }
     }
 
     /// Snapshots `self.canvas` (the composited layer projection mirror) ONLY
     /// when the active brush is a Krita-engine ColorSmudge with `OverlayMode`
     /// (`MergedPaint`) enabled (`KisColorSmudgeStrategyWithOverlay.cpp:26-33`
     /// reads `image->projection()`). `None` — zero clone/allocation — otherwise.
+    /// Test oracle only; live strokes use `overlay_projection_provider_for`.
+    #[cfg(test)]
     pub(crate) fn prepare_overlay_projection_mirror(&mut self) {
         if self.tools.engine_id == "colorsmudge"
             && self
@@ -635,6 +680,7 @@ impl CritaApp {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn overlay_projection_snapshot_for(
         &self,
         tools: &crita_engine::ToolState,
@@ -645,10 +691,8 @@ impl CritaApp {
                 .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
         {
             let t0 = perf_log_enabled().then(Instant::now);
-            // When GPU display skipped CPU mirror recomposition, compute fresh CPU
-            // projection from current layers instead of cloning stale `self.canvas`.
-            // Stroke callers run `prepare_overlay_projection_mirror()` first so
-            // `cpu_stale` is already false and only dirty rects are synced.
+            // Test oracle: compute fresh CPU projection when `self.canvas` is
+            // stale; live strokes use `overlay_projection_provider_for` instead.
             let data = if self.gpu_canvas.cpu_stale {
                 self.compute_cpu_projection().data
             } else if let Some(paper) = self.document.paper {
@@ -936,4 +980,46 @@ pub(crate) fn dirty_to_rect(rect: DirtyRect) -> crita_engine::UndoRect {
         [rect.min[0] as i32, rect.min[1] as i32],
         [rect.max[0] as i32, rect.max[1] as i32],
     )
+}
+
+struct DocLayerSnapshot {
+    image: crita_brush_engine::SparseImage,
+    opacity: f32,
+    blend: crita_render::LayerBlend,
+}
+
+struct DocProjectionProvider {
+    width: usize,
+    height: usize,
+    paper: Rgba,
+    layers: Vec<DocLayerSnapshot>,
+}
+
+impl crita_brush_engine::OverlayProjectionProvider for DocProjectionProvider {
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn height(&self) -> usize {
+        self.height
+    }
+
+    fn render_rect(&self, x0: usize, y0: usize, x1: usize, y1: usize, dst: &mut [Rgba]) {
+        let views: Vec<crita_render::LayerViewSrc<'_>> = self
+            .layers
+            .iter()
+            .map(|l| crita_render::LayerViewSrc {
+                image: crita_render::LayerSource::Sparse(&l.image),
+                opacity: l.opacity,
+                visible: true,
+                blend: l.blend,
+            })
+            .collect();
+        crita_render::composite_layers_rect_src_into_slice(
+            &views,
+            dst,
+            crita_render::PixelRect::new(x0 as i32, y0 as i32, x1 as i32, y1 as i32),
+            self.paper,
+        );
+    }
 }

@@ -4,6 +4,7 @@
 //! segment). Every layer-tree mutation in the widget goes through
 //! `AppCommand`/`dispatch` (ADR-0026 rule 3).
 
+#[cfg(test)]
 use crita_brush_engine::{Image, Rgba};
 use eframe::egui;
 
@@ -161,6 +162,7 @@ impl CritaApp {
 
     /// Fresh CPU composite of all layers into a new `Image` (does not mutate
     /// `self.canvas`; used by `&self` readers such as OverlayMode snapshot).
+    #[cfg(test)]
     pub(crate) fn compute_cpu_projection(&self) -> Image {
         let views = layer_views_src(&self.document);
         let mut out = Image::new(self.canvas.width, self.canvas.height, Rgba::TRANSPARENT);
