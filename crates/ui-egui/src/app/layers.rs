@@ -4,7 +4,6 @@
 //! segment). Every layer-tree mutation in the widget goes through
 //! `AppCommand`/`dispatch` (ADR-0026 rule 3).
 
-#[cfg(test)]
 use crita_brush_engine::{Image, Rgba};
 use eframe::egui;
 
@@ -123,7 +122,7 @@ impl CritaApp {
     pub(crate) fn recompose_display_rect(&mut self, rect: crita_engine::Rect) {
         if self.gpu_canvas.is_gpu_enabled() {
             let t0 = std::time::Instant::now();
-            let (w, h) = (self.canvas.width as i32, self.canvas.height as i32);
+            let (w, h) = (self.document.width as i32, self.document.height as i32);
             let x0 = rect.min[0].clamp(0, w);
             let y0 = rect.min[1].clamp(0, h);
             let x1 = (rect.max[0] + 1).clamp(0, w);
@@ -142,13 +141,21 @@ impl CritaApp {
         self.recompose_cpu_mirror_rect(rect);
     }
 
-    /// Lazily re-synchronizes `self.canvas` from current document layers when
-    /// GPU display skipped CPU recomposition. Zero work when mirror is fresh.
+    /// Lazily allocates and re-synchronizes `self.canvas` from current document
+    /// layers when CPU display or diagnostics need it. Zero work when mirror is
+    /// already allocated at document size and fresh.
     pub(crate) fn sync_cpu_canvas_mirror(&mut self) {
-        if !self.gpu_canvas.cpu_stale {
+        let (w, h) = (self.document.width.max(1), self.document.height.max(1));
+        let need_alloc = self
+            .canvas
+            .as_ref()
+            .is_none_or(|c| c.width != w || c.height != h);
+        if !self.gpu_canvas.cpu_stale && !need_alloc {
             return;
         }
-        let full = self.gpu_canvas.cpu_stale_full;
+        // First allocation (or after resize) MUST recomposite the full document
+        // even if only a partial `cpu_stale_rect` was recorded.
+        let full = self.gpu_canvas.cpu_stale_full || need_alloc;
         let rect = self.gpu_canvas.cpu_stale_rect;
         self.gpu_canvas.cpu_stale = false;
         self.gpu_canvas.cpu_stale_full = false;
@@ -164,19 +171,29 @@ impl CritaApp {
     /// `self.canvas`; used by `&self` readers such as OverlayMode snapshot).
     #[cfg(test)]
     pub(crate) fn compute_cpu_projection(&self) -> Image {
+        let (w, h) = (self.document.width.max(1), self.document.height.max(1));
         let views = layer_views_src(&self.document);
-        let mut out = Image::new(self.canvas.width, self.canvas.height, Rgba::TRANSPARENT);
+        let mut out = Image::new(w, h, Rgba::TRANSPARENT);
         crita_render::composite_layers_rect_src_with_base(
             &views,
             &mut out,
-            crita_render::PixelRect::of_size(self.canvas.width, self.canvas.height),
+            crita_render::PixelRect::of_size(w, h),
             self.document.paper.unwrap_or(Rgba::TRANSPARENT),
         );
         out
     }
 
     fn recompose_cpu_mirror_rect(&mut self, rect: crita_engine::Rect) {
-        let (w, h) = (self.canvas.width as i32, self.canvas.height as i32);
+        let (doc_w, doc_h) = (self.document.width.max(1), self.document.height.max(1));
+        if self
+            .canvas
+            .as_ref()
+            .is_none_or(|c| c.width != doc_w || c.height != doc_h)
+        {
+            self.recompose_cpu_mirror_full();
+            return;
+        }
+        let (w, h) = (doc_w as i32, doc_h as i32);
         let x0 = rect.min[0].clamp(0, w);
         let y0 = rect.min[1].clamp(0, h);
         let x1 = (rect.max[0] + 1).clamp(0, w);
@@ -188,7 +205,7 @@ impl CritaApp {
         let t0 = std::time::Instant::now();
         crita_render::composite_layers_rect_src(
             &views,
-            &mut self.canvas,
+            self.canvas.as_mut().expect("ensured above"),
             crita_render::PixelRect::new(x0, y0, x1, y1),
         );
         self.comp_ms_window += t0.elapsed().as_secs_f64() * 1e3;
@@ -212,12 +229,19 @@ impl CritaApp {
     }
 
     fn recompose_cpu_mirror_full(&mut self) {
-        let (w, h) = (self.canvas.width, self.canvas.height);
+        let (w, h) = (self.document.width.max(1), self.document.height.max(1));
+        if self
+            .canvas
+            .as_ref()
+            .is_none_or(|c| c.width != w || c.height != h)
+        {
+            self.canvas = Some(Image::new(w, h, Rgba::TRANSPARENT));
+        }
         let views = layer_views_src(&self.document);
         let t0 = std::time::Instant::now();
         crita_render::composite_layers_rect_src(
             &views,
-            &mut self.canvas,
+            self.canvas.as_mut().expect("just ensured"),
             crita_render::PixelRect::of_size(w, h),
         );
         self.comp_ms_window += t0.elapsed().as_secs_f64() * 1e3;

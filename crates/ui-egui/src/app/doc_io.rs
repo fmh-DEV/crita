@@ -6,7 +6,6 @@
 use std::path::Path;
 
 use craft::host::{PickId, PickRequest, Picked};
-use crita_brush_engine::{Image, Rgba};
 use eframe::egui;
 
 use super::commands::PendingDiscard;
@@ -126,12 +125,11 @@ impl CritaApp {
         }
     }
 
-    fn reset_canvas_and_history_for_new_doc(&mut self, w: usize, h: usize) {
+    pub(crate) fn reset_canvas_and_history_for_new_doc(&mut self, w: usize, h: usize) {
         self.gpu_canvas.invalidate_for_document(w, h);
-        // Ensure display mirror matches document contents and dimensions.
-        if self.canvas.width != w || self.canvas.height != h {
-            self.canvas = Image::new(w, h, Rgba::TRANSPARENT);
-        }
+        // Drop previous CPU mirror so GPU mode stays at 0 bytes; CPU mode
+        // lazily re-allocates and recomposites inside `recompose_display_full`.
+        self.canvas = None;
         self.recompose_display_full();
         self.history.clear();
         self.layers_ui.clear_thumbs();

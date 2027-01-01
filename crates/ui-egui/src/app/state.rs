@@ -166,9 +166,9 @@ pub struct CritaApp {
     /// before the real 2.0 arrives) the buffer is resampled and rebuilt at the
     /// new factor so it is never upscaled blocky on screen.
     pub(crate) canvas_scale: f32,
-    /// Physical RGBA buffer painted directly by the engine and read by
-    /// `CanvasSource` (no intermediate storage or per-segment mirror copy).
-    pub(crate) canvas: Image,
+    /// Lazy CPU display mirror read by the non-GPU `CanvasSource` fallback and
+    /// diagnostic dumps. Stays `None` (0 bytes) while the GPU compositor is active.
+    pub(crate) canvas: Option<Image>,
     /// Layer stack document (paint target is `active` layer; `canvas` above is the display mirror).
     pub(crate) document: crita_engine::Document,
     /// Grouped `.crita` file I/O and unsaved-discard UI state (S3).
@@ -320,7 +320,6 @@ impl CritaApp {
         let pixels_per_point = cc.egui_ctx.pixels_per_point();
         let doc = DocPreset::default();
         let (canvas_w, canvas_h) = doc.size();
-        let canvas = Image::new(canvas_w, canvas_h, Rgba::TRANSPARENT);
         let canvas_view = CanvasView::new(
             egui::Rect::NOTHING,
             Point::new(canvas_w as f64 * 0.5, canvas_h as f64 * 0.5),
@@ -380,7 +379,7 @@ impl CritaApp {
             pixels_per_point,
             doc,
             canvas_scale: pixels_per_point,
-            canvas,
+            canvas: None,
             document: crita_engine::Document::new(canvas_w, canvas_h, doc.dpi()),
             doc_io: super::doc_io::DocIoState::default(),
             comp_ms_window: 0.0,
@@ -464,7 +463,12 @@ impl CritaApp {
     /// and craft's document is this size (100 % = one physical px per device
     /// px, so the view's framing and zoom stay exact).
     pub(crate) fn physical_size(&self) -> [usize; 2] {
-        [self.canvas.width, self.canvas.height]
+        [self.document.width, self.document.height]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn canvas_ref(&self) -> &Image {
+        self.canvas.as_ref().expect("cpu canvas mirror allocated")
     }
 
     /// Window, in physical pixels, each display texel is averaged over when the
@@ -570,11 +574,11 @@ impl CritaApp {
     /// clearing undo (old snapshots were a different size).
     pub(crate) fn set_document(&mut self, preset: DocPreset) {
         let (w, h) = preset.size();
+        let (w, h) = (w.max(1), h.max(1));
         self.doc = preset;
-        self.canvas = Image::new(w.max(1), h.max(1), Rgba::TRANSPARENT);
-        self.document = crita_engine::Document::new(w.max(1), h.max(1), preset.dpi());
-        self.gpu_canvas
-            .invalidate_for_document(self.canvas.width, self.canvas.height);
+        self.canvas = None;
+        self.document = crita_engine::Document::new(w, h, preset.dpi());
+        self.gpu_canvas.invalidate_for_document(w, h);
         self.doc_io.dirty = false;
         self.layers_ui.clear_thumbs();
         self.history.clear();
@@ -690,54 +694,61 @@ impl CritaApp {
                 .colorsmudge
                 .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
         {
+            let (w, h) = (self.document.width, self.document.height);
             let t0 = perf_log_enabled().then(Instant::now);
             // Test oracle: compute fresh CPU projection when `self.canvas` is
-            // stale; live strokes use `overlay_projection_provider_for` instead.
-            let data = if self.gpu_canvas.cpu_stale {
-                self.compute_cpu_projection().data
-            } else if let Some(paper) = self.document.paper {
-                use crita_engine::LayerBlendMode;
-                let is_white_paper = paper == crita_brush_engine::Rgba::WHITE;
-                let fast_over_paper = self
-                    .document
-                    .layers
-                    .iter()
-                    .filter(|l| l.visible && l.opacity > 0.0)
-                    .all(|l| match l.blend_mode {
-                        LayerBlendMode::Normal => true,
-                        LayerBlendMode::Multiply => is_white_paper,
-                        _ => false,
-                    });
-                if fast_over_paper {
-                    self.canvas
-                        .data
+            // absent, stale, or mismatched; live strokes use `overlay_projection_provider_for`.
+            let fresh_canvas = self
+                .canvas
+                .as_ref()
+                .filter(|c| !self.gpu_canvas.cpu_stale && c.width == w && c.height == h);
+            let data = if let Some(canvas) = fresh_canvas {
+                if let Some(paper) = self.document.paper {
+                    use crita_engine::LayerBlendMode;
+                    let is_white_paper = paper == crita_brush_engine::Rgba::WHITE;
+                    let fast_over_paper = self
+                        .document
+                        .layers
                         .iter()
-                        .map(|&px| {
-                            crita_brush_engine::blend_pixel_with_op(
-                                crita_brush_engine::BrushCompositeOp::Normal,
-                                paper,
-                                px,
-                                px.a.clamp(0.0, 1.0),
-                            )
-                        })
-                        .collect()
+                        .filter(|l| l.visible && l.opacity > 0.0)
+                        .all(|l| match l.blend_mode {
+                            LayerBlendMode::Normal => true,
+                            LayerBlendMode::Multiply => is_white_paper,
+                            _ => false,
+                        });
+                    if fast_over_paper {
+                        canvas
+                            .data
+                            .iter()
+                            .map(|&px| {
+                                crita_brush_engine::blend_pixel_with_op(
+                                    crita_brush_engine::BrushCompositeOp::Normal,
+                                    paper,
+                                    px,
+                                    px.a.clamp(0.0, 1.0),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        self.compute_cpu_projection().data
+                    }
                 } else {
-                    self.compute_cpu_projection().data
+                    canvas.data.clone()
                 }
             } else {
-                self.canvas.data.clone()
+                self.compute_cpu_projection().data
             };
             if let Some(t0) = t0 {
                 eprintln!(
                     "[perf] overlay snapshot clone: {:.3}ms ({}x{} px)",
                     t0.elapsed().as_secs_f64() * 1000.0,
-                    self.canvas.width,
-                    self.canvas.height
+                    w,
+                    h
                 );
             }
             Some(crita_brush_engine::Image {
-                width: self.canvas.width,
-                height: self.canvas.height,
+                width: w,
+                height: h,
                 data,
             })
         } else {
@@ -813,17 +824,23 @@ impl CritaApp {
     pub(crate) fn pick_at(&mut self, pos: (f32, f32)) {
         let x = pos.0.floor();
         let y = pos.1.floor();
-        if x < 0.0 || y < 0.0 || x >= self.canvas.width as f32 || y >= self.canvas.height as f32 {
+        if x < 0.0 || y < 0.0 || x >= self.document.width as f32 || y >= self.document.height as f32
+        {
             return;
         }
         let (ix, iy) = (x as usize, y as usize);
-        // Read layer composite directly when stale (zero full-A4 recompute) and
-        // apply the document paper once — identical to what `CanvasSource` shows.
-        let layer_px = if self.gpu_canvas.cpu_stale {
-            let views = super::layers::layer_views_src(&self.document);
-            crita_render::composite_pixel_at_src(&views, ix, iy)
-        } else {
-            self.canvas.get(ix, iy)
+        // Read layer composite directly when stale or unallocated (zero full-A4
+        // allocation/recompute) and apply the document paper once.
+        let layer_px = match self.canvas.as_ref().filter(|c| {
+            !self.gpu_canvas.cpu_stale
+                && c.width == self.document.width
+                && c.height == self.document.height
+        }) {
+            Some(canvas) => canvas.get(ix, iy),
+            None => {
+                let views = super::layers::layer_views_src(&self.document);
+                crita_render::composite_pixel_at_src(&views, ix, iy)
+            }
         };
         match self.document.paper {
             Some(p) => {
@@ -891,7 +908,7 @@ impl CritaApp {
             } else {
                 0.0
             };
-            let canvas_px = (self.canvas.width * self.canvas.height).max(1) as f64;
+            let canvas_px = (self.document.width * self.document.height).max(1) as f64;
             let avg_read_pct = if self.read_calls_window > 0 {
                 (self.read_px_window as f64 / self.read_calls_window as f64) / canvas_px * 100.0
             } else {
@@ -925,8 +942,8 @@ impl CritaApp {
                 eprintln!(
                     "[perf] brush={} {}x{} {} | n={} | {}",
                     self.tools.engine_id,
-                    self.canvas.width,
-                    self.canvas.height,
+                    self.document.width,
+                    self.document.height,
                     self.tools
                         .colorsmudge
                         .map(|cs| format!("mix={:?} ov={}", cs.color_mix_mode, cs.overlay_mode))

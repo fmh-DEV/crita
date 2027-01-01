@@ -200,14 +200,15 @@ mod airbrush_app_tests {
         app.tool = Tool::Brush;
         app.pressure_sim = 100.0;
 
+        app.sync_cpu_canvas_mirror();
         let (cx, cy) = (
-            app.canvas.width as f32 / 2.0,
-            app.canvas.height as f32 / 2.0,
+            app.canvas_ref().width as f32 / 2.0,
+            app.canvas_ref().height as f32 / 2.0,
         );
         app.begin_stroke((cx, cy), 0.0);
         assert!(app.stroke.is_some(), "stroke started");
-        let (px, py) = (app.canvas.width / 2, app.canvas.height / 2);
-        let a0 = app.canvas.get(px, py).a;
+        let (px, py) = (app.canvas_ref().width / 2, app.canvas_ref().height / 2);
+        let a0 = app.canvas_ref().get(px, py).a;
 
         // ~2 s at 120 Hz, forcing dt = 8 ms per step.
         let ctx = egui::Context::default();
@@ -215,7 +216,7 @@ mod airbrush_app_tests {
             app.airbrush_clock = Some(Instant::now() - Duration::from_millis(8));
             app.airbrush_step(&ctx);
         }
-        let a1 = app.canvas.get(px, py).a;
+        let a1 = app.canvas_ref().get(px, py).a;
         assert!(
             a1 > a0 + 0.1,
             "Override + ponteiro parado deve pintar por tempo (a {a0} -> {a1})"
@@ -229,20 +230,21 @@ mod airbrush_app_tests {
         let mut app = make();
         app.tool = Tool::Brush;
         app.pressure_sim = 100.0;
+        app.sync_cpu_canvas_mirror();
         let (cx, cy) = (
-            app.canvas.width as f32 / 2.0,
-            app.canvas.height as f32 / 2.0,
+            app.canvas_ref().width as f32 / 2.0,
+            app.canvas_ref().height as f32 / 2.0,
         );
         app.begin_stroke((cx, cy), 0.0);
-        let (px, py) = (app.canvas.width / 2, app.canvas.height / 2);
-        let a0 = app.canvas.get(px, py).a;
+        let (px, py) = (app.canvas_ref().width / 2, app.canvas_ref().height / 2);
+        let a0 = app.canvas_ref().get(px, py).a;
         let ctx = egui::Context::default();
         for _ in 0..120 {
             app.airbrush_clock = Some(Instant::now() - Duration::from_millis(8));
             app.airbrush_step(&ctx);
         }
         assert_eq!(
-            app.canvas.get(px, py).a,
+            app.canvas_ref().get(px, py).a,
             a0,
             "Airbrush off não pinta por tempo"
         );
@@ -266,8 +268,9 @@ mod airbrush_app_tests {
         app.brush_editor.opts = app.tools.brush.clone();
 
         let ctx = egui::Context::default();
-        let h = app.canvas.height as f32;
-        let cx = app.canvas.width as f32 / 2.0;
+        app.sync_cpu_canvas_mirror();
+        let h = app.canvas_ref().height as f32;
+        let cx = app.canvas_ref().width as f32 / 2.0;
         // Paint a short horizontal stroke through the centre.
         app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
         for i in 1..=6 {
@@ -287,7 +290,11 @@ mod airbrush_app_tests {
         app.rerender_live_stroke();
 
         // Reference: paint the same path with the new brush on a clean canvas.
-        let mut reference = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
+        let mut reference = Image::new(
+            app.canvas_ref().width,
+            app.canvas_ref().height,
+            Rgba::TRANSPARENT,
+        );
         let command = StrokeCommand {
             points,
             brush: app.physical_brush_params(),
@@ -295,7 +302,8 @@ mod airbrush_app_tests {
         command.play_from_brush(&mut reference);
 
         assert_eq!(
-            app.canvas.data, reference.data,
+            app.canvas_ref().data,
+            reference.data,
             "o live preview deve ser idêntico a repintar o traço com o brush novo"
         );
     }
@@ -318,24 +326,30 @@ mod airbrush_app_tests {
             ..crita_brush_engine::ColorSmudgeParams::default()
         });
 
-        let mut baseline = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
-        baseline.data.clone_from(&app.canvas.data);
+        app.sync_cpu_canvas_mirror();
+        let mut baseline = Image::new(
+            app.canvas_ref().width,
+            app.canvas_ref().height,
+            Rgba::TRANSPARENT,
+        );
+        baseline.data.clone_from(&app.canvas_ref().data);
         let ctx = egui::Context::default();
-        let h = app.canvas.height as f32;
-        let cx = app.canvas.width as f32 / 2.0;
+        let h = app.canvas_ref().height as f32;
+        let cx = app.canvas_ref().width as f32 / 2.0;
         app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
         for i in 1..=6 {
             app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
         }
         app.end_stroke(&ctx);
         assert!(app.live_stroke.is_some());
-        let before_recolor = app.canvas.data.clone();
+        let before_recolor = app.canvas_ref().data.clone();
 
         // Recolour the last stroke via live preview.
         app.brush_color = Srgba::rgb(0.95, 0.15, 0.1);
         app.rerender_live_stroke();
         assert_ne!(
-            app.canvas.data, before_recolor,
+            app.canvas_ref().data,
+            before_recolor,
             "recolour deve alterar o traço smudge"
         );
 
@@ -349,15 +363,21 @@ mod airbrush_app_tests {
         };
         cs_cmd.play(cs_op, &mut expected);
         assert_eq!(
-            app.canvas.data, expected.data,
+            app.canvas_ref().data,
+            expected.data,
             "live preview ColorSmudge deve ser idêntico a repintar com o op ColorSmudge"
         );
 
         // Sanity: a Pixel replay differs, so the test discriminates the engine.
-        let mut pixel_ref = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
+        let mut pixel_ref = Image::new(
+            app.canvas_ref().width,
+            app.canvas_ref().height,
+            Rgba::TRANSPARENT,
+        );
         cs_cmd.play_from_brush(&mut pixel_ref);
         assert_ne!(
-            app.canvas.data, pixel_ref.data,
+            app.canvas_ref().data,
+            pixel_ref.data,
             "referência ColorSmudge deve diferir de um replay PixelBrush"
         );
     }
@@ -376,15 +396,16 @@ mod airbrush_app_tests {
         app.brush_editor.opts = app.tools.brush.clone();
 
         let ctx = egui::Context::default();
-        let h = app.canvas.height as f32;
-        let cx = app.canvas.width as f32 / 2.0;
+        app.sync_cpu_canvas_mirror();
+        let h = app.canvas_ref().height as f32;
+        let cx = app.canvas_ref().width as f32 / 2.0;
         app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
         for i in 1..=6 {
             app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
         }
         app.end_stroke(&ctx);
         assert!(app.live_stroke.is_some());
-        let painted = app.canvas.data.clone();
+        let painted = app.canvas_ref().data.clone();
 
         // Disable live preview, change the brush, run the gated step.
         app.brush_editor.live_preview = false;
@@ -395,7 +416,8 @@ mod airbrush_app_tests {
         app.maybe_rerender_live_stroke();
 
         assert_eq!(
-            app.canvas.data, painted,
+            app.canvas_ref().data,
+            painted,
             "live preview off não altera o canvas"
         );
 
@@ -403,7 +425,8 @@ mod airbrush_app_tests {
         app.brush_editor.live_preview = true;
         app.maybe_rerender_live_stroke();
         assert_ne!(
-            app.canvas.data, painted,
+            app.canvas_ref().data,
+            painted,
             "live preview on volta a alterar o traço"
         );
     }
@@ -425,8 +448,9 @@ mod airbrush_app_tests {
         app.brush_color = Srgba::rgb(1.0, 0.0, 0.0); // red stroke
 
         let ctx = egui::Context::default();
-        let h = app.canvas.height as f32;
-        let cx = app.canvas.width as f32 / 2.0;
+        app.sync_cpu_canvas_mirror();
+        let h = app.canvas_ref().height as f32;
+        let cx = app.canvas_ref().width as f32 / 2.0;
         app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
         for i in 1..=6 {
             app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
@@ -436,7 +460,7 @@ mod airbrush_app_tests {
 
         // Sample a pixel on the stroke: it should be red-dominated.
         let (px, py) = ((cx) as usize, (h / 2.0) as usize);
-        let before = app.canvas.get(px, py);
+        let before = app.canvas_ref().get(px, py);
 
         // Change the colour to blue and run the same per-frame computation the
         // UI hook does (colour_changed ⇒ maybe_rerender).
@@ -447,7 +471,7 @@ mod airbrush_app_tests {
         assert!(color_changed, "mudança de cor detectada");
         app.maybe_rerender_live_stroke();
 
-        let after = app.canvas.get(px, py);
+        let after = app.canvas_ref().get(px, py);
         assert!(
             before.r > before.b,
             "traço original era vermelho ({before:?})"
@@ -472,7 +496,11 @@ mod airbrush_app_tests {
         app.brush_editor.opts = app.tools.brush.clone();
 
         let ctx = egui::Context::default();
-        let (w, h) = (app.canvas.width as f32, app.canvas.height as f32);
+        app.sync_cpu_canvas_mirror();
+        let (w, h) = (
+            app.canvas_ref().width as f32,
+            app.canvas_ref().height as f32,
+        );
 
         app.begin_stroke((w * 0.3, h * 0.3), 0.0);
         app.continue_stroke((w * 0.4, h * 0.4), 16.0);
@@ -493,7 +521,7 @@ mod airbrush_app_tests {
         let fx = (w * 0.3) as usize;
         let fy = (h * 0.3) as usize;
         assert!(
-            app.canvas.get(fx, fy).a > 0.0,
+            app.canvas_ref().get(fx, fy).a > 0.0,
             "o traço anterior permanece congelado na canvas"
         );
     }
@@ -514,13 +542,14 @@ mod airbrush_app_tests {
         app.brush_editor.opts = app.tools.brush.clone();
 
         // Fill the whole active layer opaque red (mirror recomposed below).
-        let (w, h) = (app.canvas.width, app.canvas.height);
+        app.sync_cpu_canvas_mirror();
+        let (w, h) = (app.canvas_ref().width, app.canvas_ref().height);
         app.document.active_layer_mut().image = crita_brush_engine::SparseImage::from_dense(
             &Image::new(w, h, Rgba::rgb(0.9, 0.1, 0.1)),
         );
         app.recompose_display_full();
         let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-        assert!(app.canvas.get(cx as usize, cy as usize).a > 0.99);
+        assert!(app.canvas_ref().get(cx as usize, cy as usize).a > 0.99);
 
         // Enable transparent color and draw a stroke through the centre.
         app.color_ctx.set_no_color(true);
@@ -537,7 +566,7 @@ mod airbrush_app_tests {
         }
         app.end_stroke(&ctx);
 
-        let after = app.canvas.get(cx as usize, cy as usize);
+        let after = app.canvas_ref().get(cx as usize, cy as usize);
         assert!(
             after.a < 0.05,
             "no-color deve apagar a cobertura: {after:?}"
@@ -557,7 +586,7 @@ mod airbrush_app_tests {
         }
         app.end_stroke(&ctx);
         assert!(
-            app.canvas.get(cx as usize, cy as usize).a > 0.5,
+            app.canvas_ref().get(cx as usize, cy as usize).a > 0.5,
             "cor normal volta a pintar"
         );
     }
@@ -618,10 +647,10 @@ mod command_tests {
             }
         }
         app.recompose_display_full();
-        let painted = app.canvas.data.clone();
+        let painted = app.canvas_ref().data.clone();
         app.dispatch(AppCommand::ClearCanvas);
         assert!(
-            app.canvas.data.iter().all(|p| p.a == 0.0),
+            app.canvas_ref().data.iter().all(|p| p.a == 0.0),
             "Clear deixa o canvas transparente"
         );
         assert_eq!(
@@ -630,10 +659,10 @@ mod command_tests {
             "um passo de história para desfazer"
         );
         app.dispatch(AppCommand::Undo);
-        assert_eq!(app.canvas.data, painted, "Undo recupera o conteúdo");
+        assert_eq!(app.canvas_ref().data, painted, "Undo recupera o conteúdo");
         app.dispatch(AppCommand::Redo);
         assert!(
-            app.canvas.data.iter().all(|p| p.a == 0.0),
+            app.canvas_ref().data.iter().all(|p| p.a == 0.0),
             "Redo volta a limpar o canvas"
         );
     }
@@ -648,26 +677,32 @@ mod command_tests {
             krita_engine: true,
             ..crita_brush_engine::ColorSmudgeParams::default()
         });
-        let pristine = app.canvas.data.clone();
+        app.sync_cpu_canvas_mirror();
+        let pristine = app.canvas_ref().data.clone();
         let ctx = egui::Context::default();
-        let h = app.canvas.height as f32;
-        let cx = app.canvas.width as f32 / 2.0;
+        let h = app.canvas_ref().height as f32;
+        let cx = app.canvas_ref().width as f32 / 2.0;
         app.begin_stroke((cx - 40.0, h / 2.0), 0.0);
         for i in 1..=5 {
             app.continue_stroke((cx - 40.0 + i as f32 * 15.0, h / 2.0), i as f64 * 16.0);
         }
         app.end_stroke(&ctx);
-        let painted = app.canvas.data.clone();
+        let painted = app.canvas_ref().data.clone();
         assert_ne!(painted, pristine);
         assert_eq!(app.history.applied_len(), 1);
 
         app.dispatch(AppCommand::Undo);
-        assert_eq!(app.canvas.data, pristine, "undo smudge restores pre-stroke");
+        assert_eq!(
+            app.canvas_ref().data,
+            pristine,
+            "undo smudge restores pre-stroke"
+        );
         assert!(app.history.can_redo());
 
         app.dispatch(AppCommand::Redo);
         assert_eq!(
-            app.canvas.data, painted,
+            app.canvas_ref().data,
+            painted,
             "redo smudge restores exact post-stroke pixels without replay"
         );
 
@@ -1070,7 +1105,12 @@ mod command_tests {
 
         app.tools.colorsmudge = Some(cs);
         let mut op = app.current_brush();
-        let mut target = Image::new(app.canvas.width, app.canvas.height, Rgba::TRANSPARENT);
+        app.sync_cpu_canvas_mirror();
+        let mut target = Image::new(
+            app.canvas_ref().width,
+            app.canvas_ref().height,
+            Rgba::TRANSPARENT,
+        );
         op.line_to(
             &mut target,
             &crita_brush_engine::PenSample::mouse(60.0, 60.0),
@@ -1234,7 +1274,8 @@ mod command_tests {
         let _ = std::fs::remove_file(&path);
         app.dispatch(AppCommand::SaveDiagnosticDump);
         let bytes = std::fs::read(&path).expect("dump do canvas escrito");
-        verify_ppm_header(&bytes, app.canvas.width, app.canvas.height).expect("PPM válido");
+        verify_ppm_header(&bytes, app.canvas_ref().width, app.canvas_ref().height)
+            .expect("PPM válido");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(dump_dir().join(format!("{stem}.png")));
     }
@@ -1279,7 +1320,7 @@ mod command_tests {
         use crita_engine::LayerBlendMode;
         let mut app = make();
         app.document = crita_engine::Document::new(8, 8, 72);
-        app.canvas = Image::new(8, 8, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(8, 8, Rgba::TRANSPARENT));
         app.history.clear();
         app.dispatch(AppCommand::AddLayer);
         overlay_tools(&mut app);
@@ -1406,7 +1447,7 @@ mod command_tests {
     fn set_paper_command_is_undoable_and_redoable() {
         let mut app = make();
         app.document = crita_engine::Document::new(8, 8, 72);
-        app.canvas = Image::new(8, 8, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(8, 8, Rgba::TRANSPARENT));
         app.history.clear();
         assert_eq!(app.document.paper, Some(Rgba::WHITE));
         app.doc_io.dirty = false;
@@ -1445,7 +1486,7 @@ mod command_tests {
     fn pick_at_transparent_paper_picks_pure_color_and_skips_clear_pixels() {
         let mut app = make();
         app.document = crita_engine::Document::new(8, 8, 72);
-        app.canvas = Image::new(8, 8, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(8, 8, Rgba::TRANSPARENT));
         app.document.paper = None;
         let semi = Rgba {
             r: 0.2,
@@ -1648,8 +1689,9 @@ mod incremental_undo_tests {
     }
 
     fn paint_line(app: &mut CritaApp, ctx: &egui::Context) {
-        let h = app.canvas.height as f32;
-        let cx = app.canvas.width as f32 / 2.0;
+        app.sync_cpu_canvas_mirror();
+        let h = app.canvas_ref().height as f32;
+        let cx = app.canvas_ref().width as f32 / 2.0;
         app.begin_stroke((cx - 30.0, h / 2.0), 0.0);
         for i in 1..=6 {
             app.continue_stroke((cx - 30.0 + i as f32 * 10.0, h / 2.0), i as f64 * 16.0);
@@ -1679,26 +1721,31 @@ mod incremental_undo_tests {
         app.tools.set_brush(draft.clone());
         app.brush_editor.opts = draft;
 
-        let pristine = app.canvas.data.clone();
+        app.sync_cpu_canvas_mirror();
+        let pristine = app.canvas_ref().data.clone();
         let ctx = egui::Context::default();
-        let h = app.canvas.height as f32;
-        let cx = app.canvas.width as f32 / 2.0;
+        let h = app.canvas_ref().height as f32;
+        let cx = app.canvas_ref().width as f32 / 2.0;
         app.begin_stroke((cx - 50.0, h / 2.0), 0.0);
         for i in 1..=15 {
             app.continue_stroke((cx - 50.0 + i as f32 * 8.0, h / 2.0), i as f64 * 16.0);
         }
         app.end_stroke(&ctx);
-        assert_ne!(app.canvas.data, pristine);
+        assert_ne!(app.canvas_ref().data, pristine);
         assert_eq!(app.history.applied_len(), 1);
 
         app.dispatch(crate::app::commands::AppCommand::Undo);
         assert_same_canvas(
             &pristine,
-            &app.canvas.data,
+            &app.canvas_ref().data,
             "undo com Scatter alto deve limpar 100% dos dabs",
         );
         app.dispatch(crate::app::commands::AppCommand::Redo);
-        assert_ne!(app.canvas.data, pristine, "redo repoe traco com scatter");
+        assert_ne!(
+            app.canvas_ref().data,
+            pristine,
+            "redo repoe traco com scatter"
+        );
     }
 
     /// A finished stroke pushes a *tile* undo entry (not a full-buffer copy), and
@@ -1714,20 +1761,21 @@ mod incremental_undo_tests {
         app.tools.set_brush(draft);
         app.brush_editor.opts = app.tools.brush.clone();
 
-        let pristine = app.canvas.data.clone();
+        app.sync_cpu_canvas_mirror();
+        let pristine = app.canvas_ref().data.clone();
         let ctx = egui::Context::default();
         paint_line(&mut app, &ctx);
 
-        assert_ne!(app.canvas.data, pristine, "o traço pintou");
+        assert_ne!(app.canvas_ref().data, pristine, "o traço pintou");
         assert_eq!(
             app.history.applied_len(),
             1,
             "um passo de undo por traço (SetBrush fora)"
         );
-        let painted_state = app.canvas.data.clone();
+        let painted_state = app.canvas_ref().data.clone();
 
         app.dispatch(crate::app::commands::AppCommand::Undo);
-        assert_same_canvas(&pristine, &app.canvas.data, "undo restaura original");
+        assert_same_canvas(&pristine, &app.canvas_ref().data, "undo restaura original");
         assert!(!app.history.can_undo());
         assert!(app.history.can_redo());
         assert!(app.live_stroke.is_none(), "undo invalida o live stroke");
@@ -1735,7 +1783,7 @@ mod incremental_undo_tests {
         app.dispatch(crate::app::commands::AppCommand::Redo);
         assert_same_canvas(
             &painted_state,
-            &app.canvas.data,
+            &app.canvas_ref().data,
             "redo restaura pixels exatos",
         );
     }
@@ -1754,21 +1802,22 @@ mod incremental_undo_tests {
         app.brush_editor.opts = app.tools.brush.clone();
 
         // Pre-fill a corner the stroke will never touch.
-        let (w, h) = (app.canvas.width, app.canvas.height);
+        app.sync_cpu_canvas_mirror();
+        let (w, h) = (app.canvas_ref().width, app.canvas_ref().height);
         app.document
             .active_layer_mut()
             .image
             .set_pixel(w - 3, h - 3, Rgba::rgb(1.0, 0.0, 1.0));
         app.recompose_display_full();
-        let corner = app.canvas.get(w - 3, h - 3);
-        let pristine = app.canvas.data.clone();
+        let corner = app.canvas_ref().get(w - 3, h - 3);
+        let pristine = app.canvas_ref().data.clone();
 
         let ctx = egui::Context::default();
         paint_line(&mut app, &ctx);
         app.dispatch(crate::app::commands::AppCommand::Undo); // Paint (SetBrush is not in History)
 
-        assert_eq!(app.canvas.data, pristine, "undo restaura tudo");
-        assert_eq!(app.canvas.get(w - 3, h - 3), corner, "canto intacto");
+        assert_eq!(app.canvas_ref().data, pristine, "undo restaura tudo");
+        assert_eq!(app.canvas_ref().get(w - 3, h - 3), corner, "canto intacto");
     }
 
     #[test]
@@ -1787,8 +1836,9 @@ mod incremental_undo_tests {
         paint_line(&mut app, &ctx);
         assert!(app.stroke_band.is_none());
 
-        let h = app.canvas.height as f32;
-        let cx = app.canvas.width as f32 / 2.0;
+        app.sync_cpu_canvas_mirror();
+        let h = app.canvas_ref().height as f32;
+        let cx = app.canvas_ref().width as f32 / 2.0;
 
         app.begin_stroke((cx - 20.0, h / 2.0), 10.0);
         assert!(app.stroke_band.is_some());
@@ -2140,7 +2190,7 @@ mod layer_stack_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = CritaApp::with_decision(&cc, crate::window::decide());
         app.document = crita_engine::Document::new(160, 160, 300);
-        app.canvas = Image::new(160, 160, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(160, 160, Rgba::TRANSPARENT));
         app.history.clear();
         app.canvas_damage.mark_all([160, 160]);
         app.tool = Tool::Brush;
@@ -2166,7 +2216,7 @@ mod layer_stack_tests {
                 },
             ));
         app.recompose_display_full();
-        let a_only = app.canvas.data.clone();
+        let a_only = app.canvas_ref().data.clone();
 
         // Add B above active A.
         app.dispatch(AppCommand::AddLayer);
@@ -2202,7 +2252,8 @@ mod layer_stack_tests {
         let b_painted = app.document.layer(b).unwrap().image.to_dense().data.clone();
         assert!(b_painted.iter().any(|p| p.b > 0.5 && p.a > 0.5));
         assert_ne!(
-            app.canvas.data, a_only,
+            app.canvas_ref().data,
+            a_only,
             "mirror shows composited stroke on B"
         );
 
@@ -2222,7 +2273,8 @@ mod layer_stack_tests {
             0
         );
         assert_eq!(
-            app.canvas.data, a_only,
+            app.canvas_ref().data,
+            a_only,
             "display mirror recomposited after undo"
         );
         app.dispatch(AppCommand::Redo);
@@ -2240,7 +2292,11 @@ mod layer_stack_tests {
         assert_eq!(app.history.applied_len(), h_before);
 
         app.dispatch(AppCommand::SetLayerVisibility(b, false));
-        assert_eq!(app.canvas.data, a_only, "hidden B removed from mirror");
+        assert_eq!(
+            app.canvas_ref().data,
+            a_only,
+            "hidden B removed from mirror"
+        );
         app.dispatch(AppCommand::Undo);
         assert!(app.document.layer(b).unwrap().visible);
         assert_eq!(
@@ -2286,7 +2342,7 @@ mod doc_command_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = CritaApp::with_decision(&cc, crate::window::decide());
         app.document = crita_engine::Document::new(220, 180, 300);
-        app.canvas = Image::new(220, 180, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(220, 180, Rgba::TRANSPARENT));
         app.history.clear();
         app.tool = Tool::Brush;
         app.pressure_sim = 100.0;
@@ -2327,7 +2383,7 @@ mod doc_command_tests {
         assert!(!app.doc_io.dirty, "Save clears dirty flag");
         assert!(app.doc_io.status.is_some());
 
-        let expected_canvas = app.canvas.data.clone();
+        let expected_canvas = app.canvas_ref().data.clone();
         let expected_layers = app.document.layers.len();
         let expected_active = app.document.active;
 
@@ -2341,18 +2397,20 @@ mod doc_command_tests {
         assert!(app.history.is_empty(), "open clears undo/redo history");
         assert!(!app.history.can_redo());
         assert_eq!(
-            app.canvas.data, expected_canvas,
+            app.canvas_ref().data,
+            expected_canvas,
             "display mirror matches reopened document composite"
         );
 
         // Corrupt file fails without mutating current document or canvas.
         let bad = dir.join(format!("crita_s3_corrupt_{}.crita", std::process::id()));
         std::fs::write(&bad, b"corrupt bytes not a zip").unwrap();
-        let before_canvas = app.canvas.data.clone();
+        let before_canvas = app.canvas_ref().data.clone();
         let before_layers = app.document.layers.len();
         app.open_document_from_path(&bad);
         assert_eq!(
-            app.canvas.data, before_canvas,
+            app.canvas_ref().data,
+            before_canvas,
             "corrupt open leaves current canvas untouched"
         );
         assert_eq!(app.document.layers.len(), before_layers);
@@ -2365,8 +2423,8 @@ mod doc_command_tests {
         assert!(app.history.is_empty());
         assert!(app.doc_io.path.is_none());
         assert!(!app.doc_io.dirty);
-        assert!(app.canvas.data.iter().all(|p| p.a == 0.0));
-        assert_eq!(app.canvas.width, app.document.width);
+        assert!(app.canvas_ref().data.iter().all(|p| p.a == 0.0));
+        assert_eq!(app.canvas_ref().width, app.document.width);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&bad);
@@ -2388,7 +2446,7 @@ mod s4_smoke_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = CritaApp::with_decision(&cc, crate::window::decide());
         app.document = crita_engine::Document::new(240, 200, 300);
-        app.canvas = Image::new(240, 200, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(240, 200, Rgba::TRANSPARENT));
         app.history.clear();
         app.tool = Tool::Brush;
         app.pressure_sim = 100.0;
@@ -2411,7 +2469,7 @@ mod s4_smoke_tests {
 
         app.doc_io.path = Some(path.clone());
         app.dispatch(AppCommand::SaveDocument);
-        let expected_pixels = app.canvas.data.clone();
+        let expected_pixels = app.canvas_ref().data.clone();
         assert!(app.document.layers.len() == 2);
 
         // New via AppCommand then Open via AppCommand (explicit path, headless).
@@ -2423,7 +2481,8 @@ mod s4_smoke_tests {
         assert_eq!(app.doc_io.path.as_deref(), Some(path.as_path()));
         assert!(!app.doc_io.dirty);
         assert_eq!(
-            app.canvas.data, expected_pixels,
+            app.canvas_ref().data,
+            expected_pixels,
             "composite identical after AppCommand round trip"
         );
 
@@ -2442,7 +2501,7 @@ mod hardening_ui_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = CritaApp::with_decision(&cc, crate::window::decide());
         app.document = crita_engine::Document::new(180, 160, 300);
-        app.canvas = Image::new(180, 160, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(180, 160, Rgba::TRANSPARENT));
         app.history.clear();
         app.tool = Tool::Brush;
         app.pressure_sim = 100.0;
@@ -2480,20 +2539,20 @@ mod hardening_ui_tests {
         app.end_stroke(&eframe::egui::Context::default());
         assert!(app.doc_io.dirty);
         let layers_before = app.document.layers.len();
-        let canvas_before = app.canvas.data.clone();
+        let canvas_before = app.canvas_ref().data.clone();
         let hist_before = app.history.applied_len();
 
         // NewDocument while dirty -> pending confirmation, nothing discarded.
         app.dispatch(AppCommand::NewDocument);
         assert!(app.doc_io.pending_discard.is_some());
         assert_eq!(app.document.layers.len(), layers_before);
-        assert_eq!(app.canvas.data, canvas_before);
+        assert_eq!(app.canvas_ref().data, canvas_before);
         assert_eq!(app.history.applied_len(), hist_before);
 
         // Cancel leaves document untouched and clears pending.
         app.dispatch(AppCommand::CancelDiscard);
         assert!(app.doc_io.pending_discard.is_none());
-        assert_eq!(app.canvas.data, canvas_before);
+        assert_eq!(app.canvas_ref().data, canvas_before);
 
         // SetDocPreset while dirty also guards.
         app.dispatch(AppCommand::SetDocPreset(DocPreset::A4_450));
@@ -2509,7 +2568,7 @@ mod hardening_ui_tests {
 
         // Clean state NewDocument now runs immediately without prompt.
         app.document = crita_engine::Document::new(180, 160, 300);
-        app.canvas = Image::new(180, 160, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(180, 160, Rgba::TRANSPARENT));
         app.doc_io.dirty = false;
         app.dispatch(AppCommand::NewDocument);
         assert!(app.doc_io.pending_discard.is_none());
@@ -2528,7 +2587,7 @@ mod net_zero_ui_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = CritaApp::with_decision(&cc, crate::window::decide());
         app.document = crita_engine::Document::new(180, 160, 300);
-        app.canvas = Image::new(180, 160, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(180, 160, Rgba::TRANSPARENT));
         app.history.clear();
         app.tool = Tool::Brush;
         app.pressure_sim = 100.0;
@@ -2538,7 +2597,7 @@ mod net_zero_ui_tests {
         app.continue_stroke((140.0, 60.0), 50.0);
         app.end_stroke(&eframe::egui::Context::default());
         assert_eq!(app.history.applied_len(), 1);
-        let after_stroke = app.canvas.data.clone();
+        let after_stroke = app.canvas_ref().data.clone();
 
         app.dispatch(AppCommand::SetLayerOpacity(lid, 0.5));
         app.dispatch(AppCommand::SetLayerOpacity(lid, 1.0));
@@ -2550,12 +2609,12 @@ mod net_zero_ui_tests {
 
         app.dispatch(AppCommand::Undo); // must not panic and must undo the paint stroke
         assert!(
-            app.canvas.data.iter().all(|p| p.a == 0.0),
+            app.canvas_ref().data.iter().all(|p| p.a == 0.0),
             "stroke undone after net-zero pop"
         );
-        assert_ne!(app.canvas.data, after_stroke);
+        assert_ne!(app.canvas_ref().data, after_stroke);
         app.dispatch(AppCommand::Redo);
-        assert_eq!(app.canvas.data, after_stroke);
+        assert_eq!(app.canvas_ref().data, after_stroke);
     }
 }
 
@@ -2570,7 +2629,7 @@ mod pending_discard_lifecycle_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = CritaApp::with_decision(&cc, crate::window::decide());
         app.document = crita_engine::Document::new(160, 160, 300);
-        app.canvas = Image::new(160, 160, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(160, 160, Rgba::TRANSPARENT));
         app.history.clear();
         app.tool = Tool::Brush;
         app.pressure_sim = 100.0;
@@ -2615,11 +2674,12 @@ mod pending_discard_lifecycle_tests {
         );
 
         // AddLayer is transparent: mirror pixels unchanged and comp recomposition skipped.
-        let pixels_before_add = app.canvas.data.clone();
+        let pixels_before_add = app.canvas_ref().data.clone();
         app.dispatch(AppCommand::AddLayer);
         assert_eq!(app.document.layers.len(), 2);
         assert_eq!(
-            app.canvas.data, pixels_before_add,
+            app.canvas_ref().data,
+            pixels_before_add,
             "transparent AddLayer leaves display pixels unchanged"
         );
 
@@ -2641,7 +2701,7 @@ mod layers_ux_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = CritaApp::with_decision(&cc, crate::window::decide());
         app.document = crita_engine::Document::new(160, 160, 300);
-        app.canvas = Image::new(160, 160, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(160, 160, Rgba::TRANSPARENT));
         app.history.clear();
         app.canvas_damage.mark_all([160, 160]);
         app.tool = Tool::Brush;
@@ -2674,20 +2734,26 @@ mod layers_ux_tests {
         fill_layer(&mut app, b, Rgba::rgb(0.0, 0.0, 1.0));
         assert_eq!(app.document.layers[0].id, a);
         assert_eq!(app.document.layers[1].id, b);
-        assert!(app.canvas.get(80, 80).b > 0.9, "B blue on top initially");
+        assert!(
+            app.canvas_ref().get(80, 80).b > 0.9,
+            "B blue on top initially"
+        );
 
         // Move A visually up -> A goes above B (index 1).
         app.dispatch(AppCommand::MoveLayerUp(a));
         assert_eq!(app.document.layers[0].id, b);
         assert_eq!(app.document.layers[1].id, a);
         assert_eq!(app.document.active, b, "active layer id unchanged by move");
-        assert!(app.canvas.get(80, 80).r > 0.9, "A red now on top in mirror");
+        assert!(
+            app.canvas_ref().get(80, 80).r > 0.9,
+            "A red now on top in mirror"
+        );
 
         // Undo restores [A, B] and blue mirror.
         app.dispatch(AppCommand::Undo);
         assert_eq!(app.document.layers[0].id, a);
         assert_eq!(app.document.layers[1].id, b);
-        assert!(app.canvas.get(80, 80).b > 0.9);
+        assert!(app.canvas_ref().get(80, 80).b > 0.9);
         assert!(app.history.can_redo());
         app.dispatch(AppCommand::Redo);
         assert_eq!(app.document.layers[0].id, b);
@@ -2771,7 +2837,7 @@ mod layers_ux_tests {
             crita_engine::LayerBlendMode::Screen,
         ));
         assert!(
-            app.canvas.get(80, 80).r > 0.99,
+            app.canvas_ref().get(80, 80).r > 0.99,
             "Screen blend brightens red channel"
         );
         app.dispatch(AppCommand::Undo);
@@ -2780,7 +2846,7 @@ mod layers_ux_tests {
             crita_engine::LayerBlendMode::Normal
         );
         assert!(
-            app.canvas.get(80, 80).r < 0.3,
+            app.canvas_ref().get(80, 80).r < 0.3,
             "Normal opaque blue covers red base"
         );
 
@@ -2840,7 +2906,7 @@ mod layers_ux_tests {
         let center = app.document.layer(a).unwrap().image.get(80, 80);
         assert!(center.a < 0.05, "eraser removed alpha on layer: {center:?}");
         assert!(
-            app.canvas.get(80, 80).a < 0.05,
+            app.canvas_ref().get(80, 80).a < 0.05,
             "mirror reflects erased alpha"
         );
         assert!(
@@ -2851,7 +2917,7 @@ mod layers_ux_tests {
 
         app.dispatch(AppCommand::Undo);
         assert!(app.document.layer(a).unwrap().image.get(80, 80).a > 0.99);
-        assert!(app.canvas.get(80, 80).a > 0.99);
+        assert!(app.canvas_ref().get(80, 80).a > 0.99);
 
         // Switching back to Brush paints again (does not erase).
         app.dispatch(AppCommand::SelectTool(Tool::Brush));
@@ -2931,7 +2997,7 @@ mod layers_review_fix_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = CritaApp::with_decision(&cc, crate::window::decide());
         app.document = crita_engine::Document::new(160, 160, 300);
-        app.canvas = Image::new(160, 160, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(160, 160, Rgba::TRANSPARENT));
         app.history.clear();
         app.canvas_damage.mark_all([160, 160]);
         app.tool = Tool::Brush;
@@ -3031,7 +3097,7 @@ mod layers_review_fix_tests {
     fn can_add_layer_budget_and_utf8_name_cap_round_trip() {
         let mut app = small_app();
         app.document = crita_engine::Document::new(10, 10, 300);
-        app.canvas = Image::new(10, 10, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(10, 10, Rgba::TRANSPARENT));
         let one = app.document.layer_pixel_bytes();
         assert_eq!(one, 10 * 10 * 16);
         assert_eq!(app.document.pixel_bytes(), 0, "empty sparse layer uses 0 B");
@@ -3169,7 +3235,7 @@ mod merge_and_lock_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = CritaApp::with_decision(&cc, crate::window::decide());
         app.document = crita_engine::Document::new(120, 120, 300);
-        app.canvas = Image::new(120, 120, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(120, 120, Rgba::TRANSPARENT));
         app.history.clear();
         app.canvas_damage.mark_all([120, 120]);
         app.tool = Tool::Brush;
@@ -3224,7 +3290,7 @@ mod merge_and_lock_tests {
             merged_px.b > 0.99 && merged_px.r < 0.01,
             "source blue baked into target"
         );
-        assert!(app.canvas.get(60, 60).b > 0.99);
+        assert!(app.canvas_ref().get(60, 60).b > 0.99);
         assert!(app.doc_io.dirty, "merge marks document dirty");
         assert_eq!(app.layers_ui.thumb_cache.get(&a).map(|(r, _)| *r), None);
         // Undo restores both layers, exact target red pixels and previous active id.
@@ -3380,7 +3446,7 @@ mod edge_case_review_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = CritaApp::with_decision(&cc, crate::window::decide());
         app.document = crita_engine::Document::new(120, 120, 300);
-        app.canvas = Image::new(120, 120, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(120, 120, Rgba::TRANSPARENT));
         app.history.clear();
         app.canvas_damage.mark_all([120, 120]);
         app.tool = Tool::Brush;
@@ -3578,7 +3644,7 @@ mod stroke_coalesce_tests {
                 },
             })
             .collect();
-        let (w, h) = (app.canvas.width, app.canvas.height);
+        let (w, h) = (app.canvas_ref().width, app.canvas_ref().height);
         let mut ref_img = Image::new(w, h, Rgba::TRANSPARENT);
         crita_render::composite_layers_rect_src(
             &views,
@@ -3637,8 +3703,16 @@ mod stroke_coalesce_tests {
         imm.end_stroke(&egui::Context::default());
         def.flush_stroke_dirty();
         assert!(def.pending_stroke_dirty.is_none());
-        assert_canvas_bits_eq(&def.canvas, &imm.canvas, "deferred union vs immediate");
-        assert_canvas_bits_eq(&def.canvas, &full_reference(&def), "deferred vs full doc");
+        assert_canvas_bits_eq(
+            def.canvas_ref(),
+            imm.canvas_ref(),
+            "deferred union vs immediate",
+        );
+        assert_canvas_bits_eq(
+            def.canvas_ref(),
+            &full_reference(&def),
+            "deferred vs full doc",
+        );
     }
 
     #[test]
@@ -3677,7 +3751,11 @@ mod stroke_coalesce_tests {
             }
             app.end_stroke(&ctx);
             let ref_full = full_reference(&app);
-            assert_canvas_bits_eq(&app.canvas, &ref_full, &format!("end_stroke mode={mode}"));
+            assert_canvas_bits_eq(
+                app.canvas_ref(),
+                &ref_full,
+                &format!("end_stroke mode={mode}"),
+            );
         }
     }
 }
@@ -3774,7 +3852,7 @@ mod a4_pipeline_bench {
         let top_id = doc.layers[4].id;
         doc.active = top_id;
         app.document = doc;
-        app.canvas = Image::new(W, H, Rgba::TRANSPARENT);
+        app.canvas = Some(Image::new(W, H, Rgba::TRANSPARENT));
         app.history.clear();
         app.recompose_display_full();
         app
@@ -4222,7 +4300,7 @@ mod a4_pipeline_bench {
         println!("\n--- 3. read (CanvasSource::new + RasterSource::read into reusable egui::ColorImage) ---");
         let mut out = egui::ColorImage::default();
         let read_300_f1 = median3_of(|| {
-            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 1);
+            let src = CanvasSource::new(app.canvas_ref(), &app.canvas_damage, 1);
             let t0 = Instant::now();
             src.read(CraftPixelRect::new(1000, 1500, 1300, 1800), 1, &mut out);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4235,7 +4313,7 @@ mod a4_pipeline_bench {
         );
 
         let read_300_f2 = median3_of(|| {
-            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 2);
+            let src = CanvasSource::new(app.canvas_ref(), &app.canvas_damage, 2);
             let t0 = Instant::now();
             src.read(CraftPixelRect::new(1000, 1500, 1300, 1800), 2, &mut out);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4248,7 +4326,7 @@ mod a4_pipeline_bench {
         );
 
         let read_800_f4 = median3_of(|| {
-            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 4);
+            let src = CanvasSource::new(app.canvas_ref(), &app.canvas_damage, 4);
             let t0 = Instant::now();
             src.read(CraftPixelRect::new(900, 1400, 1700, 1800), 4, &mut out);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4261,7 +4339,7 @@ mod a4_pipeline_bench {
         );
 
         let read_300_f4 = median3_of(|| {
-            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 4);
+            let src = CanvasSource::new(app.canvas_ref(), &app.canvas_damage, 4);
             let t0 = Instant::now();
             src.read(CraftPixelRect::new(1000, 1500, 1300, 1800), 4, &mut out);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4271,7 +4349,7 @@ mod a4_pipeline_bench {
         println!("  read dirty 300x300 factor=4 prefilter=4   ms={:7.3}  out={}x{} (extra row for dab budget)", read_300_f4, out.size[0], out.size[1]);
 
         let read_full_f4 = median3_of(|| {
-            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 4);
+            let src = CanvasSource::new(app.canvas_ref(), &app.canvas_damage, 4);
             let t0 = Instant::now();
             src.read(CraftPixelRect::new(0, 0, W as i32, H as i32), 4, &mut out);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4284,7 +4362,7 @@ mod a4_pipeline_bench {
         );
 
         let read_full_f2 = median3_of(|| {
-            let src = CanvasSource::new(&app.canvas, &app.canvas_damage, 2);
+            let src = CanvasSource::new(app.canvas_ref(), &app.canvas_damage, 2);
             let t0 = Instant::now();
             src.read(CraftPixelRect::new(0, 0, W as i32, H as i32), 2, &mut out);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4543,7 +4621,7 @@ mod layers_footer_layout_tests {
             let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
             let mut app = CritaApp::with_decision(&cc, crate::window::decide());
             app.document = crita_engine::Document::new(64, 64, 300);
-            app.canvas = Image::new(64, 64, Rgba::TRANSPARENT);
+            app.canvas = Some(Image::new(64, 64, Rgba::TRANSPARENT));
             for _ in 1..count {
                 app.dispatch(AppCommand::AddLayer);
             }
@@ -4578,5 +4656,185 @@ mod layers_footer_layout_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lazy_canvas_mirror_tests {
+    use super::prelude::*;
+    use crate::app::state::DocPreset;
+    use crate::canvas::DirtyRect;
+
+    fn bits_eq(a: &Image, b: &Image) -> bool {
+        a.width == b.width
+            && a.height == b.height
+            && a.data.len() == b.data.len()
+            && a.data.iter().zip(&b.data).all(|(x, y)| {
+                x.r.to_bits() == y.r.to_bits()
+                    && x.g.to_bits() == y.g.to_bits()
+                    && x.b.to_bits() == y.b.to_bits()
+                    && x.a.to_bits() == y.a.to_bits()
+            })
+    }
+
+    #[test]
+    fn lazy_canvas_stays_none_on_startup_and_set_document() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        assert!(app.canvas.is_none(), "startup must not allocate CPU canvas");
+
+        app.gpu_canvas.set_force_gpu_for_test(true);
+        let (w, h) = DocPreset::A4_300.size();
+        app.set_document(DocPreset::A4_300);
+        assert!(
+            app.canvas.is_none(),
+            "set_document in GPU mode leaves canvas None"
+        );
+        assert_eq!(app.physical_size(), [w.max(1), h.max(1)]);
+
+        app.recompose_display_rect(crita_engine::Rect::new([10, 10], [60, 60]));
+        app.recompose_display_full();
+        assert!(
+            app.canvas.is_none(),
+            "GPU recompose_display_rect/full must keep canvas None"
+        );
+
+        app.reset_canvas_and_history_for_new_doc(w.max(1), h.max(1));
+        assert!(
+            app.canvas.is_none(),
+            "reset_canvas_and_history_for_new_doc in GPU mode leaves canvas None"
+        );
+        assert_eq!(app.physical_size(), [w.max(1), h.max(1)]);
+    }
+
+    #[test]
+    fn pick_at_reads_composited_layers_without_allocating_canvas() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.gpu_canvas.set_force_gpu_for_test(true);
+        app.document.paper = Some(Rgba::rgb(0.2, 0.4, 0.6));
+        let red = Rgba::rgb(1.0, 0.0, 0.0);
+        app.document.active_layer_mut().image.set_pixel(10, 10, red);
+        app.canvas = None;
+
+        app.pick_at((10.5, 10.5));
+        assert_eq!(
+            (
+                app.brush_color.r.to_bits(),
+                app.brush_color.g.to_bits(),
+                app.brush_color.b.to_bits()
+            ),
+            (1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits()),
+            "painted opaque red pixel picked exactly"
+        );
+        assert!(app.canvas.is_none(), "pick_at must not allocate CPU canvas");
+
+        // Unpainted spot picks exact paper color.
+        app.pick_at((200.5, 200.5));
+        assert_eq!(
+            (
+                app.brush_color.r.to_bits(),
+                app.brush_color.g.to_bits(),
+                app.brush_color.b.to_bits(),
+            ),
+            (0.2f32.to_bits(), 0.4f32.to_bits(), 0.6f32.to_bits()),
+            "unpainted spot picks paper color"
+        );
+        assert!(app.canvas.is_none());
+
+        // Out of bounds leaves color untouched and canvas still None.
+        app.pick_at((app.document.width as f32 + 10.0, 5.0));
+        app.pick_at((-1.0, 5.0));
+        assert_eq!(
+            (
+                app.brush_color.r.to_bits(),
+                app.brush_color.g.to_bits(),
+                app.brush_color.b.to_bits(),
+            ),
+            (0.2f32.to_bits(), 0.4f32.to_bits(), 0.6f32.to_bits()),
+            "out-of-bounds pick_at is a no-op"
+        );
+        assert!(app.canvas.is_none());
+    }
+
+    #[test]
+    fn sync_cpu_canvas_mirror_forces_full_recompose_on_first_alloc() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document.paper = None;
+        let (w, h) = (app.document.width, app.document.height);
+        app.document
+            .active_layer_mut()
+            .image
+            .set_pixel(20, 20, Rgba::rgb(0.9, 0.1, 0.1));
+        app.document
+            .active_layer_mut()
+            .image
+            .set_pixel(w - 30, h - 30, Rgba::rgb(0.1, 0.2, 0.9));
+        app.canvas = None;
+        app.gpu_canvas.cpu_stale = false;
+        app.gpu_canvas.cpu_stale_full = false;
+        app.gpu_canvas.cpu_stale_rect = None;
+
+        // Mark ONLY a small rect around the first region dirty.
+        app.gpu_canvas.mark_rect(DirtyRect {
+            min: [18, 18],
+            max: [22, 22],
+        });
+        assert!(app.gpu_canvas.cpu_stale);
+        assert!(!app.gpu_canvas.cpu_stale_full);
+
+        app.sync_cpu_canvas_mirror();
+        assert!(app.canvas.is_some(), "sync allocates the mirror");
+        assert!(!app.gpu_canvas.cpu_stale);
+        let expected = app.compute_cpu_projection();
+        let got = app.canvas_ref();
+        assert!(
+            bits_eq(got, &expected),
+            "full doc mirror matches projection bit-exact"
+        );
+        assert_eq!(
+            got.get(w - 30, h - 30),
+            Rgba::rgb(0.1, 0.2, 0.9),
+            "second region recomposited too"
+        );
+    }
+
+    #[test]
+    fn recompose_cpu_mirror_rect_allocates_full_when_none() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = CritaApp::with_decision(&cc, crate::window::decide());
+        app.document.paper = None;
+        let (w, h) = (app.document.width, app.document.height);
+        app.document
+            .active_layer_mut()
+            .image
+            .set_pixel(15, 15, Rgba::rgb(0.8, 0.2, 0.3));
+        app.document
+            .active_layer_mut()
+            .image
+            .set_pixel(w - 25, h - 40, Rgba::rgb(0.2, 0.8, 0.4));
+        app.canvas = None;
+
+        // CPU mode (headless kittest has no GPU compositor enabled).
+        assert!(!app.gpu_canvas.is_gpu_enabled());
+        app.recompose_display_rect(crita_engine::Rect::new([10, 10], [20, 20]));
+        assert!(
+            app.canvas.is_some(),
+            "recompose_display_rect in CPU mode allocates"
+        );
+        assert_eq!(
+            (app.canvas_ref().width, app.canvas_ref().height),
+            (w.max(1), h.max(1))
+        );
+        let expected = app.compute_cpu_projection();
+        assert!(
+            bits_eq(app.canvas_ref(), &expected),
+            "full document bit-exact after partial request"
+        );
     }
 }

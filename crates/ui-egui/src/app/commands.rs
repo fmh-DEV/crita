@@ -344,7 +344,7 @@ impl CritaApp {
                 // egui context, so `dispatch` only flags it and `App::ui` flushes
                 // it (keeping `dispatch` callable from unit tests, ADR-0026).
                 self.sync_cpu_canvas_mirror();
-                dump_canvas(&self.canvas);
+                dump_canvas(self.canvas.as_ref().expect("synced above"));
                 self.pending_window_dump = true;
             }
         }

@@ -66,6 +66,8 @@ pub(crate) struct CanvasGpuState {
     uploaded_thumb_revs: HashMap<u64, u64>,
     last_doc_size: (usize, usize),
     pub(crate) last_upload_tiles: usize,
+    #[cfg(test)]
+    force_gpu_for_test: bool,
 }
 
 fn dirty_union(a: Option<DirtyRect>, b: DirtyRect) -> DirtyRect {
@@ -105,6 +107,8 @@ impl CanvasGpuState {
                 uploaded_thumb_revs: HashMap::new(),
                 last_doc_size: initial_size,
                 last_upload_tiles: 0,
+                #[cfg(test)]
+                force_gpu_for_test: false,
             };
         };
         let device = rs.device.clone();
@@ -125,10 +129,21 @@ impl CanvasGpuState {
             uploaded_thumb_revs: HashMap::new(),
             last_doc_size: initial_size,
             last_upload_tiles: 0,
+            #[cfg(test)]
+            force_gpu_for_test: false,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_force_gpu_for_test(&mut self, on: bool) {
+        self.force_gpu_for_test = on;
+    }
+
     pub(crate) fn is_gpu_enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.force_gpu_for_test {
+            return true;
+        }
         self.enabled_env && RUNTIME_GPU_TOGGLE.load(Ordering::Relaxed) && self.compositor.is_some()
     }
 
@@ -392,8 +407,9 @@ mod tests {
         let expected = app.compute_cpu_projection();
         app.sync_cpu_canvas_mirror();
         assert!(!app.gpu_canvas.cpu_stale);
-        assert_eq!(app.canvas.data.len(), expected.data.len());
-        for (a, b) in app.canvas.data.iter().zip(&expected.data) {
+        let canvas = app.canvas.as_ref().expect("synced mirror");
+        assert_eq!(canvas.data.len(), expected.data.len());
+        for (a, b) in canvas.data.iter().zip(&expected.data) {
             assert_eq!(
                 (a.r.to_bits(), a.g.to_bits(), a.b.to_bits(), a.a.to_bits()),
                 (b.r.to_bits(), b.g.to_bits(), b.b.to_bits(), b.a.to_bits())
@@ -473,13 +489,15 @@ mod tests {
         let snap = app
             .overlay_projection_snapshot_for(&app.tools)
             .expect("overlay snapshot");
-        assert_eq!(snap.data.len(), app.canvas.data.len());
+        let canvas = app.canvas.as_ref().expect("synced mirror");
+        assert_eq!(snap.data.len(), canvas.data.len());
         assert!(snap.data.iter().all(|p| p.a.to_bits() == 1.0f32.to_bits()));
         app.document.paper = None;
         let transparent_snap = app
             .overlay_projection_snapshot_for(&app.tools)
             .expect("overlay snapshot");
-        for (a, b) in transparent_snap.data.iter().zip(&app.canvas.data) {
+        let canvas = app.canvas.as_ref().expect("synced mirror");
+        for (a, b) in transparent_snap.data.iter().zip(&canvas.data) {
             assert_eq!(
                 (a.r.to_bits(), a.a.to_bits()),
                 (b.r.to_bits(), b.a.to_bits())

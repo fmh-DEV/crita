@@ -345,7 +345,7 @@ impl CritaApp {
         }
         if std::env::var_os("CRITA_DUMP").is_some() {
             self.sync_cpu_canvas_mirror();
-            dump_canvas(&self.canvas);
+            dump_canvas(self.canvas.as_ref().expect("synced above"));
             request_window_dump(ctx);
         }
         self.stroke = None;

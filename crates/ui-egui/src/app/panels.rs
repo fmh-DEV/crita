@@ -368,11 +368,13 @@ impl CritaApp {
                         app.pixels_per_point.max(1.0),
                     );
                 } else {
-                    if app.gpu_canvas.cpu_stale {
-                        app.sync_cpu_canvas_mirror();
-                    }
-                    let source = CanvasSource::new(&app.canvas, &app.canvas_damage, prefilter)
-                        .with_paper(app.document.paper);
+                    app.sync_cpu_canvas_mirror();
+                    let source = CanvasSource::new(
+                        app.canvas.as_ref().expect("synced above"),
+                        &app.canvas_damage,
+                        prefilter,
+                    )
+                    .with_paper(app.document.paper);
                     let display = RasterDisplay::new(
                         "canvas-display",
                         &source as &dyn craft::ui::canvas::RasterSource,
