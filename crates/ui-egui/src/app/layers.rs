@@ -341,29 +341,30 @@ impl CritaApp {
                     .map(|l| (l.blend_mode, l.opacity, l.name.clone()));
                 if let Some((cur_mode, cur_opacity, cur_name)) = active_props {
                     let mut mode = cur_mode;
-                    egui::ComboBox::from_id_salt("layer_blend_mode")
-                        .selected_text(crate::i18n::t(mode.label()))
-                        .width(ui.available_width().max(80.0))
-                        .show_ui(ui, |ui| {
-                            for (gi, cat) in
-                                crita_brush_engine::BlendCategory::ALL.iter().enumerate()
-                            {
-                                let modes: Vec<_> = crita_engine::LayerBlendMode::ALL
-                                    .into_iter()
-                                    .filter(|m| m.category() == *cat)
-                                    .collect();
-                                if modes.is_empty() {
-                                    continue;
-                                }
-                                if gi > 0 {
-                                    ui.separator();
-                                }
-                                ui.weak(crate::i18n::t(cat.label()));
-                                for m in modes {
-                                    ui.selectable_value(&mut mode, m, crate::i18n::t(m.label()));
-                                }
-                            }
-                        });
+                    let mut entries: Vec<craft::ui::contract::Entry<crita_engine::LayerBlendMode>> =
+                        Vec::new();
+                    for (gi, cat) in crita_brush_engine::BlendCategory::ALL.iter().enumerate() {
+                        let modes: Vec<_> = crita_engine::LayerBlendMode::ALL
+                            .into_iter()
+                            .filter(|m| m.category() == *cat)
+                            .collect();
+                        if modes.is_empty() {
+                            continue;
+                        }
+                        if gi > 0 {
+                            entries.push(craft::ui::contract::Entry::separator());
+                        }
+                        entries.push(craft::ui::contract::Entry::heading(crate::i18n::t(
+                            cat.label(),
+                        )));
+                        for m in modes {
+                            entries.push(craft::ui::contract::Entry::new(
+                                m,
+                                crate::i18n::t(m.label()),
+                            ));
+                        }
+                    }
+                    crate::widgets::select_entries(ui, &mut mode, &entries, "layer_blend_mode");
                     if mode != cur_mode {
                         self.dispatch(AppCommand::SetLayerBlendMode(active, mode));
                     }

@@ -159,26 +159,17 @@ impl BrushEditor {
             });
             // Procedural pattern dropdown (still offered when no bitmap bound).
             if !bitmap_bound {
-                egui::ComboBox::from_id_salt("texture_pattern")
-                    .selected_text(match self.opts.texture.pattern {
-                        TexturePattern::Checker => t("Checker"),
-                        TexturePattern::Dots => t("Dots"),
-                        TexturePattern::Noise => t("Noise"),
-                    })
-                    .show_ui(ui, |ui| {
-                        for p in [
-                            TexturePattern::Checker,
-                            TexturePattern::Dots,
-                            TexturePattern::Noise,
-                        ] {
-                            let label = match p {
-                                TexturePattern::Checker => t("Checker"),
-                                TexturePattern::Dots => t("Dots"),
-                                TexturePattern::Noise => t("Noise"),
-                            };
-                            ui.selectable_value(&mut self.opts.texture.pattern, p, label);
-                        }
-                    });
+                let options = [
+                    (TexturePattern::Checker, t("Checker")),
+                    (TexturePattern::Dots, t("Dots")),
+                    (TexturePattern::Noise, t("Noise")),
+                ];
+                crate::widgets::select(
+                    ui,
+                    &mut self.opts.texture.pattern,
+                    &options,
+                    "texture_pattern",
+                );
             }
             let mut strength = self.opts.texture.strength * 100.0;
             if crate::widgets::slider_f32_unit(
@@ -235,13 +226,11 @@ impl BrushEditor {
         // 1. Texturing mode + Soft texturing.
         ui.horizontal(|ui| {
             ui.label(t("Texturing Mode:"));
-            egui::ComboBox::from_id_salt("texture-mode")
-                .selected_text(t(tex.mode.label()))
-                .show_ui(ui, |ui| {
-                    for m in TexturingMode::ALL {
-                        ui.selectable_value(&mut tex.mode, m, t(m.label()));
-                    }
-                });
+            let options: Vec<_> = TexturingMode::ALL
+                .iter()
+                .map(|m| (*m, t(m.label())))
+                .collect();
+            crate::widgets::select(ui, &mut tex.mode, &options, "texture-mode");
             crate::widgets::checkbox_sm(ui, &mut tex.soft_texturing, t("Soft texturing"));
         });
         // 2. Scale (2 decimals) + multiplier combo.
@@ -258,13 +247,16 @@ impl BrushEditor {
         );
         tex.scale = scale.clamp(0.01, 10.0);
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("texture-scale-mult")
-                .selected_text(tex.scale_multiplier.label())
-                .show_ui(ui, |ui| {
-                    for m in TextureScaleMult::ALL {
-                        ui.selectable_value(&mut tex.scale_multiplier, m, m.label());
-                    }
-                });
+            let options: Vec<_> = TextureScaleMult::ALL
+                .iter()
+                .map(|m| (*m, m.label().to_string()))
+                .collect();
+            crate::widgets::select(
+                ui,
+                &mut tex.scale_multiplier,
+                &options,
+                "texture-scale-mult",
+            );
         });
         // 3-5. Brightness / Contrast / Neutral point.
         let mut brightness = tex.brightness;
@@ -306,13 +298,16 @@ impl BrushEditor {
         // 6. Cutoff policy.
         ui.horizontal(|ui| {
             ui.label(t("Cutoff Policy:"));
-            egui::ComboBox::from_id_salt("texture-cutoff-policy")
-                .selected_text(t(tex.cutoff_policy.label()))
-                .show_ui(ui, |ui| {
-                    for p in CutoffPolicy::ALL {
-                        ui.selectable_value(&mut tex.cutoff_policy, p, t(p.label()));
-                    }
-                });
+            let options: Vec<_> = CutoffPolicy::ALL
+                .iter()
+                .map(|p| (*p, t(p.label())))
+                .collect();
+            crate::widgets::select(
+                ui,
+                &mut tex.cutoff_policy,
+                &options,
+                "texture-cutoff-policy",
+            );
         });
         // 7. Cutoff gradient bar with two draggable handles (disabled when the
         //    policy is Cut Off Disabled). Craft `RangeSlider` gives click/drag/
@@ -392,42 +387,32 @@ impl BrushEditor {
                 ui.horizontal(|ui| {
                     ui.label(t("Behavior"));
                     let mut beh = self.opts.masked_brush.behavior;
-                    egui::ComboBox::from_id_salt("masked-behavior")
-                        .selected_text(match beh {
-                            MaskingBehavior::Krita => t("Krita (Mask)"),
-                            MaskingBehavior::CspPhotoshop => t("CSP / Photoshop (Dual)"),
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut beh,
-                                MaskingBehavior::Krita,
-                                t("Krita (Mask)"),
-                            )
-                            .on_hover_text(t(
-                                "Krita: Opacity/Flow paint the mask (AlphaDarken); the mode combines dst and src directly",
-                            ));
-                            ui.selectable_value(
-                                &mut beh,
-                                MaskingBehavior::CspPhotoshop,
-                                t("CSP / Photoshop (Dual)"),
-                            )
-                            .on_hover_text(t(
+                    let entries = [
+                        craft::ui::contract::Entry::new(MaskingBehavior::Krita, t("Krita (Mask)")).description(t(
+                            "Krita: Opacity/Flow paint the mask (AlphaDarken); the mode combines dst and src directly",
+                        )),
+                        craft::ui::contract::Entry::new(MaskingBehavior::CspPhotoshop, t("CSP / Photoshop (Dual)"))
+                            .description(t(
                                 "Dual brush: Flow builds coverage; Opacity is the mix strength over the primary",
-                            ));
-                        });
+                            )),
+                    ];
+                    crate::widgets::select_entries(
+                        ui,
+                        &mut beh,
+                        &entries,
+                        "masked-behavior",
+                    );
                     self.opts.masked_brush.behavior = beh;
                 });
                 // Blending mode + use-master-size (Krita: compositeOp + useMasterSize).
                 ui.horizontal(|ui| {
                     ui.label(t("Blending Mode"));
                     let mut op = self.opts.masked_brush.composite_op;
-                    egui::ComboBox::from_id_salt("masked-composite")
-                        .selected_text(t(op.label()))
-                        .show_ui(ui, |ui| {
-                            for &m in &MaskingCompositeOp::ALL {
-                                ui.selectable_value(&mut op, m, t(m.label()));
-                            }
-                        });
+                    let options: Vec<_> = MaskingCompositeOp::ALL
+                        .iter()
+                        .map(|m| (*m, t(m.label())))
+                        .collect();
+                    crate::widgets::select(ui, &mut op, &options, "masked-composite");
                     self.opts.masked_brush.composite_op = op;
                 });
                 crate::widgets::checkbox_sm(

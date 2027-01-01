@@ -24,20 +24,22 @@ impl BrushEditor {
                     .weak(),
             );
         });
-        let current = self.opts.stabilization.mode.name();
-        egui::ComboBox::from_id_salt("stabilization_mode")
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                for mode in [
-                    StabilizationMode::None,
-                    StabilizationMode::Basic,
-                    StabilizationMode::Weighted,
-                    StabilizationMode::Stabilizer,
-                    StabilizationMode::Pixel,
-                ] {
-                    ui.selectable_value(&mut self.opts.stabilization.mode, mode, mode.name());
-                }
-            });
+        let options: Vec<_> = [
+            StabilizationMode::None,
+            StabilizationMode::Basic,
+            StabilizationMode::Weighted,
+            StabilizationMode::Stabilizer,
+            StabilizationMode::Pixel,
+        ]
+        .into_iter()
+        .map(|mode| (mode, mode.name().to_string()))
+        .collect();
+        crate::widgets::select(
+            ui,
+            &mut self.opts.stabilization.mode,
+            &options,
+            "stabilization_mode",
+        );
         let st = &mut self.opts.stabilization;
         match st.mode {
             StabilizationMode::None => {

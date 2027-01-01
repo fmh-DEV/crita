@@ -78,19 +78,21 @@ impl BrushEditor {
             ui.label(t("Curves calculation mode"));
             // Stable per-option salt so the Texture->Strength / Masked / General
             // panels do not share (and clobber) one combo's open/scroll state.
-            egui::ComboBox::from_id_salt(format!("curve-mode-{}", opt.id))
-                .selected_text(curve_mode_label(opt.curve_mode))
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        CurveMode::Multiply,
-                        CurveMode::Add,
-                        CurveMode::Max,
-                        CurveMode::Min,
-                        CurveMode::Difference,
-                    ] {
-                        ui.selectable_value(&mut opt.curve_mode, mode, curve_mode_label(mode));
-                    }
-                });
+            let salt = format!("curve-mode-{}", opt.id);
+            let options = [
+                (
+                    CurveMode::Multiply,
+                    curve_mode_label(CurveMode::Multiply).to_string(),
+                ),
+                (CurveMode::Add, curve_mode_label(CurveMode::Add).to_string()),
+                (CurveMode::Max, curve_mode_label(CurveMode::Max).to_string()),
+                (CurveMode::Min, curve_mode_label(CurveMode::Min).to_string()),
+                (
+                    CurveMode::Difference,
+                    curve_mode_label(CurveMode::Difference).to_string(),
+                ),
+            ];
+            crate::widgets::select(ui, &mut opt.curve_mode, &options, salt);
         });
         ui.add_space(4.0);
         if opt.use_same_curve {
@@ -119,11 +121,13 @@ impl BrushEditor {
                     // Krita shows the fan step field always, even with
                     // Fan Corners off (it is the value it will use).
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut sensor.fan_corners_step)
-                                .range(1..=180)
-                                .speed(1.0)
-                                .suffix("°"),
+                        crate::widgets::number_i32(
+                            ui,
+                            &mut sensor.fan_corners_step,
+                            1..=180,
+                            t("Fan step"),
+                            Some("°"),
+                            "fan_corners_step",
                         );
                         ui.label(t("Fan step"));
                     });
@@ -143,27 +147,45 @@ impl BrushEditor {
                 }
                 SensorId::Fade => {
                     crate::widgets::checkbox_sm(ui, &mut sensor.is_periodic, t("Repeat"));
-                    ui.add(
-                        egui::DragValue::new(&mut sensor.length)
-                            .range(1..=5000)
-                            .prefix(format!("{} ", t("Length (dabs)"))),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(t("Length (dabs)"));
+                        crate::widgets::number_i32(
+                            ui,
+                            &mut sensor.length,
+                            1..=5000,
+                            t("Length (dabs)"),
+                            None,
+                            "sensor_length_fade",
+                        );
+                    });
                 }
                 SensorId::Distance => {
                     crate::widgets::checkbox_sm(ui, &mut sensor.is_periodic, t("Repeat"));
-                    ui.add(
-                        egui::DragValue::new(&mut sensor.length)
-                            .range(1..=9999)
-                            .prefix(format!("{} ", t("Length (px)"))),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(t("Length (px)"));
+                        crate::widgets::number_i32(
+                            ui,
+                            &mut sensor.length,
+                            1..=9999,
+                            t("Length (px)"),
+                            None,
+                            "sensor_length_distance",
+                        );
+                    });
                 }
                 SensorId::Time => {
                     crate::widgets::checkbox_sm(ui, &mut sensor.is_periodic, t("Repeat"));
-                    ui.add(
-                        egui::DragValue::new(&mut sensor.length)
-                            .range(1..=10000)
-                            .prefix(format!("{} ", t("Duration (ms)"))),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(t("Duration (ms)"));
+                        crate::widgets::number_i32(
+                            ui,
+                            &mut sensor.length,
+                            1..=10000,
+                            t("Duration (ms)"),
+                            None,
+                            "sensor_length_time",
+                        );
+                    });
                 }
                 _ => {}
             }

@@ -308,24 +308,15 @@ impl CritaApp {
                                     == crita_brush_engine::MaskingBehavior::Krita;
                             let mut mode = cd.painting_mode;
                             ui.add_enabled_ui(!locked, |ui| {
-                                egui::ComboBox::from_id_salt("ts_painting_mode")
-                                    .selected_text(match mode {
-                                        PaintingMode::BuildUp => crate::i18n::t("Build up"),
-                                        PaintingMode::Wash => crate::i18n::t("Wash"),
-                                        PaintingMode::Erase => crate::i18n::t("Erase"),
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut mode,
-                                            PaintingMode::BuildUp,
-                                            crate::i18n::t("Build up"),
-                                        );
-                                        ui.selectable_value(
-                                            &mut mode,
-                                            PaintingMode::Wash,
-                                            crate::i18n::t("Wash"),
-                                        );
-                                    });
+                                crate::widgets::select(
+                                    ui,
+                                    &mut mode,
+                                    &[
+                                        (PaintingMode::BuildUp, crate::i18n::t("Build up")),
+                                        (PaintingMode::Wash, crate::i18n::t("Wash")),
+                                    ],
+                                    "ts_painting_mode",
+                                );
                             });
                             if mode != cd.painting_mode {
                                 cd.painting_mode = mode;
@@ -342,20 +333,25 @@ impl CritaApp {
                                 SourceMode::Pattern => crate::i18n::t("Pattern"),
                                 SourceMode::LockedPattern => crate::i18n::t("Locked Pattern"),
                             };
-                            egui::ComboBox::from_id_salt("ts_source_mode")
-                                .selected_text(src_label(sm))
-                                .show_ui(ui, |ui| {
-                                    for m in [
-                                        SourceMode::PlainColor,
-                                        SourceMode::Gradient,
+                            crate::widgets::select(
+                                ui,
+                                &mut sm,
+                                &[
+                                    (SourceMode::PlainColor, src_label(SourceMode::PlainColor)),
+                                    (SourceMode::Gradient, src_label(SourceMode::Gradient)),
+                                    (
                                         SourceMode::UniformRandom,
-                                        SourceMode::TotalRandom,
-                                        SourceMode::Pattern,
+                                        src_label(SourceMode::UniformRandom),
+                                    ),
+                                    (SourceMode::TotalRandom, src_label(SourceMode::TotalRandom)),
+                                    (SourceMode::Pattern, src_label(SourceMode::Pattern)),
+                                    (
                                         SourceMode::LockedPattern,
-                                    ] {
-                                        ui.selectable_value(&mut sm, m, src_label(m));
-                                    }
-                                });
+                                        src_label(SourceMode::LockedPattern),
+                                    ),
+                                ],
+                                "ts_source_mode",
+                            );
                             if sm != cd.source_mode {
                                 cd.source_mode = sm;
                                 color_changed = true;
@@ -363,29 +359,16 @@ impl CritaApp {
                         }
                         CI::ColorMixing => {
                             let mut cm = self.brush_editor.opts.color_mix_mode;
-                            egui::ComboBox::from_id_salt("ts_color_mix")
-                                .selected_text(match cm {
-                                    ColorMixMode::None => crate::i18n::t("None"),
-                                    ColorMixMode::Spectral => crate::i18n::t("Spectral (K-M)"),
-                                    ColorMixMode::Pbm => crate::i18n::t("Pigment-Based Mixing"),
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut cm,
-                                        ColorMixMode::None,
-                                        crate::i18n::t("None"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut cm,
-                                        ColorMixMode::Spectral,
-                                        crate::i18n::t("Spectral (K-M)"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut cm,
-                                        ColorMixMode::Pbm,
-                                        crate::i18n::t("Pigment-Based Mixing"),
-                                    );
-                                });
+                            crate::widgets::select(
+                                ui,
+                                &mut cm,
+                                &[
+                                    (ColorMixMode::None, crate::i18n::t("None")),
+                                    (ColorMixMode::Spectral, crate::i18n::t("Spectral (K-M)")),
+                                    (ColorMixMode::Pbm, crate::i18n::t("Pigment-Based Mixing")),
+                                ],
+                                "ts_color_mix",
+                            );
                             self.brush_editor.opts.color_mix_mode = cm;
                             color_changed = true;
                         }
@@ -437,27 +420,21 @@ impl CritaApp {
                         ui.horizontal(|ui| {
                             ui.label(crate::i18n::t("Behavior"));
                             let mut beh = mb.behavior;
-                            egui::ComboBox::from_id_salt("ts_masked_behavior")
-                                .selected_text(match beh {
-                                    crita_brush_engine::MaskingBehavior::Krita => {
-                                        crate::i18n::t("Krita (Mask)")
-                                    }
-                                    crita_brush_engine::MaskingBehavior::CspPhotoshop => {
-                                        crate::i18n::t("CSP / Photoshop (Dual)")
-                                    }
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut beh,
+                            crate::widgets::select(
+                                ui,
+                                &mut beh,
+                                &[
+                                    (
                                         crita_brush_engine::MaskingBehavior::Krita,
                                         crate::i18n::t("Krita (Mask)"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut beh,
+                                    ),
+                                    (
                                         crita_brush_engine::MaskingBehavior::CspPhotoshop,
                                         crate::i18n::t("CSP / Photoshop (Dual)"),
-                                    );
-                                });
+                                    ),
+                                ],
+                                "ts_masked_behavior",
+                            );
                             if beh != mb.behavior {
                                 mb.behavior = beh;
                                 masked_changed = true;
@@ -477,13 +454,11 @@ impl CritaApp {
                         ui.horizontal(|ui| {
                             ui.label(crate::i18n::t("Masked Blending"));
                             let mut op = mb.composite_op;
-                            egui::ComboBox::from_id_salt("ts_masked_op")
-                                .selected_text(crate::i18n::t(op.label()))
-                                .show_ui(ui, |ui| {
-                                    for &m in &MaskingCompositeOp::ALL {
-                                        ui.selectable_value(&mut op, m, crate::i18n::t(m.label()));
-                                    }
-                                });
+                            let options: Vec<_> = MaskingCompositeOp::ALL
+                                .iter()
+                                .map(|m| (*m, crate::i18n::t(m.label())))
+                                .collect();
+                            crate::widgets::select(ui, &mut op, &options, "ts_masked_op");
                             if op != mb.composite_op {
                                 mb.composite_op = op;
                                 masked_changed = true;
@@ -641,17 +616,16 @@ impl CritaApp {
                     TexturePattern::Dots => crate::i18n::t("Dots"),
                     TexturePattern::Noise => crate::i18n::t("Noise"),
                 };
-                egui::ComboBox::from_id_salt("ts_texture_pattern")
-                    .selected_text(p_label(pat))
-                    .show_ui(ui, |ui| {
-                        for m in [
-                            TexturePattern::Checker,
-                            TexturePattern::Dots,
-                            TexturePattern::Noise,
-                        ] {
-                            ui.selectable_value(&mut pat, m, p_label(m));
-                        }
-                    });
+                crate::widgets::select(
+                    ui,
+                    &mut pat,
+                    &[
+                        (TexturePattern::Checker, p_label(TexturePattern::Checker)),
+                        (TexturePattern::Dots, p_label(TexturePattern::Dots)),
+                        (TexturePattern::Noise, p_label(TexturePattern::Noise)),
+                    ],
+                    "ts_texture_pattern",
+                );
                 if pat != tex.pattern {
                     tex.pattern = pat;
                     tex_changed = true;
@@ -684,25 +658,19 @@ impl CritaApp {
             use crita_brush_engine::StabilizationMode;
             let st = &mut self.brush_editor.opts.stabilization;
             let mut st_changed = false;
-            let current = st.mode.name();
-            egui::ComboBox::from_id_salt("ts_stabilization_mode")
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        StabilizationMode::None,
-                        StabilizationMode::Basic,
-                        StabilizationMode::Weighted,
-                        StabilizationMode::Stabilizer,
-                        StabilizationMode::Pixel,
-                    ] {
-                        if ui
-                            .selectable_value(&mut st.mode, mode, mode.name())
-                            .changed()
-                        {
-                            st_changed = true;
-                        }
-                    }
-                });
+            let options: Vec<_> = [
+                StabilizationMode::None,
+                StabilizationMode::Basic,
+                StabilizationMode::Weighted,
+                StabilizationMode::Stabilizer,
+                StabilizationMode::Pixel,
+            ]
+            .into_iter()
+            .map(|mode| (mode, mode.name().to_string()))
+            .collect();
+            if crate::widgets::select(ui, &mut st.mode, &options, "ts_stabilization_mode") {
+                st_changed = true;
+            }
             if st_changed {
                 opt_changed = true;
             }
@@ -748,23 +716,15 @@ impl CritaApp {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(crate::i18n::t("Mode")).color(text));
                                 let mut mode = cs.mode;
-                                egui::ComboBox::from_id_salt("ts_cs_mode")
-                                    .selected_text(match mode {
-                                        SmudgeMode::Smearing => crate::i18n::t("Smearing"),
-                                        SmudgeMode::Dulling => crate::i18n::t("Dulling"),
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut mode,
-                                            SmudgeMode::Smearing,
-                                            crate::i18n::t("Smearing"),
-                                        );
-                                        ui.selectable_value(
-                                            &mut mode,
-                                            SmudgeMode::Dulling,
-                                            crate::i18n::t("Dulling"),
-                                        );
-                                    });
+                                crate::widgets::select(
+                                    ui,
+                                    &mut mode,
+                                    &[
+                                        (SmudgeMode::Smearing, crate::i18n::t("Smearing")),
+                                        (SmudgeMode::Dulling, crate::i18n::t("Dulling")),
+                                    ],
+                                    "ts_cs_mode",
+                                );
                                 if mode != cs.mode {
                                     cs.mode = mode;
                                     changed = true;
@@ -848,13 +808,11 @@ impl CritaApp {
             ui.set_min_width(ui.available_width());
             ui.label(egui::RichText::new(crate::i18n::t("Document")).strong());
             let mut chosen = self.doc;
-            egui::ComboBox::from_id_salt("doc_preset")
-                .selected_text(self.doc.label())
-                .show_ui(ui, |ui| {
-                    for preset in DocPreset::ALL {
-                        ui.selectable_value(&mut chosen, preset, preset.label());
-                    }
-                });
+            let options: Vec<_> = DocPreset::ALL
+                .iter()
+                .map(|p| (*p, p.label().to_string()))
+                .collect();
+            crate::widgets::select(ui, &mut chosen, &options, "doc_preset");
             if chosen != self.doc {
                 self.dispatch(AppCommand::SetDocPreset(chosen));
             }

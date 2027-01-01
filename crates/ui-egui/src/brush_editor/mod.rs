@@ -436,13 +436,18 @@ impl BrushEditor {
                 match item {
                     SmudgeItem::Mode => {
                         let mut mode = self.colorsmudge.mode;
-                        egui::ComboBox::from_id_salt("cs_mode")
-                            .selected_text(smudge_mode_label(mode))
-                            .show_ui(ui, |ui| {
-                                for m in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
-                                    ui.selectable_value(&mut mode, m, smudge_mode_label(m));
-                                }
-                            });
+                        crate::widgets::select(
+                            ui,
+                            &mut mode,
+                            &[
+                                (
+                                    SmudgeMode::Smearing,
+                                    smudge_mode_label(SmudgeMode::Smearing),
+                                ),
+                                (SmudgeMode::Dulling, smudge_mode_label(SmudgeMode::Dulling)),
+                            ],
+                            "cs_mode",
+                        );
                         if mode != self.colorsmudge.mode {
                             self.colorsmudge.mode = mode;
                             changed = true;

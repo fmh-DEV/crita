@@ -113,41 +113,28 @@ impl BrushEditor {
                 // Spikes, Randomness, Density, Spacing.
                 ui.horizontal(|ui| {
                     ui.label(t("Mask Type"));
-                    egui::ComboBox::from_id_salt("tip-type")
-                        .selected_text(match tip.mask_type {
-                            MaskType::Default => t("Default"),
-                            MaskType::Soft => t("Soft"),
-                            MaskType::Gaussian => t("Gaussian"),
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut tip.mask_type,
-                                MaskType::Default,
-                                t("Default"),
-                            );
-                            ui.selectable_value(&mut tip.mask_type, MaskType::Soft, t("Soft"));
-                            ui.selectable_value(
-                                &mut tip.mask_type,
-                                MaskType::Gaussian,
-                                t("Gaussian"),
-                            );
-                        });
+                    crate::widgets::select(
+                        ui,
+                        &mut tip.mask_type,
+                        &[
+                            (MaskType::Default, t("Default")),
+                            (MaskType::Soft, t("Soft")),
+                            (MaskType::Gaussian, t("Gaussian")),
+                        ],
+                        "tip-type",
+                    );
                 });
                 ui.horizontal(|ui| {
                     ui.label(t("Shape"));
-                    egui::ComboBox::from_id_salt("tip-shape")
-                        .selected_text(match tip.shape {
-                            TipShape::Circle => t("Circle"),
-                            TipShape::Rectangle => t("Rectangle"),
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut tip.shape, TipShape::Circle, t("Circle"));
-                            ui.selectable_value(
-                                &mut tip.shape,
-                                TipShape::Rectangle,
-                                t("Rectangle"),
-                            );
-                        });
+                    crate::widgets::select(
+                        ui,
+                        &mut tip.shape,
+                        &[
+                            (TipShape::Circle, t("Circle")),
+                            (TipShape::Rectangle, t("Rectangle")),
+                        ],
+                        "tip-shape",
+                    );
                 });
                 crate::widgets::checkbox_sm(ui, &mut tip.antialias, t("Antialias edges"));
 
@@ -562,13 +549,11 @@ impl BrushEditor {
         ui.horizontal(|ui| {
             ui.label(t("Brush mode"));
             ui.add_enabled_ui(app_enabled, |ui| {
-                egui::ComboBox::from_id_salt("predefined-application")
-                    .selected_text(brush_kind_label(app))
-                    .show_ui(ui, |ui| {
-                        for &a in supported {
-                            ui.selectable_value(&mut app, a, brush_kind_label(a));
-                        }
-                    });
+                let options: Vec<_> = supported
+                    .iter()
+                    .map(|&a| (a, brush_kind_label(a).to_string()))
+                    .collect();
+                crate::widgets::select(ui, &mut app, &options, "predefined-application");
             });
         });
         // Keep the stored application consistent with what the tip supports.
