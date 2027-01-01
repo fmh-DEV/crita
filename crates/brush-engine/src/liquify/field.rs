@@ -90,6 +90,62 @@ impl DisplacementField {
         }
     }
 
+    pub(crate) fn grid_dims(&self) -> (usize, usize) {
+        (self.grid_w, self.grid_h)
+    }
+
+    /// Copies the lattice window `[gx0, gx0 + w) × [gy0, gy0 + h)` into `out`
+    /// (row-major, `w` stride), zeroing nodes outside `grid_w`/`grid_h`.
+    /// Does one `HashMap::get` per overlapping field tile, never per node.
+    pub(crate) fn fill_node_window(
+        &self,
+        gx0: i32,
+        gy0: i32,
+        w: usize,
+        h: usize,
+        out: &mut [[f32; 2]],
+    ) {
+        if out.len() < w * h {
+            return;
+        }
+        out[..w * h].fill([0.0, 0.0]);
+        let x_lo = i64::from(gx0).max(0);
+        let y_lo = i64::from(gy0).max(0);
+        let x_hi = (i64::from(gx0) + w as i64).min(self.grid_w as i64);
+        let y_hi = (i64::from(gy0) + h as i64).min(self.grid_h as i64);
+        if x_lo >= x_hi || y_lo >= y_hi || w == 0 {
+            return;
+        }
+        let mut fty = (y_lo as usize) / FIELD_TILE_NODES;
+        while fty * FIELD_TILE_NODES < y_hi as usize {
+            let ty_node0 = fty * FIELD_TILE_NODES;
+            let ly0 = (y_lo as usize).max(ty_node0);
+            let ly1 = (y_hi as usize).min(ty_node0 + FIELD_TILE_NODES);
+            let mut ftx = (x_lo as usize) / FIELD_TILE_NODES;
+            while ftx * FIELD_TILE_NODES < x_hi as usize {
+                let tx_node0 = ftx * FIELD_TILE_NODES;
+                let lx0 = (x_lo as usize).max(tx_node0);
+                let lx1 = (x_hi as usize).min(tx_node0 + FIELD_TILE_NODES);
+                if lx0 < lx1 && ly0 < ly1 {
+                    if let Some(tile) = self.tiles.get(&(ftx as u32, fty as u32)) {
+                        let cols = lx1 - lx0;
+                        for gy in ly0..ly1 {
+                            let out_row = (gy as i64 - i64::from(gy0)) as usize * w;
+                            let out_col = (lx0 as i64 - i64::from(gx0)) as usize;
+                            let src_row = (gy - ty_node0) * FIELD_TILE_NODES;
+                            let src_col = lx0 - tx_node0;
+                            let s = out_row + out_col;
+                            let t = src_row + src_col;
+                            out[s..s + cols].copy_from_slice(&tile[t..t + cols]);
+                        }
+                    }
+                }
+                ftx += 1;
+            }
+            fty += 1;
+        }
+    }
+
     /// Bilinearly interpolated displacement at pixel position `(x, y)`.
     ///
     /// Lattice node `(gx, gy)` sits at `(gx * FIELD_CELL_SIZE, gy * FIELD_CELL_SIZE)`;
@@ -384,18 +440,7 @@ pub fn apply_liquify_dab(
     let sw = (sgx1 - sgx0) as usize;
     let sh = (sgy1 - sgy0) as usize;
     let mut nodes = vec![[0.0f32; 2]; sw * sh];
-    for sy in 0..sh {
-        for sx in 0..sw {
-            let gx = sgx0 + sx as i32;
-            let gy = sgy0 + sy as i32;
-            let v = if gx < 0 || gy < 0 {
-                [0.0, 0.0]
-            } else {
-                field.node(gx as usize, gy as usize)
-            };
-            nodes[sy * sw + sx] = v;
-        }
-    }
+    field.fill_node_window(sgx0, sgy0, sw, sh, &mut nodes);
     let snap = Snapshot {
         gx0: sgx0,
         gy0: sgy0,
@@ -457,26 +502,44 @@ pub fn apply_liquify_dab(
         }
     }
 
+    // Write back one tile at a time: a single HashMap entry per touched field tile.
     let mut touched = BTreeSet::new();
-    for ly in 0..bh {
-        for lx in 0..bw {
-            let next = next_vals[ly * bw + lx];
-            let gx = gx_a as usize + lx;
-            let gy = gy_a as usize + ly;
-            let key = (
-                (gx / FIELD_TILE_NODES) as u32,
-                (gy / FIELD_TILE_NODES) as u32,
-            );
-            if next == [0.0, 0.0] && !field.tiles.contains_key(&key) {
-                continue;
+    let mut fty = (gy_a as usize) / FIELD_TILE_NODES;
+    while fty * FIELD_TILE_NODES < gy_b as usize {
+        let ty_node0 = fty * FIELD_TILE_NODES;
+        let ly0 = (gy_a as usize).max(ty_node0);
+        let ly1 = (gy_b as usize).min(ty_node0 + FIELD_TILE_NODES);
+        let mut ftx = (gx_a as usize) / FIELD_TILE_NODES;
+        while ftx * FIELD_TILE_NODES < gx_b as usize {
+            let tx_node0 = ftx * FIELD_TILE_NODES;
+            let lx0 = (gx_a as usize).max(tx_node0);
+            let lx1 = (gx_b as usize).min(tx_node0 + FIELD_TILE_NODES);
+            if lx0 < lx1 && ly0 < ly1 {
+                let key = (ftx as u32, fty as u32);
+                let has_nonzero = (ly0..ly1).any(|gy| {
+                    let row = (gy - gy_a as usize) * bw + (lx0 - gx_a as usize);
+                    next_vals[row..row + (lx1 - lx0)]
+                        .iter()
+                        .any(|n| *n != [0.0, 0.0])
+                });
+                if has_nonzero || field.tiles.contains_key(&key) {
+                    let tile = field
+                        .tiles
+                        .entry(key)
+                        .or_insert_with(|| vec![[0.0, 0.0]; FIELD_TILE_LEN]);
+                    for gy in ly0..ly1 {
+                        let src_row = (gy - gy_a as usize) * bw + (lx0 - gx_a as usize);
+                        let dst_row = (gy - ty_node0) * FIELD_TILE_NODES + (lx0 - tx_node0);
+                        let cols = lx1 - lx0;
+                        tile[dst_row..dst_row + cols]
+                            .copy_from_slice(&next_vals[src_row..src_row + cols]);
+                    }
+                    touched.insert(key);
+                }
             }
-            let tile = field
-                .tiles
-                .entry(key)
-                .or_insert_with(|| vec![[0.0, 0.0]; FIELD_TILE_LEN]);
-            tile[(gy % FIELD_TILE_NODES) * FIELD_TILE_NODES + (gx % FIELD_TILE_NODES)] = next;
-            touched.insert(key);
+            ftx += 1;
         }
+        fty += 1;
     }
     for (tx, ty) in touched {
         field.prune_tile(tx, ty);

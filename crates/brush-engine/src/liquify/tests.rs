@@ -605,3 +605,156 @@ fn params_filters_strength_and_misc_api() {
     field.clear();
     assert!(field.is_empty() && field.allocated_bytes() == 0);
 }
+
+fn union_rect(acc: &mut Option<[i32; 4]>, next: [i32; 4]) {
+    match acc {
+        Some(r) => {
+            r[0] = r[0].min(next[0]);
+            r[1] = r[1].min(next[1]);
+            r[2] = r[2].max(next[2]);
+            r[3] = r[3].max(next[3]);
+        }
+        None => *acc = Some(next),
+    }
+}
+
+#[ignore]
+#[test]
+fn liquify_a4_bench() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const W: usize = 2480;
+    const H: usize = 3508;
+    const PUSH_DABS: usize = 30;
+    const RECON_DABS: usize = 10;
+    const REPS: usize = 5;
+
+    let mut src = SparseImage::new(W, H);
+    // Non-empty paint pattern over the whole test region so no affected tile is blank.
+    let fill_rect = [640, 960, 1920, 2560];
+    let (fw, fh) = (
+        (fill_rect[2] - fill_rect[0]) as usize,
+        (fill_rect[3] - fill_rect[1]) as usize,
+    );
+    let mut img = crate::Image::new(fw, fh, Rgba::BLACK);
+    for y in 0..fh {
+        for x in 0..fw {
+            let band = (x / 3 + y / 5) % 7;
+            let v = 0.25 + 0.1 * band as f32;
+            img.data[y * fw + x] = Rgba::rgb(v, 1.0 - v, 0.5 + 0.05 * band as f32);
+        }
+    }
+    src.write_region(fill_rect[0], fill_rect[1], fill_rect[2], fill_rect[3], &img);
+
+    for size in [80.0f32, 250.0, 600.0] {
+        let mut field = DisplacementField::new(W, H);
+        let push_params = LiquifyParams {
+            mode: LiquifyMode::Push,
+            size,
+            strength: 70.0,
+            ..Default::default()
+        };
+        let center0 = [1280.0f32, 1792.0]; // tile-aligned crossing point
+        let orbit = (size * 0.6).min(220.0);
+
+        let mut bbox_push = None;
+        let mut peak_bytes = 0usize;
+        let mut peak_tiles = 0usize;
+        let t_push = Instant::now();
+        for i in 0..PUSH_DABS {
+            let t = i as f32 / (PUSH_DABS - 1) as f32;
+            let pos = [
+                center0[0] + (t - 0.5) * 2.0 * orbit,
+                center0[1] + (t * 6.0).sin() * orbit * 0.35,
+            ];
+            let delta = [size * 0.08, (size * 0.04) * (t * 6.0).cos()];
+            if let Some(r) = apply_liquify_dab(&mut field, &push_params, pos, delta, 1.0) {
+                union_rect(&mut bbox_push, r);
+            }
+            peak_bytes = peak_bytes.max(field.allocated_bytes());
+            peak_tiles = peak_tiles.max(field.tile_count());
+        }
+        let push_ms_per_dab = t_push.elapsed().as_secs_f64() * 1000.0 / PUSH_DABS as f64;
+
+        let push_rect = bbox_push.expect("30 push dabs produce a non-empty bbox");
+        let mut dst_preview = src.clone_cow();
+        resample_rect(
+            &src,
+            &field,
+            &mut dst_preview,
+            push_rect,
+            ResampleFilter::Bilinear,
+            None,
+        );
+        black_box(&dst_preview);
+        let t_bilinear = Instant::now();
+        for _ in 0..REPS {
+            resample_rect(
+                &src,
+                &field,
+                &mut dst_preview,
+                push_rect,
+                ResampleFilter::Bilinear,
+                None,
+            );
+            black_box(&dst_preview);
+        }
+        let bilinear_ms = t_bilinear.elapsed().as_secs_f64() * 1000.0 / REPS as f64;
+
+        let recon_params = LiquifyParams {
+            mode: LiquifyMode::Reconstruct,
+            ..push_params.clone()
+        };
+        let mut bbox_total = bbox_push;
+        for j in 0..RECON_DABS {
+            let t = j as f32 / (RECON_DABS - 1) as f32;
+            let pos = [
+                center0[0] + (t - 0.5) * orbit,
+                center0[1] + (t * 3.0).sin() * orbit * 0.2,
+            ];
+            if let Some(r) = apply_liquify_dab(&mut field, &recon_params, pos, [0.0, 0.0], 1.0) {
+                union_rect(&mut bbox_total, r);
+            }
+        }
+        let after_bytes = field.allocated_bytes();
+        let after_tiles = field.tile_count();
+
+        let commit_rect = bbox_total.expect("trajectory bbox");
+        let mut dst_commit = src.clone_cow();
+        resample_rect(
+            &src,
+            &field,
+            &mut dst_commit,
+            commit_rect,
+            ResampleFilter::Bicubic,
+            None,
+        );
+        black_box(&dst_commit);
+        let t_bicubic = Instant::now();
+        for _ in 0..REPS {
+            resample_rect(
+                &src,
+                &field,
+                &mut dst_commit,
+                commit_rect,
+                ResampleFilter::Bicubic,
+                None,
+            );
+            black_box(&dst_commit);
+        }
+        let bicubic_ms = t_bicubic.elapsed().as_secs_f64() * 1000.0 / REPS as f64;
+
+        println!("liquify_a4_bench A4 {W}x{H} size={size}");
+        println!("  apply_liquify_dab ms/dab: {push_ms_per_dab:.4}");
+        println!(
+            "  resample_rect Bilinear (ms sobre a bbox coalescida do traço): {bilinear_ms:.4} (bbox={push_rect:?})"
+        );
+        println!(
+            "  resample_rect Bicubic (ms sobre a bbox coalescida do commit final): {bicubic_ms:.4} (bbox={commit_rect:?})"
+        );
+        println!(
+            "  pico (antes do Reconstruct) field.allocated_bytes()={peak_bytes} field.tile_count()={peak_tiles} | após Reconstruct field.allocated_bytes()={after_bytes} field.tile_count()={after_tiles}"
+        );
+    }
+}

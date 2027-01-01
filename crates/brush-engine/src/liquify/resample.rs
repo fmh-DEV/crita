@@ -10,8 +10,12 @@ use rayon::prelude::*;
 use crate::sparse::{SparseImage, SPARSE_TILE_SIZE};
 use crate::surface::Rgba;
 
-use super::field::DisplacementField;
+use super::field::{DisplacementField, FIELD_CELL_SIZE, FIELD_TILE_NODES};
 use super::params::ResampleFilter;
+
+/// Lattice nodes per axis in a tile's local preloaded block: the tile's 32 nodes
+/// plus 1 halo node on each of the 4 sides (`34 × 34`, never `HashMap` per pixel).
+const HALO_GRID_NODES: usize = FIELD_TILE_NODES + 2;
 
 type Premul = [f32; 4];
 
@@ -168,13 +172,59 @@ fn compute_tile(
     }
     let cw = SPARSE_TILE_SIZE.min(src.width() - x0);
     let rh = SPARSE_TILE_SIZE.min(src.height() - y0);
+
+    // Preload the (32 + 2) × (32 + 2) lattice block (1-node halo on all 4 sides)
+    // once per tile. Pixels read only this contiguous stack buffer; the fallback
+    // branch is only reachable for degenerate grids outside the halo window.
+    let base_gx = x0 / FIELD_CELL_SIZE;
+    let base_gy = y0 / FIELD_CELL_SIZE;
+    let mut halo = [[0.0f32; 2]; HALO_GRID_NODES * HALO_GRID_NODES];
+    field.fill_node_window(
+        base_gx as i32 - 1,
+        base_gy as i32 - 1,
+        HALO_GRID_NODES,
+        HALO_GRID_NODES,
+        &mut halo,
+    );
+    let (grid_w, grid_h) = field.grid_dims();
+
     let mut pixels = vec![Rgba::TRANSPARENT; cw * rh];
     for ly in 0..rh {
         let y = (y0 + ly) as f32;
         for lx in 0..cw {
             let x = (x0 + lx) as f32;
-            let d = field.sample(x, y);
-            let out = if d[0] == 0.0 && d[1] == 0.0 {
+            let fx = (x / FIELD_CELL_SIZE as f32).clamp(0.0, (grid_w - 1) as f32);
+            let fy = (y / FIELD_CELL_SIZE as f32).clamp(0.0, (grid_h - 1) as f32);
+            let gx0 = fx.floor() as usize;
+            let gy0 = fy.floor() as usize;
+            let gx1 = (gx0 + 1).min(grid_w - 1);
+            let gy1 = (gy0 + 1).min(grid_h - 1);
+            let ix0 = gx0 as isize - base_gx as isize + 1;
+            let ix1 = gx1 as isize - base_gx as isize + 1;
+            let iy0 = gy0 as isize - base_gy as isize + 1;
+            let iy1 = gy1 as isize - base_gy as isize + 1;
+            let d: [f32; 2] = if ix0 >= 0
+                && iy0 >= 0
+                && (ix1 as usize) < HALO_GRID_NODES
+                && (iy1 as usize) < HALO_GRID_NODES
+            {
+                let (ix0, ix1) = (ix0 as usize, ix1 as usize);
+                let (iy0, iy1) = (iy0 as usize, iy1 as usize);
+                let n00 = halo[iy0 * HALO_GRID_NODES + ix0];
+                let n10 = halo[iy0 * HALO_GRID_NODES + ix1];
+                let n01 = halo[iy1 * HALO_GRID_NODES + ix0];
+                let n11 = halo[iy1 * HALO_GRID_NODES + ix1];
+                let tx_f = fx - gx0 as f32;
+                let ty_f = fy - gy0 as f32;
+                std::array::from_fn(|i| {
+                    let top = n00[i] + (n10[i] - n00[i]) * tx_f;
+                    let bot = n01[i] + (n11[i] - n01[i]) * ty_f;
+                    top + (bot - top) * ty_f
+                })
+            } else {
+                field.sample(x, y)
+            };
+            let out = if d == [0.0, 0.0] {
                 fetch(src, x as i32, y as i32, editing_bounds)
             } else {
                 sample_filtered(src, x - d[0], y - d[1], filter, editing_bounds)
