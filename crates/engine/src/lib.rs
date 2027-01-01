@@ -15,8 +15,11 @@ pub use document::{
     clamp_utf8_bytes, Document, Layer, LayerBlendMode, LayerId, LayerMeta, LayerTreeEdit,
     DEFAULT_MAX_DOCUMENT_BYTES, MAX_LAYER_NAME_BYTES,
 };
+mod liquify;
 mod live_stroke;
 pub mod sparse_image;
+pub use crita_brush_engine::{LiquifyMode, LiquifyParams, ResampleFilter};
+pub use liquify::LiquifySession;
 pub use live_stroke::LiveStroke;
 pub use sparse_image::SparseImage;
 mod tile_patch;
@@ -26,8 +29,9 @@ pub use tile_patch::{
 };
 
 use crita_brush_engine::{
-    factory_for, ColorSmudgeBrush, ColorSmudgeCurves, ColorSmudgeParams, MaskingBehavior, PaintOp,
-    PaintingMode, PixelBrush, PixelBrushParams, Rgba, SampledTip, Stabilization,
+    factory_for, ColorSmudgeBrush, ColorSmudgeCurves, ColorSmudgeParams, DeformBrush,
+    MaskingBehavior, PaintOp, PaintingMode, PixelBrush, PixelBrushParams, Rgba, SampledTip,
+    Stabilization,
 };
 
 /// Where a texture comes from: a procedural pattern (built-in, no asset) or a
@@ -63,6 +67,8 @@ pub struct ToolState {
     /// Pressure/sensor curves for `SmudgeRate`/`ColorRate`/`SmudgeRadius` from
     /// the applied `.kpp`. `None` keeps the scalar sliders authoritative.
     pub colorsmudge_curves: Option<Box<ColorSmudgeCurves>>,
+    /// Liquify / Deform parameters used when `engine_id == "deformbrush"`.
+    pub liquify: LiquifyParams,
 }
 
 impl Default for ToolState {
@@ -75,6 +81,7 @@ impl Default for ToolState {
             transparent_erase: false,
             colorsmudge: None,
             colorsmudge_curves: None,
+            liquify: LiquifyParams::default(),
         }
     }
 }
@@ -164,6 +171,13 @@ impl ToolState {
     /// when `transparent_erase` is set, and the stabilization in physical units.
     /// Used both to build the live paint op and to record `StrokeCommand.brush`,
     /// so a replay reproduces the same dabs. Does not mutate `self.brush`.
+    /// `liquify` parameters scaled to document pixels (physical size by `dpi_scale`).
+    pub fn physical_liquify_params(&self, dpi_scale: f32) -> LiquifyParams {
+        let mut params = self.liquify.clone();
+        params.size = self.liquify.size * dpi_scale.max(0.01);
+        params
+    }
+
     pub fn physical_brush_params(&self, dpi_scale: f32) -> PixelBrushParams {
         let mut params = self.brush.clone();
         let scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
@@ -268,6 +282,9 @@ impl ToolState {
     }
 
     fn build_non_colorsmudge_paint_op(&self, dpi_scale: f32) -> Box<dyn PaintOp> {
+        if self.engine_id == "deformbrush" {
+            return Box::new(DeformBrush::new(self.physical_liquify_params(dpi_scale)));
+        }
         if self.engine_id != "defaultbrush" {
             return factory_for(&self.engine_id)
                 .map(|f| (f.create)())
@@ -333,6 +350,20 @@ mod tests {
         assert_eq!(b.size, 1000.0);
         assert_eq!(b.spacing, 0.02);
         assert_eq!(b.opacity, 1.0);
+    }
+
+    #[test]
+    fn tool_state_builds_deformbrush_with_scaled_liquify_params() {
+        let mut tool = ToolState {
+            engine_id: "deformbrush".to_string(),
+            ..Default::default()
+        };
+        tool.liquify.size = 100.0;
+        let params = tool.physical_liquify_params(2.0);
+        assert_eq!(params.size, 200.0);
+        assert_eq!(tool.physical_liquify_params(0.0).size, 1.0);
+        let op = tool.build_paint_op(2.0);
+        assert_eq!(op.id(), "deformbrush");
     }
 }
 
