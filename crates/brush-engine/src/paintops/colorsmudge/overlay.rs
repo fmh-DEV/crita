@@ -50,7 +50,8 @@ impl OverlayDevice {
     }
 
     /// Ensures every 128×128 tile overlapping inclusive-exclusive document rect
-    /// `[x0, x1) × [y0, y1)` is resident (rendered once per tile). No-op on `Dense`.
+    /// `[x0, x1) × [y0, y1)` is resident (rendered once per tile, in parallel
+    /// when `parallel` is enabled and ≥2 tiles are missing). No-op on `Dense`.
     pub(crate) fn ensure_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
         let Self::Lazy(l) = self else {
             return;
@@ -69,34 +70,94 @@ impl OverlayDevice {
         let ty0 = ry0 / TILE;
         let tx1 = (rx1 - 1) / TILE;
         let ty1 = (ry1 - 1) / TILE;
+        let mut missing: Vec<(u32, u32)> = Vec::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let key = (tx as u32, ty as u32);
-                if l.tiles.contains_key(&key) {
-                    continue;
+                if !l.tiles.contains_key(&key) {
+                    missing.push(key);
                 }
-                let tile_x0 = tx * TILE;
-                let tile_y0 = ty * TILE;
-                let tx1_t = (tile_x0 + TILE).min(l.width);
-                let ty1_t = (tile_y0 + TILE).min(l.height);
-                let cols = tx1_t - tile_x0;
-                let rows = ty1_t - tile_y0;
-                let mut tile = vec![Rgba::TRANSPARENT; TILE_PIXELS].into_boxed_slice();
-                if cols == TILE && rows == TILE {
-                    l.provider
-                        .render_rect(tile_x0, tile_y0, tx1_t, ty1_t, &mut tile[..]);
-                } else {
-                    l.scratch.resize(cols * rows, Rgba::TRANSPARENT);
-                    l.provider
-                        .render_rect(tile_x0, tile_y0, tx1_t, ty1_t, &mut l.scratch[..]);
-                    for r in 0..rows {
-                        tile[r * TILE..r * TILE + cols]
-                            .copy_from_slice(&l.scratch[r * cols..(r + 1) * cols]);
-                    }
-                }
-                l.tiles.insert(key, tile);
             }
         }
+        if missing.is_empty() {
+            return;
+        }
+        #[cfg(feature = "parallel")]
+        if missing.len() >= 2 {
+            use rayon::prelude::*;
+            let provider = l.provider.clone();
+            let (width, height) = (l.width, l.height);
+            let rendered: Vec<_> = missing
+                .par_iter()
+                .map(|&key| {
+                    let mut local_scratch = Vec::new();
+                    let t =
+                        render_lazy_tile(provider.as_ref(), width, height, key, &mut local_scratch);
+                    (key, t)
+                })
+                .collect();
+            for (key, tile) in rendered {
+                l.tiles.insert(key, tile);
+            }
+            return;
+        }
+        for key in missing {
+            let tile =
+                render_lazy_tile(l.provider.as_ref(), l.width, l.height, key, &mut l.scratch);
+            l.tiles.insert(key, tile);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_cursor(&self) -> OverlayReadCursor<'_> {
+        OverlayReadCursor {
+            dev: self,
+            cached_key: (u32::MAX, u32::MAX),
+            cached_tile: None,
+        }
+    }
+
+    /// Invokes `f(tile_x0, tile_y0, tile_slice)` for every resident 128×128
+    /// tile intersecting `[x0, x1) × [y0, y1)` on `Lazy`, or returns `false`
+    /// on `Dense` (caller uses contiguous `step3_blit`).
+    pub(crate) fn for_each_lazy_tile_mut(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        use_par: bool,
+        f: impl Fn(usize, usize, &mut [Rgba]) + Sync,
+    ) -> bool {
+        let Self::Lazy(l) = self else {
+            return false;
+        };
+        if x1 <= x0 || y1 <= y0 {
+            return true;
+        }
+        let tx0 = (x0 / TILE) as u32;
+        let ty0 = (y0 / TILE) as u32;
+        let tx1 = ((x1 - 1) / TILE) as u32;
+        let ty1 = ((y1 - 1) / TILE) as u32;
+        let mut refs: Vec<(usize, usize, &mut [Rgba])> = l
+            .tiles
+            .iter_mut()
+            .filter(|(&(tx, ty), _)| tx >= tx0 && tx <= tx1 && ty >= ty0 && ty <= ty1)
+            .map(|(&(tx, ty), buf)| (tx as usize * TILE, ty as usize * TILE, buf.as_mut()))
+            .collect();
+        #[cfg(feature = "parallel")]
+        if use_par && refs.len() >= 2 {
+            use rayon::prelude::*;
+            refs.par_iter_mut()
+                .for_each(|(bx, by, slice)| f(*bx, *by, slice));
+            return true;
+        }
+        #[cfg(not(feature = "parallel"))]
+        let _ = use_par;
+        for (bx, by, slice) in &mut refs {
+            f(*bx, *by, slice);
+        }
+        true
     }
 
     #[cfg(test)]
@@ -176,6 +237,67 @@ impl Surface for OverlayDevice {
         match self {
             Self::Dense(img) => img.rows_mut(y0, y1),
             Self::Lazy(_) => None,
+        }
+    }
+}
+
+fn render_lazy_tile(
+    provider: &dyn OverlayProjectionProvider,
+    width: usize,
+    height: usize,
+    key: (u32, u32),
+    scratch: &mut Vec<Rgba>,
+) -> Box<[Rgba]> {
+    let tile_x0 = key.0 as usize * TILE;
+    let tile_y0 = key.1 as usize * TILE;
+    let tx1_t = (tile_x0 + TILE).min(width);
+    let ty1_t = (tile_y0 + TILE).min(height);
+    let cols = tx1_t - tile_x0;
+    let rows = ty1_t - tile_y0;
+    let mut tile = vec![Rgba::TRANSPARENT; TILE_PIXELS].into_boxed_slice();
+    if cols == TILE && rows == TILE {
+        provider.render_rect(tile_x0, tile_y0, tx1_t, ty1_t, &mut tile[..]);
+    } else {
+        scratch.resize(cols * rows, Rgba::TRANSPARENT);
+        provider.render_rect(tile_x0, tile_y0, tx1_t, ty1_t, &mut scratch[..]);
+        for r in 0..rows {
+            tile[r * TILE..r * TILE + cols].copy_from_slice(&scratch[r * cols..(r + 1) * cols]);
+        }
+    }
+    tile
+}
+
+pub(crate) struct OverlayReadCursor<'a> {
+    dev: &'a OverlayDevice,
+    cached_key: (u32, u32),
+    cached_tile: Option<&'a [Rgba]>,
+}
+
+impl OverlayReadCursor<'_> {
+    #[inline(always)]
+    pub(crate) fn get(&mut self, x: usize, y: usize) -> Rgba {
+        match self.dev {
+            OverlayDevice::Dense(img) => {
+                if x >= img.width || y >= img.height {
+                    Rgba::TRANSPARENT
+                } else {
+                    img.get(x, y)
+                }
+            }
+            OverlayDevice::Lazy(l) => {
+                if x >= l.width || y >= l.height {
+                    return Rgba::TRANSPARENT;
+                }
+                let key = ((x / TILE) as u32, (y / TILE) as u32);
+                if key != self.cached_key {
+                    self.cached_key = key;
+                    self.cached_tile = l.tiles.get(&key).map(|b| b.as_ref());
+                }
+                match self.cached_tile {
+                    Some(t) => t[(y % TILE) * TILE + (x % TILE)],
+                    None => Rgba::TRANSPARENT,
+                }
+            }
         }
     }
 }

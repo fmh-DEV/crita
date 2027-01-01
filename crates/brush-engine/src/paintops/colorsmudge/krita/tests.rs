@@ -2878,4 +2878,156 @@ mod lazy_overlay_provider_tests {
         assert_eq!(calls_off.load(Ordering::SeqCst), 0);
         assert_eq!(off_brush.overlay_allocated_tiles(), 0);
     }
+    #[test]
+    fn step3_blit_overlay_matches_dense_serial_and_parallel_across_tiles_and_edges() {
+        let cases = [
+            // mw, dst_left, dst_top: crosses four 128x128 tiles (0,0),(1,0),(0,1),(1,1)
+            (200usize, 100i32, 110i32, 420usize, 420usize),
+            // Partial right/bottom edge tiles on a non-128-multiple canvas
+            (120usize, 180i32, 175i32, 260usize, 255usize),
+        ];
+        for (mw, dst_left, dst_top, w, h) in cases {
+            let mh = mw;
+            let params = ColorSmudgeParams {
+                krita_engine: true,
+                use_new_engine: true,
+                mode: SmudgeMode::Smearing,
+                color_mix_mode: crate::ColorMixMode::Spectral,
+                smudge_rate: 0.7,
+                color_rate: 0.4,
+                color: Rgba::rgb(0.8, 0.2, 0.3),
+                ..ColorSmudgeParams::default()
+            };
+            let rates = compute_rates(&params, 1.0, 0.7, 0.4);
+            let rp = DabRowParams {
+                mw,
+                sw: w as i32,
+                sh: h as i32,
+                dst_left,
+                dst_top,
+                src_left: dst_left - 12,
+                src_top: dst_top - 10,
+                erasing: false,
+                cr_on: true,
+                mode: params.mode,
+                mix_mode: params.color_mix_mode,
+                color: params.color,
+                dulling_avg: None,
+                rates,
+                color_spec: None,
+                dull_spec: None,
+            };
+            let mut blend_buf = vec![Rgba::TRANSPARENT; mw * mh];
+            let mut eff_buf = vec![0.0f32; mw * mh];
+            for my in 0..mh {
+                for mx in 0..mw {
+                    blend_buf[my * mw + mx] = Rgba {
+                        r: ((mx * 5 + my * 3) % 255) as f32 / 255.0,
+                        g: ((mx * 7 + my * 11) % 255) as f32 / 255.0,
+                        b: ((mx + my * 13) % 255) as f32 / 255.0,
+                        a: 0.8,
+                    };
+                    eff_buf[my * mw + mx] = if (mx + my) % 5 == 0 {
+                        0.0
+                    } else {
+                        ((mx * 3 + my * 7) % 100) as f32 / 100.0
+                    };
+                }
+            }
+            let base = rich_proj(w, h);
+            let mk_lazy = || -> OverlayDevice {
+                let mut d = OverlayDevice::from_provider(Arc::new(SliceProvider {
+                    img: Arc::new(copy_img(&base)),
+                    calls: None,
+                    origins: None,
+                }));
+                d.ensure_rect(0, 0, w as i32, h as i32);
+                d
+            };
+
+            for use_par in [false, true] {
+                let mut lazy = mk_lazy();
+                let alloc = lazy.allocated_tiles();
+                assert!(alloc >= 2, "ensured lazy tiles resident before step3");
+                step3_blit_overlay(&mut lazy, &rp, None, &blend_buf, &eff_buf, mh, use_par);
+                let mut lazy_mul = mk_lazy();
+                let mut dense_mul = OverlayDevice::Dense(copy_img(&base));
+                step3_blit_overlay(
+                    &mut lazy_mul,
+                    &rp,
+                    Some(BrushCompositeOp::Multiply),
+                    &blend_buf,
+                    &eff_buf,
+                    mh,
+                    use_par,
+                );
+                step3_blit(
+                    &mut dense_mul,
+                    &rp,
+                    Some(BrushCompositeOp::Multiply),
+                    &blend_buf,
+                    &eff_buf,
+                    mh,
+                    use_par,
+                );
+                for y in 0..h {
+                    for x in 0..w {
+                        let a = lazy_mul.get(x, y);
+                        let b = dense_mul.get(x, y);
+                        assert!(
+                            a.r.to_bits() == b.r.to_bits()
+                                && a.g.to_bits() == b.g.to_bits()
+                                && a.b.to_bits() == b.b.to_bits()
+                                && a.a.to_bits() == b.a.to_bits(),
+                            "Multiply overlay mirror mismatch at ({x},{y})"
+                        );
+                    }
+                }
+                // Also verify Lazy serial vs Lazy parallel bit-exact.
+                let mut lazy_serial = mk_lazy();
+                step3_blit_overlay(&mut lazy_serial, &rp, None, &blend_buf, &eff_buf, mh, false);
+                let mut dense_par = OverlayDevice::Dense(copy_img(&base));
+                step3_blit(&mut dense_par, &rp, None, &blend_buf, &eff_buf, mh, use_par);
+                for y in 0..h {
+                    for x in 0..w {
+                        let a = lazy.get(x, y);
+                        let b = dense_par.get(x, y);
+                        assert!(
+                            a.r.to_bits() == b.r.to_bits()
+                                && a.g.to_bits() == b.g.to_bits()
+                                && a.b.to_bits() == b.b.to_bits()
+                                && a.a.to_bits() == b.a.to_bits(),
+                            "step3_blit_overlay vs step3_blit mismatch at ({x},{y}) mw={mw} par={use_par}: {a:?} vs {b:?}"
+                        );
+                    }
+                }
+            }
+
+            // OverlayReadCursor boundary transitions and OOB.
+            let dev = mk_lazy();
+            let mut cur = dev.read_cursor();
+            for &(x, y) in &[
+                (126usize, 126usize),
+                (127, 127),
+                (128, 127),
+                (127, 128),
+                (128, 128),
+                (129, 128),
+                (127, 129),
+                (w - 1, h - 1),
+                (0, 0),
+            ] {
+                let got = cur.get(x, y);
+                let want = dev.get(x, y);
+                assert_eq!(
+                    (got.r.to_bits(), got.a.to_bits()),
+                    (want.r.to_bits(), want.a.to_bits()),
+                    "cursor mismatch at ({x},{y})"
+                );
+            }
+            assert_eq!(cur.get(w, 10), Rgba::TRANSPARENT);
+            assert_eq!(cur.get(10, h), Rgba::TRANSPARENT);
+            assert_eq!(cur.get(usize::MAX, usize::MAX), Rgba::TRANSPARENT);
+        }
+    }
 }

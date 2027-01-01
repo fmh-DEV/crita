@@ -352,7 +352,7 @@ fn fill_active_row(
     p: &DabRowParams,
     blend_row: &mut [Rgba],
     eff_row: &mut [f32],
-    get_px: impl Fn(i32, i32) -> Rgba,
+    mut get_px: impl FnMut(i32, i32) -> Rgba,
 ) {
     eff_row.fill(0.0);
     let mut step1_cache = MixCache::default();
@@ -585,6 +585,69 @@ fn step3_blit<S: ?Sized + Surface>(
                 }
             }
         }
+    }
+}
+
+/// Step 3 mirror into an `OverlayDevice`: Lazy tiles run per 128×128 slice
+/// (parallel across disjoint tiles when `use_par`), Dense falls back to
+/// contiguous `step3_blit`. Bit-exact with `step3_blit` on the same device.
+#[allow(clippy::too_many_arguments)]
+fn step3_blit_overlay(
+    target: &mut OverlayDevice,
+    p: &DabRowParams,
+    comp_op: Option<BrushCompositeOp>,
+    blend_buf: &[Rgba],
+    eff_buf: &[f32],
+    mh: usize,
+    use_par: bool,
+) {
+    let sw = target.width() as i32;
+    let sh = target.height() as i32;
+    let mw = p.mw;
+    let dst_left = p.dst_left;
+    let dst_top = p.dst_top;
+    let dst_x0 = dst_left.max(0).min(sw) as usize;
+    let dst_y0 = dst_top.max(0).min(sh) as usize;
+    let dst_x1 = (dst_left + mw as i32).min(sw).max(0) as usize;
+    let dst_y1 = (dst_top + mh as i32).min(sh).max(0) as usize;
+    if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+        return;
+    }
+    let tile_side = crate::sparse::SPARSE_TILE_SIZE;
+    let handled = target.for_each_lazy_tile_mut(
+        dst_x0,
+        dst_y0,
+        dst_x1,
+        dst_y1,
+        use_par,
+        |tile_x0, tile_y0, tile| {
+            let rx0 = dst_x0.max(tile_x0);
+            let rx1 = dst_x1.min(tile_x0 + tile_side);
+            let ry0 = dst_y0.max(tile_y0);
+            let ry1 = dst_y1.min(tile_y0 + tile_side);
+            let count = rx1 - rx0;
+            for dpy in ry0..ry1 {
+                let my = (dpy as i32 - dst_top) as usize;
+                let ly = dpy - tile_y0;
+                let lx0 = rx0 - tile_x0;
+                let mx0 = (rx0 as i32 - dst_left) as usize;
+                let dst_sub = &mut tile[ly * tile_side + lx0..ly * tile_side + lx0 + count];
+                let blend_sub = &blend_buf[my * mw + mx0..my * mw + mx0 + count];
+                let eff_sub = &eff_buf[my * mw + mx0..my * mw + mx0 + count];
+                let mut step3_cache = MixCache::default();
+                for i in 0..count {
+                    let eff = eff_sub[i];
+                    if eff <= f32::EPSILON {
+                        continue;
+                    }
+                    dst_sub[i] =
+                        step3_pixel(dst_sub[i], blend_sub[i], eff, comp_op, p, &mut step3_cache);
+                }
+            }
+        },
+    );
+    if !handled {
+        step3_blit(target, p, comp_op, blend_buf, eff_buf, mh, use_par);
     }
 }
 
@@ -1052,6 +1115,7 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                     .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
                     .enumerate()
                     .for_each(|(my, (blend_row, eff_row))| {
+                        let mut ov_cursor = ov_ro.map(OverlayDevice::read_cursor);
                         fill_active_row(
                             my,
                             &mask,
@@ -1064,8 +1128,8 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                                 debug_assert!(py >= row_y0 as i32 && py < row_y1 as i32);
                                 if let Some((ovr, ovs)) = ov_rows {
                                     ovr[(py as usize - row_y0) * ovs + px as usize]
-                                } else if let Some(ob) = ov_ro {
-                                    ob.get(px as usize, py as usize)
+                                } else if let Some(cur) = ov_cursor.as_mut() {
+                                    cur.get(px as usize, py as usize)
                                 } else {
                                     let (sr, ss) = src_rows.expect("checked above");
                                     sr[(py as usize - row_y0) * ss + px as usize]
@@ -1086,7 +1150,7 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
             // `blendInBackgroundWithSmearing`/`WithDulling` initialize `dst` via
             // `src->readBytes(dst->data(), dstRect)` (`StrategyBase.cpp:271,295`),
             // so in OverlayMode BOTH `dst` and smear `src` come from projection.
-            let ov_ro: Option<&OverlayDevice> = overlay.as_deref();
+            let mut ov_cursor = overlay.as_deref().map(OverlayDevice::read_cursor);
             for my in 0..mh {
                 let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
                 let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
@@ -1098,8 +1162,8 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                     blend_row,
                     eff_row,
                     |px, py| {
-                        if let Some(ob) = ov_ro {
-                            ob.get(px as usize, py as usize)
+                        if let Some(cur) = ov_cursor.as_mut() {
+                            cur.get(px as usize, py as usize)
                         } else {
                             surface.get(px as usize, py as usize)
                         }
@@ -1180,7 +1244,7 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     // projection reads accumulate this stroke's dabs; layer itself was written
     // above and `image->projection()` is never overwritten out-of-band.
     if let Some(ob) = overlay {
-        step3_blit(
+        step3_blit_overlay(
             ob,
             &row_params,
             comp_op,

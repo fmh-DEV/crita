@@ -3902,6 +3902,46 @@ mod a4_pipeline_bench {
         app.tool = crate::app::state::Tool::Brush;
     }
 
+    struct TimedOverlayProvider {
+        inner: Arc<dyn crita_brush_engine::OverlayProjectionProvider>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        sum_ns: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl crita_brush_engine::OverlayProjectionProvider for TimedOverlayProvider {
+        fn width(&self) -> usize {
+            self.inner.width()
+        }
+        fn height(&self) -> usize {
+            self.inner.height()
+        }
+        fn render_rect(&self, x0: usize, y0: usize, x1: usize, y1: usize, dst: &mut [Rgba]) {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let t0 = Instant::now();
+            self.inner.render_rect(x0, y0, x1, y1, dst);
+            self.sum_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::SeqCst);
+        }
+    }
+
+    fn build_timed_overlay_brush(
+        app: &CritaApp,
+        inner: Arc<dyn crita_brush_engine::OverlayProjectionProvider>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        sum_ns: Arc<std::sync::atomic::AtomicU64>,
+    ) -> ColorSmudgeBrush {
+        let phys = app.tools.physical_brush_params(1.0);
+        let cs = app.tools.colorsmudge.unwrap_or_default();
+        ColorSmudgeBrush::new(cs)
+            .with_base(Box::new(phys))
+            .with_overlay_provider(Arc::new(TimedOverlayProvider {
+                inner,
+                calls,
+                sum_ns,
+            }))
+    }
+
     fn build_case_brush(app: &mut CritaApp) -> ColorSmudgeBrush {
         let phys = app.tools.physical_brush_params(1.0);
         let cs = app.tools.colorsmudge.unwrap_or_default();
@@ -4372,8 +4412,10 @@ mod a4_pipeline_bench {
             println!("  wgpu upload: adapter/device unavailable in this environment, skipped");
         }
 
-        // Re-measure Overlay CoW provider cleanly (stored for the overlay budget line).
+        // Separate OverlayMode cold (new tiles along the diagonal) vs warm
+        // (tiles already resident from a warm-up inside the same footprint).
         configure_case(&mut app, &cases[4]);
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
         let overlay_provider_ms = median3_of(|| {
             let t0 = Instant::now();
             let prov = app.overlay_projection_provider_for(&app.tools);
@@ -4381,6 +4423,76 @@ mod a4_pipeline_bench {
             black_box(prov.is_some());
             ms
         });
+        let mut ov_cold_tiles = 0usize;
+        let mut ov_cold_render_cpu_ms = 0.0f64;
+        let ov_cold_dab_ms = median3_of(|| {
+            let mut layer_img = app.document.active_layer().image.to_dense();
+            let inner = app.overlay_projection_provider_for(&app.tools).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let sum_ns = Arc::new(AtomicU64::new(0));
+            let mut brush =
+                build_timed_overlay_brush(&app, inner, Arc::clone(&calls), Arc::clone(&sum_ns));
+            brush.dab(&mut layer_img, 600.0 - 110.0, 900.0 - 110.0, 1.0);
+            let t0 = Instant::now();
+            for i in 0..TIMED_DABS {
+                let x = 600.0 + i as f32 * 110.0;
+                let y = 900.0 + i as f32 * 110.0;
+                brush.dab(&mut layer_img, x, y, 1.0);
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            ov_cold_tiles = calls.load(Ordering::SeqCst);
+            ov_cold_render_cpu_ms = sum_ns.load(Ordering::SeqCst) as f64 / 1e6;
+            black_box(&layer_img.data[0]);
+            ms / TIMED_DABS as f64
+        });
+
+        let mut ov_warm_tiles = usize::MAX;
+        let ov_warm_dab_ms = median3_of(|| {
+            let mut layer_img = app.document.active_layer().image.to_dense();
+            let inner = app.overlay_projection_provider_for(&app.tools).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let sum_ns = Arc::new(AtomicU64::new(0));
+            let mut brush =
+                build_timed_overlay_brush(&app, inner, Arc::clone(&calls), Arc::clone(&sum_ns));
+            let wx = 600.0f32;
+            let wy = 900.0f32;
+            let last = (TIMED_DABS - 1) as f32 * 2.0;
+            // Warm up covering the whole [start..end] footprint (ends + middle).
+            for &(px, py) in &[
+                (wx, wy),
+                (wx + last, wy + last),
+                (wx + last * 0.5, wy + last * 0.5),
+            ] {
+                brush.dab(&mut layer_img, px, py, 1.0);
+            }
+            calls.store(0, Ordering::SeqCst);
+            sum_ns.store(0, Ordering::SeqCst);
+            let t0 = Instant::now();
+            for i in 0..TIMED_DABS {
+                let x = wx + i as f32 * 2.0;
+                let y = wy + i as f32 * 2.0;
+                brush.dab(&mut layer_img, x, y, 1.0);
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            ov_warm_tiles = calls.load(Ordering::SeqCst);
+            assert_eq!(
+                ov_warm_tiles, 0,
+                "warm OverlayMode run must render zero new tiles"
+            );
+            black_box(&layer_img.data[0]);
+            ms / TIMED_DABS as f64
+        });
+        let par_note = if cfg!(feature = "parallel") {
+            "CPU-sum across rayon threads"
+        } else {
+            "wall=cpu serial"
+        };
+        println!(
+            "  OverlayMode cold (dx=110,dy=110 new tiles)   : engine={ov_cold_dab_ms:.3} ms/dab, provider={overlay_provider_ms:.4} ms, tiles_rendered={ov_cold_tiles}, render_rect cpu={ov_cold_render_cpu_ms:.2} ms ({par_note})"
+        );
+        println!(
+            "  OverlayMode warm (dx=2,dy=2 resident tiles) : engine={ov_warm_dab_ms:.3} ms/dab, tiles_rendered={ov_warm_tiles}, render_rect cpu=0.00 ms"
+        );
 
         println!("\n=== Frame budget summary (60 fps frame budget = 16.60 ms) ===");
         let b_paint = engine_dab_ms[0] + comp_300 + read_300_f4;
@@ -4388,10 +4500,19 @@ mod a4_pipeline_bench {
             "  Paint 1 dab (engine Mask Spectral {:.3} + comp 300x300 {:.3} + read 300x300 f=4 {:.3}) = {:.3} ms ({:.1}% of 16.6 ms)",
             engine_dab_ms[0], comp_300, read_300_f4, b_paint, b_paint / 16.6 * 100.0
         );
-        let b_ov = overlay_provider_ms + engine_dab_ms[4] + comp_300 + read_300_f4;
+        let b_ov_warm = overlay_provider_ms + ov_warm_dab_ms + comp_300 + read_300_f4;
         println!(
-            "  Paint 1 dab w/ OverlayMode (provider {:.4} + engine Overlay {:.3} + comp 300x300 {:.3} + read 300x300 f=4 {:.3}) = {:.3} ms ({:.1}% of 16.6 ms)",
-            overlay_provider_ms, engine_dab_ms[4], comp_300, read_300_f4, b_ov, b_ov / 16.6 * 100.0
+            "  Paint 1 dab w/ OverlayMode (warm resident tiles) = {:.3} ms ({:.1}% of 16.6 ms) [provider {:.4} + engine {:.3} + comp {:.3} + read {:.3}]",
+            b_ov_warm, b_ov_warm / 16.6 * 100.0, overlay_provider_ms, ov_warm_dab_ms, comp_300, read_300_f4
+        );
+        let b_ov_cold = overlay_provider_ms + ov_cold_dab_ms + comp_300 + read_300_f4;
+        println!(
+            "  Paint 1 dab w/ OverlayMode (cold new tiles) = {:.3} ms ({:.1}% of 16.6 ms) [provider {:.4} + engine {:.3} + comp {:.3} + read {:.3}]",
+            b_ov_cold, b_ov_cold / 16.6 * 100.0, overlay_provider_ms, ov_cold_dab_ms, comp_300, read_300_f4
+        );
+        println!(
+            "  OverlayMode lazy materialization wall-clock delta (cold - warm engine) = {:.3} ms/dab",
+            ov_cold_dab_ms - ov_warm_dab_ms
         );
         let b_toggle = comp_full + read_full_f4;
         println!(

@@ -274,6 +274,7 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
                     .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
                     .enumerate()
                     .for_each(|(my, (blend_row, eff_row))| {
+                        let mut ov_cursor = ov_ro.map(OverlayDevice::read_cursor);
                         fill_active_row(
                             my,
                             &mask,
@@ -286,8 +287,8 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
                                 debug_assert!(py >= row_y0 as i32 && py < row_y1 as i32);
                                 if let Some((ovr, ovs)) = ov_rows {
                                     ovr[(py as usize - row_y0) * ovs + px as usize]
-                                } else if let Some(ob) = ov_ro {
-                                    ob.get(px as usize, py as usize)
+                                } else if let Some(cur) = ov_cursor.as_mut() {
+                                    cur.get(px as usize, py as usize)
                                 } else {
                                     let (sr, ss) = src_rows.expect("checked above");
                                     sr[(py as usize - row_y0) * ss + px as usize]
@@ -305,7 +306,7 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
         let do_serial = true;
 
         if do_serial {
-            let ov_ro: Option<&OverlayDevice> = overlay.as_deref();
+            let mut ov_cursor = overlay.as_deref().map(OverlayDevice::read_cursor);
             for my in 0..mh {
                 let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
                 let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];
@@ -317,8 +318,8 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
                     blend_row,
                     eff_row,
                     |px, py| {
-                        if let Some(ob) = ov_ro {
-                            ob.get(px as usize, py as usize)
+                        if let Some(cur) = ov_cursor.as_mut() {
+                            cur.get(px as usize, py as usize)
                         } else {
                             surface.get(px as usize, py as usize)
                         }
@@ -545,7 +546,7 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
 
     // OverlayMode Step 3 mirror into projection overlay (`m_overlayPainter`).
     if let Some(ob) = overlay {
-        step3_blit(
+        step3_blit_overlay(
             ob,
             &step1_params,
             comp_op,
