@@ -62,7 +62,10 @@ Regra: **core não conhece craft/egui** (já vale: `brush-engine`, `render`);
    TipAngle, TipEllipse, DynamicControl, DynamicControlRow}`), como o
    PhotoCraft faz em `panels/brush_sections.rs`. **Parcial**: o grupo do
    smoothing no Tool Settings já usa `Select`, `SliderField` e `Checkbox` do
-   craft; o resto do editor continua em `egui` cru.
+   craft. Em `ec73a98`, os 22 `ComboBox` e 4 `DragValue` restantes migraram para
+   `craft::ui::pickers::Select` (`widgets/select.rs`) e `craft::ui::text::NumberField`
+   (`widgets/value.rs::number_i32`); restam `egui::ScrollArea` e `ui.checkbox`
+   avulsos (ex.: `layers.rs`, `asset_manager.rs`).
 3. ~~Comandos~~ — feito (base): `crita-engine` tem `ToolState` (engine +
    brush preset + smoothing), `Journal` e o comando `SetBrush` com
    `validate_brush` + coalescing por gesto; `paint.stroke` é

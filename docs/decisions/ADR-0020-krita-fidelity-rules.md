@@ -98,7 +98,7 @@ Referências: `kis_auto_brush.cpp:323`, `kis_paintop.cc:83`
 
 - `crates/brush-engine/src/mask.rs`:
   - Default circle/rect: o `+1.0` condicionado a `tip.antialias` já está no
-    working tree (commit `b32f9fe`); falta **teste dourado** de perfil de
+    commit `b32f9fe`; falta **teste dourado** de perfil de
     alfa com AA on/off;
   - **Soft/Gaussian**: ainda ignoram `tip.antialias` (a curva gaussiana/soft
     não usa o `+1`; o Krita usa `KisAntialiasingFadeMaker1D/2D` com
@@ -147,7 +147,7 @@ Checkbox parecer inerte em brush Soft/Gaussian é justamente a parte que falta
   (nightly) ou uma crate `wide`-like, sempre com o caminho escalar como
   oracle.
 
-## Status da implementação (2026-12-05, working tree)
+## Status da implementação (2026-12-05)
 
 F1 e F2 feitos no core:
 

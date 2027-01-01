@@ -1,5 +1,5 @@
 # ADR-0019: ToolState, tools.setBrush e journal (Engine First)
-- Date: 2026-12-05 | Status: Accepted (working tree) | Related: ADR-0002, ADR-0006, ADR-0017, ADR-0018
+- Date: 2026-12-05 | Status: Accepted (implemented) | Related: ADR-0002, ADR-0006, ADR-0017, ADR-0018
 
 ## Context
 

@@ -67,3 +67,10 @@ Levantamento do craft-libs (README + Cargo.toml do PhotoCraft):
 - AGENTS.md atualizado (decisão de docking substituída).
 - O spike do dock é pré-requisito para o `apps/crita` (binário real) —
   painéis novos (layers, navigator, color) já nascem no modelo craft.
+
+## Atualização de pins (2027-01-01, commit `01c7b6b`)
+Alinhamento deliberado ao par verificado do PhotoCraft `v0.25.0` (ADR-0007 item 4:
+egui em lockstep com o craft): `craft-libs` `a7a019e1`
+(`a7a019e1a4b923a2cd3d75f367214e3d56f92c6f`), `egui` `3825167f`
+(`3825167ffcd80f99c1c72993f084d7cd86c50ba9`), `craft-i18n.rev` `3cce58e1` e
+`winit` inalterado em `60d49bec`.

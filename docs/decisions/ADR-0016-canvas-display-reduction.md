@@ -32,7 +32,7 @@ painel CANVAS do Crita hoje é `egui::Ui` puro via `DockPanels`. Não é drop-in
    Ele pode existir como experimento descartável para medir a rampa, mas não
    vira um segundo sistema de textura/cache/zoom.
 
-### Fase 1 — concluída (working tree)
+### Fase 1 — concluída
 
 `crates/render/src/reduced.rs`:
 
@@ -55,7 +55,7 @@ painel CANVAS do Crita hoje é `egui::Ui` puro via `DockPanels`. Não é drop-in
 Ainda **não** há mudança de UI, nem do diff de Antialias do Claude em
 `brush-engine/src/mask.rs`.
 
-### Fases 2 e 3 — concluídas (working tree)
+### Fases 2 e 3 — concluídas
 
 - `crates/ui-egui/src/canvas.rs`: `CanvasDamage` (revisão + log de damage em
   pixels lógicos, podado pelo que o display já leu) e `CanvasSource`, que

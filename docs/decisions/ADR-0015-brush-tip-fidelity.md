@@ -20,7 +20,7 @@ repetir o caminho.
 
 ## Findings / decisions
 
-### 1. Retina: canvas em resolução física (working tree)
+### 1. Retina: canvas em resolução física
 
 O buffer do canvas era 1024×640 lógico e o egui exibia com minificação;
 qualquer AA de 1 px virava degrau largo na tela. Agora:
