@@ -169,7 +169,7 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
     // `sampleDullingColor` uses `WeightedSampleWrapper` (`StrategyBase.cpp:172-181`).
     // Skip sampling when `dulling_rate_opacity == 0.0` (composite opacity 0 is a
     // no-op on `blend`; Step 2 stamp color still applies per `:240-246`).
-    let overlay = if params.overlay_mode {
+    let mut overlay = if params.overlay_mode {
         checked_overlay(
             ctx.overlay_buf.as_deref_mut(),
             surface.width(),
@@ -178,6 +178,28 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
     } else {
         None
     };
+    if let Some(ob) = overlay.as_deref_mut() {
+        let (mut ux0, mut uy0) = (dst_left.min(src_left), dst_top.min(src_top));
+        let (mut ux1, mut uy1) = (
+            (dst_left + mw as i32).max(src_left + mw as i32),
+            (dst_top + mh as i32).max(src_top + mh as i32),
+        );
+        if params.mode == SmudgeMode::Dulling && rates.dulling_rate_opacity > 0.0 {
+            let (dx0, dy0, dx1, dy1) = dulling_sample_rect(
+                src_left,
+                src_top,
+                mw as i32,
+                mh as i32,
+                eff_smudge_radius,
+                true,
+            );
+            ux0 = ux0.min(dx0);
+            uy0 = uy0.min(dy0);
+            ux1 = ux1.max(dx1);
+            uy1 = uy1.max(dy1);
+        }
+        ob.ensure_rect(ux0, uy0, ux1, uy1);
+    }
     let dulling_avg = if params.mode == SmudgeMode::Dulling {
         Some(if rates.dulling_rate_opacity == 0.0 {
             Rgba::TRANSPARENT
@@ -239,9 +261,14 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
         let mut ran_parallel = false;
         #[cfg(feature = "parallel")]
         if use_par && row_y0 < row_y1 {
-            if let Some((src_rows, stride)) = surface.rows(row_y0, row_y1) {
-                let ov_rows: Option<(&[Rgba], usize)> =
-                    overlay.as_deref().and_then(|ob| ob.rows(row_y0, row_y1));
+            let ov_ro: Option<&OverlayDevice> = overlay.as_deref();
+            let ov_rows: Option<(&[Rgba], usize)> = ov_ro.and_then(|ob| ob.rows(row_y0, row_y1));
+            let src_rows: Option<(&[Rgba], usize)> = if ov_ro.is_none() {
+                surface.rows(row_y0, row_y1)
+            } else {
+                None
+            };
+            if ov_ro.is_some() || src_rows.is_some() {
                 ctx.blend_buf[..mw * mh]
                     .par_chunks_mut(mw)
                     .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
@@ -259,8 +286,11 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
                                 debug_assert!(py >= row_y0 as i32 && py < row_y1 as i32);
                                 if let Some((ovr, ovs)) = ov_rows {
                                     ovr[(py as usize - row_y0) * ovs + px as usize]
+                                } else if let Some(ob) = ov_ro {
+                                    ob.get(px as usize, py as usize)
                                 } else {
-                                    src_rows[(py as usize - row_y0) * stride + px as usize]
+                                    let (sr, ss) = src_rows.expect("checked above");
+                                    sr[(py as usize - row_y0) * ss + px as usize]
                                 }
                             },
                         );
@@ -275,7 +305,7 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
         let do_serial = true;
 
         if do_serial {
-            let ov_ro: Option<&Image> = overlay.as_deref();
+            let ov_ro: Option<&OverlayDevice> = overlay.as_deref();
             for my in 0..mh {
                 let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
                 let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];

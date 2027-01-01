@@ -16,8 +16,9 @@ pub use reduced::{reduce_by_factor, snap_to_cells, PixelRect};
 mod layers_comp;
 pub use layers_comp::{
     composite_layers, composite_layers_rect, composite_layers_rect_src,
-    composite_layers_rect_src_with_base, composite_layers_rect_with_base, composite_layers_src,
-    composite_pixel_at, composite_pixel_at_src, LayerBlend, LayerSource, LayerView, LayerViewSrc,
+    composite_layers_rect_src_into_slice, composite_layers_rect_src_with_base,
+    composite_layers_rect_with_base, composite_layers_src, composite_pixel_at,
+    composite_pixel_at_src, LayerBlend, LayerSource, LayerView, LayerViewSrc,
 };
 mod prefilter;
 pub use prefilter::{box_blur_premultiplied, prefilter_padded_region};

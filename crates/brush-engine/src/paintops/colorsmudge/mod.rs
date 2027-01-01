@@ -3,8 +3,10 @@
 //! false`) is preserved bit-for-bit for `tests/golden/stroke.ppm` until CS3.
 
 pub mod krita;
+mod overlay;
 mod params;
 
+pub use overlay::OverlayProjectionProvider;
 pub use params::{ColorSmudgeCurves, ColorSmudgeParams, PaintThicknessMode, SmudgeMode};
 
 use crate::blend::mix;
@@ -52,7 +54,7 @@ struct ColorSmudgeState {
     /// Projection overlay scratch for `OverlayMode` (`m_imageOverlayDevice`):
     /// seeded from the caller's projection snapshot only when `overlay_mode`
     /// is true, so non-overlay brushes allocate zero bytes here.
-    overlay_buf: Option<Image>,
+    overlay_buf: Option<overlay::OverlayDevice>,
 }
 
 impl Default for ColorSmudgeState {
@@ -110,6 +112,7 @@ pub struct ColorSmudgeBrush {
     /// Projection snapshot supplied by the caller for `OverlayMode` strokes
     /// (`image->projection()`). Consumed once into `state.overlay_buf`.
     overlay_source: Option<Image>,
+    overlay_provider: Option<std::sync::Arc<dyn OverlayProjectionProvider>>,
 }
 
 impl ColorSmudgeBrush {
@@ -120,6 +123,7 @@ impl ColorSmudgeBrush {
             tip_base: None,
             curves: None,
             overlay_source: None,
+            overlay_provider: None,
         }
     }
 
@@ -151,13 +155,42 @@ impl ColorSmudgeBrush {
     }
 
     pub fn set_overlay_source(&mut self, projection: Option<Image>) {
+        self.overlay_provider = None;
         self.overlay_source = projection;
+        self.state.overlay_buf = None;
+    }
+
+    /// Supplies a lazy projection provider (`image->projection()` over the
+    /// pre-stroke document layers) for `OverlayMode` (`MergedPaint`). Tiles are
+    /// composited on demand (at most once per 128×128 tile per stroke).
+    pub fn with_overlay_provider(
+        mut self,
+        provider: std::sync::Arc<dyn OverlayProjectionProvider>,
+    ) -> Self {
+        self.set_overlay_provider(Some(provider));
+        self
+    }
+
+    pub fn set_overlay_provider(
+        &mut self,
+        provider: Option<std::sync::Arc<dyn OverlayProjectionProvider>>,
+    ) {
+        self.overlay_provider = provider;
+        self.overlay_source = None;
         self.state.overlay_buf = None;
     }
 
     #[cfg(test)]
     pub(crate) fn heightmap_buffer_len(&self) -> usize {
         self.state.heightmap_buf.allocated_pixels()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlay_allocated_tiles(&self) -> usize {
+        self.state
+            .overlay_buf
+            .as_ref()
+            .map_or(0, |d| d.allocated_tiles())
     }
 
     fn step(params: &ColorSmudgeParams, pressure: f32) -> f32 {
@@ -226,7 +259,15 @@ impl ColorSmudgeBrush {
     pub fn dab<S: ?Sized + Surface>(&mut self, surface: &mut S, x: f32, y: f32, pressure: f32) {
         if self.params.krita_engine {
             if self.params.overlay_mode && self.state.overlay_buf.is_none() {
-                self.state.overlay_buf = self.overlay_source.take();
+                self.state.overlay_buf = self
+                    .overlay_provider
+                    .take()
+                    .map(overlay::OverlayDevice::from_provider)
+                    .or_else(|| {
+                        self.overlay_source
+                            .take()
+                            .map(overlay::OverlayDevice::Dense)
+                    });
             }
             let sample = PenSample {
                 pressure,
@@ -307,7 +348,15 @@ impl PaintOp for ColorSmudgeBrush {
         let (x, y) = sample.pos;
         if params.krita_engine {
             if params.overlay_mode && self.state.overlay_buf.is_none() {
-                self.state.overlay_buf = self.overlay_source.take();
+                self.state.overlay_buf = self
+                    .overlay_provider
+                    .take()
+                    .map(overlay::OverlayDevice::from_provider)
+                    .or_else(|| {
+                        self.overlay_source
+                            .take()
+                            .map(overlay::OverlayDevice::Dense)
+                    });
             }
             let base = self.tip_base.as_deref();
             let curves = self.curves.as_deref();

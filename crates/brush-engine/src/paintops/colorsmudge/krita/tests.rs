@@ -722,6 +722,7 @@ mod parallel_parity_tests {
         let mut blend_buf = Vec::new();
         let mut eff_buf = Vec::new();
         let mut tex_offset = None;
+        let mut ov_dev = overlay.take().map(OverlayDevice::Dense);
         for &(x, y) in points {
             let pen = crate::PenSample::mouse(x, y);
             let input = metrics.register_dab(&pen);
@@ -735,10 +736,14 @@ mod parallel_parity_tests {
                 blend_buf: &mut blend_buf,
                 eff_buf: &mut eff_buf,
                 tex_offset: &mut tex_offset,
-                overlay_buf: overlay.as_mut(),
+                overlay_buf: ov_dev.as_mut(),
             };
             paint_stamp_dab(params, surface, x, y, 1.0, &mut ctx, &mut last_pos);
         }
+        *overlay = ov_dev.map(|d| match d {
+            OverlayDevice::Dense(img) => img,
+            _ => unreachable!(),
+        });
     }
 
     fn make_stamp_params_base(
@@ -973,6 +978,8 @@ mod parallel_parity_tests {
                 ser.0 = copy_image(&canvas);
                 let mut par_ov = Some(noisy_canvas(w, h));
                 let mut ser_ov = par_ov.as_ref().map(copy_image);
+                let mut par_ovd = par_ov.take().map(OverlayDevice::Dense);
+                let mut ser_ovd = ser_ov.take().map(OverlayDevice::Dense);
                 let mut par_b = copy_image(&canvas);
 
                 let pts = [(8.0, 12.0), (60.0, 30.0), (320.0, 40.0), (300.0, 290.0)];
@@ -997,7 +1004,7 @@ mod parallel_parity_tests {
                             blend_buf: &mut blend_buf,
                             eff_buf: &mut eff_buf,
                             tex_offset: &mut tex_offset,
-                            overlay_buf: par_ov.as_mut(),
+                            overlay_buf: par_ovd.as_mut(),
                         };
                         paint_krita_dab(&params, &mut par_b, &mut last_pos, x, y, 1.0, &mut ctx);
                     }
@@ -1022,11 +1029,19 @@ mod parallel_parity_tests {
                             blend_buf: &mut blend_buf,
                             eff_buf: &mut eff_buf,
                             tex_offset: &mut tex_offset,
-                            overlay_buf: ser_ov.as_mut(),
+                            overlay_buf: ser_ovd.as_mut(),
                         };
                         paint_krita_dab(&params, &mut ser, &mut last_pos, x, y, 1.0, &mut ctx);
                     }
                 }
+                let par_ov = par_ovd.map(|d| match d {
+                    OverlayDevice::Dense(img) => img,
+                    _ => unreachable!(),
+                });
+                let ser_ov = ser_ovd.map(|d| match d {
+                    OverlayDevice::Dense(img) => img,
+                    _ => unreachable!(),
+                });
                 assert_images_bits_eq(&par_b, &ser.0, "overlay mask surface");
                 assert_images_bits_eq(
                     par_ov.as_ref().unwrap(),
@@ -2541,5 +2556,326 @@ mod texture_mode_coercion_tests {
             );
             assert_ne!(bright_sub.data, dark_sub.data);
         }
+    }
+}
+
+#[cfg(test)]
+mod lazy_overlay_provider_tests {
+    use super::*;
+    use crate::paintops::colorsmudge::{ColorSmudgeBrush, OverlayProjectionProvider, SmudgeMode};
+    use crate::paintops::{PaintOp, PixelBrushParams};
+    use crate::tip::{BrushApplication, GrayTile, RgbaTile, SampledTip, TipKind};
+    use crate::{PenSample, Stabilization};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn copy_img(src: &Image) -> Image {
+        Image {
+            width: src.width,
+            height: src.height,
+            data: src.data.clone(),
+        }
+    }
+
+    fn rich_proj(w: usize, h: usize) -> Image {
+        let mut img = Image::new(w, h, Rgba::TRANSPARENT);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 37 + y * 11) % 255) as f32 / 255.0;
+                let g = ((x * 17 + y * 31) % 255) as f32 / 255.0;
+                let b = ((x * 53 + y * 7) % 255) as f32 / 255.0;
+                img.data[y * w + x] = Rgba {
+                    r: 0.15 + 0.8 * r,
+                    g: 0.1 + 0.7 * g,
+                    b: 0.2 + 0.6 * b,
+                    a: 0.75 + 0.25 * r,
+                };
+            }
+        }
+        img
+    }
+
+    type OriginMap = Arc<Mutex<BTreeMap<(usize, usize), usize>>>;
+
+    struct SliceProvider {
+        img: Arc<Image>,
+        calls: Option<Arc<AtomicUsize>>,
+        origins: Option<OriginMap>,
+    }
+
+    impl OverlayProjectionProvider for SliceProvider {
+        fn width(&self) -> usize {
+            self.img.width
+        }
+        fn height(&self) -> usize {
+            self.img.height
+        }
+        fn render_rect(&self, x0: usize, y0: usize, x1: usize, y1: usize, dst: &mut [Rgba]) {
+            assert_eq!(dst.len(), (x1 - x0) * (y1 - y0));
+            if let Some(c) = &self.calls {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(orig) = &self.origins {
+                let mut map = orig.lock().unwrap();
+                *map.entry((x0, y0)).or_insert(0) += 1;
+            }
+            let iw = self.img.width;
+            for y in y0..y1 {
+                let dst_row = &mut dst[(y - y0) * (x1 - x0)..(y - y0 + 1) * (x1 - x0)];
+                dst_row.copy_from_slice(&self.img.data[y * iw + x0..y * iw + x1]);
+            }
+        }
+    }
+
+    fn assert_bits_eq(a: &Image, b: &Image, label: &str) {
+        assert_eq!((a.width, a.height), (b.width, b.height), "{label} dims");
+        for (i, (p, q)) in a.data.iter().zip(&b.data).enumerate() {
+            assert!(
+                p.r.to_bits() == q.r.to_bits()
+                    && p.g.to_bits() == q.g.to_bits()
+                    && p.b.to_bits() == q.b.to_bits()
+                    && p.a.to_bits() == q.a.to_bits(),
+                "{label}: pixel {i} differs {p:?} vs {q:?}"
+            );
+        }
+    }
+
+    fn run_lines(op: &mut dyn PaintOp, surface: &mut Image, pts: &[(f32, f32)]) {
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            let pen = PenSample {
+                pressure: 0.85,
+                ..PenSample::mouse(x, y)
+            };
+            if i == 0 {
+                op.reset_stroke();
+            }
+            let _ = i;
+            op.line_to(surface, &pen);
+        }
+    }
+
+    fn stamp_base_and_params() -> (ColorSmudgeParams, Box<PixelBrushParams>) {
+        let (tw, th) = (96u32, 96u32);
+        let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
+        for y in 0..th {
+            for x in 0..tw {
+                rgba.extend_from_slice(&[
+                    ((x * 255) / (tw - 1)) as u8,
+                    ((y * 255) / (th - 1)) as u8,
+                    180,
+                    (170 + (x % 80)) as u8,
+                ]);
+            }
+        }
+        let sampled = SampledTip {
+            bitmap: GrayTile::from_fn(tw, th, |x, y| {
+                0.3 + 0.7 * ((x * 3 + y * 5) % 23) as f32 / 22.0
+            }),
+            color_bitmap: Some(RgbaTile {
+                width: tw,
+                height: th,
+                data: Arc::from(rgba),
+            }),
+            kind: TipKind::Image,
+            application: BrushApplication::ColorImage,
+            auto_midpoint: false,
+            midpoint: 120,
+            ..SampledTip::default()
+        };
+        let base = PixelBrushParams {
+            size: 170.0,
+            opacity: 0.95,
+            brush_type: crate::BrushType::Predefined,
+            sampled,
+            ..PixelBrushParams::default()
+        };
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            mode: SmudgeMode::Smearing,
+            smear_alpha: true,
+            smudge_rate: 0.6,
+            color_rate: 0.5,
+            smudge_radius: 0.8,
+            opacity: 1.0,
+            color: Rgba::rgb(0.9, 0.3, 0.1),
+            color_mix_mode: crate::ColorMixMode::Spectral,
+            overlay_mode: true,
+            ..ColorSmudgeParams::default()
+        };
+        (params, Box::new(base))
+    }
+
+    #[test]
+    fn lazy_provider_matches_dense_overlay_bit_exact_mask_dulling_stamp() {
+        let (w, h) = (512usize, 640usize);
+        let proj = rich_proj(w, h);
+        let mut initial_layer = Image::new(w, h, Rgba::TRANSPARENT);
+        for y in 0..h {
+            for x in 0..w {
+                initial_layer.data[y * w + x] = Rgba {
+                    r: 0.3,
+                    g: 0.3,
+                    b: 0.35,
+                    a: 0.4,
+                };
+            }
+        }
+        let pts: Vec<(f32, f32)> = (0..10)
+            .map(|i| (180.0 + i as f32 * 16.0, 200.0 + i as f32 * 18.0))
+            .collect();
+
+        for (new_engine, mode, rad) in [
+            (true, SmudgeMode::Smearing, 1.0),
+            (false, SmudgeMode::Smearing, 1.0),
+            (true, SmudgeMode::Dulling, 0.8),
+            (false, SmudgeMode::Dulling, 2.5),
+            (true, SmudgeMode::Dulling, 0.5),
+        ] {
+            for mix in [crate::ColorMixMode::Spectral, crate::ColorMixMode::Pbm] {
+                let params = ColorSmudgeParams {
+                    krita_engine: true,
+                    use_new_engine: new_engine,
+                    mode,
+                    smear_alpha: true,
+                    smudge_rate: 0.75,
+                    color_rate: 0.4,
+                    smudge_radius: rad,
+                    opacity: 1.0,
+                    color: Rgba::rgb(0.85, 0.25, 0.15),
+                    color_mix_mode: mix,
+                    overlay_mode: true,
+                    ..ColorSmudgeParams::default()
+                };
+                let mut pb = PixelBrushParams {
+                    size: 180.0,
+                    opacity: 1.0,
+                    spacing: 0.25,
+                    color: params.color,
+                    color_mix_mode: mix,
+                    ..PixelBrushParams::default()
+                };
+                pb.stabilization = Stabilization::off();
+
+                let mut op_dense = ColorSmudgeBrush::new(params)
+                    .with_base(Box::new(pb.clone()))
+                    .with_overlay_source(copy_img(&proj));
+                let mut op_lazy = ColorSmudgeBrush::new(params)
+                    .with_base(Box::new(pb))
+                    .with_overlay_provider(Arc::new(SliceProvider {
+                        img: Arc::new(copy_img(&proj)),
+                        calls: None,
+                        origins: None,
+                    }));
+
+                let mut c_dense = copy_img(&initial_layer);
+                let mut c_lazy = copy_img(&initial_layer);
+                run_lines(&mut op_dense, &mut c_dense, &pts);
+                run_lines(&mut op_lazy, &mut c_lazy, &pts);
+                assert_bits_eq(
+                    &c_lazy,
+                    &c_dense,
+                    &format!(
+                        "dense vs lazy mask new={new_engine} mode={mode:?} rad={rad} mix={mix:?}"
+                    ),
+                );
+                // Sanity: overlay projection actually smeared colour onto the layer.
+                assert!(c_dense.data.iter().any(|p| p.a > 0.05 && p.r != 0.3));
+            }
+        }
+
+        // Stamp (IMAGESTAMP) dense vs lazy.
+        let (params, base) = stamp_base_and_params();
+        let mut s_dense = ColorSmudgeBrush::new(params)
+            .with_base(base.clone())
+            .with_overlay_source(copy_img(&proj));
+        let mut s_lazy = ColorSmudgeBrush::new(params)
+            .with_base(base)
+            .with_overlay_provider(Arc::new(SliceProvider {
+                img: Arc::new(copy_img(&proj)),
+                calls: None,
+                origins: None,
+            }));
+        let spts: Vec<(f32, f32)> = (0..8)
+            .map(|i| (170.0 + i as f32 * 20.0, 210.0 + i as f32 * 22.0))
+            .collect();
+        let mut sc_dense = copy_img(&initial_layer);
+        let mut sc_lazy = copy_img(&initial_layer);
+        run_lines(&mut s_dense, &mut sc_dense, &spts);
+        run_lines(&mut s_lazy, &mut sc_lazy, &spts);
+        assert_bits_eq(&sc_lazy, &sc_dense, "stamp dense vs lazy");
+    }
+
+    #[test]
+    fn lazy_provider_renders_each_tile_once_and_only_over_stroke_area() {
+        let (w, h) = (2000usize, 2000usize);
+        let proj = rich_proj(w, h);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let origins = Arc::new(Mutex::new(BTreeMap::new()));
+        let provider = Arc::new(SliceProvider {
+            img: Arc::new(proj),
+            calls: Some(calls.clone()),
+            origins: Some(origins.clone()),
+        });
+        let params = ColorSmudgeParams {
+            krita_engine: true,
+            use_new_engine: true,
+            mode: SmudgeMode::Smearing,
+            smear_alpha: true,
+            smudge_rate: 0.7,
+            color_rate: 0.3,
+            overlay_mode: true,
+            color: Rgba::rgb(0.8, 0.2, 0.3),
+            ..ColorSmudgeParams::default()
+        };
+        let mut brush = ColorSmudgeBrush::new(params)
+            .with_base(Box::new(PixelBrushParams {
+                size: 48.0,
+                opacity: 1.0,
+                spacing: 0.3,
+                ..PixelBrushParams::default()
+            }))
+            .with_overlay_provider(provider);
+
+        // ~200x200 cluster of overlapping dabs inside a 300x300 window on A4-size canvas.
+        let mut surface = Image::new(w, h, Rgba::TRANSPARENT);
+        for i in 0..12 {
+            let x = 560.0 + (i % 4) as f32 * 25.0;
+            let y = 560.0 + (i / 4) as f32 * 25.0;
+            brush.dab(&mut surface, x, y, 1.0);
+        }
+        let tiles = brush.overlay_allocated_tiles();
+        let total_calls = calls.load(Ordering::SeqCst);
+        assert!(
+            tiles > 0 && tiles <= 16,
+            "expected <= 16 tiles, got {tiles}"
+        );
+        assert_eq!(total_calls, tiles, "each allocated tile rendered once");
+        let map = origins.lock().unwrap();
+        assert_eq!(map.len(), tiles);
+        assert!(
+            map.values().all(|&c| c == 1),
+            "every 128 tile rendered <= 1 time"
+        );
+
+        // With overlay_mode = false, zero render_rect calls.
+        let calls_off = Arc::new(AtomicUsize::new(0));
+        let mut off_brush = ColorSmudgeBrush::new(ColorSmudgeParams {
+            overlay_mode: false,
+            ..params
+        })
+        .with_base(Box::new(PixelBrushParams {
+            size: 48.0,
+            ..PixelBrushParams::default()
+        }))
+        .with_overlay_provider(Arc::new(SliceProvider {
+            img: Arc::new(rich_proj(w, h)),
+            calls: Some(calls_off.clone()),
+            origins: None,
+        }));
+        off_brush.dab(&mut surface, 600.0, 600.0, 1.0);
+        assert_eq!(calls_off.load(Ordering::SeqCst), 0);
+        assert_eq!(off_brush.overlay_allocated_tiles(), 0);
     }
 }

@@ -336,6 +336,7 @@ fn apply_layer_row(op: BrushCompositeOp, dst: &mut [Rgba], src: &[Rgba], opacity
 /// multiple of `stride`), touching each source row once per layer instead of
 /// visiting layers inner-per-pixel. Resident `SparseImage` 128×128 tile rows are
 /// contiguous slices and run through the exact same row kernels with zero copy.
+#[allow(clippy::too_many_arguments)]
 fn composite_rows(
     layers: &[ActiveLayerSrc<'_>],
     rows: &mut [Rgba],
@@ -343,6 +344,7 @@ fn composite_rows(
     y_start: usize,
     x0: usize,
     x1: usize,
+    dst_x0: usize,
     base: Rgba,
 ) {
     let base_fill = if base.a <= f32::EPSILON {
@@ -350,9 +352,10 @@ fn composite_rows(
     } else {
         base
     };
+    let span = x1 - x0;
     for (r, row) in rows.chunks_exact_mut(stride).enumerate() {
         let y = y_start + r;
-        let dst_row = &mut row[x0..x1];
+        let dst_row = &mut row[dst_x0..dst_x0 + span];
         dst_row.fill(base_fill);
         let mut first_drawn = base.a > f32::EPSILON;
         for l in layers {
@@ -431,13 +434,13 @@ fn run_active_rect(
                 .enumerate()
                 .for_each(|(b, chunk)| {
                     let y_start = y0 + b * band_rows;
-                    composite_rows(active, chunk, w, y_start, x0, x1, base);
+                    composite_rows(active, chunk, w, y_start, x0, x1, x0, base);
                 });
             return;
         }
     }
     let _ = total_px;
-    composite_rows(active, sub, w, y0, x0, x1, base);
+    composite_rows(active, sub, w, y0, x0, x1, x0, base);
 }
 
 /// Recomputes `out` pixels inside `region` (exclusive `x1`/`y1`) from the layer
@@ -505,6 +508,42 @@ pub fn composite_layers_rect_src_with_base(
         })
         .collect();
     run_active_rect(&active, out, x0, y0, x1, y1, base);
+}
+
+/// Composites `region` (exclusive `x1`/`y1`) into a tight row-major slice `dst`
+/// of size `(x1 - x0) * (y1 - y0)` starting from `base`. Bit-exact with the
+/// matching crop of [`composite_layers_rect_src_with_base`], with zero full-canvas
+/// allocation.
+pub fn composite_layers_rect_src_into_slice(
+    layers: &[LayerViewSrc<'_>],
+    dst: &mut [Rgba],
+    region: PixelRect,
+    base: Rgba,
+) {
+    let x0 = region.x0.max(0) as usize;
+    let y0 = region.y0.max(0) as usize;
+    let x1 = region.x1.max(0) as usize;
+    let y1 = region.y1.max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let rect_w = x1 - x0;
+    let rect_h = y1 - y0;
+    assert_eq!(
+        dst.len(),
+        rect_w * rect_h,
+        "composite_layers_rect_src_into_slice dst len mismatch"
+    );
+    let active: Vec<ActiveLayerSrc<'_>> = layers
+        .iter()
+        .filter(|l| l.visible && l.opacity > 0.0 && l.image.width() > x0 && l.image.height() > y0)
+        .map(|l| ActiveLayerSrc {
+            src: l.image,
+            opacity: l.opacity.clamp(0.0, 1.0),
+            op: l.blend.brush_op(),
+        })
+        .collect();
+    composite_rows(&active, dst, rect_w, y0, x0, x1, 0, base);
 }
 
 #[cfg(test)]
@@ -1107,6 +1146,80 @@ mod tests {
                                 "pixel_at_src parity",
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn into_slice_matches_rect_src_with_base_crop_bit_exact() {
+        let (w, h) = (420usize, 260usize);
+        let d0 = textured(w, h, 3);
+        let d1 = textured(w, h, 9);
+        let t17 = textured(w, h, 17);
+        let mut partial_dense = Image::new(w, h, Rgba::TRANSPARENT);
+        for y in 10..190 {
+            for x in 20..330 {
+                partial_dense.set_pixel(x, y, t17.get(x, y));
+            }
+        }
+        let s0 = crita_brush_engine::SparseImage::from_dense(&t17);
+        let s1 = crita_brush_engine::SparseImage::from_dense(&partial_dense);
+        let views = [
+            LayerViewSrc {
+                image: LayerSource::Sparse(&s0),
+                opacity: 0.85,
+                visible: true,
+                blend: LayerBlend::Normal,
+            },
+            LayerViewSrc {
+                image: LayerSource::Dense(&d0),
+                opacity: 0.7,
+                visible: true,
+                blend: LayerBlend::Multiply,
+            },
+            LayerViewSrc {
+                image: LayerSource::Sparse(&s1),
+                opacity: 0.6,
+                visible: true,
+                blend: LayerBlend::Overlay,
+            },
+            LayerViewSrc {
+                image: LayerSource::Dense(&d1),
+                opacity: 0.9,
+                visible: true,
+                blend: LayerBlend::Screen,
+            },
+        ];
+        for base in [Rgba::TRANSPARENT, Rgba::WHITE, Rgba::rgb(0.9, 0.7, 0.4)] {
+            for region in [
+                PixelRect::new(0, 0, w as i32, h as i32),
+                PixelRect::new(13, 29, 333, 211),
+                PixelRect::new(5, 5, 405, 255),
+                PixelRect::new(300, 50, 200, 150), // empty/inverted -> untouched dst
+            ] {
+                let mut full = Image::new(w, h, Rgba::TRANSPARENT);
+                composite_layers_rect_src_with_base(&views, &mut full, region, base);
+                let (x0, y0) = (region.x0.max(0) as usize, region.y0.max(0) as usize);
+                let (x1, y1) = (region.x1.max(0) as usize, region.y1.max(0) as usize);
+                if x1 <= x0 || y1 <= y0 {
+                    let mut dst = vec![Rgba::WHITE; 16];
+                    let before = dst.clone();
+                    composite_layers_rect_src_into_slice(&views, &mut dst, region, base);
+                    assert_eq!(dst, before);
+                    continue;
+                }
+                let (rw, rh) = (x1 - x0, y1 - y0);
+                let mut dst = vec![Rgba::WHITE; rw * rh];
+                composite_layers_rect_src_into_slice(&views, &mut dst, region, base);
+                for ry in 0..rh {
+                    for rx in 0..rw {
+                        assert_px_bits_eq(
+                            dst[ry * rw + rx],
+                            full.data[(y0 + ry) * w + (x0 + rx)],
+                            "into_slice vs full crop",
+                        );
                     }
                 }
             }

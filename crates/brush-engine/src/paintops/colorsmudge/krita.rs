@@ -15,11 +15,14 @@ use crate::paintops::pixel::dynamics::{
 };
 use crate::paintops::{CutoffPolicy, PixelBrushParams, Texture, TexturingMode};
 use crate::sensors::{SensorInput, StrokeMetrics};
-use crate::surface::{Image, Rgba, Surface};
+#[cfg(test)]
+use crate::surface::Image;
+use crate::surface::{Rgba, Surface};
 use crate::tip::BrushType;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use super::overlay::{dulling_sample_rect, OverlayDevice};
 use super::params::{ColorSmudgeCurves, ColorSmudgeParams, PaintThicknessMode, SmudgeMode};
 
 mod lightness;
@@ -589,7 +592,11 @@ fn step3_blit<S: ?Sized + Surface>(
 /// dulling sampling and Step 3 never mix layer and projection sources: debug
 /// builds assert on mismatch, release builds disable `overlay` consistently.
 #[inline]
-fn checked_overlay(buf: Option<&mut Image>, sw: usize, sh: usize) -> Option<&mut Image> {
+fn checked_overlay(
+    buf: Option<&mut OverlayDevice>,
+    sw: usize,
+    sh: usize,
+) -> Option<&mut OverlayDevice> {
     buf.filter(|ob| {
         let ok = ob.width() == sw && ob.height() == sh;
         debug_assert!(
@@ -734,9 +741,9 @@ pub(super) struct KritaDabCtx<'a> {
     /// Per-stroke texture offset (drawn once when `base.texture` is active).
     pub(super) tex_offset: &'a mut Option<(f32, f32)>,
     /// Optional per-stroke projection overlay device for `OverlayMode`
-    /// (`MergedPaint`): seeded from the image projection snapshot by
+    /// (`MergedPaint`): seeded from the projection provider or snapshot by
     /// `ColorSmudgeBrush` only when `params.overlay_mode` is true.
-    pub(super) overlay_buf: Option<&'a mut Image>,
+    pub(super) overlay_buf: Option<&'a mut OverlayDevice>,
 }
 
 /// One Color Smudge dab, faithful to `KisColorSmudgeOp::paintAt`: the first dab
@@ -910,7 +917,7 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     // (`KisColorSmudgeStrategyWithOverlay.cpp:26-33`, `KisColorSmudgeSource.cpp:56-59`).
     // When `overlay_mode == false`, `overlay` is `None` and every branch below
     // takes the exact pre-existing layer/surface path with zero extra work.
-    let overlay = if params.overlay_mode {
+    let mut overlay = if params.overlay_mode {
         checked_overlay(
             ctx.overlay_buf.as_deref_mut(),
             surface.width(),
@@ -919,6 +926,28 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     } else {
         None
     };
+    if let Some(ob) = overlay.as_deref_mut() {
+        let (mut ux0, mut uy0) = (dst_left.min(src_left), dst_top.min(src_top));
+        let (mut ux1, mut uy1) = (
+            (dst_left + mw as i32).max(src_left + mw as i32),
+            (dst_top + mh as i32).max(src_top + mh as i32),
+        );
+        if params.mode == SmudgeMode::Dulling && rates.dulling_rate_opacity > 0.0 {
+            let (dx0, dy0, dx1, dy1) = dulling_sample_rect(
+                src_left,
+                src_top,
+                mw as i32,
+                mh as i32,
+                eff_smudge_radius,
+                params.use_new_engine,
+            );
+            ux0 = ux0.min(dx0);
+            uy0 = uy0.min(dy0);
+            ux1 = ux1.max(dx1);
+            uy1 = uy1.max(dy1);
+        }
+        ob.ensure_rect(ux0, uy0, ux1, uy1);
+    }
     let dulling_avg = if params.mode == SmudgeMode::Dulling {
         Some(if rates.dulling_rate_opacity == 0.0 {
             Rgba::TRANSPARENT
@@ -1010,9 +1039,14 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
         let mut ran_parallel = false;
         #[cfg(feature = "parallel")]
         if use_par && row_y0 < row_y1 {
-            if let Some((src_rows, stride)) = surface.rows(row_y0, row_y1) {
-                let ov_rows: Option<(&[Rgba], usize)> =
-                    overlay.as_deref().and_then(|ob| ob.rows(row_y0, row_y1));
+            let ov_ro: Option<&OverlayDevice> = overlay.as_deref();
+            let ov_rows: Option<(&[Rgba], usize)> = ov_ro.and_then(|ob| ob.rows(row_y0, row_y1));
+            let src_rows: Option<(&[Rgba], usize)> = if ov_ro.is_none() {
+                surface.rows(row_y0, row_y1)
+            } else {
+                None
+            };
+            if ov_ro.is_some() || src_rows.is_some() {
                 ctx.blend_buf[..mw * mh]
                     .par_chunks_mut(mw)
                     .zip(ctx.eff_buf[..mw * mh].par_chunks_mut(mw))
@@ -1030,8 +1064,11 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                                 debug_assert!(py >= row_y0 as i32 && py < row_y1 as i32);
                                 if let Some((ovr, ovs)) = ov_rows {
                                     ovr[(py as usize - row_y0) * ovs + px as usize]
+                                } else if let Some(ob) = ov_ro {
+                                    ob.get(px as usize, py as usize)
                                 } else {
-                                    src_rows[(py as usize - row_y0) * stride + px as usize]
+                                    let (sr, ss) = src_rows.expect("checked above");
+                                    sr[(py as usize - row_y0) * ss + px as usize]
                                 }
                             },
                         );
@@ -1049,7 +1086,7 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
             // `blendInBackgroundWithSmearing`/`WithDulling` initialize `dst` via
             // `src->readBytes(dst->data(), dstRect)` (`StrategyBase.cpp:271,295`),
             // so in OverlayMode BOTH `dst` and smear `src` come from projection.
-            let ov_ro: Option<&Image> = overlay.as_deref();
+            let ov_ro: Option<&OverlayDevice> = overlay.as_deref();
             for my in 0..mh {
                 let blend_row = &mut ctx.blend_buf[my * mw..(my + 1) * mw];
                 let eff_row = &mut ctx.eff_buf[my * mw..(my + 1) * mw];

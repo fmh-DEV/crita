@@ -24,7 +24,8 @@ use crate::pen::PenSample;
 use crate::surface::Surface;
 
 pub use colorsmudge::{
-    ColorSmudgeBrush, ColorSmudgeCurves, ColorSmudgeParams, PaintThicknessMode, SmudgeMode,
+    ColorSmudgeBrush, ColorSmudgeCurves, ColorSmudgeParams, OverlayProjectionProvider,
+    PaintThicknessMode, SmudgeMode,
 };
 pub use pixel::{
     Airbrush, AutoMix, ColorDynamics, PaintingMode, PixelBrush, PixelBrushParams, PrecisionMode,

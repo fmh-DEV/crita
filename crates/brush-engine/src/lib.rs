@@ -36,10 +36,10 @@ pub use mask::{
 };
 pub use paintops::{
     factory_for, registry, Airbrush, AutoMix, ColorDynamics, ColorSmudgeBrush, ColorSmudgeCurves,
-    ColorSmudgeParams, CutoffPolicy, MaskedBrush, MaskingBehavior, MaskingCompositeOp, PaintOp,
-    PaintOpFactory, PaintThicknessMode, PaintingMode, PixelBrush, PixelBrushParams, PrecisionMode,
-    SmudgeMode, SourceMode, StrokeState, Texture, TexturePattern, TextureScaleMult, TexturingMode,
-    AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
+    ColorSmudgeParams, CutoffPolicy, MaskedBrush, MaskingBehavior, MaskingCompositeOp,
+    OverlayProjectionProvider, PaintOp, PaintOpFactory, PaintThicknessMode, PaintingMode,
+    PixelBrush, PixelBrushParams, PrecisionMode, SmudgeMode, SourceMode, StrokeState, Texture,
+    TexturePattern, TextureScaleMult, TexturingMode, AIRBRUSH_RATE_MAX, AIRBRUSH_RATE_MIN,
 };
 pub use pen::{PenSample, TipType};
 pub use preset::BrushPreset;
