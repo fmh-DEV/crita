@@ -77,85 +77,124 @@ impl CritaApp {
     }
 
     fn liquify_settings_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::brush_editor::{liquify_mode_label, LiquifyItem, ToolSettingId};
         use crate::i18n::t;
         use crate::widgets::{checkbox_sm, select, slider_f32_unit, Unit};
         use crita_brush_engine::LiquifyMode;
 
         ui.add_space(4.0);
-        ui.label(crate::i18n::t("Liquify"));
+        ui.label(t("Liquify"));
         ui.separator();
 
-        ui.label(t("Size"));
-        slider_f32_unit(
-            ui,
-            &mut self.tools.liquify.size,
-            1.0..=1000.0,
-            t("Size"),
-            Unit::Px,
-            0,
-            false,
-            true,
-        );
+        let exposed: Vec<LiquifyItem> = LiquifyItem::ALL
+            .iter()
+            .copied()
+            .filter(|item| {
+                self.brush_editor
+                    .exposed
+                    .is_exposed(ToolSettingId::Liquify(*item))
+            })
+            .collect();
+        if exposed.is_empty() {
+            ui.small(t("Toggle Liquify options in Advanced Tool Settings"));
+        } else {
+            let mode_options: Vec<(LiquifyMode, String)> = [
+                LiquifyMode::Push,
+                LiquifyMode::Expand,
+                LiquifyMode::Pinch,
+                LiquifyMode::PushLeft,
+                LiquifyMode::PushRight,
+                LiquifyMode::TwirlCw,
+                LiquifyMode::TwirlCcw,
+                LiquifyMode::Reconstruct,
+                LiquifyMode::Smooth,
+            ]
+            .into_iter()
+            .map(|m| (m, liquify_mode_label(m)))
+            .collect();
+            for item in exposed {
+                match item {
+                    LiquifyItem::Size => {
+                        slider_f32_unit(
+                            ui,
+                            &mut self.tools.liquify.size,
+                            1.0..=1000.0,
+                            t("Size"),
+                            Unit::Px,
+                            0,
+                            false,
+                            true,
+                        );
+                    }
+                    LiquifyItem::Mode => {
+                        ui.horizontal(|ui| {
+                            ui.label(t("Mode"));
+                            select(
+                                ui,
+                                &mut self.tools.liquify.mode,
+                                &mode_options,
+                                "ts_liquify_mode",
+                            );
+                        });
+                    }
+                    LiquifyItem::Strength => {
+                        slider_f32_unit(
+                            ui,
+                            &mut self.tools.liquify.strength,
+                            0.0..=100.0,
+                            t("Strength"),
+                            Unit::Percent,
+                            0,
+                            false,
+                            true,
+                        );
+                    }
+                    LiquifyItem::Pressure => {
+                        checkbox_sm(
+                            ui,
+                            &mut self.tools.liquify.strength_option.is_checked,
+                            t("Pressure dynamics"),
+                        );
+                    }
+                    LiquifyItem::Hardness => {
+                        slider_f32_unit(
+                            ui,
+                            &mut self.tools.liquify.hardness,
+                            0.0..=100.0,
+                            t("Hardness"),
+                            Unit::Percent,
+                            0,
+                            false,
+                            true,
+                        );
+                    }
+                    LiquifyItem::AntiAliasing => {
+                        checkbox_sm(
+                            ui,
+                            &mut self.tools.liquify.anti_aliasing,
+                            t("Anti-aliasing"),
+                        );
+                    }
+                    LiquifyItem::EditingArea => {
+                        checkbox_sm(
+                            ui,
+                            &mut self.tools.liquify.only_refer_to_editing_area,
+                            t("Only refer to editing area"),
+                        );
+                    }
+                }
+            }
+        }
 
-        ui.label(t("Mode"));
-        let mode_options = [
-            (LiquifyMode::Push, t("Push")),
-            (LiquifyMode::Expand, t("Expand")),
-            (LiquifyMode::Pinch, t("Pinch")),
-            (LiquifyMode::PushLeft, t("PushLeft")),
-            (LiquifyMode::PushRight, t("PushRight")),
-            (LiquifyMode::TwirlCw, t("TwirlCw")),
-            (LiquifyMode::TwirlCcw, t("TwirlCcw")),
-            (LiquifyMode::Reconstruct, t("Reconstruct")),
-            (LiquifyMode::Smooth, t("Smooth")),
-        ];
-        select(
-            ui,
-            &mut self.tools.liquify.mode,
-            &mode_options,
-            "liquify_mode",
-        );
-
-        ui.label(t("Strength"));
-        ui.horizontal(|ui| {
-            slider_f32_unit(
-                ui,
-                &mut self.tools.liquify.strength,
-                0.0..=100.0,
-                t("Strength"),
-                Unit::Percent,
-                0,
-                false,
-                true,
-            );
-            checkbox_sm(
-                ui,
-                &mut self.tools.liquify.strength_option.is_checked,
-                t("Pressure"),
-            );
-        });
-        ui.label(t("Hardness"));
-        slider_f32_unit(
-            ui,
-            &mut self.tools.liquify.hardness,
-            0.0..=100.0,
-            t("Hardness"),
-            Unit::Percent,
-            0,
-            false,
-            true,
-        );
-
-        checkbox_sm(
-            ui,
-            &mut self.tools.liquify.anti_aliasing,
-            t("Anti-aliasing"),
-        );
-        checkbox_sm(
-            ui,
-            &mut self.tools.liquify.only_refer_to_editing_area,
-            t("Only refer to editing area"),
-        );
+        if matches!(
+            self.tools.liquify.mode,
+            LiquifyMode::Smooth | LiquifyMode::Reconstruct
+        ) && self.liquify_session.as_ref().is_none_or(|s| s.is_empty())
+        {
+            ui.small(t(
+                "No active deformation to smooth/reconstruct — deform first before Apply.",
+            ));
+        }
 
         let session_open = self.liquify_session.is_some();
         ui.horizontal(|ui| {

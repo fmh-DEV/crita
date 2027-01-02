@@ -20,6 +20,9 @@ const _: () = assert!(SPARSE_TILE_SIZE.is_multiple_of(FIELD_CELL_SIZE));
 const FIELD_TILE_LEN: usize = FIELD_TILE_NODES * FIELD_TILE_NODES;
 /// Snap-to-zero squared-length threshold (`< 0.001 px` snaps to exact zero).
 const ZERO_EPS_SQ: f32 = 1e-6;
+/// Jacobi ping-pong passes of the Smooth mode and per-pass kernel reach in cells.
+const SMOOTH_JACOBI_ITERS: usize = 8;
+const SMOOTH_KERNEL_REACH: i32 = 2;
 
 /// Sparse displacement field over a `width × height` document area.
 #[derive(Clone, Debug)]
@@ -391,6 +394,9 @@ pub fn apply_liquify_dab(
     {
         return None;
     }
+    if mode == LiquifyMode::Smooth && field.is_empty() {
+        return None;
+    }
 
     let radius = (params.size.max(1.0) * 0.5).max(0.5);
     let cell = FIELD_CELL_SIZE as f32;
@@ -430,9 +436,14 @@ pub fn apply_liquify_dab(
         }
     }
 
-    // Local snapshot margin covers every `p - v` lookup and Smooth's 4 neighbours,
+    // Local snapshot margin covers every `p - v` lookup and Smooth's wide kernel,
     // so the pass never reads `field` after mutating it and never clones the whole field.
-    let margin = (max_step / cell).ceil() as i32 + 2;
+    let base_margin = (max_step / cell).ceil() as i32 + 2;
+    let margin = if mode == LiquifyMode::Smooth {
+        base_margin.max((SMOOTH_JACOBI_ITERS as i32) * SMOOTH_KERNEL_REACH + 2)
+    } else {
+        base_margin
+    };
     let sgx0 = gx_a - margin;
     let sgy0 = gy_a - margin;
     let sgx1 = gx_b + margin;
@@ -447,6 +458,64 @@ pub fn apply_liquify_dab(
         w: sw,
         h: sh,
         nodes,
+    };
+
+    let smoothed_snap = if mode == LiquifyMode::Smooth {
+        // 8 Jacobi ping-pong passes of the separable binomial [1,4,6,4,1]/16
+        // kernel (reach 2 cells per pass). Snapshot halo >= 4*2 + 2 = 10 cells
+        // keeps every evaluated node far from clamped buffer borders.
+        let mut cur = snap.nodes.clone();
+        let mut horiz = vec![[0.0f32; 2]; sw * sh];
+        let mut next = vec![[0.0f32; 2]; sw * sh];
+        let r = SMOOTH_KERNEL_REACH as usize;
+        for _ in 0..SMOOTH_JACOBI_ITERS {
+            horiz.copy_from_slice(&cur);
+            for y in 0..sh {
+                let row = y * sw;
+                for (x_off, out) in horiz[row + r..row + sw - r].iter_mut().enumerate() {
+                    let x = row + r + x_off;
+                    let k0 = cur[x - 2];
+                    let k1 = cur[x - 1];
+                    let k2 = cur[x];
+                    let k3 = cur[x + 1];
+                    let k4 = cur[x + 2];
+                    for c in 0..2 {
+                        out[c] = (k0[c] + 4.0 * k1[c] + 6.0 * k2[c] + 4.0 * k3[c] + k4[c]) * 0.0625;
+                    }
+                }
+            }
+            next.copy_from_slice(&horiz);
+            for y in r..sh - r {
+                let row = y * sw;
+                for (x_off, out) in next[row..row + sw].iter_mut().enumerate() {
+                    let x = row + x_off;
+                    let k0 = horiz[x - 2 * sw];
+                    let k1 = horiz[x - sw];
+                    let k2 = horiz[x];
+                    let k3 = horiz[x + sw];
+                    let k4 = horiz[x + 2 * sw];
+                    for c in 0..2 {
+                        out[c] = (k0[c] + 4.0 * k1[c] + 6.0 * k2[c] + 4.0 * k3[c] + k4[c]) * 0.0625;
+                    }
+                }
+            }
+            std::mem::swap(&mut cur, &mut next);
+        }
+        Snapshot {
+            gx0: snap.gx0,
+            gy0: snap.gy0,
+            w: snap.w,
+            h: snap.h,
+            nodes: cur,
+        }
+    } else {
+        Snapshot {
+            gx0: snap.gx0,
+            gy0: snap.gy0,
+            w: snap.w,
+            h: snap.h,
+            nodes: Vec::new(),
+        }
     };
 
     let mut next_vals = vec![[0.0f32; 2]; bw * bh];
@@ -473,18 +542,11 @@ pub fn apply_liquify_dab(
                     if w <= 0.0 {
                         old
                     } else {
-                        let n = snap.node_at(gx, gy - 1);
-                        let so = snap.node_at(gx, gy + 1);
-                        let e = snap.node_at(gx + 1, gy);
-                        let we = snap.node_at(gx - 1, gy);
-                        let avg = [
-                            (n[0] + so[0] + e[0] + we[0]) * 0.25,
-                            (n[1] + so[1] + e[1] + we[1]) * 0.25,
-                        ];
+                        let smoothed = smoothed_snap.node_at(gx, gy);
                         let a = (s * w).clamp(0.0, 1.0);
                         snap_zero([
-                            old[0] + (avg[0] - old[0]) * a,
-                            old[1] + (avg[1] - old[1]) * a,
+                            old[0] + (smoothed[0] - old[0]) * a,
+                            old[1] + (smoothed[1] - old[1]) * a,
                         ])
                     }
                 }

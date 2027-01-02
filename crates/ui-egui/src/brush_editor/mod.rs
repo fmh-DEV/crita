@@ -28,7 +28,8 @@ pub(crate) use curve_widget::spacing_slider;
 #[cfg(test)]
 pub(crate) use curve_widget::{spacing_curve_frac, spacing_from_frac};
 pub use options::{
-    option_of, option_of_mut, ColorItem, ExposedSettings, OptionId, SmudgeItem, ToolSettingId,
+    option_of, option_of_mut, ColorItem, ExposedSettings, LiquifyItem, OptionId, SmudgeItem,
+    ToolSettingId,
 };
 
 use craft::ui::contract::{Props as _, Show as _};
@@ -933,6 +934,22 @@ pub(crate) fn masked_set_checked(
         tree::TreeNodeKey::Masked => mb.enabled = on,
         tree::TreeNodeKey::MaskedItem(item) => tabs::masked_item_set_checked(mb, item, on),
         _ => {}
+    }
+}
+
+pub(crate) fn liquify_mode_label(mode: crita_brush_engine::LiquifyMode) -> String {
+    use crate::i18n::t;
+    use crita_brush_engine::LiquifyMode as M;
+    match mode {
+        M::Push => t("Push"),
+        M::Expand => t("Expand"),
+        M::Pinch => t("Pinch"),
+        M::PushLeft => t("Push left"),
+        M::PushRight => t("Push right"),
+        M::TwirlCw => t("Twirl CW"),
+        M::TwirlCcw => t("Twirl CCW"),
+        M::Reconstruct => t("Reconstruct"),
+        M::Smooth => t("Smooth"),
     }
 }
 

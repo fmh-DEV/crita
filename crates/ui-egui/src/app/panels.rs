@@ -146,6 +146,10 @@ impl CritaApp {
     }
 
     pub(crate) fn brush_editor_panel(&mut self, ui: &mut egui::Ui) {
+        if self.tools.engine_id == "deformbrush" {
+            self.advanced_liquify_panel(ui);
+            return;
+        }
         // The preview strip is a logical-space thumbnail (1 px ≈ 1 point), so
         // it keeps the logical `brush_size`; the real canvas below paints in
         // physical pixels via `physical_brush_size`.

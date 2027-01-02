@@ -152,6 +152,124 @@ impl CritaApp {
         }
     }
 
+    /// Advanced Tool Settings body when `engine_id == "deformbrush"`: CSP rows
+    /// with an EyeToggle on the left, no pixel-brush sections, no duplicate labels.
+    pub(crate) fn advanced_liquify_panel(&mut self, ui: &mut eframe::egui::Ui) {
+        use crate::brush_editor::{liquify_mode_label, LiquifyItem, ToolSettingId};
+        use crate::i18n::t;
+        use crate::widgets::{checkbox_sm, select, slider_f32_unit, EyeToggle, Unit};
+
+        ui.add_space(4.0);
+        ui.label(t("Advanced Tool Settings"));
+        ui.separator();
+
+        eframe::egui::CollapsingHeader::new(
+            eframe::egui::RichText::new(t("Liquify")).color(ui.visuals().text_color()),
+        )
+        .default_open(true)
+        .show(ui, |ui| {
+            let mode_options: Vec<(LiquifyMode, String)> = [
+                LiquifyMode::Push,
+                LiquifyMode::Expand,
+                LiquifyMode::Pinch,
+                LiquifyMode::PushLeft,
+                LiquifyMode::PushRight,
+                LiquifyMode::TwirlCw,
+                LiquifyMode::TwirlCcw,
+                LiquifyMode::Reconstruct,
+                LiquifyMode::Smooth,
+            ]
+            .into_iter()
+            .map(|m| (m, liquify_mode_label(m)))
+            .collect();
+            for item in LiquifyItem::ALL {
+                ui.horizontal(|ui| {
+                    EyeToggle::setting(
+                        &mut self.brush_editor.exposed,
+                        ToolSettingId::Liquify(item),
+                        item.label(),
+                    )
+                    .show(ui);
+                    match item {
+                        LiquifyItem::Size => {
+                            slider_f32_unit(
+                                ui,
+                                &mut self.tools.liquify.size,
+                                1.0..=1000.0,
+                                t("Size"),
+                                Unit::Px,
+                                0,
+                                false,
+                                true,
+                            );
+                        }
+                        LiquifyItem::Mode => {
+                            select(
+                                ui,
+                                &mut self.tools.liquify.mode,
+                                &mode_options,
+                                "adv_liquify_mode",
+                            );
+                        }
+                        LiquifyItem::Strength => {
+                            slider_f32_unit(
+                                ui,
+                                &mut self.tools.liquify.strength,
+                                0.0..=100.0,
+                                t("Strength"),
+                                Unit::Percent,
+                                0,
+                                false,
+                                true,
+                            );
+                        }
+                        LiquifyItem::Pressure => {
+                            checkbox_sm(
+                                ui,
+                                &mut self.tools.liquify.strength_option.is_checked,
+                                t("Pressure dynamics"),
+                            );
+                        }
+                        LiquifyItem::Hardness => {
+                            slider_f32_unit(
+                                ui,
+                                &mut self.tools.liquify.hardness,
+                                0.0..=100.0,
+                                t("Hardness"),
+                                Unit::Percent,
+                                0,
+                                false,
+                                true,
+                            );
+                        }
+                        LiquifyItem::AntiAliasing => {
+                            checkbox_sm(
+                                ui,
+                                &mut self.tools.liquify.anti_aliasing,
+                                t("Anti-aliasing"),
+                            );
+                        }
+                        LiquifyItem::EditingArea => {
+                            checkbox_sm(
+                                ui,
+                                &mut self.tools.liquify.only_refer_to_editing_area,
+                                t("Only refer to editing area"),
+                            );
+                        }
+                    }
+                });
+            }
+            if matches!(
+                self.tools.liquify.mode,
+                LiquifyMode::Smooth | LiquifyMode::Reconstruct
+            ) {
+                ui.small(t(
+                    "Affects only active deformations in the current session (before Apply).",
+                ));
+            }
+        });
+    }
+
     /// `Enter` applies and `Escape` cancels an open session; never steals keys
     /// from text fields, search inputs or open popovers.
     pub(crate) fn liquify_session_shortcuts(&mut self, ui: &eframe::egui::Ui) {

@@ -758,3 +758,73 @@ fn liquify_a4_bench() {
         );
     }
 }
+
+#[test]
+fn smooth_strong_kernel_reduces_large_brush_fold_over_15_percent_and_noop_on_empty() {
+    let mut empty = DisplacementField::new(200, 200);
+    let smooth_p = LiquifyParams {
+        mode: LiquifyMode::Smooth,
+        size: 80.0,
+        strength: 70.0,
+        ..Default::default()
+    };
+    assert_eq!(
+        apply_liquify_dab(&mut empty, &smooth_p, [100.0, 100.0], [0.0, 0.0], 1.0),
+        None,
+        "Smooth on an identity field is a no-op returning None"
+    );
+    assert_eq!(empty.allocated_bytes(), 0);
+    assert_eq!(empty.tile_count(), 0);
+
+    let mut field = DisplacementField::new(200, 200);
+    let push_p = LiquifyParams {
+        mode: LiquifyMode::Push,
+        size: 80.0,
+        strength: 80.0,
+        hardness: 20.0,
+        ..Default::default()
+    };
+    for (i, d) in [(0.0f32, 16.0f32), (1.0, 12.0), (2.0, 14.0)] {
+        apply_liquify_dab(
+            &mut field,
+            &push_p,
+            [96.0 + i * 3.0, 100.0],
+            [d, 4.0 * (i - 1.0)],
+            1.0,
+        )
+        .unwrap();
+    }
+
+    // Local gradient energy over the Smooth dab's active node region (radius 40 px
+    // around [100, 100] plus 2-node halo), excluding untouched far field.
+    let energy = |f: &DisplacementField| -> f32 {
+        let mut e = 0.0;
+        for gy in 13..=28 {
+            for gx in 13..=28 {
+                let a = f.node(gx, gy);
+                let b = f.node(gx + 1, gy);
+                let c = f.node(gx, gy + 1);
+                e += (b[0] - a[0]).powi(2)
+                    + (b[1] - a[1]).powi(2)
+                    + (c[0] - a[0]).powi(2)
+                    + (c[1] - a[1]).powi(2);
+            }
+        }
+        e
+    };
+    let before = energy(&field);
+    assert!(before > 0.0);
+    apply_liquify_dab(&mut field, &smooth_p, [100.0, 100.0], [0.0, 0.0], 1.0).unwrap();
+    let after = energy(&field);
+    let reduction = (before - after) / before;
+    assert!(
+        reduction > 0.15,
+        "single Smooth dab of strength=70 reduces fold gradient energy by >15%: reduction={reduction:.3} ({before} -> {after})"
+    );
+    for gy in 0..49 {
+        for gx in 0..49 {
+            let n = field.node(gx, gy);
+            assert!(n[0].is_finite() && n[1].is_finite());
+        }
+    }
+}

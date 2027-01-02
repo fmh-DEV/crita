@@ -233,6 +233,44 @@ impl SmudgeItem {
     }
 }
 
+/// Individual rows inside the `Liquify` section of Advanced Tool Settings
+/// when `engine_id == "deformbrush"`; each can be eye-toggled into Tool Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LiquifyItem {
+    Size,
+    Mode,
+    Strength,
+    Pressure,
+    Hardness,
+    AntiAliasing,
+    EditingArea,
+}
+
+impl LiquifyItem {
+    pub const ALL: [LiquifyItem; 7] = [
+        LiquifyItem::Size,
+        LiquifyItem::Mode,
+        LiquifyItem::Strength,
+        LiquifyItem::Pressure,
+        LiquifyItem::Hardness,
+        LiquifyItem::AntiAliasing,
+        LiquifyItem::EditingArea,
+    ];
+
+    /// Accessible name (also the row label in Advanced Tool Settings).
+    pub fn label(&self) -> &'static str {
+        match self {
+            LiquifyItem::Size => "Size",
+            LiquifyItem::Mode => "Mode",
+            LiquifyItem::Strength => "Strength",
+            LiquifyItem::Pressure => "Pressure dynamics",
+            LiquifyItem::Hardness => "Hardness",
+            LiquifyItem::AntiAliasing => "Anti-aliasing",
+            LiquifyItem::EditingArea => "Only refer to editing area",
+        }
+    }
+}
+
 /// A single setting whose "show in Tool Settings" state can be toggled. One id
 /// per row across every brush-editor section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -244,6 +282,7 @@ pub enum ToolSettingId {
     MaskedEnabled,
     Masked(crate::brush_editor::MaskedItem),
     Smudge(SmudgeItem),
+    Liquify(LiquifyItem),
 }
 
 /// The single registry of which settings are mirrored into the Tool Settings

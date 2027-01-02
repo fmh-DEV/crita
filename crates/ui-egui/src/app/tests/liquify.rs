@@ -68,6 +68,7 @@ fn layer_pixels(app: &CritaApp) -> Vec<Rgba> {
 
 #[test]
 fn liquify_panel_renders_with_deformbrush_and_zero_raw_controls() {
+    use crate::brush_editor::{LiquifyItem, ToolSettingId};
     let (app, _) = seeded_liquify_app();
     let mut h = Harness::builder()
         .allow_missing_glyphs()
@@ -86,28 +87,43 @@ fn liquify_panel_renders_with_deformbrush_and_zero_raw_controls() {
         h.query_all(By::new().label("Liquify")).count() >= 1,
         "Liquify title shown"
     );
-    for label in ["Size", "Strength", "Hardness"] {
-        assert!(
-            h.query_all(By::new().label_contains(label)).count() >= 1,
-            "{label} control rendered"
-        );
-    }
+    // Symmetric to SmudgeItem: all Liquify eyes start unexposed -> hint + action bar.
+    assert_eq!(
+        h.query_all(By::new().label_contains("Toggle Liquify options in Advanced Tool Settings"))
+            .count(),
+        1,
+        "hint shown when no Liquify item is exposed"
+    );
     assert_eq!(
         h.query_all(By::new().role(egui::accesskit::Role::ComboBox))
             .count(),
-        1,
-        "exactly the craft Select mode dropdown (no raw extra combos)"
+        0,
+        "Mode dropdown is not shown until its eye is on"
     );
     for name in ["Apply", "Reset", "Cancel"] {
         assert_eq!(
             h.query_all(By::new().role(egui::accesskit::Role::Button).label(name))
                 .count(),
             1,
-            "craft Button {name} rendered"
+            "craft Button {name} always rendered outside the eye filter"
         );
     }
 
-    // ToolState-driven parameter updates reflect in the panel.
+    // Expose every Liquify item through the shared registry: controls appear.
+    for item in LiquifyItem::ALL {
+        h.state_mut()
+            .brush_editor
+            .exposed
+            .set_exposed(ToolSettingId::Liquify(item), true);
+    }
+    h.run();
+    assert_eq!(
+        h.query_all(By::new().role(egui::accesskit::Role::ComboBox))
+            .count(),
+        1,
+        "exposed Mode renders one craft Select"
+    );
+
     h.state_mut().tools.liquify.mode = LiquifyMode::Pinch;
     h.state_mut().tools.liquify.strength = 55.0;
     h.run();
@@ -116,7 +132,6 @@ fn liquify_panel_renders_with_deformbrush_and_zero_raw_controls() {
         "Select face shows Pinch after ToolState update"
     );
 
-    // Craft checkbox toggles anti_aliasing without raw egui checkboxes.
     assert!(h.state().tools.liquify.anti_aliasing);
     h.query_all(
         By::new()
@@ -130,6 +145,152 @@ fn liquify_panel_renders_with_deformbrush_and_zero_raw_controls() {
     assert!(
         !h.state().tools.liquify.anti_aliasing,
         "AA toggled via craft widget"
+    );
+}
+
+#[test]
+fn advanced_tool_settings_shows_liquify_and_hides_brush_tip() {
+    let (app, _) = seeded_liquify_app();
+    let mut h = Harness::builder()
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_size(Vec2::new(460.0, 1200.0))
+        .with_context_setup(install_runtime)
+        .build_ui_state(
+            |ui, app: &mut CritaApp| {
+                app.brush_editor_panel(ui);
+            },
+            app,
+        );
+    h.run();
+
+    assert!(
+        h.query_all(By::new().label("Advanced Tool Settings"))
+            .count()
+            >= 1
+    );
+    assert!(h.query_all(By::new().label("Liquify")).count() >= 1);
+    for label in [
+        "Show Size in Tool Settings",
+        "Show Mode in Tool Settings",
+        "Show Hardness in Tool Settings",
+    ] {
+        assert!(
+            h.query_all(By::new().label(label)).count() >= 1,
+            "Liquify row with EyeToggle present: {label}"
+        );
+    }
+    for hidden in [
+        "Brush Tip",
+        "Diameter",
+        "Ratio",
+        "Fade",
+        "Live Preview",
+        "Precision",
+    ] {
+        assert_eq!(
+            h.query_all(By::new().label_contains(hidden)).count(),
+            0,
+            "{hidden} must be hidden for deformbrush"
+        );
+    }
+}
+
+#[test]
+fn tool_settings_respects_liquify_eye_toggle() {
+    use crate::brush_editor::{LiquifyItem, ToolSettingId};
+    let (mut app, _) = seeded_liquify_app();
+    for item in LiquifyItem::ALL {
+        app.brush_editor
+            .exposed
+            .set_exposed(ToolSettingId::Liquify(item), false);
+    }
+
+    let mut h = Harness::builder()
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_size(Vec2::new(420.0, 1200.0))
+        .with_context_setup(install_runtime)
+        .build_ui_state(
+            |ui, app: &mut CritaApp| {
+                app.tool_settings_panel(ui);
+            },
+            app,
+        );
+    h.run();
+
+    let hardness_sliders = |h: &Harness<'static, CritaApp>| {
+        h.query_all(
+            By::new()
+                .role(egui::accesskit::Role::Slider)
+                .label_contains("Hardness"),
+        )
+        .count()
+    };
+    assert_eq!(hardness_sliders(&h), 0, "Hardness hidden initially");
+
+    h.state_mut()
+        .brush_editor
+        .exposed
+        .set_exposed(ToolSettingId::Liquify(LiquifyItem::Hardness), true);
+    h.run();
+    assert!(
+        hardness_sliders(&h) >= 1,
+        "Hardness appears when eye toggled on"
+    );
+
+    h.state_mut()
+        .brush_editor
+        .exposed
+        .set_exposed(ToolSettingId::Liquify(LiquifyItem::Hardness), false);
+    h.run();
+    assert_eq!(
+        hardness_sliders(&h),
+        0,
+        "Hardness hides again when eye toggled off"
+    );
+}
+
+#[test]
+fn liquify_smooth_empty_session_shows_hint() {
+    let (mut app, _) = seeded_liquify_app();
+    app.tools.liquify.mode = LiquifyMode::Smooth;
+
+    let mut h = Harness::builder()
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_size(Vec2::new(420.0, 1200.0))
+        .with_context_setup(install_runtime)
+        .build_ui_state(
+            |ui, app: &mut CritaApp| {
+                app.tool_settings_panel(ui);
+            },
+            app,
+        );
+    h.run();
+    let hint = |h: &Harness<'static, CritaApp>| {
+        h.query_all(By::new().label_contains("No active deformation to smooth/reconstruct"))
+            .count()
+    };
+    assert!(
+        hint(&h) >= 1,
+        "hint shown with Smooth and no session deformation"
+    );
+
+    // Build a real deformation in Push mode, then switch back to Smooth: hint clears.
+    h.state_mut().tools.liquify.mode = LiquifyMode::Push;
+    do_drag(
+        h.state_mut(),
+        (180.0, 200.0),
+        &[(205.0, 210.0), (225.0, 225.0)],
+    );
+    h.state_mut().flush_liquify_preview();
+    h.state_mut().tools.liquify.mode = LiquifyMode::Smooth;
+    h.run();
+    assert_eq!(
+        hint(&h),
+        0,
+        "hint hidden once the session has active deformation"
     );
 }
 
