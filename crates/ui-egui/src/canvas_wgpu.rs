@@ -83,7 +83,9 @@ impl egui_wgpu::CallbackTrait for OutlineCallback {
         let x1 = ((ppp * clip_rect.max.x).round().max(0.0) as u32).clamp(x0, tw);
         let y1 = ((ppp * clip_rect.max.y).round().max(0.0) as u32).clamp(y0, th);
         render_pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-        self.frame.draw(render_pass);
+        if x1 > x0 && y1 > y0 {
+            self.frame.draw(render_pass);
+        }
     }
 }
 
@@ -372,7 +374,6 @@ pub(crate) fn paint_gpu_canvas_display(
     let Some(compositor) = gpu.compositor.as_mut() else {
         return;
     };
-    let mut outline_renderer = gpu.outline_renderer.as_mut();
     let (Some(device), Some(queue)) = (gpu.device.as_ref(), gpu.queue.as_ref()) else {
         return;
     };
@@ -408,27 +409,29 @@ pub(crate) fn paint_gpu_canvas_display(
                     egui_wgpu::Callback::new_paint_callback(view.rect, GpuCanvasCallback { frame });
                 painter.painter.add(cb);
             }
-            if let (Some(or), Some(data)) = (outline_renderer.as_deref_mut(), outline.as_ref()) {
-                let od = crita_render_wgpu::OutlineDrawData {
-                    vertices: data.vertices.clone(),
-                    color: data.color,
-                    viewport_rect: [
-                        view.rect.min.x,
-                        view.rect.min.y,
-                        view.rect.width(),
-                        view.rect.height(),
-                    ],
-                };
-                let o_frame = or.prepare_draw(device, queue, target_format, &od);
-                let o_cb = egui_wgpu::Callback::new_paint_callback(
-                    view.rect,
-                    OutlineCallback { frame: o_frame },
-                );
-                painter.painter.add(o_cb);
-            }
         }),
     );
     let _ = display.show_at(ui, body_rect);
+
+    // Draw outline after the pasteboard, picture and page border, clipped to
+    // `body_rect` (Krita `widgetRect & canvasWidget->rect()`), so it extends
+    // across the pasteboard and never leaks into side panels.
+    if let (Some(or), Some(data)) = (gpu.outline_renderer.as_mut(), outline.as_ref()) {
+        let od = crita_render_wgpu::OutlineDrawData {
+            vertices: data.vertices.clone(),
+            color: data.color,
+            viewport_rect: [
+                body_rect.min.x,
+                body_rect.min.y,
+                body_rect.width(),
+                body_rect.height(),
+            ],
+        };
+        let o_frame = or.prepare_draw(device, queue, target_format, &od);
+        let o_cb =
+            egui_wgpu::Callback::new_paint_callback(body_rect, OutlineCallback { frame: o_frame });
+        ui.painter().with_clip_rect(body_rect).add(o_cb);
+    }
 }
 
 #[cfg(test)]

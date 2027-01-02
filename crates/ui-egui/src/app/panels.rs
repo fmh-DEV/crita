@@ -355,11 +355,10 @@ impl CritaApp {
                 let zoom = space.map_or(app.canvas_view.zoom, |s| s.view.zoom);
                 app.update_prefilter(zoom);
                 let prefilter = app.prefilter;
-                let view_rect = space.map_or(body.rect, |s| s.view.rect);
                 let pointer_pos =
                     ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
 
-                if pointer_pos.is_some_and(|p| view_rect.contains(p))
+                if pointer_pos.is_some_and(|p| body.rect.contains(p))
                     && matches!(app.tool, Tool::Brush | Tool::Eraser)
                 {
                     if app.document.active_layer().locked {
@@ -368,10 +367,10 @@ impl CritaApp {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                     }
                 }
-                let outline_plan = match (space, pointer_pos.filter(|p| view_rect.contains(*p))) {
+                let outline_plan = match (space, pointer_pos.filter(|p| body.rect.contains(*p))) {
                     (Some(s), Some(pos)) => app.brush_outline_plan(
                         &s.view,
-                        view_rect,
+                        body.rect,
                         pos,
                         app.pixels_per_point.max(1.0),
                     ),

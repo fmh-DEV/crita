@@ -765,3 +765,133 @@ mod dynamic {
         assert_ne!(plan.segments[0], unmirrored.segments[0]);
     }
 }
+
+mod pasteboard {
+    use super::*;
+    use crate::app::outline::krita_outline_color32;
+
+    #[test]
+    fn pointer_in_pasteboard_generates_plan_and_cpu_fallback_uses_pasteboard_rgb() {
+        let mut app = make_app();
+        app.tools.brush.size = 40.0;
+        app.tools.brush.tip.shape = TipShape::Circle;
+        app.tools.brush.tip.ratio = 1.0;
+
+        // White opaque layer on white paper; body_rect larger than view.rect (pasteboard margin).
+        app.document.active_layer_mut().image =
+            crita_brush_engine::SparseImage::from_dense(&Image::new(64, 64, Rgba::WHITE));
+        app.document.paper = Some(Rgba::WHITE);
+
+        let body_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0));
+        // view.rect narrower than body_rect: page left edge sits at screen x = 100.
+        let inner_view_rect = Rect::from_min_size(Pos2::new(40.0, 0.0), Vec2::new(320.0, 400.0));
+        let view = CanvasView::new(inner_view_rect, Point::new(32.0, 32.0), 3.0);
+        // doc center (32,32) -> screen center (200,200), so doc x=0 maps to screen x = 200 - 96 = 104.
+        let screen_page_x = view.to_screen(Point::new(0.0, 0.0)).x;
+        let screen_page_right = view.to_screen(Point::new(64.0, 64.0)).x;
+        assert!(
+            (screen_page_x - 104.0).abs() < 0.5,
+            "page left x={screen_page_x}"
+        );
+
+        // Pointer inside body_rect but outside view.rect (left pasteboard strip).
+        let pb_ptr = Pos2::new(20.0, 200.0);
+        assert!(body_rect.contains(pb_ptr) && !inner_view_rect.contains(pb_ptr));
+        let pb_plan = app
+            .brush_outline_plan(&view, body_rect, pb_ptr, 1.0)
+            .expect("outline generated on pasteboard");
+        assert!(!pb_plan.segments.is_empty());
+        // Center of outline bbox matches pointer (circle symmetric around pointer).
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for seg in &pb_plan.segments {
+            min_x = min_x.min(seg[0][0]).min(seg[1][0]);
+            max_x = max_x.max(seg[0][0]).max(seg[1][0]);
+        }
+        let bbox_cx = (min_x + max_x) * 0.5;
+        assert!(
+            (bbox_cx - pb_ptr.x).abs() < 1e-3,
+            "centered on pointer: cx={bbox_cx} ptr={}",
+            pb_ptr.x
+        );
+
+        // Pure pasteboard plan (all segments at doc x < 0, screen x < screen_page_x).
+        let pure_pb = crate::app::outline::BrushOutlinePlan {
+            segments: vec![[[20.0, 200.0], [60.0, 200.0]]],
+            color: BRUSH_CURSOR_RGB,
+        };
+        let pb_rgb = [0.25, 0.25, 0.25];
+        let pb_strokes = app.cpu_outline_strokes(&pure_pb, &view, pb_rgb);
+        assert!(!pb_strokes.is_empty());
+        let expected_pb_col = krita_outline_color32(BRUSH_CURSOR_RGB, pb_rgb);
+        assert!((expected_pb_col.r() as f32 - 191.25).abs() <= 1.0);
+        for (_, _, col) in &pb_strokes {
+            assert_eq!(
+                *col, expected_pb_col,
+                "pasteboard stroke uses pasteboard_rgb in Src*(1-Dst)"
+            );
+        }
+
+        // Crossing plan from left pasteboard into the page (straddling page left edge).
+        let cross_x0 = screen_page_x - 60.0;
+        let cross_x1 = screen_page_x + 90.0;
+        let cross_plan = crate::app::outline::BrushOutlinePlan {
+            segments: vec![[[cross_x0, 200.0], [cross_x1, 200.0]]],
+            color: BRUSH_CURSOR_RGB,
+        };
+        let cross_strokes = app.cpu_outline_strokes(&cross_plan, &view, pb_rgb);
+        let mut pb_count = 0usize;
+        let mut page_count = 0usize;
+        for (a, b, col) in &cross_strokes {
+            let mid_x = (a.x + b.x) * 0.5;
+            let mid_y = (a.y + b.y) * 0.5;
+            let dp = view.to_doc(Pos2::new(mid_x, mid_y));
+            let inside_doc = dp.x >= 0.0 && dp.y >= 0.0 && dp.x < 64.0 && dp.y < 64.0;
+            if inside_doc {
+                page_count += 1;
+                assert_eq!(
+                    *col,
+                    egui::Color32::from_rgb(0, 0, 0),
+                    "white layer Dst gives black outline"
+                );
+            } else {
+                pb_count += 1;
+                assert_eq!(
+                    *col, expected_pb_col,
+                    "pasteboard Dst gives {expected_pb_col:?}"
+                );
+            }
+        }
+        eprintln!(
+            "crossing page/pasteboard line (screen x {cross_x0:.1}..{cross_x1:.1}, page {screen_page_x:.1}..{screen_page_right:.1}): {pb_count} pasteboard pieces ({:?}), {page_count} page pieces ({:?})",
+            expected_pb_col, egui::Color32::from_rgb(0, 0, 0)
+        );
+        assert!(
+            pb_count > 0 && page_count > 0,
+            "crossing outline must have pieces on both sides"
+        );
+        assert!(
+            app.canvas.is_none(),
+            "CPU fallback on pasteboard leaves self.canvas lazy"
+        );
+    }
+
+    #[test]
+    fn giant_cross_threshold_uses_body_rect_reference_rect() {
+        let mut app = make_app();
+        let body_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 200.0)); // sum = 500
+                                                                                  // Small view.rect inside body_rect (sum = 100*80 = 180 area, w+h = 180).
+        let inner_view_rect = Rect::from_min_size(Pos2::new(100.0, 60.0), Vec2::new(100.0, 80.0));
+        let view = CanvasView::new(inner_view_rect, Point::new(32.0, 32.0), 1.0);
+
+        // Circle bbox ~100x100 -> w+h ~200: exceeds inner view sum (180) but not body sum (500).
+        app.tools.brush.size = 100.0;
+        let p_pb = app
+            .brush_outline_plan(&view, body_rect, Pos2::new(40.0, 100.0), 1.0)
+            .unwrap();
+        assert!(
+            !has_cross_segments(&p_pb.segments),
+            "cross threshold uses body_rect sum (500), not inner view sum (180)"
+        );
+    }
+}
