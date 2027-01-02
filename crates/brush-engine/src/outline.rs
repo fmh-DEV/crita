@@ -25,19 +25,45 @@ pub struct BrushOutline {
     pub subpaths: Vec<Vec<[f32; 2]>>,
 }
 
+/// Dynamic outline transform (Krita `KisCurrentOutlineFetcher`): uniform
+/// `size_scale` multiplier (applied by caller into `radius_pts`), `rotation` in
+/// radians and mirror flags applied after rotation. No `ratio_scale` — Krita's
+/// `QTransform::fromScale(xFlip*scale, yFlip*scale)` is uniform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutlineTransform {
+    pub size_scale: f32,
+    pub rotation: f32,
+    pub mirror_h: bool,
+    pub mirror_v: bool,
+}
+
+impl Default for OutlineTransform {
+    fn default() -> Self {
+        OutlineTransform {
+            size_scale: 1.0,
+            rotation: 0.0,
+            mirror_h: false,
+            mirror_v: false,
+        }
+    }
+}
+
 impl BrushOutline {
-    /// Appends transformed segments (last-to-first closing each subpath) into
-    /// `out`, reusing the caller's buffer without per-frame heap allocation.
-    /// Rotation matches `AutoBrushMask` (`dx = cos*lx + sin*ly`,
-    /// `dy = -sin*lx + cos*ly` for a local `(lx, ly)` offset).
-    pub fn write_line_segments(
+    /// Appends transformed segments into `out` without per-frame allocation.
+    /// Rotation matches `AutoBrushMask` (`rx = cos*lx + sin*ly`,
+    /// `ry = -sin*lx + cos*ly`, i.e. Krita's `rotateRadians(-rotation)` in y-down),
+    /// mirror flips are applied AFTER rotation (`xFlip`/`yFlip` in
+    /// `T1 * rot * S * T2`, `kis_current_outline_fetcher.cpp:151-155`), then
+    /// multiplied by `scale` and translated by `center`. Caller bakes
+    /// `transform.size_scale` into `scale` (so minimum-size fallback holds).
+    pub fn write_line_segments_transformed(
         &self,
         center: [f32; 2],
         scale: f32,
-        angle_rad: f32,
+        transform: OutlineTransform,
         out: &mut Vec<[[f32; 2]; 2]>,
     ) {
-        let (sin, cos) = angle_rad.sin_cos();
+        let (sin, cos) = transform.rotation.sin_cos();
         for poly in &self.subpaths {
             if poly.len() < 2 {
                 continue;
@@ -45,16 +71,41 @@ impl BrushOutline {
             for i in 0..poly.len() {
                 let a = poly[i];
                 let b = poly[(i + 1) % poly.len()];
-                let ax = cos * a[0] + sin * a[1];
-                let ay = -sin * a[0] + cos * a[1];
-                let bx = cos * b[0] + sin * b[1];
-                let by = -sin * b[0] + cos * b[1];
+                let ax0 = cos * a[0] + sin * a[1];
+                let ay0 = -sin * a[0] + cos * a[1];
+                let bx0 = cos * b[0] + sin * b[1];
+                let by0 = -sin * b[0] + cos * b[1];
+                let ax = if transform.mirror_h { -ax0 } else { ax0 };
+                let ay = if transform.mirror_v { -ay0 } else { ay0 };
+                let bx = if transform.mirror_h { -bx0 } else { bx0 };
+                let by = if transform.mirror_v { -by0 } else { by0 };
                 out.push([
                     [center[0] + ax * scale, center[1] + ay * scale],
                     [center[0] + bx * scale, center[1] + by * scale],
                 ]);
             }
         }
+    }
+
+    /// Backwards-compatible wrapper (uniform scale, no mirror).
+    pub fn write_line_segments(
+        &self,
+        center: [f32; 2],
+        scale: f32,
+        angle_rad: f32,
+        out: &mut Vec<[[f32; 2]; 2]>,
+    ) {
+        self.write_line_segments_transformed(
+            center,
+            scale,
+            OutlineTransform {
+                size_scale: 1.0,
+                rotation: angle_rad,
+                mirror_h: false,
+                mirror_v: false,
+            },
+            out,
+        );
     }
 
     /// Allocating convenience wrapper around [`Self::write_line_segments`].
@@ -580,5 +631,284 @@ mod tests {
         };
         let fallback = tip_outline(&p, false);
         assert_eq!(fallback, unit_circle_outline());
+    }
+}
+
+#[cfg(test)]
+mod dynamic_tests {
+    use super::*;
+    use crate::paintops::pixel::dynamics::outline_transform;
+    use crate::sensors::{CurveOption, SensorData, SensorId, SensorInput};
+    use crate::PenSample;
+
+    fn sensor_opt(id: &str, sensor_id: SensorId) -> CurveOption {
+        let mut s = SensorData::new(sensor_id);
+        s.is_active = true;
+        CurveOption {
+            is_checked: true,
+            use_curve: true,
+            sensors: vec![s],
+            ..CurveOption::new(id)
+        }
+    }
+
+    fn input_with(angle: f64, pressure: f32, barrel_rot: f32, hovering: bool) -> SensorInput {
+        SensorInput {
+            sample: PenSample {
+                pos: (0.0, 0.0),
+                pressure,
+                tilt: (0.0, 0.0),
+                rotation: barrel_rot,
+                tangential_pressure: 0.0,
+                perspective: 1.0,
+                time_ms: 0.0,
+                tip_type: crate::pen::TipType::Pen,
+            },
+            hovering,
+            max_pressure: if hovering { 0.0 } else { pressure },
+            drawing_angle: angle,
+            locked_angle: None,
+            stroke_length: 0.0,
+            dab_seq_no: 0,
+            fuzzy_dab: 0.5,
+            speed: 0.0,
+            stroke_time_ms: 0.0,
+        }
+    }
+
+    fn dir_of_x_axis(t: OutlineTransform) -> [f32; 2] {
+        let (sin, cos) = t.rotation.sin_cos();
+        [cos, -sin]
+    }
+
+    #[test]
+    fn drawing_angle_right_down_left_directions() {
+        let p = PixelBrushParams {
+            rotation_option: sensor_opt("Rotation", SensorId::DrawingAngle),
+            ..PixelBrushParams::default()
+        };
+        let m = crate::StrokeMetrics::new(0);
+
+        let r = outline_transform(&p, &input_with(0.0, 1.0, 0.0, true), &m);
+        let d = dir_of_x_axis(r);
+        assert!(d[0] > 0.999 && d[1].abs() < 1e-5, "right dir: {d:?}");
+
+        // Screen-down (+y) motion: atan2(dy, dx) = +pi/2; outline local +x maps to +y screen
+        // (equivalent to rotation = -pi/2 rad modulo TAU).
+        let down = outline_transform(
+            &p,
+            &input_with(std::f64::consts::FRAC_PI_2, 1.0, 0.0, true),
+            &m,
+        );
+        let dd = dir_of_x_axis(down);
+        assert!(dd[0].abs() < 1e-5 && dd[1] > 0.999, "down (+y) dir: {dd:?}");
+
+        let left = outline_transform(&p, &input_with(std::f64::consts::PI, 1.0, 0.0, true), &m);
+        let dl = dir_of_x_axis(left);
+        assert!(dl[0] < -0.999 && dl[1].abs() < 1e-4, "left dir: {dl:?}");
+
+        // Explicit -pi/2 transform maps local +x to +y on screen.
+        let mut segs = Vec::new();
+        let outline = BrushOutline {
+            subpaths: vec![vec![[1.0, 0.0], [2.0, 0.0]]],
+        };
+        outline.write_line_segments_transformed(
+            [10.0, 20.0],
+            3.0,
+            OutlineTransform {
+                size_scale: 1.0,
+                rotation: -std::f32::consts::FRAC_PI_2,
+                mirror_h: false,
+                mirror_v: false,
+            },
+            &mut segs,
+        );
+        assert!((segs[0][0][0] - 10.0).abs() < 1e-4 && (segs[0][0][1] - 23.0).abs() < 1e-4);
+        assert!((segs[0][1][0] - 10.0).abs() < 1e-4 && (segs[0][1][1] - 26.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hovering_disables_scaling_rotation_sensor_keeps_drawing_angle_and_additive() {
+        let mut p = PixelBrushParams {
+            rotation_option: CurveOption::new("Rotation"),
+            ..PixelBrushParams::default()
+        };
+        let mut s_da = SensorData::new(SensorId::DrawingAngle);
+        s_da.is_active = true;
+        let mut s_pressure = SensorData::new(SensorId::Pressure);
+        s_pressure.is_active = true;
+        let mut s_rot = SensorData::new(SensorId::Rotation);
+        s_rot.is_active = true;
+        p.rotation_option = CurveOption {
+            is_checked: true,
+            use_curve: true,
+            sensors: vec![s_pressure, s_da, s_rot],
+            ..CurveOption::new("Rotation")
+        };
+        let m = crate::StrokeMetrics::new(0);
+
+        let low_p = outline_transform(&p, &input_with(0.0, 0.1, 0.0, true), &m);
+        let high_p = outline_transform(&p, &input_with(0.0, 1.0, 0.0, true), &m);
+        assert!(
+            (low_p.rotation - high_p.rotation).abs() < 1e-5,
+            "hovering must ignore Pressure scaling in rotation: {} vs {}",
+            low_p.rotation,
+            high_p.rotation
+        );
+
+        // DrawingAngle still active in hover.
+        let angled = outline_transform(
+            &p,
+            &input_with(std::f64::consts::FRAC_PI_2, 1.0, 0.0, true),
+            &m,
+        );
+        let dd = dir_of_x_axis(angled);
+        assert!(
+            dd[1] > 0.9,
+            "DrawingAngle must remain active in hover: {dd:?}"
+        );
+
+        // Additive barrel Rotation sensor also active in hover: pi/2 rad -> rotation += -0.5*pi.
+        let barrel = outline_transform(
+            &p,
+            &input_with(0.0, 1.0, std::f32::consts::FRAC_PI_2, true),
+            &m,
+        );
+        assert!(
+            (barrel.rotation - low_p.rotation).abs() > 0.5,
+            "barrel Rotation additive sensor must remain active in hover"
+        );
+
+        // During painting (hovering=false) Pressure scaling IS active (pressure curve non-flat).
+        let p_paint = p.clone();
+        let paint_low = outline_transform(&p_paint, &input_with(0.0, 0.1, 0.0, false), &m);
+        let paint_high = outline_transform(&p_paint, &input_with(0.0, 1.0, 0.0, false), &m);
+        assert!(
+            (paint_low.rotation - paint_high.rotation).abs() > 1e-4,
+            "painting rotation should respond to Pressure scaling: {} vs {}",
+            paint_low.rotation,
+            paint_high.rotation
+        );
+    }
+
+    #[test]
+    fn size_scale_pressure_and_mirror_after_rotation() {
+        let mut p = PixelBrushParams {
+            size_option: sensor_opt("Size", SensorId::Pressure),
+            ..PixelBrushParams::default()
+        };
+        let m = crate::StrokeMetrics::new(0);
+        let t_low = outline_transform(&p, &input_with(0.0, 0.25, 0.0, false), &m);
+        let t_full = outline_transform(&p, &input_with(0.0, 1.0, 0.0, false), &m);
+        assert!(
+            t_full.size_scale > t_low.size_scale * 2.0,
+            "size_scale 0.25 vs 1.0: {} vs {}",
+            t_low.size_scale,
+            t_full.size_scale
+        );
+        assert!(t_full.size_scale <= 1.0 + 1e-6 && t_low.size_scale > 0.2);
+
+        // Mirror AFTER rotation: local point (1, 0) rotated by +pi/2 in tip convention -> (0, -1);
+        // mirror_h flips x after rotation, mirror_v flips y after rotation.
+        let outline = BrushOutline {
+            subpaths: vec![vec![[1.0, 0.0], [1.0, 0.5]]],
+        };
+        let mut segs = Vec::new();
+        outline.write_line_segments_transformed(
+            [0.0, 0.0],
+            10.0,
+            OutlineTransform {
+                size_scale: 1.0,
+                rotation: std::f32::consts::FRAC_PI_2,
+                mirror_h: true,
+                mirror_v: false,
+            },
+            &mut segs,
+        );
+        // point (1,0): rx = cos*1 = 0, ry = -sin*1 = -1 -> mirror_h keeps x=-0, y=-1 -> (0, -10).
+        assert!(
+            segs[0][0][0].abs() < 1e-4 && (segs[0][0][1] + 10.0).abs() < 1e-4,
+            "{segs:?}"
+        );
+        // point (1,0.5): rx = 0*1 + 1*0.5 = 0.5, ry = -1*1 + 0 = -1 -> mirror_h flips x -> (-0.5, -10) -> (-5, -10).
+        assert!(
+            (segs[0][1][0] + 5.0).abs() < 1e-4 && (segs[0][1][1] + 10.0).abs() < 1e-4,
+            "{segs:?}"
+        );
+
+        let mut segs_mv = Vec::new();
+        outline.write_line_segments_transformed(
+            [0.0, 0.0],
+            10.0,
+            OutlineTransform {
+                size_scale: 1.0,
+                rotation: std::f32::consts::FRAC_PI_2,
+                mirror_h: false,
+                mirror_v: true,
+            },
+            &mut segs_mv,
+        );
+        // point (1,0.5): before mirror (0.5, -1) -> mirror_v flips y -> (0.5, 1) -> (5, 10).
+        assert!(
+            (segs_mv[0][1][0] - 5.0).abs() < 1e-4 && (segs_mv[0][1][1] - 10.0).abs() < 1e-4,
+            "{segs_mv:?}"
+        );
+
+        // Mirror from MirrorOption via outline_transform.
+        p.mirror_option.option.is_checked = true;
+        p.mirror_option.enable_horizontal = true;
+        p.mirror_option.enable_vertical = true;
+        p.mirror_option.option.sensors.clear();
+        p.mirror_option.option.use_curve = false;
+        p.mirror_option.option.strength = 1.0;
+        let tm = outline_transform(&p, &input_with(0.0, 1.0, 0.0, true), &m);
+        assert!(tm.mirror_h && tm.mirror_v);
+    }
+
+    #[test]
+    fn hovering_neutralizes_fuzzy_sensors() {
+        let mut p = PixelBrushParams {
+            size_option: CurveOption::new("Size"),
+            rotation_option: CurveOption::new("Rotation"),
+            ..PixelBrushParams::default()
+        };
+        let mut f1 = SensorData::new(SensorId::FuzzyPerDab);
+        f1.is_active = true;
+        let mut f2 = SensorData::new(SensorId::FuzzyPerStroke);
+        f2.is_active = true;
+        p.size_option = CurveOption {
+            is_checked: true,
+            use_curve: true,
+            sensors: vec![f1.clone(), f2.clone()],
+            ..CurveOption::new("Size")
+        };
+        p.rotation_option = CurveOption {
+            is_checked: true,
+            use_curve: true,
+            sensors: vec![f1, f2],
+            ..CurveOption::new("Rotation")
+        };
+        let m = crate::StrokeMetrics::new(0);
+
+        let mut i0 = input_with(0.0, 1.0, 0.0, true);
+        i0.fuzzy_dab = 0.0;
+        let mut i1 = input_with(0.0, 1.0, 0.0, true);
+        i1.fuzzy_dab = 1.0;
+        let t0 = outline_transform(&p, &i0, &m);
+        let t1 = outline_transform(&p, &i1, &m);
+        assert_eq!(
+            t0.size_scale, t1.size_scale,
+            "FuzzyPerDab neutral in hover size"
+        );
+        assert_eq!(t0.rotation, t1.rotation, "Fuzzy neutral in hover rotation");
+
+        i0.hovering = false;
+        i1.hovering = false;
+        let p0 = outline_transform(&p, &i0, &m);
+        let p1 = outline_transform(&p, &i1, &m);
+        assert!(
+            (p0.size_scale - p1.size_scale).abs() > 1e-4,
+            "Fuzzy active outside hover"
+        );
     }
 }

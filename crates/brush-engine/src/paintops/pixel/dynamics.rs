@@ -3,6 +3,7 @@
 //! KisBrushOp::paintAt). All pure f32 math, zero allocation on the hot path.
 
 use crate::mask::{dab_grid_bounds, DabGeometry};
+use crate::outline::OutlineTransform;
 use crate::sensors::{wrap_value, CurveOption, SensorInput, StrokeMetrics};
 use crate::surface::Rgba;
 use crate::tip::GrayTile;
@@ -268,6 +269,9 @@ pub(crate) fn dab_bbox(
 /// normalizedBaseAngle = 0, absoluteAxesFlipped = false,
 /// scalingPartCoeff = -1; resultado passa por `value = 1 − value` e
 /// normalizeAngle(value·π)). Opção desmarcada → 0.
+/// Em hover (`input.hovering`, Krita `isHoveringMode`) passa `disableScalingPart`
+/// para `rotationLikeValue` (`KisRotationOption.cpp:40-46`): desliga sensores de
+/// escala (Pressure/Speed/Fade) preservando DrawingAngle e sensores aditivos.
 pub(crate) fn rotation_angle(
     option: &CurveOption,
     input: &SensorInput,
@@ -276,8 +280,26 @@ pub(crate) fn rotation_angle(
     if !option.is_checked {
         return 0.0;
     }
-    let v = option.rotation_like_value(input, metrics, 0.0, false, -1.0, false);
+    let v = option.rotation_like_value(input, metrics, 0.0, false, -1.0, input.hovering);
     wrap_value((1.0 - v) * std::f64::consts::PI, 0.0, std::f64::consts::TAU) as f32
+}
+
+/// Dynamic outline transform for the brush cursor (Krita `KisCurrentOutlineFetcher::fetchOutline`
+/// size/rotation/mirror evaluation): size multiplier from `size_option`, angle from
+/// `tip.angle + rotation_angle` (which honors `input.hovering`), and mirror `(h, v)` flags.
+/// No ratio multiplier — aspect ratio lives in the cached base silhouette.
+pub fn outline_transform(
+    params: &PixelBrushParams,
+    input: &SensorInput,
+    metrics: &StrokeMetrics,
+) -> OutlineTransform {
+    let (mirror_h, mirror_v) = params.mirror_option.apply(input, metrics);
+    OutlineTransform {
+        size_scale: option_scale(&params.size_option, input, metrics),
+        rotation: params.tip.angle + rotation_angle(&params.rotation_option, input, metrics),
+        mirror_h,
+        mirror_v,
+    }
 }
 
 /// Offset aleatório do dab (Krita: KisScatterOption::apply). O Krita usa o

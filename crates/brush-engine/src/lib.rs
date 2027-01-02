@@ -42,8 +42,9 @@ pub use mask::{
 };
 pub use outline::{
     auto_brush_outline, outline_from_gray_tile, tip_outline, unit_circle_outline, BrushOutline,
-    MAX_OUTLINE_MASK_DIM,
+    OutlineTransform, MAX_OUTLINE_MASK_DIM,
 };
+pub use paintops::pixel::dynamics::outline_transform;
 pub use paintops::{
     factory_for, registry, Airbrush, AutoMix, ColorDynamics, ColorSmudgeBrush, ColorSmudgeCurves,
     ColorSmudgeParams, CutoffPolicy, DeformBrush, MaskedBrush, MaskingBehavior, MaskingCompositeOp,
