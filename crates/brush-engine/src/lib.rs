@@ -15,6 +15,7 @@ pub mod composite;
 pub mod curve;
 pub mod liquify;
 pub mod mask;
+pub mod outline;
 pub mod paintops;
 pub mod pen;
 pub mod preset;
@@ -38,6 +39,10 @@ pub use liquify::{
 pub use mask::{
     dab_bounds, dab_grid_bounds, dab_mask_size, AutoBrushMask, BrushTip, DabGeometry, MaskType,
     TipShape,
+};
+pub use outline::{
+    auto_brush_outline, outline_from_gray_tile, tip_outline, unit_circle_outline, BrushOutline,
+    MAX_OUTLINE_MASK_DIM,
 };
 pub use paintops::{
     factory_for, registry, Airbrush, AutoMix, ColorDynamics, ColorSmudgeBrush, ColorSmudgeCurves,
