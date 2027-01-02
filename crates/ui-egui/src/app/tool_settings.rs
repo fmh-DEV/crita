@@ -77,9 +77,8 @@ impl CritaApp {
     }
 
     fn liquify_settings_panel(&mut self, ui: &mut egui::Ui) {
-        use crate::brush_editor::{liquify_mode_label, LiquifyItem, ToolSettingId};
+        use crate::brush_editor::{LiquifyItem, ToolSettingId};
         use crate::i18n::t;
-        use crate::widgets::{checkbox_sm, select, slider_f32_unit, Unit};
         use crita_brush_engine::LiquifyMode;
 
         ui.add_space(4.0);
@@ -98,100 +97,11 @@ impl CritaApp {
         if exposed.is_empty() {
             ui.small(t("Toggle Liquify options in Advanced Tool Settings"));
         } else {
-            let mode_options: Vec<(LiquifyMode, String)> = [
-                LiquifyMode::Push,
-                LiquifyMode::Expand,
-                LiquifyMode::Pinch,
-                LiquifyMode::PushLeft,
-                LiquifyMode::PushRight,
-                LiquifyMode::TwirlCw,
-                LiquifyMode::TwirlCcw,
-                LiquifyMode::Reconstruct,
-                LiquifyMode::Smooth,
-            ]
-            .into_iter()
-            .map(|m| (m, liquify_mode_label(m)))
-            .collect();
             for item in exposed {
-                match item {
-                    LiquifyItem::Size => {
-                        slider_f32_unit(
-                            ui,
-                            &mut self.tools.liquify.size,
-                            1.0..=1000.0,
-                            t("Size"),
-                            Unit::Px,
-                            0,
-                            false,
-                            true,
-                        );
-                    }
-                    LiquifyItem::Mode => {
-                        ui.horizontal(|ui| {
-                            ui.label(t("Mode"));
-                            select(
-                                ui,
-                                &mut self.tools.liquify.mode,
-                                &mode_options,
-                                "ts_liquify_mode",
-                            );
-                        });
-                    }
-                    LiquifyItem::Strength => {
-                        slider_f32_unit(
-                            ui,
-                            &mut self.tools.liquify.strength,
-                            0.0..=100.0,
-                            t("Strength"),
-                            Unit::Percent,
-                            0,
-                            false,
-                            true,
-                        );
-                    }
-                    LiquifyItem::SizePressure => {
-                        checkbox_sm(
-                            ui,
-                            &mut self.tools.liquify.size_option.is_checked,
-                            t(item.label()),
-                        );
-                    }
-                    LiquifyItem::StrengthPressure => {
-                        checkbox_sm(
-                            ui,
-                            &mut self.tools.liquify.strength_option.is_checked,
-                            t(item.label()),
-                        );
-                    }
-                    LiquifyItem::Hardness => {
-                        slider_f32_unit(
-                            ui,
-                            &mut self.tools.liquify.hardness,
-                            0.0..=100.0,
-                            t("Hardness"),
-                            Unit::Percent,
-                            0,
-                            false,
-                            true,
-                        );
-                    }
-                    LiquifyItem::AntiAliasing => {
-                        checkbox_sm(
-                            ui,
-                            &mut self.tools.liquify.anti_aliasing,
-                            t("Anti-aliasing"),
-                        );
-                    }
-                    LiquifyItem::EditingArea => {
-                        checkbox_sm(
-                            ui,
-                            &mut self.tools.liquify.only_refer_to_editing_area,
-                            t("Only refer to editing area"),
-                        );
-                    }
-                }
+                self.draw_liquify_item_control(ui, item, "ts_liquify_mode", true);
             }
         }
+        self.liquify_editing_area_notice(ui);
 
         if matches!(
             self.tools.liquify.mode,

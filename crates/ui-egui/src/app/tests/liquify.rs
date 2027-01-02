@@ -587,3 +587,105 @@ fn liquify_pressure_toggles_update_tool_state() {
     click_checkbox(&mut h2, "Size pressure");
     assert!(h2.state().tools.liquify.size_option.is_checked);
 }
+
+#[test]
+fn editing_area_notice_and_shared_liquify_controls() {
+    use crate::brush_editor::{LiquifyItem, ToolSettingId};
+    let (mut app, _) = seeded_liquify_app();
+    for item in [LiquifyItem::EditingArea, LiquifyItem::AntiAliasing] {
+        app.brush_editor
+            .exposed
+            .set_exposed(ToolSettingId::Liquify(item), true);
+    }
+    app.tools.liquify.only_refer_to_editing_area = false;
+
+    let notice_label = "No active selection — full layer is used.";
+    {
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_size(Vec2::new(460.0, 1200.0))
+            .with_context_setup(install_runtime)
+            .build_ui_state(
+                |ui, app: &mut CritaApp| {
+                    app.tool_settings_panel(ui);
+                },
+                app,
+            );
+        h.run();
+        let notices =
+            |h: &Harness<'_, CritaApp>| h.query_all(By::new().label(notice_label)).count();
+        assert_eq!(notices(&h), 0, "no notice while option is off");
+
+        h.query_all(
+            By::new()
+                .role(egui::accesskit::Role::CheckBox)
+                .label("Only refer to editing area"),
+        )
+        .next()
+        .expect("EditingArea checkbox exposed in Tool Settings")
+        .click();
+        h.run();
+        assert!(h.state().tools.liquify.only_refer_to_editing_area);
+        assert_eq!(
+            notices(&h),
+            1,
+            "notice appears when checked without selection"
+        );
+
+        h.query_all(
+            By::new()
+                .role(egui::accesskit::Role::CheckBox)
+                .label("Only refer to editing area"),
+        )
+        .next()
+        .expect("EditingArea checkbox still visible")
+        .click();
+        h.run();
+        assert!(!h.state().tools.liquify.only_refer_to_editing_area);
+        assert_eq!(notices(&h), 0, "notice disappears when unchecked");
+
+        // Shared controls drive ToolState from Tool Settings.
+        h.query_all(
+            By::new()
+                .role(egui::accesskit::Role::CheckBox)
+                .label("Anti-aliasing"),
+        )
+        .next()
+        .expect("AntiAliasing checkbox in Tool Settings")
+        .click();
+        h.run();
+        assert!(!h.state().tools.liquify.anti_aliasing);
+    }
+
+    // Advanced Tool Settings uses the same shared control helper and notice.
+    let mut app2 = seeded_liquify_app().0;
+    app2.tools.liquify.only_refer_to_editing_area = true;
+    let mut h2 = Harness::builder()
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_size(Vec2::new(460.0, 1200.0))
+        .with_context_setup(install_runtime)
+        .build_ui_state(
+            |ui, app: &mut CritaApp| {
+                app.advanced_liquify_panel(ui);
+            },
+            app2,
+        );
+    h2.run();
+    assert_eq!(
+        h2.query_all(By::new().label(notice_label)).count(),
+        1,
+        "advanced panel also shows the notice when checked without selection"
+    );
+    h2.query_all(
+        By::new()
+            .role(egui::accesskit::Role::CheckBox)
+            .label("Anti-aliasing"),
+    )
+    .next()
+    .expect("AntiAliasing checkbox in Advanced Tool Settings")
+    .click();
+    h2.run();
+    assert!(!h2.state().tools.liquify.anti_aliasing);
+}
