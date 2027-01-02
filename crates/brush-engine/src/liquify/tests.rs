@@ -828,3 +828,96 @@ fn smooth_strong_kernel_reduces_large_brush_fold_over_15_percent_and_noop_on_emp
         }
     }
 }
+
+#[test]
+fn liquify_pressure_modulates_strength_and_size() {
+    use crate::sensors::CurveOption;
+
+    // 1) Unchecked options: pressure 0.25 and 1.0 give identical displacement & bbox.
+    let mut f_low = DisplacementField::new(256, 256);
+    let mut f_high = DisplacementField::new(256, 256);
+    let unchecked = LiquifyParams {
+        mode: LiquifyMode::Push,
+        size: 80.0,
+        strength: 70.0,
+        ..Default::default()
+    };
+    assert!(!unchecked.strength_option.is_checked && !unchecked.size_option.is_checked);
+    let r_low = apply_liquify_dab(&mut f_low, &unchecked, [128.0, 128.0], [24.0, 6.0], 0.25);
+    let r_high = apply_liquify_dab(&mut f_high, &unchecked, [128.0, 128.0], [24.0, 6.0], 1.0);
+    assert_eq!(r_low, r_high);
+    assert!(r_low.is_some());
+    for gy in 16..48 {
+        for gx in 16..48 {
+            assert_eq!(
+                f_low.node(gx, gy),
+                f_high.node(gx, gy),
+                "node ({gx},{gy}) identical"
+            );
+        }
+    }
+
+    // 2) Strength pressure enabled: pressure 0.25 yields smaller displacement.
+    let mut s_low = DisplacementField::new(256, 256);
+    let mut s_high = DisplacementField::new(256, 256);
+    let strength_dyn = LiquifyParams {
+        strength_option: CurveOption::new("LiquifyStrength").with_pressure_default(),
+        ..unchecked.clone()
+    };
+    assert!(strength_dyn.strength_option.is_checked);
+    apply_liquify_dab(&mut s_low, &strength_dyn, [128.0, 128.0], [24.0, 6.0], 0.25).unwrap();
+    apply_liquify_dab(&mut s_high, &strength_dyn, [128.0, 128.0], [24.0, 6.0], 1.0).unwrap();
+    let peak = |f: &DisplacementField| -> f32 {
+        let mut m = 0.0f32;
+        for gy in 16..48 {
+            for gx in 16..48 {
+                let n = f.node(gx, gy);
+                m = m.max((n[0] * n[0] + n[1] * n[1]).sqrt());
+            }
+        }
+        m
+    };
+    assert!(
+        peak(&s_low) < peak(&s_high),
+        "strength pressure: {} < {}",
+        peak(&s_low),
+        peak(&s_high)
+    );
+
+    // 3) Size pressure enabled: pressure 0.25 yields smaller affected area / bbox.
+    let mut z_low = DisplacementField::new(256, 256);
+    let mut z_high = DisplacementField::new(256, 256);
+    let size_dyn = LiquifyParams {
+        size_option: CurveOption::new("LiquifySize").with_pressure_default(),
+        ..unchecked.clone()
+    };
+    assert!(size_dyn.size_option.is_checked);
+    assert!(size_dyn.effective_size(0.25) < size_dyn.effective_size(1.0));
+    let b_low =
+        apply_liquify_dab(&mut z_low, &size_dyn, [128.0, 128.0], [24.0, 6.0], 0.25).unwrap();
+    let b_high =
+        apply_liquify_dab(&mut z_high, &size_dyn, [128.0, 128.0], [24.0, 6.0], 1.0).unwrap();
+    let area = |r: [i32; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+    let count_nonzero = |f: &DisplacementField| -> usize {
+        let mut c = 0;
+        for gy in 16..48 {
+            for gx in 16..48 {
+                let n = f.node(gx, gy);
+                if n[0] != 0.0 || n[1] != 0.0 {
+                    c += 1;
+                }
+            }
+        }
+        c
+    };
+    assert!(
+        area(b_low) < area(b_high),
+        "bbox area {b_low:?} < {b_high:?}"
+    );
+    assert!(
+        count_nonzero(&z_low) < count_nonzero(&z_high),
+        "affected node count {} < {}",
+        count_nonzero(&z_low),
+        count_nonzero(&z_high)
+    );
+}

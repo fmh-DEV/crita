@@ -2098,8 +2098,8 @@ mod smudge_exposed_tests {
                 "{item:?} começa não-exposto"
             );
         }
-        // Defaults stay exactly General(Size) + General(Opacity).
-        assert_eq!(exposed.len(), 2);
+        // Defaults are General(Size) + General(Opacity) + 3 default Liquify items.
+        assert_eq!(exposed.len(), 5);
 
         exposed.set_exposed(ToolSettingId::Smudge(SmudgeItem::Length), true);
         assert!(exposed.is_exposed(ToolSettingId::Smudge(SmudgeItem::Length)));
@@ -2113,10 +2113,10 @@ mod smudge_exposed_tests {
         }
         assert!(exposed.is_exposed(ToolSettingId::General(OptionId::Size)));
         assert!(exposed.is_exposed(ToolSettingId::General(OptionId::Opacity)));
-        assert_eq!(exposed.len(), 3);
+        assert_eq!(exposed.len(), 6);
 
         exposed.set_exposed(ToolSettingId::Smudge(SmudgeItem::Length), false);
-        assert_eq!(exposed.len(), 2);
+        assert_eq!(exposed.len(), 5);
     }
 
     #[test]

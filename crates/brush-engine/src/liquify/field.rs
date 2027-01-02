@@ -308,12 +308,12 @@ fn dab_step(
     delta: [f32; 2],
     s: f32,
     w: f32,
+    radius: f32,
 ) -> [f32; 2] {
     let mode = params.mode;
     if w <= 0.0 {
         return [0.0, 0.0];
     }
-    let radius = (params.size.max(1.0) * 0.5).max(0.5);
     let dx = p[0] - center[0];
     let dy = p[1] - center[1];
     let dist = (dx * dx + dy * dy).sqrt();
@@ -398,7 +398,7 @@ pub fn apply_liquify_dab(
         return None;
     }
 
-    let radius = (params.size.max(1.0) * 0.5).max(0.5);
+    let radius = (params.effective_size(pressure) * 0.5).max(0.5);
     let cell = FIELD_CELL_SIZE as f32;
     let gw = field.grid_w as i32;
     let gh = field.grid_h as i32;
@@ -429,7 +429,7 @@ pub fn apply_liquify_dab(
             let dy = py - center[1];
             let dist_norm = (dx * dx + dy * dy).sqrt() / radius;
             let w = radial_falloff(dist_norm, params.hardness);
-            let v = dab_step(params, [px, py], center, delta, s, w);
+            let v = dab_step(params, [px, py], center, delta, s, w, radius);
             weights[ly * bw + lx] = w;
             max_step = max_step.max((v[0] * v[0] + v[1] * v[1]).sqrt());
             steps[ly * bw + lx] = v;

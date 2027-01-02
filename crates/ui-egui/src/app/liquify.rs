@@ -223,11 +223,18 @@ impl CritaApp {
                                 true,
                             );
                         }
-                        LiquifyItem::Pressure => {
+                        LiquifyItem::SizePressure => {
+                            checkbox_sm(
+                                ui,
+                                &mut self.tools.liquify.size_option.is_checked,
+                                t(item.label()),
+                            );
+                        }
+                        LiquifyItem::StrengthPressure => {
                             checkbox_sm(
                                 ui,
                                 &mut self.tools.liquify.strength_option.is_checked,
-                                t("Pressure dynamics"),
+                                t(item.label()),
                             );
                         }
                         LiquifyItem::Hardness => {

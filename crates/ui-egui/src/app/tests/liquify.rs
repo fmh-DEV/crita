@@ -87,7 +87,20 @@ fn liquify_panel_renders_with_deformbrush_and_zero_raw_controls() {
         h.query_all(By::new().label("Liquify")).count() >= 1,
         "Liquify title shown"
     );
-    // Symmetric to SmudgeItem: all Liquify eyes start unexposed -> hint + action bar.
+    // Defaults expose Size, Mode and Strength immediately (ComboBox visible, no hint).
+    assert_eq!(
+        h.query_all(By::new().role(egui::accesskit::Role::ComboBox))
+            .count(),
+        1,
+        "Mode dropdown shown by default"
+    );
+    for item in LiquifyItem::ALL {
+        h.state_mut()
+            .brush_editor
+            .exposed
+            .set_exposed(ToolSettingId::Liquify(item), false);
+    }
+    h.run();
     assert_eq!(
         h.query_all(By::new().label_contains("Toggle Liquify options in Advanced Tool Settings"))
             .count(),
@@ -98,7 +111,7 @@ fn liquify_panel_renders_with_deformbrush_and_zero_raw_controls() {
         h.query_all(By::new().role(egui::accesskit::Role::ComboBox))
             .count(),
         0,
-        "Mode dropdown is not shown until its eye is on"
+        "Mode dropdown is not shown when its eye is off"
     );
     for name in ["Apply", "Reset", "Cancel"] {
         assert_eq!(
@@ -451,4 +464,66 @@ fn liquify_enter_applies_and_escape_cancels_when_canvas_focused() {
         "Enter committed one undo entry"
     );
     assert_ne!(layer_pixels(h.state()), original);
+}
+
+#[test]
+fn liquify_pressure_toggles_update_tool_state() {
+    use crate::brush_editor::{LiquifyItem, ToolSettingId};
+    let (mut app, _) = seeded_liquify_app();
+    app.brush_editor
+        .exposed
+        .set_exposed(ToolSettingId::Liquify(LiquifyItem::SizePressure), true);
+    app.brush_editor
+        .exposed
+        .set_exposed(ToolSettingId::Liquify(LiquifyItem::StrengthPressure), true);
+
+    assert!(!app.tools.liquify.size_option.is_checked);
+    assert!(!app.tools.liquify.strength_option.is_checked);
+
+    let mut h = Harness::builder()
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_size(Vec2::new(460.0, 1200.0))
+        .with_context_setup(install_runtime)
+        .build_ui_state(
+            |ui, app: &mut CritaApp| {
+                app.tool_settings_panel(ui);
+            },
+            app,
+        );
+    h.run();
+
+    let click_checkbox = |h: &mut Harness<'_, CritaApp>, label: &str| {
+        h.query_all(By::new().role(egui::accesskit::Role::CheckBox).label(label))
+            .next()
+            .unwrap_or_else(|| panic!("checkbox {label} visible in Tool Settings"))
+            .click();
+        h.run();
+    };
+
+    click_checkbox(&mut h, "Size pressure");
+    assert!(h.state().tools.liquify.size_option.is_checked);
+    assert!(!h.state().tools.liquify.strength_option.is_checked);
+
+    click_checkbox(&mut h, "Strength pressure");
+    assert!(h.state().tools.liquify.size_option.is_checked);
+    assert!(h.state().tools.liquify.strength_option.is_checked);
+
+    // Advanced Tool Settings checkboxes drive the same ToolState fields.
+    let (app2, _) = seeded_liquify_app();
+    let mut h2 = Harness::builder()
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_size(Vec2::new(460.0, 1200.0))
+        .with_context_setup(install_runtime)
+        .build_ui_state(
+            |ui, app: &mut CritaApp| {
+                app.brush_editor_panel(ui);
+            },
+            app2,
+        );
+    h2.run();
+    assert!(!h2.state().tools.liquify.size_option.is_checked);
+    click_checkbox(&mut h2, "Size pressure");
+    assert!(h2.state().tools.liquify.size_option.is_checked);
 }

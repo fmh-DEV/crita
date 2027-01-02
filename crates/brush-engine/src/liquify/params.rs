@@ -49,6 +49,8 @@ pub struct LiquifyParams {
     pub strength: f32,
     /// Pressure/dynamics curve option modulating `strength`; unchecked by default.
     pub strength_option: CurveOption,
+    /// Pressure/dynamics curve option modulating `size`; unchecked by default.
+    pub size_option: CurveOption,
     /// Inner plateau radius 0..100 (CSP default 50; 0 = smooth to center, 100 = crisp disc).
     pub hardness: f32,
     /// Anti-aliasing toggle: Bilinear on preview and Bicubic on commit, or Nearest.
@@ -59,13 +61,16 @@ pub struct LiquifyParams {
 
 impl Default for LiquifyParams {
     fn default() -> Self {
-        let mut strength_option = CurveOption::new("LiquifyStrength");
+        let mut strength_option = CurveOption::new("LiquifyStrength").with_pressure_default();
         strength_option.is_checked = false;
+        let mut size_option = CurveOption::new("LiquifySize").with_pressure_default();
+        size_option.is_checked = false;
         Self {
             mode: LiquifyMode::Push,
             size: 80.0,
             strength: 70.0,
             strength_option,
+            size_option,
             hardness: 50.0,
             anti_aliasing: true,
             only_refer_to_editing_area: false,
@@ -99,19 +104,35 @@ impl LiquifyParams {
         if !self.strength_option.is_checked {
             return base;
         }
-        let mut metrics = StrokeMetrics::new(0);
-        let sample = PenSample {
-            pressure: pressure.clamp(0.0, 1.0),
-            ..PenSample::mouse(0.0, 0.0)
-        };
-        let input = metrics.register_dab(&sample);
-        let factor = self
-            .strength_option
-            .size_like_value(&input, &metrics, false) as f32;
+        let factor = curve_factor_at_pressure(&self.strength_option, pressure);
         if factor.is_finite() {
             (base * factor).clamp(0.0, 1.0)
         } else {
             0.0
         }
     }
+
+    /// Effective diameter in pixels: `size` scaled by `size_option` when checked.
+    pub fn effective_size(&self, pressure: f32) -> f32 {
+        let base = self.size.max(1.0);
+        if !self.size_option.is_checked {
+            return base;
+        }
+        let factor = curve_factor_at_pressure(&self.size_option, pressure);
+        if factor.is_finite() {
+            (base * factor).max(1.0)
+        } else {
+            base
+        }
+    }
+}
+
+fn curve_factor_at_pressure(option: &CurveOption, pressure: f32) -> f32 {
+    let mut metrics = StrokeMetrics::new(0);
+    let sample = PenSample {
+        pressure: pressure.clamp(0.0, 1.0),
+        ..PenSample::mouse(0.0, 0.0)
+    };
+    let input = metrics.register_dab(&sample);
+    option.size_like_value(&input, &metrics, false) as f32
 }

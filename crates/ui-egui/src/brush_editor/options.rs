@@ -238,20 +238,22 @@ impl SmudgeItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LiquifyItem {
     Size,
+    SizePressure,
     Mode,
     Strength,
-    Pressure,
+    StrengthPressure,
     Hardness,
     AntiAliasing,
     EditingArea,
 }
 
 impl LiquifyItem {
-    pub const ALL: [LiquifyItem; 7] = [
+    pub const ALL: [LiquifyItem; 8] = [
         LiquifyItem::Size,
+        LiquifyItem::SizePressure,
         LiquifyItem::Mode,
         LiquifyItem::Strength,
-        LiquifyItem::Pressure,
+        LiquifyItem::StrengthPressure,
         LiquifyItem::Hardness,
         LiquifyItem::AntiAliasing,
         LiquifyItem::EditingArea,
@@ -261,9 +263,10 @@ impl LiquifyItem {
     pub fn label(&self) -> &'static str {
         match self {
             LiquifyItem::Size => "Size",
+            LiquifyItem::SizePressure => "Size pressure",
             LiquifyItem::Mode => "Mode",
             LiquifyItem::Strength => "Strength",
-            LiquifyItem::Pressure => "Pressure dynamics",
+            LiquifyItem::StrengthPressure => "Strength pressure",
             LiquifyItem::Hardness => "Hardness",
             LiquifyItem::AntiAliasing => "Anti-aliasing",
             LiquifyItem::EditingArea => "Only refer to editing area",
@@ -288,8 +291,8 @@ pub enum ToolSettingId {
 /// The single registry of which settings are mirrored into the Tool Settings
 /// panel. Replaces the old loose `exposed`/`color_exposed`/
 /// `masked_enabled_exposed`/`masked_exposed`/`texture_exposed`/
-/// `stabilization_exposed` fields. Defaults: only `General(Size)` and
-/// `General(Opacity)` start exposed.
+/// `stabilization_exposed` fields. Defaults: `General(Size)`, `General(Opacity)`
+/// and Liquify `Size`/`Mode`/`Strength` start exposed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExposedSettings {
     set: std::collections::HashSet<ToolSettingId>,
@@ -300,6 +303,9 @@ impl Default for ExposedSettings {
         let mut set = std::collections::HashSet::new();
         set.insert(ToolSettingId::General(OptionId::Size));
         set.insert(ToolSettingId::General(OptionId::Opacity));
+        set.insert(ToolSettingId::Liquify(LiquifyItem::Size));
+        set.insert(ToolSettingId::Liquify(LiquifyItem::Mode));
+        set.insert(ToolSettingId::Liquify(LiquifyItem::Strength));
         ExposedSettings { set }
     }
 }
