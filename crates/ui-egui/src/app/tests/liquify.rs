@@ -409,61 +409,121 @@ fn liquify_gpu_mode_keeps_cpu_mirror_none() {
     assert_eq!(app.history.applied_len(), 1);
 }
 
+struct LiquifyKeyTestState {
+    app: CritaApp,
+    text: String,
+    want_text_focus: bool,
+    leaked_enter_after_apply: bool,
+    field_has_focus: bool,
+}
+
 #[test]
 fn liquify_enter_applies_and_escape_cancels_when_canvas_focused() {
-    let (mut app, original) = seeded_liquify_app();
-    do_drag(&mut app, (180.0, 200.0), &[(210.0, 215.0), (230.0, 230.0)]);
-    app.flush_liquify_preview();
-
+    use craft::ui::contract::Show as _;
+    let (app, original) = seeded_liquify_app();
+    let st = LiquifyKeyTestState {
+        app,
+        text: String::new(),
+        want_text_focus: false,
+        leaked_enter_after_apply: false,
+        field_has_focus: false,
+    };
     let mut h = Harness::builder()
         .allow_missing_glyphs()
         .with_accessibility_check(false)
         .with_size(Vec2::new(320.0, 240.0))
+        .with_context_setup(install_runtime)
         .build_ui_state(
-            |ui, app: &mut CritaApp| {
-                app.liquify_session_shortcuts(ui);
+            |ui, st: &mut LiquifyKeyTestState| {
+                let had_session = st.app.liquify_session.is_some();
+                st.app.liquify_session_shortcuts(ui);
+                if had_session && st.app.liquify_session.is_none() {
+                    // Downstream code (asset_manager.rs:759) must not still see Enter.
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        st.leaked_enter_after_apply = true;
+                    }
+                }
+                let tf = craft::ui::text::TextField::search(
+                    "Search",
+                    craft::ui::contract::Bind::bound(&mut st.text),
+                )
+                .show(ui);
+                if st.want_text_focus {
+                    tf.response.request_focus();
+                }
+                st.field_has_focus = tf.response.has_focus();
             },
-            app,
+            st,
         );
-    h.run();
 
-    let clear_focus = |h: &mut Harness<'static, CritaApp>| {
-        if let Some(fid) = h.ctx.memory(|m| m.focused()) {
-            h.ctx.memory_mut(|m| m.surrender_focus(fid));
-        }
-    };
-    clear_focus(&mut h);
-    h.run();
-    assert!(!h.ctx.egui_wants_keyboard_input());
-
-    // Escape cancels: no undo entry, pixels restored.
-    h.key_press(egui::Key::Escape);
-    h.run();
-    assert!(h.state().liquify_session.is_none());
-    assert_eq!(layer_pixels(h.state()), original);
-    assert_eq!(h.state().history.applied_len(), 0);
-
-    // New session then Enter applies: one undo entry.
+    // Escape cancels under the craft runtime: 0 undo entries, pixels restored.
     do_drag(
-        h.state_mut(),
+        &mut h.state_mut().app,
         (180.0, 200.0),
         &[(210.0, 215.0), (230.0, 230.0)],
     );
-    h.state_mut().flush_liquify_preview();
+    h.state_mut().app.flush_liquify_preview();
     h.run();
-    clear_focus(&mut h);
+    assert!(h.state().app.liquify_session.is_some());
+    h.key_press(egui::Key::Escape);
     h.run();
-    assert!(!h.ctx.egui_wants_keyboard_input());
+    assert!(
+        h.state().app.liquify_session.is_none(),
+        "Escape cancels session under craft::install_runtime"
+    );
+    assert_eq!(layer_pixels(&h.state().app), original);
+    assert_eq!(h.state().app.history.applied_len(), 0);
 
+    // Enter applies under the craft runtime: 1 undo entry, pixels changed.
+    do_drag(
+        &mut h.state_mut().app,
+        (180.0, 200.0),
+        &[(210.0, 215.0), (230.0, 230.0)],
+    );
+    h.state_mut().app.flush_liquify_preview();
+    h.run();
+    assert!(h.state().app.liquify_session.is_some());
     h.key_press(egui::Key::Enter);
     h.run();
-    assert!(h.state().liquify_session.is_none());
-    assert_eq!(
-        h.state().history.applied_len(),
-        1,
-        "Enter committed one undo entry"
+    assert!(
+        h.state().app.liquify_session.is_none(),
+        "Enter commits session under craft::install_runtime"
     );
-    assert_ne!(layer_pixels(h.state()), original);
+    assert_eq!(h.state().app.history.applied_len(), 1);
+    assert_ne!(layer_pixels(&h.state().app), original);
+    assert!(
+        !h.state().leaked_enter_after_apply,
+        "Enter consumed by Liquify never leaks to downstream key_pressed(Enter) (asset_manager)"
+    );
+
+    // With a craft Search TextField focused, neither Enter nor Escape touches the session.
+    do_drag(
+        &mut h.state_mut().app,
+        (180.0, 200.0),
+        &[(210.0, 215.0), (230.0, 230.0)],
+    );
+    h.state_mut().app.flush_liquify_preview();
+    h.state_mut().want_text_focus = true;
+    h.run();
+    assert!(
+        h.state().field_has_focus,
+        "craft Search TextField actually holds focus for guard test (wants_kb={})",
+        h.ctx.egui_wants_keyboard_input()
+    );
+    let undos_before = h.state().app.history.applied_len();
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(
+        h.state().app.liquify_session.is_some(),
+        "Escape with focused TextField does not cancel Liquify session"
+    );
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(
+        h.state().app.liquify_session.is_some(),
+        "Enter with focused TextField does not apply Liquify session"
+    );
+    assert_eq!(h.state().app.history.applied_len(), undos_before);
 }
 
 #[test]

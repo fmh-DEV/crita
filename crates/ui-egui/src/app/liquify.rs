@@ -280,13 +280,31 @@ impl CritaApp {
     /// `Enter` applies and `Escape` cancels an open session; never steals keys
     /// from text fields, search inputs or open popovers.
     pub(crate) fn liquify_session_shortcuts(&mut self, ui: &eframe::egui::Ui) {
-        if self.liquify_session.is_none() || ui.ctx().egui_wants_keyboard_input() {
+        if self.liquify_session.is_none()
+            || ui.ctx().egui_wants_keyboard_input()
+            || ui.ctx().text_edit_focused()
+        {
             return;
         }
-        let (enter, escape) = ui.ctx().input_mut(|i| {
+        // `consume_key` strips Key events from `InputState::events`, which also
+        // keeps downstream `i.key_pressed(Enter)` readers (Asset Manager apply)
+        // from seeing an Enter already applied here.
+        let (mut enter, mut escape) = ui.ctx().input_mut(|i| {
             let e = i.consume_key(eframe::egui::Modifiers::NONE, eframe::egui::Key::Enter);
             let esc = i.consume_key(eframe::egui::Modifiers::NONE, eframe::egui::Key::Escape);
             (e, esc)
+        });
+        // The craft runtime's key stage removes plain Escape from egui's RawInput
+        // and routes it as `Intent::Cancel` (and window Enter as `Intent::Submit`).
+        // Take the untaken window intents too: focused text fields and layers
+        // above the window keep or withhold theirs inside `offer_window_intents`.
+        let _ = craft::ui::runtime::keys::with_window_intents(ui.ctx(), false, |intents| {
+            use craft::ui::runtime::keys::Intent;
+            let submit = intents.take(Intent::Submit);
+            let cancel = intents.take(Intent::Cancel);
+            enter |= submit;
+            escape |= cancel;
+            submit || cancel
         });
         if enter {
             self.commit_liquify_session();
