@@ -627,6 +627,7 @@ fn liquify_a4_bench() {
     const W: usize = 2480;
     const H: usize = 3508;
     const PUSH_DABS: usize = 30;
+    const SMOOTH_DABS: usize = 10;
     const RECON_DABS: usize = 10;
     const REPS: usize = 5;
 
@@ -676,6 +677,22 @@ fn liquify_a4_bench() {
             peak_tiles = peak_tiles.max(field.tile_count());
         }
         let push_ms_per_dab = t_push.elapsed().as_secs_f64() * 1000.0 / PUSH_DABS as f64;
+
+        let smooth_params = LiquifyParams {
+            mode: LiquifyMode::Smooth,
+            ..push_params.clone()
+        };
+        let t_smooth = Instant::now();
+        for j in 0..SMOOTH_DABS {
+            let t = j as f32 / (SMOOTH_DABS - 1) as f32;
+            let pos = [
+                center0[0] + (t - 0.5) * orbit,
+                center0[1] + (t * 3.0).sin() * orbit * 0.2,
+            ];
+            let r = apply_liquify_dab(&mut field, &smooth_params, pos, [0.0, 0.0], 1.0);
+            black_box(r);
+        }
+        let smooth_ms_per_dab = t_smooth.elapsed().as_secs_f64() * 1000.0 / SMOOTH_DABS as f64;
 
         let push_rect = bbox_push.expect("30 push dabs produce a non-empty bbox");
         let mut dst_preview = src.clone_cow();
@@ -747,6 +764,7 @@ fn liquify_a4_bench() {
 
         println!("liquify_a4_bench A4 {W}x{H} size={size}");
         println!("  apply_liquify_dab ms/dab: {push_ms_per_dab:.4}");
+        println!("  apply_liquify_dab Smooth ms/dab (smooth_ms/dab): {smooth_ms_per_dab:.4}");
         println!(
             "  resample_rect Bilinear (ms sobre a bbox coalescida do traço): {bilinear_ms:.4} (bbox={push_rect:?})"
         );
@@ -920,4 +938,162 @@ fn liquify_pressure_modulates_strength_and_size() {
         count_nonzero(&z_low),
         count_nonzero(&z_high)
     );
+}
+
+#[test]
+fn reconstruct_on_empty_field_is_noop_without_allocation() {
+    for new_eng_strength in [30.0f32, 70.0, 100.0] {
+        let mut field = DisplacementField::new(512, 512);
+        let p = LiquifyParams {
+            mode: LiquifyMode::Reconstruct,
+            size: 120.0,
+            strength: new_eng_strength,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_liquify_dab(&mut field, &p, [250.0, 250.0], [0.0, 0.0], 1.0),
+            None
+        );
+        assert_eq!(field.tile_count(), 0);
+        assert_eq!(field.allocated_bytes(), 0);
+    }
+}
+
+#[test]
+fn smooth_windowed_jacobi_matches_full_convolution_reference() {
+    use super::field::{radial_falloff, FIELD_CELL_SIZE};
+
+    for center in [[28.0f32, 36.0], [160.0, 170.0]] {
+        // Non-uniform seed field from Push dabs so every node differs.
+        let mut before = DisplacementField::new(320, 320);
+        let push = LiquifyParams {
+            mode: LiquifyMode::Push,
+            size: 80.0,
+            strength: 90.0,
+            hardness: 40.0,
+            ..Default::default()
+        };
+        for (dx, dy, ddx, ddy) in [(0.0f32, 0.0f32, 14.0f32, 5.0f32), (8.0, -6.0, -11.0, 9.0)] {
+            apply_liquify_dab(
+                &mut before,
+                &push,
+                [center[0] + dx, center[1] + dy],
+                [ddx, ddy],
+                1.0,
+            );
+        }
+        let mut after = before.clone();
+
+        let size_p = LiquifyParams {
+            mode: LiquifyMode::Smooth,
+            size: 80.0,
+            strength: 70.0,
+            hardness: 50.0,
+            ..Default::default()
+        };
+        let radius = (size_p.effective_size(1.0) * 0.5).max(0.5);
+        let cell = FIELD_CELL_SIZE as f32;
+        let (gw, gh) = before.grid_dims();
+        let gx_a = (((center[0] - radius) / cell).floor() as i32 - 1).clamp(0, gw as i32);
+        let gx_b = (((center[0] + radius) / cell).ceil() as i32 + 2).clamp(0, gw as i32);
+        let gy_a = (((center[1] - radius) / cell).floor() as i32 - 1).clamp(0, gh as i32);
+        let gy_b = (((center[1] + radius) / cell).ceil() as i32 + 2).clamp(0, gh as i32);
+        let bw = (gx_b - gx_a) as usize;
+        let bh = (gy_b - gy_a) as usize;
+
+        // Independent full-window reference: 8 full copy ping-pong separable passes.
+        let halo = 18i32;
+        let sgx0 = gx_a - halo;
+        let sgy0 = gy_a - halo;
+        let sw = (gx_b + halo - sgx0) as usize;
+        let sh = (gy_b + halo - sgy0) as usize;
+        let mut ref_nodes = vec![[0.0f32; 2]; sw * sh];
+        before.fill_node_window(sgx0, sgy0, sw, sh, &mut ref_nodes);
+        let mut cur = ref_nodes;
+        let r = 2usize;
+        for _ in 0..8 {
+            let mut horiz = cur.clone();
+            for y in 0..sh {
+                for x in r..sw - r {
+                    let i = y * sw + x;
+                    let sum = [
+                        cur[i - 2][0]
+                            + 4.0 * cur[i - 1][0]
+                            + 6.0 * cur[i][0]
+                            + 4.0 * cur[i + 1][0]
+                            + cur[i + 2][0],
+                        cur[i - 2][1]
+                            + 4.0 * cur[i - 1][1]
+                            + 6.0 * cur[i][1]
+                            + 4.0 * cur[i + 1][1]
+                            + cur[i + 2][1],
+                    ];
+                    horiz[i] = [sum[0] * 0.0625, sum[1] * 0.0625];
+                }
+            }
+            let mut next = horiz.clone();
+            for y in r..sh - r {
+                for x in 0..sw {
+                    let i = y * sw + x;
+                    let sum = [
+                        horiz[i - 2 * sw][0]
+                            + 4.0 * horiz[i - sw][0]
+                            + 6.0 * horiz[i][0]
+                            + 4.0 * horiz[i + sw][0]
+                            + horiz[i + 2 * sw][0],
+                        horiz[i - 2 * sw][1]
+                            + 4.0 * horiz[i - sw][1]
+                            + 6.0 * horiz[i][1]
+                            + 4.0 * horiz[i + sw][1]
+                            + horiz[i + 2 * sw][1],
+                    ];
+                    next[i] = [sum[0] * 0.0625, sum[1] * 0.0625];
+                }
+            }
+            cur = next;
+        }
+
+        let dab_ret = apply_liquify_dab(&mut after, &size_p, center, [0.0, 0.0], 1.0);
+        assert!(dab_ret.is_some());
+        let s_ref = size_p.effective_strength(1.0);
+        let mut max_diff = 0.0f32;
+        let mut exact_bits = 0usize;
+        let mut checked = 0usize;
+        for ly in 0..bh {
+            for lx in 0..bw {
+                let gx = gx_a + lx as i32;
+                let gy = gy_a + ly as i32;
+                let px = (gx * FIELD_CELL_SIZE as i32) as f32;
+                let py = (gy * FIELD_CELL_SIZE as i32) as f32;
+                let dist = ((px - center[0]).powi(2) + (py - center[1]).powi(2)).sqrt() / radius;
+                let w = radial_falloff(dist, size_p.hardness);
+                let old = before.node(gx as usize, gy as usize);
+                let got = after.node(gx as usize, gy as usize);
+                assert!(got[0].is_finite() && got[1].is_finite());
+                if w <= 0.0 {
+                    assert_eq!(got, old);
+                    continue;
+                }
+                let si = ((gy - sgy0) as usize) * sw + (gx - sgx0) as usize;
+                let sm = cur[si];
+                let a = (s_ref * w).clamp(0.0, 1.0);
+                let exp = [old[0] + (sm[0] - old[0]) * a, old[1] + (sm[1] - old[1]) * a];
+                let d = (got[0] - exp[0]).abs().max((got[1] - exp[1]).abs());
+                max_diff = max_diff.max(d);
+                if got[0].to_bits() == exp[0].to_bits() && got[1].to_bits() == exp[1].to_bits() {
+                    exact_bits += 1;
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "enough interior nodes checked ({checked})");
+        assert!(
+            max_diff < 1e-6,
+            "center={center:?} Smooth windowed vs full reference max_diff={max_diff} (exact bits {exact_bits}/{checked})"
+        );
+        assert_eq!(
+            exact_bits, checked,
+            "windowed Jacobi writes identical float sequence on read region"
+        );
+    }
 }

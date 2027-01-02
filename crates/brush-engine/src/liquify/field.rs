@@ -394,7 +394,7 @@ pub fn apply_liquify_dab(
     {
         return None;
     }
-    if mode == LiquifyMode::Smooth && field.is_empty() {
+    if matches!(mode, LiquifyMode::Smooth | LiquifyMode::Reconstruct) && field.is_empty() {
         return None;
     }
 
@@ -461,45 +461,59 @@ pub fn apply_liquify_dab(
     };
 
     let smoothed_snap = if mode == LiquifyMode::Smooth {
-        // 8 Jacobi ping-pong passes of the separable binomial [1,4,6,4,1]/16
-        // kernel (reach 2 cells per pass). Snapshot halo >= 4*2 + 2 = 10 cells
-        // keeps every evaluated node far from clamped buffer borders.
+        // SMOOTH_JACOBI_ITERS Jacobi ping-pong passes of the separable binomial
+        // [1,4,6,4,1]/16 kernel (reach SMOOTH_KERNEL_REACH cells per pass).
+        // Snapshot halo >= SMOOTH_JACOBI_ITERS * SMOOTH_KERNEL_REACH + 2 cells
+        // (= 18 cells with 8 passes and reach 2) keeps every read inside computed
+        // interiors and away from clamped buffer borders. Two scratch buffers and
+        // zero full-buffer copies: each pass writes only the window still feeding
+        // the caller's [margin, sw - margin) x [margin, sh - margin) read region.
         let mut cur = snap.nodes.clone();
-        let mut horiz = vec![[0.0f32; 2]; sw * sh];
-        let mut next = vec![[0.0f32; 2]; sw * sh];
-        let r = SMOOTH_KERNEL_REACH as usize;
-        for _ in 0..SMOOTH_JACOBI_ITERS {
-            horiz.copy_from_slice(&cur);
-            for y in 0..sh {
-                let row = y * sw;
-                for (x_off, out) in horiz[row + r..row + sw - r].iter_mut().enumerate() {
-                    let x = row + r + x_off;
-                    let k0 = cur[x - 2];
-                    let k1 = cur[x - 1];
-                    let k2 = cur[x];
-                    let k3 = cur[x + 1];
-                    let k4 = cur[x + 2];
-                    for c in 0..2 {
-                        out[c] = (k0[c] + 4.0 * k1[c] + 6.0 * k2[c] + 4.0 * k3[c] + k4[c]) * 0.0625;
-                    }
+        let mut tmp = vec![[0.0f32; 2]; sw * sh];
+        let r = SMOOTH_KERNEL_REACH;
+        let sw_i = sw as i32;
+        let sh_i = sh as i32;
+        for k in 0..SMOOTH_JACOBI_ITERS {
+            let rem = ((SMOOTH_JACOBI_ITERS - 1 - k) as i32) * r;
+            let (vx0, vx1) = ((margin - rem) as usize, (sw_i - margin + rem) as usize);
+            let (vy0, vy1) = ((margin - rem) as usize, (sh_i - margin + rem) as usize);
+            // Horizontal window: columns read by the vertical pass below, rows
+            // expanded by `r` so vertical `y +- r` taps stay in written cells.
+            let hy0 = (margin - rem - r) as usize;
+            let hy1 = (sh_i - margin + rem + r) as usize;
+
+            let n = vx1 - vx0;
+            for y in hy0..hy1 {
+                let x0 = y * sw + vx0;
+                let (k0, out) = (&cur[x0 - 2..x0 - 2 + n], &mut tmp[x0..x0 + n]);
+                let (k1, k2) = (&cur[x0 - 1..x0 - 1 + n], &cur[x0..x0 + n]);
+                let (k3, k4) = (&cur[x0 + 1..x0 + 1 + n], &cur[x0 + 2..x0 + 2 + n]);
+                for i in 0..n {
+                    out[i] = [
+                        (k0[i][0] + 4.0 * k1[i][0] + 6.0 * k2[i][0] + 4.0 * k3[i][0] + k4[i][0])
+                            * 0.0625,
+                        (k0[i][1] + 4.0 * k1[i][1] + 6.0 * k2[i][1] + 4.0 * k3[i][1] + k4[i][1])
+                            * 0.0625,
+                    ];
                 }
             }
-            next.copy_from_slice(&horiz);
-            for y in r..sh - r {
-                let row = y * sw;
-                for (x_off, out) in next[row..row + sw].iter_mut().enumerate() {
-                    let x = row + x_off;
-                    let k0 = horiz[x - 2 * sw];
-                    let k1 = horiz[x - sw];
-                    let k2 = horiz[x];
-                    let k3 = horiz[x + sw];
-                    let k4 = horiz[x + 2 * sw];
-                    for c in 0..2 {
-                        out[c] = (k0[c] + 4.0 * k1[c] + 6.0 * k2[c] + 4.0 * k3[c] + k4[c]) * 0.0625;
-                    }
+            for y in vy0..vy1 {
+                let x0 = y * sw + vx0;
+                let out = &mut cur[x0..x0 + n];
+                let k0 = &tmp[x0 - 2 * sw..x0 - 2 * sw + n];
+                let k1 = &tmp[x0 - sw..x0 - sw + n];
+                let k2 = &tmp[x0..x0 + n];
+                let k3 = &tmp[x0 + sw..x0 + sw + n];
+                let k4 = &tmp[x0 + 2 * sw..x0 + 2 * sw + n];
+                for i in 0..n {
+                    out[i] = [
+                        (k0[i][0] + 4.0 * k1[i][0] + 6.0 * k2[i][0] + 4.0 * k3[i][0] + k4[i][0])
+                            * 0.0625,
+                        (k0[i][1] + 4.0 * k1[i][1] + 6.0 * k2[i][1] + 4.0 * k3[i][1] + k4[i][1])
+                            * 0.0625,
+                    ];
                 }
             }
-            std::mem::swap(&mut cur, &mut next);
         }
         Snapshot {
             gx0: snap.gx0,
