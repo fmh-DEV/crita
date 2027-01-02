@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use craft::behavior::CanvasView;
 use crita_brush_engine::{
     tip_outline, unit_circle_outline, BrushCompositeOp, BrushOutline, BrushType, GrayTile,
-    MaskType, Rgba, TipShape,
+    MaskType, OutlineTransform, Rgba, SensorInput, StrokeMetrics, TipShape,
 };
 
 use super::layers::layer_views_src;
@@ -42,12 +42,56 @@ pub(crate) enum BrushOutlineKey {
     },
 }
 
+/// Port of Krita's `PositionHistory` (`libs/image/brushengine/kis_paintop_utils.h:113-155`)
+/// plus last-angle/locked-angle state for cursor `drawingAngle`. Coordinates are
+/// document positions (`view.to_doc(pointer)`).
+#[derive(Default)]
+pub(crate) struct PositionHistory {
+    pub first: [f64; 2],
+    pub second: [f64; 2],
+    pub initialized: bool,
+    pub last_angle: f64,
+    pub locked_angle: Option<f64>,
+}
+
+impl PositionHistory {
+    pub fn push(&mut self, pt: [f64; 2], zoom: f64) -> [f64; 2] {
+        if !self.initialized {
+            self.first = pt;
+            self.second = pt;
+            self.initialized = true;
+            return pt;
+        }
+        let threshold = 7.0 / zoom.max(1e-6);
+        let dist = (pt[0] - self.second[0])
+            .abs()
+            .min((pt[1] - self.second[1]).abs());
+        if dist >= threshold {
+            self.first = self.second;
+            self.second = pt;
+        }
+        self.first
+    }
+
+    /// `directionBetweenPoints(prev, pt, last_angle)` (`kis_algebra_2d.cpp:119-127`):
+    /// keeps `last_angle` when squared distance is below `1e-12`.
+    pub fn drawing_angle(&mut self, prev: [f64; 2], pt: [f64; 2]) -> f64 {
+        let dx = pt[0] - prev[0];
+        let dy = pt[1] - prev[1];
+        if dx * dx + dy * dy >= 1e-12 {
+            self.last_angle = dy.atan2(dx);
+        }
+        self.last_angle
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct BrushOutlineCache {
     key: Option<BrushOutlineKey>,
     bitmap_weak: Option<Weak<[u8]>>,
     outline: BrushOutline,
     compute_count: usize,
+    pub pos_history: PositionHistory,
 }
 
 impl BrushOutlineCache {
@@ -74,6 +118,23 @@ impl BrushOutlineCache {
             self.compute_count += 1;
         }
         &self.outline
+    }
+
+    fn update_pointer_history(
+        &mut self,
+        hovering: bool,
+        pt: [f64; 2],
+        zoom: f64,
+    ) -> (f64, Option<f64>) {
+        if hovering {
+            self.pos_history.locked_angle = None;
+        }
+        let prev = self.pos_history.push(pt, zoom);
+        let angle = self.pos_history.drawing_angle(prev, pt);
+        if !hovering && prev != pt && self.pos_history.locked_angle.is_none() {
+            self.pos_history.locked_angle = Some(angle);
+        }
+        (angle, self.pos_history.locked_angle)
     }
 
     #[cfg(test)]
@@ -161,13 +222,8 @@ impl CritaApp {
             return None;
         }
         let is_liquify = self.tools.engine_id == "deformbrush";
+        let hovering = self.stroke.is_none();
         let force_precise = (view.zoom * f64::from(ppp)) >= 2.0;
-        let radius_pts = (self.physical_brush_size() * 0.5 * view.zoom as f32).max(0.0);
-        let angle = if is_liquify {
-            0.0
-        } else {
-            self.tools.brush.tip.angle
-        };
         let key = self.brush_outline_key(force_precise);
         let bitmap = if matches!(key, BrushOutlineKey::Sampled { .. }) {
             Some(&self.tools.brush.sampled.bitmap)
@@ -181,6 +237,44 @@ impl CritaApp {
             BRUSH_CURSOR_RGB
         };
         let center = [pointer.x, pointer.y];
+        let doc_p = view.to_doc(pointer);
+        let pt = [doc_p.x, doc_p.y];
+
+        // Resolve dynamic transform BEFORE borrowing the silhouette cache mutably.
+        let transform = if is_liquify {
+            self.brush_outline_cache
+                .update_pointer_history(hovering, pt, view.zoom);
+            OutlineTransform::default()
+        } else {
+            let (drawing_angle, locked_angle) = self
+                .brush_outline_cache
+                .update_pointer_history(hovering, pt, view.zoom);
+            let sample = if !hovering {
+                self.stroke_sample
+                    .unwrap_or_else(|| self.sample(pt[0] as f32, pt[1] as f32))
+            } else {
+                let mut s = self.sample(pt[0] as f32, pt[1] as f32);
+                s.pressure = 1.0; // Krita PRESSURE_DEFAULT in hover
+                s
+            };
+            let max_pressure = if hovering { 0.0 } else { sample.pressure };
+            let input = SensorInput {
+                sample,
+                hovering,
+                max_pressure,
+                drawing_angle,
+                locked_angle,
+                stroke_length: 0.0,
+                dab_seq_no: 0,
+                fuzzy_dab: 0.5,
+                speed: 0.0,
+                stroke_time_ms: 0.0,
+            };
+            let metrics = StrokeMetrics::new(0);
+            crita_brush_engine::outline_transform(&self.tools.brush, &input, &metrics)
+        };
+        let radius_pts =
+            (self.physical_brush_size() * 0.5 * transform.size_scale * view.zoom as f32).max(0.0);
 
         let outline = self
             .brush_outline_cache
@@ -194,14 +288,14 @@ impl CritaApp {
 
         let mut segments = Vec::new();
         if 2.0 * radius_pts < MIN_DIAMETER_TRIGGER_PTS {
-            unit_circle_outline().write_line_segments(
+            unit_circle_outline().write_line_segments_transformed(
                 center,
                 0.5 * MIN_OUTLINE_DIAMETER_PTS,
-                0.0,
+                OutlineTransform::default(),
                 &mut segments,
             );
         } else {
-            outline.write_line_segments(center, radius_pts, angle, &mut segments);
+            outline.write_line_segments_transformed(center, radius_pts, transform, &mut segments);
         }
 
         let (min_x, min_y, max_x, max_y) = bounds_of_segments(&segments);

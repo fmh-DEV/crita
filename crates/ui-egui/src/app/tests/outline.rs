@@ -410,3 +410,358 @@ fn canvas_body_paints_contrast_outline_without_legacy_circles_and_sets_cursor_ic
         egui::CursorIcon::None
     );
 }
+
+mod dynamic {
+    use super::*;
+    use crate::app::outline::PositionHistory;
+    use crita_brush_engine::{
+        tip_outline, CurveOption, OutlineTransform, PenSample, SensorData, SensorId,
+    };
+    use std::f32::consts::{PI, TAU};
+
+    fn segment_angle(seg: &[[f32; 2]; 2]) -> f32 {
+        (seg[1][1] - seg[0][1]).atan2(seg[1][0] - seg[0][0])
+    }
+
+    fn angle_diff(a: f32, b: f32) -> f32 {
+        ((a - b + PI).rem_euclid(TAU)) - PI
+    }
+
+    fn active_opt(id: &str, sid: SensorId) -> CurveOption {
+        let mut s = SensorData::new(sid);
+        s.is_active = true;
+        CurveOption {
+            is_checked: true,
+            use_curve: true,
+            sensors: vec![s],
+            ..CurveOption::new(id)
+        }
+    }
+
+    fn pen_at(x: f32, y: f32, pressure: f32) -> PenSample {
+        PenSample {
+            pos: (x, y),
+            pressure,
+            ..PenSample::mouse(x, y)
+        }
+    }
+
+    #[test]
+    fn position_history_threshold_staircase_and_angle_hold() {
+        let mut ph = PositionHistory::default();
+        assert_eq!(ph.push([0.0, 0.0], 1.0), [0.0, 0.0]);
+        assert!(ph.initialized);
+        // min(|dx|, |dy|) < 7/zoom does not swap second.
+        assert_eq!(ph.push([6.0, 2.0], 1.0), [0.0, 0.0]);
+        assert_eq!(ph.second, [0.0, 0.0]);
+        assert_eq!(ph.push([8.0, 1.0], 1.0), [0.0, 0.0]);
+        assert_eq!(ph.second, [0.0, 0.0]);
+
+        // Diagonal above threshold updates first on next move and returns new first.
+        assert_eq!(ph.push([8.0, 8.0], 1.0), [0.0, 0.0]);
+        assert_eq!(ph.second, [8.0, 8.0]);
+        assert_eq!(ph.push([16.0, 16.0], 1.0), [8.0, 8.0]);
+        assert_eq!(ph.first, [8.0, 8.0]);
+        assert_eq!(ph.second, [16.0, 16.0]);
+
+        // zoom = 2 -> threshold = 3.5.
+        let mut phz = PositionHistory::default();
+        phz.push([0.0, 0.0], 2.0);
+        phz.push([4.0, 4.0], 2.0);
+        assert_eq!(phz.second, [4.0, 4.0]);
+
+        // 1-px staircase along x+y keeps anchor first and monotonic angle (no oscillation).
+        let mut st = PositionHistory::default();
+        st.push([0.0, 0.0], 1.0);
+        let pts = [
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [2.0, 1.0],
+            [2.0, 2.0],
+            [3.0, 2.0],
+            [3.0, 3.0],
+            [4.0, 3.0],
+            [4.0, 4.0],
+            [5.0, 4.0],
+            [5.0, 5.0],
+            [6.0, 5.0],
+            [6.0, 6.0],
+        ];
+        let mut angles = Vec::new();
+        for pt in pts {
+            let prev = st.push(pt, 1.0);
+            assert_eq!(
+                prev,
+                [0.0, 0.0],
+                "anchor held during sub-threshold staircase"
+            );
+            angles.push(st.drawing_angle(prev, pt));
+        }
+        let deltas: Vec<f64> = angles.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+        for (i, d) in deltas.iter().enumerate().skip(1) {
+            assert!(
+                *d <= deltas[i - 1] + 1e-12,
+                "angle oscillation not damped: {deltas:?}"
+            );
+        }
+        // Every exact diagonal point returns pi/4 with zero drift.
+        let pi64 = std::f64::consts::PI;
+        for idx in [1usize, 3, 5, 7, 9, 11] {
+            assert!((angles[idx] - pi64 / 4.0).abs() < 1e-12);
+        }
+        let max_after_seed = deltas[1..].iter().cloned().fold(0.0f64, f64::max);
+        eprintln!(
+            "staircase 1px angles deg: {:?}, damped deltas deg max after seed={:.3}",
+            angles
+                .iter()
+                .map(|a| (a.to_degrees() * 100.0).round() / 100.0)
+                .collect::<Vec<_>>(),
+            max_after_seed.to_degrees()
+        );
+
+        // Identical prev/pt keeps last_angle (< 1e-12 squared distance).
+        st.last_angle = 0.9;
+        let kept = st.drawing_angle([3.0, 3.0], [3.0, 3.0]);
+        assert!((kept - 0.9).abs() < 1e-12);
+    }
+
+    #[test]
+    fn plan_drawing_angle_rotates_right_down_diagonal_with_cache_fixed() {
+        let mut app = make_app();
+        app.tools.brush.size = 60.0;
+        app.tools.brush.tip.shape = TipShape::Rectangle;
+        app.tools.brush.tip.ratio = 0.3;
+        app.tools.brush.tip.angle = 0.0;
+        app.tools.brush.rotation_option = active_opt("Rotation", SensorId::DrawingAngle);
+
+        let view_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0));
+        let view = view_for(view_rect, 1.0);
+        let anchor = Pos2::new(150.0, 150.0);
+
+        let cases = [
+            ("right", Pos2::new(30.0, 0.0), 0.0f32),
+            ("down", Pos2::new(0.0, 30.0), PI / 2.0),
+            ("diagonal", Pos2::new(30.0, 30.0), PI / 4.0),
+        ];
+        let mut angles = Vec::new();
+        for (name, delta, expected_screen) in cases {
+            app.brush_outline_cache.pos_history = PositionHistory::default();
+            let p0 = app
+                .brush_outline_plan(&view, view_rect, anchor, 1.0)
+                .unwrap();
+            let count_after_prime = app.brush_outline_cache.compute_count();
+            let target = Pos2::new(anchor.x + delta.x, anchor.y + delta.y);
+            let p1 = app
+                .brush_outline_plan(&view, view_rect, target, 1.0)
+                .unwrap();
+            let a = segment_angle(&p1.segments[0]);
+            angles.push(a);
+            eprintln!(
+                "plan DrawingAngle {name}: segment_angle={a:.6} rad expected_screen={expected_screen:.6} first_p0_angle={:.4}",
+                segment_angle(&p0.segments[0])
+            );
+            assert!(
+                angle_diff(a, expected_screen).abs() < 2e-3,
+                "{name}: segment angle {a} != expected {expected_screen}"
+            );
+            assert_eq!(app.brush_outline_cache.compute_count(), count_after_prime);
+        }
+        assert!((angles[0] - angles[1]).abs() > 1.0);
+        assert_eq!(
+            app.brush_outline_cache.compute_count(),
+            1,
+            "silhouette cache computed once"
+        );
+    }
+
+    #[test]
+    fn barrel_and_pressure_rotation_hover_vs_stroke() {
+        let mut app = make_app();
+        app.tools.brush.size = 60.0;
+        app.tools.brush.tip.shape = TipShape::Rectangle;
+        app.tools.brush.tip.ratio = 0.3;
+        app.tools.brush.tip.angle = 0.0;
+
+        let view_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0));
+        let view = view_for(view_rect, 1.0);
+        let pt = Pos2::new(100.0, 100.0);
+
+        // Barrel Rotation sensor rotates in hover.
+        app.tools.brush.rotation_option = active_opt("Rotation", SensorId::Rotation);
+        *app.tablet.lock().unwrap() = Some(crita_input::TabletSample {
+            pressure: 1.0,
+            rotation: 0.0,
+            ..Default::default()
+        });
+        let b0 = app.brush_outline_plan(&view, view_rect, pt, 1.0).unwrap();
+        *app.tablet.lock().unwrap() = Some(crita_input::TabletSample {
+            pressure: 1.0,
+            rotation: 0.6,
+            ..Default::default()
+        });
+        let b1 = app.brush_outline_plan(&view, view_rect, pt, 1.0).unwrap();
+        let db = angle_diff(
+            segment_angle(&b0.segments[0]),
+            segment_angle(&b1.segments[0]),
+        )
+        .abs();
+        eprintln!("hover barrel Rotation segment angle delta = {db:.6} rad");
+        assert!(db > 0.2, "barrel Rotation must rotate outline in hover");
+
+        // Pressure scaling sensor does NOT rotate in hover, DOES during active stroke.
+        app.tools.brush.rotation_option = active_opt("Rotation", SensorId::Pressure);
+        *app.tablet.lock().unwrap() = Some(crita_input::TabletSample {
+            pressure: 0.2,
+            rotation: 0.0,
+            ..Default::default()
+        });
+        let h_low = app.brush_outline_plan(&view, view_rect, pt, 1.0).unwrap();
+        *app.tablet.lock().unwrap() = Some(crita_input::TabletSample {
+            pressure: 0.9,
+            rotation: 0.0,
+            ..Default::default()
+        });
+        let h_high = app.brush_outline_plan(&view, view_rect, pt, 1.0).unwrap();
+        let dh = angle_diff(
+            segment_angle(&h_low.segments[0]),
+            segment_angle(&h_high.segments[0]),
+        )
+        .abs();
+        assert!(
+            dh < 1e-5,
+            "Pressure must not rotate outline in hover: delta={dh}"
+        );
+
+        app.begin_stroke((pt.x, pt.y), 0.0);
+        assert!(app.stroke.is_some());
+        let s_low_s = {
+            let mut s = app.sample(pt.x, pt.y);
+            s.pressure = 0.2;
+            s
+        };
+        app.stroke_sample = Some(s_low_s);
+        let s_low = app.brush_outline_plan(&view, view_rect, pt, 1.0).unwrap();
+        let mut s_high_s = app.sample(pt.x, pt.y);
+        s_high_s.pressure = 0.9;
+        app.stroke_sample = Some(s_high_s);
+        let s_high = app.brush_outline_plan(&view, view_rect, pt, 1.0).unwrap();
+        let ds = angle_diff(
+            segment_angle(&s_low.segments[0]),
+            segment_angle(&s_high.segments[0]),
+        )
+        .abs();
+        eprintln!(
+            "hover Pressure rotation delta={dh:.6} rad vs active stroke Pressure rotation delta={ds:.6} rad"
+        );
+        assert!(
+            ds > 0.05,
+            "Pressure rotation sensor must rotate during active stroke: ds={ds}"
+        );
+    }
+
+    #[test]
+    fn size_pressure_hover_default_one_and_stroke_half_scale() {
+        let mut app = make_app();
+        app.tools.brush.size = 80.0;
+        app.tools.brush.tip.shape = TipShape::Circle;
+        app.tools.brush.tip.ratio = 1.0;
+        app.tools.brush.size_option = active_opt("Size", SensorId::Pressure);
+
+        let view_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 500.0));
+        let view = view_for(view_rect, 1.0);
+        let pt = Pos2::new(200.0, 200.0);
+
+        // Hover with tablet reporting pressure 0.0 -> hover overrides to PRESSURE_DEFAULT = 1.0.
+        *app.tablet.lock().unwrap() = Some(crita_input::TabletSample {
+            pressure: 0.0,
+            ..Default::default()
+        });
+        let hover_plan = app.brush_outline_plan(&view, view_rect, pt, 1.0).unwrap();
+        let (hw, hh) = plan_bbox(&hover_plan.segments);
+        let after_hover = app.brush_outline_cache.compute_count();
+        eprintln!("hover size with tablet pressure 0.0 -> outline bbox {hw:.3} x {hh:.3} pt (base diameter 80)");
+
+        app.begin_stroke((pt.x, pt.y), 0.0);
+        assert!(app.stroke.is_some());
+        app.stroke_sample = Some(pen_at(pt.x, pt.y, 1.0));
+        let full = app.brush_outline_plan(&view, view_rect, pt, 1.0).unwrap();
+        let (fw, fh) = plan_bbox(&full.segments);
+        app.stroke_sample = Some(pen_at(pt.x, pt.y, 0.5));
+        let half = app.brush_outline_plan(&view, view_rect, pt, 1.0).unwrap();
+        let (sw, sh) = plan_bbox(&half.segments);
+        let ratio = sw / fw;
+        eprintln!(
+            "stroke Pressure size: p=1.0 bbox {fw:.3}x{fh:.3}, p=0.5 bbox {sw:.3}x{sh:.3}, ratio={ratio:.6}"
+        );
+
+        assert!(
+            hw > 60.0 && hh > 60.0,
+            "hover must keep full size (not collapse to 1 pt)"
+        );
+        assert!(
+            (hw - fw).abs() < 1.0,
+            "hover full size matches p=1.0 stroke size"
+        );
+        assert!(
+            (ratio - 0.5).abs() < 0.02,
+            "p=0.5 must scale radius to ~50%: ratio={ratio}"
+        );
+        assert_eq!(
+            app.brush_outline_cache.compute_count(),
+            after_hover,
+            "size/pressure changes never invalidate silhouette cache"
+        );
+    }
+
+    #[test]
+    fn mirror_option_reflects_vertices_after_rotation() {
+        let mut app = make_app();
+        app.tools.brush.size = 50.0;
+        app.tools.brush.tip.shape = TipShape::Rectangle;
+        app.tools.brush.tip.ratio = 0.4;
+        app.tools.brush.tip.angle = 0.35;
+        app.tools.brush.rotation_option.is_checked = false;
+        app.tools.brush.mirror_option.option.is_checked = true;
+        app.tools.brush.mirror_option.enable_horizontal = true;
+        app.tools.brush.mirror_option.enable_vertical = false;
+        app.tools.brush.mirror_option.option.use_curve = false;
+        app.tools.brush.mirror_option.option.strength = 1.0;
+
+        let view_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 500.0));
+        let view = view_for(view_rect, 1.0);
+        let center = Pos2::new(200.0, 210.0);
+        let plan = app
+            .brush_outline_plan(&view, view_rect, center, 1.0)
+            .unwrap();
+
+        let outline = tip_outline(&app.tools.brush, false);
+        let mut expected = Vec::new();
+        outline.write_line_segments_transformed(
+            [center.x, center.y],
+            app.physical_brush_size() * 0.5 * view.zoom as f32,
+            OutlineTransform {
+                size_scale: 1.0,
+                rotation: 0.35,
+                mirror_h: true,
+                mirror_v: false,
+            },
+            &mut expected,
+        );
+        assert_eq!(plan.segments.len(), expected.len());
+        for (got, exp) in plan.segments.iter().zip(&expected) {
+            for k in 0..2 {
+                assert!(
+                    (got[k][0] - exp[k][0]).abs() < 1e-4 && (got[k][1] - exp[k][1]).abs() < 1e-4,
+                    "mirror post-rotation mismatch: {got:?} vs {exp:?}"
+                );
+            }
+        }
+
+        // Also verify mirror-off differs from mirror-on.
+        app.tools.brush.mirror_option.option.is_checked = false;
+        let unmirrored = app
+            .brush_outline_plan(&view, view_rect, center, 1.0)
+            .unwrap();
+        assert_ne!(plan.segments[0], unmirrored.segments[0]);
+    }
+}
