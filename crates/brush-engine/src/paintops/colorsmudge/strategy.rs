@@ -1,5 +1,6 @@
-//! Faithful port of the Krita 6.0.2.1 Color Smudge core
-//! (`KisColorSmudgeStrategyBase.cpp` / `Mask.cpp` / `MaskLegacy.cpp` /
+//! Dab strategies of Color Smudge (`Mask`, `MaskLegacy`, `Lightness`, `Stamp`)
+//! ported from `KisColorSmudgeOp` (Krita 6.0.2.1 faithful core:
+//! `KisColorSmudgeStrategyBase.cpp` / `Mask.cpp` / `MaskLegacy.cpp` /
 //! `KisColorSmudgeSampleUtils.h`): Legacy vs NewEngine, Smearing vs Dulling,
 //! `smear_alpha` (COPY/OVER), `SmudgeRadius` blow-rect sampling, and optional
 //! K-M / PBM ink mixing.
@@ -805,7 +806,7 @@ pub fn sample_dulling_color<S: ?Sized + Surface>(
 }
 
 /// Per-dab inputs and per-stroke scratch for [`paint_krita_dab`].
-pub(super) struct KritaDabCtx<'a> {
+pub(super) struct SmudgeDabCtx<'a> {
     /// Full decoded preset (`PixelBrushParams`): real brush tip (`Auto` or a
     /// sampled `.gbr`/`.gih`/`.png`) plus `ratio`/`rotation`/`softness`/`mirror`/
     /// `scatter`/`size` dynamics. `None` = legacy circular mask.
@@ -844,7 +845,7 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
     x: f32,
     y: f32,
     pressure: f32,
-    ctx: &mut KritaDabCtx<'_>,
+    ctx: &mut SmudgeDabCtx<'_>,
 ) {
     // Resolve this dab's center/opacity/mask. With `base` the real brush tip and
     // the pixel dynamics are evaluated per dab (Krita: `paintAt` applies the
@@ -1297,7 +1298,7 @@ pub(super) fn paint_dab_dispatch<S: ?Sized + Surface>(
     x: f32,
     y: f32,
     pressure: f32,
-    ctx: &mut KritaDabCtx<'_>,
+    ctx: &mut SmudgeDabCtx<'_>,
     scratch: &mut LightnessScratch<'_>,
 ) {
     let app = ctx

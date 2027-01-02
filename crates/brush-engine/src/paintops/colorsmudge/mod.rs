@@ -1,10 +1,10 @@
 //! Color Smudge — modular port of Krita 6.0.2.1 `KisColorSmudgeOp` (see
-//! `krita.rs` for the faithful core). The legacy seed (`params.krita_engine =
+//! `strategy.rs` for the faithful core). The legacy seed (`params.krita_engine =
 //! false`) is preserved bit-for-bit for `tests/golden/stroke.ppm` until CS3.
 
-pub mod krita;
 mod overlay;
 mod params;
+pub mod strategy;
 
 pub use overlay::OverlayProjectionProvider;
 pub use params::{ColorSmudgeCurves, ColorSmudgeParams, PaintThicknessMode, SmudgeMode};
@@ -47,8 +47,8 @@ struct ColorSmudgeState {
     /// color-only state. Empty `BTreeMap`s allocate zero heap bytes; only
     /// tiles actually touched by a LightnessMap brush are allocated, and
     /// `reset_stroke` drops every box immediately.
-    heightmap_buf: krita::SparseTileSurface,
-    color_only_buf: krita::SparseTileSurface,
+    heightmap_buf: strategy::SparseTileSurface,
+    color_only_buf: strategy::SparseTileSurface,
     light_color_rect: Vec<Rgba>,
     light_height_rect: Vec<Rgba>,
     /// Projection overlay scratch for `OverlayMode` (`m_imageOverlayDevice`):
@@ -70,8 +70,8 @@ impl Default for ColorSmudgeState {
             mask_buf: Vec::new(),
             eff_buf: Vec::new(),
             tex_offset: None,
-            heightmap_buf: krita::SparseTileSurface::default(),
-            color_only_buf: krita::SparseTileSurface::default(),
+            heightmap_buf: strategy::SparseTileSurface::default(),
+            color_only_buf: strategy::SparseTileSurface::default(),
             light_color_rect: Vec::new(),
             light_height_rect: Vec::new(),
             overlay_buf: None,
@@ -289,7 +289,7 @@ impl ColorSmudgeBrush {
                 ..
             } = &mut self.state;
             let input = metrics.register_dab(&sample);
-            let mut ctx = krita::KritaDabCtx {
+            let mut ctx = strategy::SmudgeDabCtx {
                 base: self.tip_base.as_deref(),
                 curves: self.curves.as_deref(),
                 input,
@@ -301,14 +301,14 @@ impl ColorSmudgeBrush {
                 tex_offset: &mut *tex_offset,
                 overlay_buf: overlay_buf.as_mut(),
             };
-            let mut scratch = krita::LightnessScratch {
+            let mut scratch = strategy::LightnessScratch {
                 heightmap: heightmap_buf,
                 color_only: color_only_buf,
                 last_pos,
                 color_rect: light_color_rect,
                 height_rect: light_height_rect,
             };
-            krita::paint_dab_dispatch(
+            strategy::paint_dab_dispatch(
                 &self.params,
                 surface,
                 x,
@@ -427,7 +427,7 @@ impl PaintOp for ColorSmudgeBrush {
                     ..*sample
                 };
                 let input = metrics.register_dab(&dab_sample);
-                let mut ctx = krita::KritaDabCtx {
+                let mut ctx = strategy::SmudgeDabCtx {
                     base,
                     curves,
                     input,
@@ -439,14 +439,14 @@ impl PaintOp for ColorSmudgeBrush {
                     tex_offset: &mut *tex_offset,
                     overlay_buf: overlay_buf.as_mut(),
                 };
-                let mut scratch = krita::LightnessScratch {
+                let mut scratch = strategy::LightnessScratch {
                     heightmap: heightmap_buf,
                     color_only: color_only_buf,
                     last_pos,
                     color_rect: light_color_rect,
                     height_rect: light_height_rect,
                 };
-                krita::paint_dab_dispatch(
+                strategy::paint_dab_dispatch(
                     &params,
                     surface,
                     dx,
@@ -555,7 +555,7 @@ mod tests {
             smear_alpha: true,
             ..Default::default()
         };
-        let r = krita::compute_rates(&p, 0.5, 0.6, 0.8);
+        let r = strategy::compute_rates(&p, 0.5, 0.6, 0.8);
         assert_eq!(r.final_opacity, 1.0);
         assert!(r.smear_copy);
         assert!(r.final_copy);
@@ -571,7 +571,7 @@ mod tests {
             smear_alpha: false,
             ..Default::default()
         };
-        let r_no_sa = krita::compute_rates(&p_no_sa, 0.5, 0.6, 0.8);
+        let r_no_sa = strategy::compute_rates(&p_no_sa, 0.5, 0.6, 0.8);
         assert!(!r_no_sa.smear_copy);
         assert!(r_no_sa.final_copy);
 
@@ -579,7 +579,7 @@ mod tests {
         p.use_new_engine = false;
         p.max_smudge_rate = 0.3;
         p.smear_alpha = false;
-        let r2 = krita::compute_rates(&p, 0.5, 0.6, 0.8);
+        let r2 = strategy::compute_rates(&p, 0.5, 0.6, 0.8);
         let max_color_rate = (1.0f32 - 0.3).max(0.2);
         assert!(r2.smear_copy);
         assert!(!r2.final_copy);
@@ -702,8 +702,8 @@ mod tests {
         }
         let mask = AutoBrushMask::new(2.0, 1.0);
         // Legacy (weighted = false) needs the 3.0 cap to blow past the blue block.
-        let avg1 = krita::sample_dulling_color(&canvas, 30, 30, &mask, 1.0, false);
-        let avg3 = krita::sample_dulling_color(&canvas, 30, 30, &mask, 3.0, false);
+        let avg1 = strategy::sample_dulling_color(&canvas, 30, 30, &mask, 1.0, false);
+        let avg3 = strategy::sample_dulling_color(&canvas, 30, 30, &mask, 3.0, false);
         assert!(
             avg1.b > avg1.r,
             "radius 1.0 deve predominar o bloco azul: {avg1:?}"
@@ -1041,7 +1041,7 @@ mod cs_curve_tests {
         } else {
             0.0
         };
-        let rates = krita::compute_rates(params, params.opacity, 0.0, cr);
+        let rates = strategy::compute_rates(params, params.opacity, 0.0, cr);
         (cr, rates.color_rate_opacity)
     }
 

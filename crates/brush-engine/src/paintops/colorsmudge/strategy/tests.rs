@@ -1,4 +1,4 @@
-//! Unit tests extracted from `krita.rs` (mechanical move, unchanged bodies).
+//! Unit tests extracted from `strategy.rs` (mechanical move, unchanged bodies).
 
 use super::lightness::*;
 use super::*;
@@ -16,7 +16,7 @@ mod fusion_oracle_tests {
         x: f32,
         y: f32,
         pressure: f32,
-        ctx: &mut KritaDabCtx<'_>,
+        ctx: &mut SmudgeDabCtx<'_>,
     ) {
         let mut local_blend: Vec<Rgba> = Vec::new();
         // Resolve this dab's center/opacity/mask. With `base` the real brush tip and
@@ -466,7 +466,7 @@ mod fusion_oracle_tests {
                                 let input_new = metrics_new.register_dab(&pen);
                                 let input_ref = metrics_ref.register_dab(&pen);
 
-                                let mut ctx_new = KritaDabCtx {
+                                let mut ctx_new = SmudgeDabCtx {
                                     base: b_dyn.as_ref(),
                                     curves: None,
                                     input: input_new,
@@ -488,7 +488,7 @@ mod fusion_oracle_tests {
                                     &mut ctx_new,
                                 );
 
-                                let mut ctx_ref = KritaDabCtx {
+                                let mut ctx_ref = SmudgeDabCtx {
                                     base: b_dyn.as_ref(),
                                     curves: None,
                                     input: input_ref,
@@ -590,7 +590,7 @@ mod parallel_parity_tests {
         for &(x, y) in points {
             let pen = crate::PenSample::mouse(x, y);
             let input = metrics.register_dab(&pen);
-            let mut ctx = KritaDabCtx {
+            let mut ctx = SmudgeDabCtx {
                 base: Some(base),
                 curves: None,
                 input,
@@ -759,7 +759,7 @@ mod parallel_parity_tests {
         for &(x, y) in points {
             let pen = crate::PenSample::mouse(x, y);
             let input = metrics.register_dab(&pen);
-            let mut ctx = KritaDabCtx {
+            let mut ctx = SmudgeDabCtx {
                 base: Some(base),
                 curves: None,
                 input,
@@ -1027,7 +1027,7 @@ mod parallel_parity_tests {
                     let mut tex_offset = None;
                     for &(x, y) in &pts {
                         let input = metrics.register_dab(&crate::PenSample::mouse(x, y));
-                        let mut ctx = KritaDabCtx {
+                        let mut ctx = SmudgeDabCtx {
                             base: None,
                             curves: None,
                             input,
@@ -1052,7 +1052,7 @@ mod parallel_parity_tests {
                     let mut tex_offset = None;
                     for &(x, y) in &pts {
                         let input = metrics.register_dab(&crate::PenSample::mouse(x, y));
-                        let mut ctx = KritaDabCtx {
+                        let mut ctx = SmudgeDabCtx {
                             base: None,
                             curves: None,
                             input,
@@ -2090,7 +2090,7 @@ mod stamp_strategy_tests {
             let mut out_eff = Vec::new();
             for i in 0..2usize {
                 let input = metrics.register_dab(&crate::PenSample::mouse(100.0, 100.0));
-                let mut ctx = super::KritaDabCtx {
+                let mut ctx = super::SmudgeDabCtx {
                     base: Some(base),
                     curves: None,
                     input,

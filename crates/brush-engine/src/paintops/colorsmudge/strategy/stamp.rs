@@ -32,7 +32,7 @@ pub(super) fn paint_stamp_dab<S: ?Sized + Surface>(
     x: f32,
     y: f32,
     pressure: f32,
-    ctx: &mut KritaDabCtx<'_>,
+    ctx: &mut SmudgeDabCtx<'_>,
     last_pos: &mut Option<(f32, f32)>,
 ) {
     let Some(b) = ctx.base else {

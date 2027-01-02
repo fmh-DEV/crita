@@ -40,7 +40,7 @@ fn color_rate_silenced_for_pixel_reported_for_smudge() {
     // ColorRate scalar/curve semantics verified against live Krita 6.0.2.1:
     // - `ColorRateValue=0` + curve active (memileo 07 shape): `cs.color_rate=0`,
     //   `curves.color_rate.is_checked=true`, curve evaluates to 1.0 at p=1, and
-    //   `krita.rs` multiplies scalar × curve → eff_cr = 0 (matches Krita).
+    //   `strategy.rs` multiplies scalar × curve → eff_cr = 0 (matches Krita).
     // - `ColorRateValue=1` + `UseCurve=false` (23_i_wet_paint real XML): scalar 1
     //   is preserved and curve `size_like_value` with use_curve=false is 1.
     // - `PressureColorRate=false` (blender puro): `cs.color_rate` forced to 0 and

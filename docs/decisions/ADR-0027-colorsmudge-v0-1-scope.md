@@ -58,7 +58,7 @@ texture Lightness/Gradient — see the updated bullets and final follow-up):
   (`useNewEngine=false`) via `krita_engine = true` for `ALPHAMASK` tips.
 - `StrategyLightness` (`brushApplication = LightnessMap`) via heightmap stroke
   state + `PaintThickness` (ported after v0.1; `KisColorSmudgeStrategyLightness.cpp`
-  math in `krita.rs`).
+  math in `strategy.rs`).
   Measured against clean-session Krita on 500x320 single-line fg-blue strokes
   (Crita BEFORE = Mask fallback, AFTER = StrategyLightness): `memileo 01` full-canvas
   RGB MAE 0.00998 -> 0.01241 (coverage ratio 0.9994 -> 0.9811), `memileo 09` 0.02421 ->
@@ -132,12 +132,12 @@ texture Lightness/Gradient — see the updated bullets and final follow-up):
   fg `(30,80,220)` at `cr = 0.28`), `heightmap = (r=134/255=0.52549, a=1.0)` and
   projection `[0.97287, 0.97890, 0.99578]`. The formula in
   `KoColorSpacePreserveLightnessUtils.h:99-112` (`modulateLightnessByGrayBrushRGB`)
-  matches `krita.rs`; earlier `co 0.9667 -> proj 0.9705` brightening was comparing
+  matches `strategy.rs`; earlier `co 0.9667 -> proj 0.9705` brightening was comparing
   nonlinear `f(mean(r), mean(a))` against `mean(f(r,a))`, plus pixels with `r > 0.5`.
   `compute_rates` also matches `KisColorSmudgeStrategyBase.cpp:146-170` (`cr²·op`,
   `sr·op`, `final_opacity=1`, `COMPOSITE_COPY`), with `m01` effective `sr = 0.9007`
   at pressure 1.0 from its `SmudgeRatecommonCurve` (`PressureSmudgeRate = true`).
-- **Proven mismatch fixed in `paint_lightness_dab` (`krita.rs` only):** for `.gih`
+- **Proven mismatch fixed in `paint_lightness_dab` (`strategy.rs` only):** for `.gih`
   hoses (`KisImageBrushesPipe`), Krita's `selectPre` (`libs/brush/kis_imagepipe_brush.cpp:43-52`)
   computes Angular cell `int(normalizeAngle(drawingAngle + M_PI_2 + M_PI_4) / (2π) * rank)`
   and Pressure cell `int(pressure * (rank - 1) + 0.5)` (`kis_pipebrush_parasite.cpp:104-122`
@@ -555,7 +555,7 @@ texture Lightness/Gradient — see the updated bullets and final follow-up):
     `apply_texture_with_mode(texture, mode, msk, t, strength)`; Pixel's
     `apply_texture` passes `texture.mode` so Pixel math and its
     `Lightness`/`Gradient` RGB recolouring (`pixel/dab.rs`) are 100% unchanged.
-  - `colorsmudge/krita.rs`: `cs_texture_mode` maps `Lightness | Gradient` to
+  - `colorsmudge/strategy.rs`: `cs_texture_mode` maps `Lightness | Gradient` to
     `TexturingMode::Subtract` for ColorSmudge only, and `fill_active_row` (shared
     by `paint_krita_dab`, `paint_lightness_dab` and `paint_stamp_dab` Step 3
     coverage/`eff`) calls `apply_texture_with_mode` with that mode. Existing
@@ -575,7 +575,7 @@ texture Lightness/Gradient — see the updated bullets and final follow-up):
     `unsupported_fields` and **no** texture warning (unit test asserts both empty
     with a resolvable pattern). Updated the old importer test that asserted the
     warning.
-  - Unit tests (`krita.rs` `texture_mode_coercion_tests`):
+  - Unit tests (`strategy.rs` `texture_mode_coercion_tests`):
     - `Lightness` and `Gradient` render **bit-for-bit identical** `Image.data` to
       explicit `Subtract` on all four strategies (Mask, MaskLegacy, ColorImage
       Stamp, LightnessMap), for both `ColorMixMode::None` and `Spectral`, and with

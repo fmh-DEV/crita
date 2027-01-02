@@ -576,7 +576,7 @@ pub(super) fn paint_lightness_dab<S: ?Sized + Surface>(
     x: f32,
     y: f32,
     pressure: f32,
-    ctx: &mut KritaDabCtx<'_>,
+    ctx: &mut SmudgeDabCtx<'_>,
     scratch: &mut LightnessScratch<'_>,
 ) {
     let last_pos = &mut *scratch.last_pos;

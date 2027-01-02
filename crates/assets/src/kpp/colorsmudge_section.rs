@@ -7,12 +7,12 @@
 //! `KisColorSmudgeOp`'s constructor (`plugins/paintops/colorsmudge/kis_colorsmudgeop.cpp:81-110`)
 //! picks one of four strategies from `brushApplication` and `useNewEngine`:
 //!
-//! - `LIGHTNESSMAP` → `KisColorSmudgeStrategyLightness` (heightmap-based; **ported** in `krita.rs`).
-//! - `useNewEngine && ALPHAMASK` → `KisColorSmudgeStrategyMask` (ported in `krita.rs`).
+//! - `LIGHTNESSMAP` → `KisColorSmudgeStrategyLightness` (heightmap-based; **ported** in `colorsmudge/strategy.rs`).
+//! - `useNewEngine && ALPHAMASK` → `KisColorSmudgeStrategyMask` (ported in `colorsmudge/strategy.rs`).
 //! - `IMAGESTAMP` (ColorImage) or `GRADIENTMAP` → `KisColorSmudgeStrategyStamp`
-//!   (ported in `krita.rs` via `paint_stamp_dab`).
+//!   (ported in `colorsmudge/strategy.rs` via `paint_stamp_dab`).
 //! - otherwise (`ALPHAMASK` with `useNewEngine=false`) →
-//!   `KisColorSmudgeStrategyMaskLegacy` (ported in `krita.rs` via `use_new_engine`).
+//!   `KisColorSmudgeStrategyMaskLegacy` (ported in `colorsmudge/strategy.rs` via `use_new_engine`).
 //!
 //! All four strategies are ported; `.kpp` tip gradients are never a preset key
 //! (`kis_brush.cpp:437-450`) — `GradientMap` uses the canvas `CurrentGradient`
@@ -58,7 +58,7 @@
 //! `PaintThickness*` / `PressurePaintThickness` keys are mapped below into
 //! `ColorSmudgeParams::paint_thickness`/`paint_thickness_mode` and
 //! `ColorSmudgeCurves::paint_thickness` (with curve strength normalized to 1.0
-//! so the scalar `PaintThicknessValue` is applied once in `krita.rs`).
+//! so the scalar `PaintThicknessValue` is applied once in `colorsmudge/strategy.rs`).
 
 use crita_brush_engine::{
     ColorSmudgeCurves, ColorSmudgeParams, PaintThicknessMode, PixelBrushParams, SmudgeMode,
@@ -132,7 +132,7 @@ pub(super) fn map_colorsmudge(
 
     // ColorRateValue (0..=1) scalar (Krita `strengthValue` of the ColorRate
     // option); ColorRate sensors/curves are mapped below with curve strength
-    // normalized to 1.0 so `krita.rs` applies this scalar exactly once. Live
+    // normalized to 1.0 so `colorsmudge/strategy.rs` applies this scalar exactly once. Live
     // Krita 6.0.2.1 check (black bg + white fg): `ColorRateValue=0` + non-zero
     // curve still deposits ~0 ink (`27_inkp_25`, `memileo 07`); `ColorRateValue=1`
     // + `UseCurve=false` deposits with `cr=1` (`23_i_wet_paint`).
