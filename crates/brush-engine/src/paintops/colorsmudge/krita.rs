@@ -5,7 +5,7 @@
 //! K-M / PBM ink mixing.
 
 use crate::color::spectral::SpectralColor;
-use crate::color::{mix_colors_stable, ColorMixMode, STABLE_MIX_EPS};
+use crate::color::{mix_colors, mix_colors_stable, ColorMixMode};
 use crate::composite::BrushCompositeOp;
 use crate::mask::AutoBrushMask;
 #[cfg(feature = "parallel")]
@@ -165,6 +165,11 @@ fn composite_over(dst: Rgba, src: Rgba, opacity: f32, mix_mode: ColorMixMode) ->
     }
 }
 
+/// Near-equal colour guard local to Color Smudge's `MixCache` (tighter than the
+/// Pixel brush's global `STABLE_MIX_EPS` so fine smudge gradients do not stick on
+/// ~0.8% plateaus). Exact/near-exact repeats within `1/1024` still return `dst`.
+const SMUDGE_MIX_EPS: f32 = 1.0 / 1024.0;
+
 /// Per-row 1-slot memo for active colour mixing (keyed by exact f32 bits).
 /// Only used for active modes (`Spectral`/`Pbm`); `None` delegates straight to
 /// `blend_rgb` so literal lerp math is never touched.
@@ -193,9 +198,9 @@ impl MixCache {
         if t <= 0.0 {
             return dst;
         }
-        if (dst[0] - src[0]).abs() <= STABLE_MIX_EPS
-            && (dst[1] - src[1]).abs() <= STABLE_MIX_EPS
-            && (dst[2] - src[2]).abs() <= STABLE_MIX_EPS
+        if (dst[0] - src[0]).abs() <= SMUDGE_MIX_EPS
+            && (dst[1] - src[1]).abs() <= SMUDGE_MIX_EPS
+            && (dst[2] - src[2]).abs() <= SMUDGE_MIX_EPS
         {
             return dst;
         }
@@ -207,7 +212,7 @@ impl MixCache {
         }
         let out = match (mode, pre) {
             (ColorMixMode::Spectral, Some(sp)) => sp.mix_dst(dst, t),
-            _ => mix_colors_stable(mode, dst, src, t),
+            _ => mix_colors(mode, dst, src, t),
         };
         self.valid = true;
         self.dst = db;
@@ -443,7 +448,10 @@ fn fill_active_row(
     }
 }
 
-/// One pixel of Step 3 final blit.
+/// One pixel of Step 3 final blit. Pigment mixing (K-M / PBM) happens only in
+/// Steps 1 and 2; Step 3 is Krita's linear alpha-masked blit of `blend` onto `cur`
+/// (`KisColorSmudgeStrategyBase.cpp:251-258`) with `ColorMixMode::None`, so the
+/// mask ramp never re-applies a spectral/PBM ring near the dab border.
 #[inline]
 fn step3_pixel(
     cur: Rgba,
@@ -451,7 +459,6 @@ fn step3_pixel(
     eff: f32,
     comp_op: Option<BrushCompositeOp>,
     p: &DabRowParams,
-    cache: &mut MixCache,
 ) -> Rgba {
     match comp_op {
         Some(op) if op != BrushCompositeOp::Normal => {
@@ -468,9 +475,23 @@ fn step3_pixel(
         }
         _ => {
             if p.rates.final_copy {
-                composite_copy_cached(cur, blend, eff, p.mix_mode, None, cache)
+                composite_copy_cached(
+                    cur,
+                    blend,
+                    eff,
+                    ColorMixMode::None,
+                    None,
+                    &mut MixCache::default(),
+                )
             } else {
-                composite_over_cached(cur, blend, eff, p.mix_mode, None, cache)
+                composite_over_cached(
+                    cur,
+                    blend,
+                    eff,
+                    ColorMixMode::None,
+                    None,
+                    &mut MixCache::default(),
+                )
             }
         }
     }
@@ -484,7 +505,6 @@ fn composite_active_row(
     eff_row: &[f32],
     dst_row: &mut [Rgba],
 ) {
-    let mut step3_cache = MixCache::default();
     for mx in 0..p.mw {
         let eff = eff_row[mx];
         if eff <= f32::EPSILON {
@@ -496,12 +516,12 @@ fn composite_active_row(
         }
         let cur = dst_row[dpx as usize];
         let blend = blend_row[mx];
-        dst_row[dpx as usize] = step3_pixel(cur, blend, eff, comp_op, p, &mut step3_cache);
+        dst_row[dpx as usize] = step3_pixel(cur, blend, eff, comp_op, p);
     }
 }
 
 /// Step 3 final masked blit for a whole target surface. Bit-exact serial and
-/// parallel (`rows_mut` row bands with per-row local `MixCache`); serial
+/// parallel (`rows_mut` row bands); serial
 /// `get`/`set_pixel` fallback for non-contiguous surfaces. Used to mirror
 /// Step 3 into the projection overlay in `OverlayMode` (`m_overlayPainter`),
 /// matching Krita's `KisColorSmudgeStrategyWithOverlay.cpp:62-70` and
@@ -568,7 +588,6 @@ fn step3_blit<S: ?Sized + Surface>(
             for r in 0..row_count {
                 let my = my_start + r;
                 let dpy = (dst_y0 + r) as i32;
-                let mut step3_cache = MixCache::default();
                 for mx in 0..mw {
                     let eff = eff_buf[my * mw + mx];
                     if eff <= f32::EPSILON {
@@ -580,7 +599,7 @@ fn step3_blit<S: ?Sized + Surface>(
                     }
                     let cur = target.get(dpx as usize, dpy as usize);
                     let blend = blend_buf[my * mw + mx];
-                    let out = step3_pixel(cur, blend, eff, comp_op, p, &mut step3_cache);
+                    let out = step3_pixel(cur, blend, eff, comp_op, p);
                     target.set_pixel(dpx as usize, dpy as usize, out);
                 }
             }
@@ -634,14 +653,12 @@ fn step3_blit_overlay(
                 let dst_sub = &mut tile[ly * tile_side + lx0..ly * tile_side + lx0 + count];
                 let blend_sub = &blend_buf[my * mw + mx0..my * mw + mx0 + count];
                 let eff_sub = &eff_buf[my * mw + mx0..my * mw + mx0 + count];
-                let mut step3_cache = MixCache::default();
                 for i in 0..count {
                     let eff = eff_sub[i];
                     if eff <= f32::EPSILON {
                         continue;
                     }
-                    dst_sub[i] =
-                        step3_pixel(dst_sub[i], blend_sub[i], eff, comp_op, p, &mut step3_cache);
+                    dst_sub[i] = step3_pixel(dst_sub[i], blend_sub[i], eff, comp_op, p);
                 }
             }
         },
@@ -1218,7 +1235,6 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                 for r in 0..row_count {
                     let my = my_start + r;
                     let dpy = (dst_y0 + r) as i32;
-                    let mut step3_cache = MixCache::default();
                     for mx in 0..mw {
                         let eff = ctx.eff_buf[my * mw + mx];
                         if eff <= f32::EPSILON {
@@ -1230,8 +1246,7 @@ pub(super) fn paint_krita_dab<S: ?Sized + Surface>(
                         }
                         let cur = surface.get(dpx as usize, dpy as usize);
                         let blend = ctx.blend_buf[my * mw + mx];
-                        let out =
-                            step3_pixel(cur, blend, eff, comp_op, &row_params, &mut step3_cache);
+                        let out = step3_pixel(cur, blend, eff, comp_op, &row_params);
                         surface.set_pixel(dpx as usize, dpy as usize, out);
                     }
                 }

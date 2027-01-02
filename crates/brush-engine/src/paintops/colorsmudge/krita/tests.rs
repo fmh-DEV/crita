@@ -147,6 +147,18 @@ mod fusion_oracle_tests {
             None => (params.smudge_rate, params.color_rate, params.smudge_radius),
         };
         let rates = compute_rates(params, opacity, eff_smudge_rate, eff_color_rate);
+        let cr_on = rates.color_rate_opacity > f32::EPSILON;
+        let color_spec = if cr_on && params.color_mix_mode == ColorMixMode::Spectral {
+            Some(SpectralColor::from_srgb([
+                params.color.r,
+                params.color.g,
+                params.color.b,
+            ]))
+        } else {
+            None
+        };
+        let mut step1_cache = MixCache::default();
+        let mut step2_cache = MixCache::default();
 
         local_blend.clear();
         local_blend.resize(mw * mh, Rgba::TRANSPARENT);
@@ -165,6 +177,14 @@ mod fusion_oracle_tests {
                 eff_smudge_radius,
                 params.use_new_engine,
             ))
+        } else {
+            None
+        };
+        let dull_spec = if params.mode == SmudgeMode::Dulling
+            && params.color_mix_mode == ColorMixMode::Spectral
+            && rates.dulling_rate_opacity > 0.0
+        {
+            dulling_avg.map(|c| SpectralColor::from_srgb([c.r, c.g, c.b]))
         } else {
             None
         };
@@ -188,24 +208,35 @@ mod fusion_oracle_tests {
                             Rgba::TRANSPARENT
                         };
                         if rates.smear_copy {
-                            composite_copy(
+                            composite_copy_cached(
                                 dst,
                                 src,
                                 rates.smear_rate_opacity,
                                 params.color_mix_mode,
+                                None,
+                                &mut step1_cache,
                             )
                         } else {
-                            composite_over(
+                            composite_over_cached(
                                 dst,
                                 src,
                                 rates.smear_rate_opacity,
                                 params.color_mix_mode,
+                                None,
+                                &mut step1_cache,
                             )
                         }
                     }
                     SmudgeMode::Dulling => {
                         let avg = dulling_avg.unwrap_or(Rgba::TRANSPARENT);
-                        composite_over(dst, avg, rates.dulling_rate_opacity, params.color_mix_mode)
+                        composite_over_cached(
+                            dst,
+                            avg,
+                            rates.dulling_rate_opacity,
+                            params.color_mix_mode,
+                            dull_spec.as_ref(),
+                            &mut step1_cache,
+                        )
                     }
                 };
                 local_blend[my * mw + mx] = blended;
@@ -215,11 +246,13 @@ mod fusion_oracle_tests {
         // ---- Step 2: color-rate pass (blend the brush colour into blend_buf) ----
         if rates.color_rate_opacity > f32::EPSILON {
             for px in local_blend.iter_mut() {
-                *px = composite_over(
+                *px = composite_over_cached(
                     *px,
                     params.color,
                     rates.color_rate_opacity,
                     params.color_mix_mode,
+                    color_spec.as_ref(),
+                    &mut step2_cache,
                 );
             }
         }
@@ -276,9 +309,9 @@ mod fusion_oracle_tests {
                     }
                     _ => {
                         if rates.final_copy {
-                            composite_copy(cur, blend, eff, params.color_mix_mode)
+                            composite_copy(cur, blend, eff, ColorMixMode::None)
                         } else {
-                            composite_over(cur, blend, eff, params.color_mix_mode)
+                            composite_over(cur, blend, eff, ColorMixMode::None)
                         }
                     }
                 };
@@ -3028,6 +3061,188 @@ mod lazy_overlay_provider_tests {
             assert_eq!(cur.get(w, 10), Rgba::TRANSPARENT);
             assert_eq!(cur.get(10, h), Rgba::TRANSPARENT);
             assert_eq!(cur.get(usize::MAX, usize::MAX), Rgba::TRANSPARENT);
+        }
+    }
+}
+
+#[test]
+fn step3_uses_linear_mask_ramp_with_spectral_and_pbm() {
+    let cur = Rgba::rgb(1.0, 1.0, 0.0);
+    let blend = Rgba::rgb(0.35, 1.0, 0.35);
+    for mix in [ColorMixMode::Spectral, ColorMixMode::Pbm] {
+        for final_copy in [true, false] {
+            let rp = DabRowParams {
+                mw: 1,
+                sw: 16,
+                sh: 16,
+                dst_left: 0,
+                dst_top: 0,
+                src_left: 0,
+                src_top: 0,
+                erasing: false,
+                cr_on: true,
+                mode: SmudgeMode::Smearing,
+                mix_mode: mix,
+                color: blend,
+                dulling_avg: None,
+                rates: SmudgeRates {
+                    smear_copy: true,
+                    final_copy,
+                    final_opacity: 1.0,
+                    smear_rate_opacity: 0.7,
+                    dulling_rate_opacity: 0.5,
+                    color_rate_opacity: 0.2,
+                },
+                color_spec: None,
+                dull_spec: None,
+            };
+            for eff in [0.0f32, 0.05, 0.10, 0.20, 0.50, 0.75, 1.0] {
+                for comp_op in [None, Some(BrushCompositeOp::Normal)] {
+                    let got = step3_pixel(cur, blend, eff, comp_op, &rp);
+                    let exp = [
+                        cur.r + (blend.r - cur.r) * eff,
+                        cur.g + (blend.g - cur.g) * eff,
+                        cur.b + (blend.b - cur.b) * eff,
+                    ];
+                    let maxdiff = (got.r - exp[0])
+                        .abs()
+                        .max((got.g - exp[1]).abs())
+                        .max((got.b - exp[2]).abs());
+                    assert!(
+                        maxdiff < 1e-6,
+                        "Step 3 must be linear mask ramp (mix={mix:?} final_copy={final_copy} eff={eff}): got {got:?}, exp {exp:?}, maxdiff={maxdiff}"
+                    );
+                    assert!(
+                        (got.a - 1.0).abs() < 1e-6,
+                        "opaque alpha preserved: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn colorsmudge_spectral_pbm_no_runaway_drift_200_dabs() {
+    use crate::paintops::colorsmudge::ColorSmudgeBrush;
+    use crate::paintops::PixelBrushParams;
+    use crate::surface::Image;
+    use crate::PaintOp;
+
+    let same_color_cases = [
+        ("black", [0.0f32, 0.0, 0.0]),
+        ("pure_blue", [0.0, 0.0, 1.0]),
+        ("dark_gray", [0.078, 0.078, 0.102]),
+    ];
+    for (label, bg) in same_color_cases {
+        for mix in [ColorMixMode::Spectral, ColorMixMode::Pbm] {
+            for smode in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
+                for new_eng in [true, false] {
+                    let col = Rgba::rgb(bg[0], bg[1], bg[2]);
+                    let mut img = Image::new(128, 128, col);
+                    let params = ColorSmudgeParams {
+                        krita_engine: true,
+                        use_new_engine: new_eng,
+                        mode: smode,
+                        smear_alpha: true,
+                        smudge_rate: 0.7,
+                        max_smudge_rate: 0.7,
+                        color_rate: 0.4,
+                        smudge_radius: 0.5,
+                        opacity: 1.0,
+                        size: 32.0,
+                        spacing: 0.1,
+                        color: col,
+                        color_mix_mode: mix,
+                        ..ColorSmudgeParams::default()
+                    };
+                    let base = PixelBrushParams {
+                        size: 32.0,
+                        spacing: 0.1,
+                        opacity: 1.0,
+                        color: col,
+                        color_mix_mode: mix,
+                        ..PixelBrushParams::default()
+                    };
+                    let mut b = ColorSmudgeBrush::new(params).with_base(Box::new(base));
+                    b.reset_stroke();
+                    for i in 0..200 {
+                        let x = if i % 2 == 0 { 56.0 } else { 64.0 };
+                        b.dab(&mut img, x, 64.0, 1.0);
+                    }
+                    let mut max_drift = 0.0f32;
+                    for y in 56..=72 {
+                        for x in 56..=72 {
+                            let p = img.get(x, y);
+                            assert!(p.r.is_finite() && p.g.is_finite() && p.b.is_finite());
+                            let d = (p.r - bg[0])
+                                .abs()
+                                .max((p.g - bg[1]).abs())
+                                .max((p.b - bg[2]).abs());
+                            max_drift = max_drift.max(d);
+                        }
+                    }
+                    assert!(
+                        max_drift <= 0.01,
+                        "{label} {mix:?} {smode:?} new={new_eng} drifted {max_drift} after 200 dabs"
+                    );
+                }
+            }
+        }
+    }
+
+    // Cyan over black: pigment converges toward cyan without runaway/overshoot.
+    for mix in [ColorMixMode::Spectral, ColorMixMode::Pbm] {
+        for smode in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
+            let col = Rgba::rgb(0.0, 1.0, 1.0);
+            let mut img = Image::new(128, 128, Rgba::rgb(0.0, 0.0, 0.0));
+            let params = ColorSmudgeParams {
+                krita_engine: true,
+                use_new_engine: true,
+                mode: smode,
+                smear_alpha: true,
+                smudge_rate: 0.7,
+                max_smudge_rate: 0.7,
+                color_rate: 0.4,
+                smudge_radius: 0.5,
+                opacity: 1.0,
+                size: 32.0,
+                spacing: 0.1,
+                color: col,
+                color_mix_mode: mix,
+                ..ColorSmudgeParams::default()
+            };
+            let base = PixelBrushParams {
+                size: 32.0,
+                spacing: 0.1,
+                opacity: 1.0,
+                color: col,
+                color_mix_mode: mix,
+                ..PixelBrushParams::default()
+            };
+            let mut b = ColorSmudgeBrush::new(params).with_base(Box::new(base));
+            b.reset_stroke();
+            let mut c150 = Rgba::TRANSPARENT;
+            for i in 0..200 {
+                let x = if i % 2 == 0 { 56.0 } else { 64.0 };
+                b.dab(&mut img, x, 64.0, 1.0);
+                if i == 149 {
+                    c150 = img.get(64, 64);
+                }
+            }
+            let p = img.get(64, 64);
+            assert!(
+                p.r.is_finite() && p.g.is_finite() && p.b.is_finite(),
+                "finite pixel: {p:?}"
+            );
+            assert!(
+                (0.0..=0.05).contains(&p.r) && (0.9..=1.0).contains(&p.g) && (0.9..=1.0).contains(&p.b),
+                "cyan over black stays in cyan gamut without runaway ({mix:?} {smode:?}): got {p:?}"
+            );
+            assert!(
+                p.r <= c150.r + 1e-5 && p.g >= c150.g - 1e-5 && p.b >= c150.b - 1e-5,
+                "late-stage mixing must converge or stay settled toward pure cyan (never run away) ({mix:?} {smode:?}, c150={c150:?} c200={p:?})"
+            );
         }
     }
 }

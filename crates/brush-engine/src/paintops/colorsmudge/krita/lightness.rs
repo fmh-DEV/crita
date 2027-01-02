@@ -895,7 +895,6 @@ pub(super) fn paint_lightness_dab<S: ?Sized + Surface>(
             if dpy < 0 || dpy >= sh {
                 return;
             }
-            let mut step3_cache = MixCache::default();
             for (mx, c_dst) in color_sub.iter_mut().enumerate() {
                 let eff = eff_row[mx];
                 if eff <= f32::EPSILON {
@@ -907,7 +906,7 @@ pub(super) fn paint_lightness_dab<S: ?Sized + Surface>(
                 }
                 let cur = *c_dst;
                 let blend = blend_row[mx];
-                *c_dst = step3_pixel(cur, blend, eff, comp_op, &row_params, &mut step3_cache);
+                *c_dst = step3_pixel(cur, blend, eff, comp_op, &row_params);
             }
         };
 
