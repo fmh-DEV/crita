@@ -99,30 +99,23 @@ impl CanvasTool for BrushTool<'_> {
         }
     }
 
-    fn paint(&self, draw: &craft::ui::primitives::Draw<'_>, cx: &ToolContext<'_>) {
+    fn cursor(&self, _cx: &ToolContext<'_>) -> craft::behavior::Cursor {
         if !matches!(self.app.tool, Tool::Brush | Tool::Eraser) {
-            return;
+            return craft::behavior::Cursor::System(craft::behavior::CursorIcon::Default);
         }
-        let (Some(pointer), Some(space)) = (cx.pointer.as_ref(), cx.space()) else {
-            return;
+        let icon = if self.app.document.active_layer().locked {
+            craft::behavior::CursorIcon::NotAllowed
+        } else {
+            craft::behavior::CursorIcon::None
         };
-        // Document = physical buffer: the brush's radius is `size × ppp / 2`
-        // physical px; `view.zoom` is points per document unit.
-        let radius = (self.app.physical_brush_size() * 0.5 * space.view.zoom as f32).max(0.5);
-        let circle = craft::ui::primitives::PaintShape::Circle(pointer.pos, radius);
-        draw.stroke(
-            &circle,
-            craft::ui::primitives::DataWidth::points(1.0),
-            craft::ui::style::DataColor::new(egui::Color32::from_rgba_unmultiplied(
-                255, 255, 255, 170,
-            )),
-        );
-        draw.stroke(
-            &craft::ui::primitives::PaintShape::Circle(pointer.pos, radius + 1.0),
-            craft::ui::primitives::DataWidth::points(1.0),
-            craft::ui::style::DataColor::new(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
-        );
+        craft::behavior::Cursor::System(icon)
     }
+
+    /// Cursor outline is painted after the canvas picture by `canvas_body`
+    /// (GPU outline callback or CPU contrast fallback), never before it: the old
+    /// white/black circles painted here were both covered by the picture and
+    /// replaced by Krita's contrast outline.
+    fn paint(&self, _draw: &craft::ui::primitives::Draw<'_>, _cx: &ToolContext<'_>) {}
 
     fn command_form(&self) -> ToolPath {
         ToolPath::Freehand("no keyboard path: a brush stroke is pointer only")

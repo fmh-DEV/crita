@@ -52,12 +52,48 @@ impl egui_wgpu::CallbackTrait for GpuCanvasCallback {
     }
 }
 
+struct OutlineCallback {
+    frame: crita_render_wgpu::GpuOutlineFrame,
+}
+
+impl egui_wgpu::CallbackTrait for OutlineCallback {
+    fn paint(
+        &self,
+        info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        _callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        // egui-wgpu resets the pass viewport to full surface between callbacks
+        // (`needs_reset`), so set this outline callback's exact viewport and clip.
+        let vp = info.viewport_in_pixels();
+        render_pass.set_viewport(
+            vp.left_px.max(0) as f32,
+            vp.top_px.max(0) as f32,
+            vp.width_px.max(0) as f32,
+            vp.height_px.max(0) as f32,
+            0.0,
+            1.0,
+        );
+        let ppp = info.pixels_per_point;
+        let clip_rect = info.clip_rect.intersect(info.viewport);
+        let tw = info.screen_size_px[0];
+        let th = info.screen_size_px[1];
+        let x0 = ((ppp * clip_rect.min.x).round().max(0.0) as u32).clamp(0, tw);
+        let y0 = ((ppp * clip_rect.min.y).round().max(0.0) as u32).clamp(0, th);
+        let x1 = ((ppp * clip_rect.max.x).round().max(0.0) as u32).clamp(x0, tw);
+        let y1 = ((ppp * clip_rect.max.y).round().max(0.0) as u32).clamp(y0, th);
+        render_pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        self.frame.draw(render_pass);
+    }
+}
+
 pub(crate) struct CanvasGpuState {
     device: Option<wgpu::Device>,
     queue: Option<wgpu::Queue>,
     target_format: wgpu::TextureFormat,
     pub(crate) enabled_env: bool,
     compositor: Option<GpuLayerCompositor>,
+    outline_renderer: Option<crita_render_wgpu::GpuOutlineRenderer>,
     pending_pixel_dirty: Option<DirtyRect>,
     pending_full_check: bool,
     pub(crate) cpu_stale: bool,
@@ -99,6 +135,7 @@ impl CanvasGpuState {
                 target_format: wgpu::TextureFormat::Bgra8Unorm,
                 enabled_env: false,
                 compositor: None,
+                outline_renderer: None,
                 pending_pixel_dirty: None,
                 pending_full_check: false,
                 cpu_stale: false,
@@ -115,12 +152,14 @@ impl CanvasGpuState {
         let queue = rs.queue.clone();
         let target_format = rs.target_format;
         let compositor = GpuLayerCompositor::new(&device, target_format);
+        let outline_renderer = crita_render_wgpu::GpuOutlineRenderer::new(&device);
         Self {
             device: Some(device),
             queue: Some(queue),
             target_format,
             enabled_env,
             compositor: Some(compositor),
+            outline_renderer: Some(outline_renderer),
             pending_pixel_dirty: None,
             pending_full_check: true,
             cpu_stale: false,
@@ -327,11 +366,13 @@ pub(crate) fn paint_gpu_canvas_display(
     doc: &Document,
     gpu: &mut CanvasGpuState,
     ppp: f32,
+    outline: Option<crita_render_wgpu::OutlineDrawData>,
 ) {
     let target_format = gpu.target_format();
     let Some(compositor) = gpu.compositor.as_mut() else {
         return;
     };
+    let mut outline_renderer = gpu.outline_renderer.as_mut();
     let (Some(device), Some(queue)) = (gpu.device.as_ref(), gpu.queue.as_ref()) else {
         return;
     };
@@ -366,6 +407,24 @@ pub(crate) fn paint_gpu_canvas_display(
                 let cb =
                     egui_wgpu::Callback::new_paint_callback(view.rect, GpuCanvasCallback { frame });
                 painter.painter.add(cb);
+            }
+            if let (Some(or), Some(data)) = (outline_renderer.as_deref_mut(), outline.as_ref()) {
+                let od = crita_render_wgpu::OutlineDrawData {
+                    vertices: data.vertices.clone(),
+                    color: data.color,
+                    viewport_rect: [
+                        view.rect.min.x,
+                        view.rect.min.y,
+                        view.rect.width(),
+                        view.rect.height(),
+                    ],
+                };
+                let o_frame = or.prepare_draw(device, queue, target_format, &od);
+                let o_cb = egui_wgpu::Callback::new_paint_callback(
+                    view.rect,
+                    OutlineCallback { frame: o_frame },
+                );
+                painter.painter.add(o_cb);
             }
         }),
     );

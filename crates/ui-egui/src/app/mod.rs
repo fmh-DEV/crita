@@ -10,6 +10,7 @@ mod dock;
 pub(crate) mod file_import;
 pub(crate) mod layers;
 mod liquify;
+pub(crate) mod outline;
 mod panels;
 mod state;
 mod stroke;

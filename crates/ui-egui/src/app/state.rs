@@ -169,6 +169,7 @@ pub struct CritaApp {
     /// Lazy CPU display mirror read by the non-GPU `CanvasSource` fallback and
     /// diagnostic dumps. Stays `None` (0 bytes) while the GPU compositor is active.
     pub(crate) canvas: Option<Image>,
+    pub(crate) brush_outline_cache: super::outline::BrushOutlineCache,
     /// Layer stack document (paint target is `active` layer; `canvas` above is the display mirror).
     pub(crate) document: crita_engine::Document,
     /// Grouped `.crita` file I/O and unsaved-discard UI state (S3).
@@ -384,6 +385,7 @@ impl CritaApp {
             doc,
             canvas_scale: pixels_per_point,
             canvas: None,
+            brush_outline_cache: super::outline::BrushOutlineCache::default(),
             document: crita_engine::Document::new(canvas_w, canvas_h, doc.dpi()),
             doc_io: super::doc_io::DocIoState::default(),
             comp_ms_window: 0.0,

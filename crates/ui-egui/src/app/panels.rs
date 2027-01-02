@@ -351,10 +351,32 @@ impl CritaApp {
                 app.airbrush_step(&ctx);
                 // The prefilter is derived from the view craft is showing this
                 // pass (after any fit/zoom command), so it never lags a frame.
-                let zoom = craft::ui::canvas::canvas_space(&body.env)
-                    .map_or(app.canvas_view.zoom, |space| space.view.zoom);
+                let space = craft::ui::canvas::canvas_space(&body.env);
+                let zoom = space.map_or(app.canvas_view.zoom, |s| s.view.zoom);
                 app.update_prefilter(zoom);
                 let prefilter = app.prefilter;
+                let view_rect = space.map_or(body.rect, |s| s.view.rect);
+                let pointer_pos =
+                    ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+
+                if pointer_pos.is_some_and(|p| view_rect.contains(p))
+                    && matches!(app.tool, Tool::Brush | Tool::Eraser)
+                {
+                    if app.document.active_layer().locked {
+                        ctx.set_cursor_icon(egui::CursorIcon::NotAllowed);
+                    } else {
+                        ctx.set_cursor_icon(egui::CursorIcon::None);
+                    }
+                }
+                let outline_plan = match (space, pointer_pos.filter(|p| view_rect.contains(*p))) {
+                    (Some(s), Some(pos)) => app.brush_outline_plan(
+                        &s.view,
+                        view_rect,
+                        pos,
+                        app.pixels_per_point.max(1.0),
+                    ),
+                    _ => None,
+                };
                 // The tool painted into the canvas above: the display reads the
                 // same pass's pixels with this pass's prefilter.
                 if app.gpu_canvas.gpu_usable_for_doc(&app.document) {
@@ -364,12 +386,25 @@ impl CritaApp {
                     app.comp_ms_window += ms;
                     let doc = &app.document;
                     let gpu = &mut app.gpu_canvas;
+                    let gpu_outline = outline_plan.as_ref().map(|plan| {
+                        let mut vertices = Vec::with_capacity(plan.segments.len() * 2);
+                        for seg in &plan.segments {
+                            vertices.push(seg[0]);
+                            vertices.push(seg[1]);
+                        }
+                        crita_render_wgpu::OutlineDrawData {
+                            vertices,
+                            color: plan.color,
+                            viewport_rect: [0.0; 4],
+                        }
+                    });
                     crate::canvas_wgpu::paint_gpu_canvas_display(
                         ui,
                         body.rect,
                         doc,
                         gpu,
                         app.pixels_per_point.max(1.0),
+                        gpu_outline,
                     );
                 } else {
                     app.sync_cpu_canvas_mirror();
@@ -384,6 +419,15 @@ impl CritaApp {
                         &source as &dyn craft::ui::canvas::RasterSource,
                     );
                     let _ = display.show_at(ui, body.rect);
+                    if let (Some(plan), Some(s)) = (&outline_plan, space.as_ref()) {
+                        let pb = ui.visuals().extreme_bg_color;
+                        let pasteboard = [
+                            f32::from(pb.r()) / 255.0,
+                            f32::from(pb.g()) / 255.0,
+                            f32::from(pb.b()) / 255.0,
+                        ];
+                        app.paint_cpu_brush_outline(ui, body.rect, plan, &s.view, pasteboard);
+                    }
                 }
             });
         }
