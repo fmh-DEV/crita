@@ -21,6 +21,7 @@
 
 mod compositor;
 mod frame;
+mod outline;
 mod packing;
 mod types;
 mod upload;
@@ -38,6 +39,9 @@ pub(crate) const BYTES_PER_F16_TEXEL: usize = 8;
 pub(crate) const F32_EPSILON: f32 = f32::EPSILON;
 
 pub use compositor::GpuLayerCompositor;
+pub use outline::{
+    GpuOutlineFrame, GpuOutlineRenderer, OutlineDrawData, BRUSH_OUTLINE_COLOR, ERASER_OUTLINE_COLOR,
+};
 pub use types::{GpuFrame, GpuLayerDesc, GpuViewParams, LayerPixels, LayerUpload, UploadStats};
 
 #[cfg(test)]
