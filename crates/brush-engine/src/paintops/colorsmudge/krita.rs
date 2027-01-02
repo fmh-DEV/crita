@@ -224,6 +224,39 @@ impl MixCache {
 }
 
 #[inline]
+fn composite_copy_linear(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
+    let t = opacity.clamp(0.0, 1.0);
+    let da = dst.a * (1.0 - t);
+    let sa = src.a * t;
+    let out_a = da + sa;
+    if out_a <= f32::EPSILON {
+        return Rgba::TRANSPARENT;
+    }
+    Rgba {
+        r: (dst.r * da + src.r * sa) / out_a,
+        g: (dst.g * da + src.g * sa) / out_a,
+        b: (dst.b * da + src.b * sa) / out_a,
+        a: out_a,
+    }
+}
+
+#[inline]
+fn composite_over_linear(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
+    let sa = (src.a * opacity).clamp(0.0, 1.0);
+    let out_a = sa + dst.a * (1.0 - sa);
+    if out_a <= f32::EPSILON {
+        return Rgba::TRANSPARENT;
+    }
+    let da = dst.a * (1.0 - sa);
+    Rgba {
+        r: (src.r * sa + dst.r * da) / out_a,
+        g: (src.g * sa + dst.g * da) / out_a,
+        b: (src.b * sa + dst.b * da) / out_a,
+        a: out_a,
+    }
+}
+
+#[inline]
 fn composite_copy_cached(
     dst: Rgba,
     src: Rgba,
@@ -255,12 +288,7 @@ fn composite_copy_cached(
             a: out_a,
         }
     } else {
-        Rgba {
-            r: (dst.r * da + src.r * sa) / out_a,
-            g: (dst.g * da + src.g * sa) / out_a,
-            b: (dst.b * da + src.b * sa) / out_a,
-            a: out_a,
-        }
+        composite_copy_linear(dst, src, opacity)
     }
 }
 
@@ -294,13 +322,7 @@ fn composite_over_cached(
             a: out_a,
         }
     } else {
-        let da = dst.a * (1.0 - sa);
-        Rgba {
-            r: (src.r * sa + dst.r * da) / out_a,
-            g: (src.g * sa + dst.g * da) / out_a,
-            b: (src.b * sa + dst.b * da) / out_a,
-            a: out_a,
-        }
+        composite_over_linear(dst, src, opacity)
     }
 }
 
@@ -475,23 +497,9 @@ fn step3_pixel(
         }
         _ => {
             if p.rates.final_copy {
-                composite_copy_cached(
-                    cur,
-                    blend,
-                    eff,
-                    ColorMixMode::None,
-                    None,
-                    &mut MixCache::default(),
-                )
+                composite_copy_linear(cur, blend, eff)
             } else {
-                composite_over_cached(
-                    cur,
-                    blend,
-                    eff,
-                    ColorMixMode::None,
-                    None,
-                    &mut MixCache::default(),
-                )
+                composite_over_linear(cur, blend, eff)
             }
         }
     }
