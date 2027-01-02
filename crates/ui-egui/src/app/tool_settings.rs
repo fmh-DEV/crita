@@ -66,10 +66,9 @@ impl CritaApp {
 
     pub(crate) fn commit_tool_colorsmudge(
         &mut self,
-        mut cs: crita_brush_engine::ColorSmudgeParams,
+        cs: crita_brush_engine::ColorSmudgeParams,
         gates: crate::brush_editor::ColorSmudgeDirty,
     ) {
-        cs.krita_engine = true;
         self.tools.colorsmudge = Some(cs);
         self.brush_editor.colorsmudge = cs;
         self.brush_editor.colorsmudge_dirty = false;
@@ -774,7 +773,6 @@ impl CritaApp {
                     self.tools
                         .colorsmudge
                         .unwrap_or(crita_brush_engine::ColorSmudgeParams {
-                            krita_engine: true,
                             ..Default::default()
                         });
                 let mut changed = false;

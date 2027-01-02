@@ -58,8 +58,8 @@ fn stroke_matches_golden() {
     // traço 2: color smudge azul sobre o vermelho (paint op "colorsmudge")
     let mut brush2 = ColorSmudgeBrush::new(ColorSmudgeParams {
         color: Rgba::rgb(0.1, 0.2, 0.9),
-        smudge: 0.7,
-        smudge_mix: 0.4,
+        smudge_rate: 0.7,
+        color_rate: 0.4,
         size: 30.0,
         ..ColorSmudgeParams::default()
     });

@@ -44,7 +44,6 @@ mod lightness_strategy_tests {
             ..crate::paintops::PixelBrushParams::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             mode: SmudgeMode::Smearing,
             smear_alpha: true,
@@ -282,7 +281,6 @@ mod sparse_lightness_tests {
             ..crate::paintops::PixelBrushParams::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             mode,
             smear_alpha: true,

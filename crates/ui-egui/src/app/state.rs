@@ -643,11 +643,7 @@ impl CritaApp {
         &self,
         tools: &crita_engine::ToolState,
     ) -> Option<std::sync::Arc<dyn crita_brush_engine::OverlayProjectionProvider>> {
-        if tools.engine_id == "colorsmudge"
-            && tools
-                .colorsmudge
-                .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
-        {
+        if tools.engine_id == "colorsmudge" && tools.colorsmudge.is_some_and(|cs| cs.overlay_mode) {
             let t0 = perf_log_enabled().then(Instant::now);
             let layers = self
                 .document
@@ -686,10 +682,7 @@ impl CritaApp {
     #[cfg(test)]
     pub(crate) fn prepare_overlay_projection_mirror(&mut self) {
         if self.tools.engine_id == "colorsmudge"
-            && self
-                .tools
-                .colorsmudge
-                .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
+            && self.tools.colorsmudge.is_some_and(|cs| cs.overlay_mode)
         {
             self.sync_cpu_canvas_mirror();
         }
@@ -700,11 +693,7 @@ impl CritaApp {
         &self,
         tools: &crita_engine::ToolState,
     ) -> Option<crita_brush_engine::Image> {
-        if tools.engine_id == "colorsmudge"
-            && tools
-                .colorsmudge
-                .is_some_and(|cs| cs.overlay_mode && cs.krita_engine)
-        {
+        if tools.engine_id == "colorsmudge" && tools.colorsmudge.is_some_and(|cs| cs.overlay_mode) {
             let (w, h) = (self.document.width, self.document.height);
             let t0 = perf_log_enabled().then(Instant::now);
             // Test oracle: compute fresh CPU projection when `self.canvas` is

@@ -48,7 +48,6 @@ mod overlay_mode_tests {
             ..crate::paintops::PixelBrushParams::default()
         };
         let params = copy_check(ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: new_engine,
             mode,
             smear_alpha: true,
@@ -354,7 +353,6 @@ mod lazy_overlay_provider_tests {
             ..PixelBrushParams::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             mode: SmudgeMode::Smearing,
             smear_alpha: true,
@@ -398,7 +396,6 @@ mod lazy_overlay_provider_tests {
         ] {
             for mix in [crate::ColorMixMode::Spectral, crate::ColorMixMode::Pbm] {
                 let params = ColorSmudgeParams {
-                    krita_engine: true,
                     use_new_engine: new_engine,
                     mode,
                     smear_alpha: true,
@@ -482,7 +479,6 @@ mod lazy_overlay_provider_tests {
             origins: Some(origins.clone()),
         });
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             mode: SmudgeMode::Smearing,
             smear_alpha: true,
@@ -552,7 +548,6 @@ mod lazy_overlay_provider_tests {
         for (mw, dst_left, dst_top, w, h) in cases {
             let mh = mw;
             let params = ColorSmudgeParams {
-                krita_engine: true,
                 use_new_engine: true,
                 mode: SmudgeMode::Smearing,
                 color_mix_mode: crate::ColorMixMode::Spectral,

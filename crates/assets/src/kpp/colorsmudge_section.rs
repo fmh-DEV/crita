@@ -66,9 +66,9 @@ use crita_brush_engine::{
 
 use super::{KppImportReport, PresetParams};
 
-/// Maps the scalar Color Smudge keys onto `ColorSmudgeParams` with
-/// `krita_engine: true`, seeding shared geometry/opacity/spacing/color-mix from
-/// the already-parsed `base` (`PixelBrushParams`).
+/// Maps the scalar Color Smudge keys onto `ColorSmudgeParams`, seeding shared
+/// geometry/opacity/spacing/color-mix from the already-parsed `base`
+/// (`PixelBrushParams`).
 pub(super) fn map_colorsmudge(
     px: &PresetParams<'_, '_>,
     base: &PixelBrushParams,
@@ -78,7 +78,6 @@ pub(super) fn map_colorsmudge(
         size: base.size,
         opacity: base.opacity,
         spacing: base.spacing,
-        krita_engine: true,
         color_mix_mode: base.color_mix_mode,
         ..ColorSmudgeParams::default()
     };

@@ -201,7 +201,6 @@ fn build_brush(sc: &Scenario, overlay_source: Option<Image>) -> ColorSmudgeBrush
         ..crita_brush_engine::PixelBrushParams::default()
     };
     let params = ColorSmudgeParams {
-        krita_engine: true,
         size: sc.dab_px,
         opacity: 1.0,
         spacing: 0.15,

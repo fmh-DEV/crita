@@ -1,5 +1,5 @@
-//! Color Smudge parameters: the legacy 8-field seed (kept for `tests/core.rs`,
-//! `golden.rs` and `kpp/mod.rs`) plus the Krita 6.0.2.1 port fields.
+//! Color Smudge parameters: shared geometry, opacity, spacing and colour plus
+//! the Krita 6.0.2.1 strategy port fields.
 
 use crate::color::ColorMixMode;
 use crate::surface::Rgba;
@@ -57,20 +57,13 @@ pub enum PaintThicknessMode {
 /// Color Smudge parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorSmudgeParams {
-    // ---- legacy 8 fields (frozen for backward compatibility) ----
     pub size: f32,
     pub hardness: f32,
     pub opacity: f32,
     pub spacing: f32,
     pub color: Rgba,
-    pub smudge: f32,
-    pub smudge_mix: f32,
-    pub deposit_rate: f32,
 
     // ---- Krita 6.0.2.1 port fields ----
-    /// Use the faithful Krita port (`true`) or the legacy seed (`false`,
-    /// default temporarily to keep `tests/golden/stroke.ppm` intact until CS3).
-    pub krita_engine: bool,
     /// `SmudgeRateMode` (0 = Smearing, 1 = Dulling).
     pub mode: SmudgeMode,
     /// `SmudgeRateUseNewEngine` (`false` = MaskLegacy, `true` = Mask).
@@ -108,10 +101,6 @@ impl Default for ColorSmudgeParams {
             opacity: 1.0,
             spacing: 0.15,
             color: Rgba::BLACK,
-            smudge: 0.7,
-            smudge_mix: 0.4,
-            deposit_rate: 0.35,
-            krita_engine: false,
             mode: SmudgeMode::Smearing,
             use_new_engine: false,
             smear_alpha: true,

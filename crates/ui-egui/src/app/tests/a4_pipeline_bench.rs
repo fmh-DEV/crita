@@ -180,7 +180,6 @@ struct EngineCase {
 
 fn configure_case(app: &mut CritaApp, case: &EngineCase) {
     let mut cs = ColorSmudgeParams {
-        krita_engine: true,
         use_new_engine: true,
         mode: SmudgeMode::Smearing,
         smear_alpha: true,

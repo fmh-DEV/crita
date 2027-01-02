@@ -350,7 +350,6 @@ mod tests {
             engine_id: "colorsmudge".to_owned(),
             foreground: color,
             colorsmudge: Some(ColorSmudgeParams {
-                krita_engine: true,
                 color_rate: 0.9,
                 smudge_rate: 0.6,
                 ..ColorSmudgeParams::default()

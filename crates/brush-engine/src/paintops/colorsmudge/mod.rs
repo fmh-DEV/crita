@@ -1,6 +1,5 @@
-//! Color Smudge — modular port of Krita 6.0.2.1 `KisColorSmudgeOp` (see
-//! `strategy.rs` for the faithful core). The legacy seed (`params.krita_engine =
-//! false`) is preserved bit-for-bit for `tests/golden/stroke.ppm` until CS3.
+//! Color Smudge — port of Krita 6.0.2.1 `KisColorSmudgeOp` over the dab
+//! strategies in `strategy.rs` (the sole painting pipeline).
 
 mod overlay;
 mod params;
@@ -9,8 +8,6 @@ pub mod strategy;
 pub use overlay::OverlayProjectionProvider;
 pub use params::{ColorSmudgeCurves, ColorSmudgeParams, PaintThicknessMode, SmudgeMode};
 
-use crate::blend::mix;
-use crate::mask::AutoBrushMask;
 use crate::paintops::{PaintOp, PaintOpFactory, StrokeState};
 use crate::pen::PenSample;
 use crate::surface::{Image, Rgba, Surface};
@@ -22,11 +19,9 @@ pub const FACTORY: PaintOpFactory = PaintOpFactory {
     create: || Box::new(ColorSmudgeBrush::new(ColorSmudgeParams::default())),
 };
 
-/// Per-stroke state: dab spacing + the currently loaded ink (the "dirty brush"
-/// of the smudge). Internal to the engine.
+/// Per-stroke state for Color Smudge dabs. Internal to the engine.
 struct ColorSmudgeState {
     stroke: StrokeState,
-    smudge_color: Option<Rgba>,
     /// Anchor of the last rendered dab (Krita: `m_lastPaintPos`).
     last_pos: Option<(f32, f32)>,
     /// Scratch buffer for one dab's blended pixels (delta, f32).
@@ -61,7 +56,6 @@ impl Default for ColorSmudgeState {
     fn default() -> Self {
         ColorSmudgeState {
             stroke: StrokeState::default(),
-            smudge_color: None,
             last_pos: None,
             blend_buf: Vec::new(),
             // Deterministic per-stroke seed (same convention as `PixelBrush`).
@@ -82,7 +76,6 @@ impl Default for ColorSmudgeState {
 impl ColorSmudgeState {
     fn reset(&mut self) {
         self.stroke.reset();
-        self.smudge_color = None;
         self.last_pos = None;
         self.blend_buf.clear();
         self.metrics = crate::sensors::StrokeMetrics::new(0);
@@ -197,136 +190,67 @@ impl ColorSmudgeBrush {
         (params.size * pressure * params.spacing).max(1.0)
     }
 
-    /// Legacy seed: colour deposited this dab (dragged ink + brush colour).
-    fn deposit_color<S: ?Sized + Surface>(
-        params: &ColorSmudgeParams,
-        surface: &S,
-        smudge_color: &mut Option<Rgba>,
-        x: f32,
-        y: f32,
-        radius: f32,
-    ) -> Rgba {
-        if params.smudge <= 0.0 {
-            return params.color;
-        }
-        let picked = surface.average_color(x, y, radius);
-        let base = match *smudge_color {
-            Some(c) => c,
-            None => picked,
-        };
-        let dragged = mix(base, picked, params.smudge);
-        *smudge_color = Some(dragged);
-        mix(dragged, params.color, params.smudge_mix)
-    }
-
-    fn dab_inner<S: ?Sized + Surface>(
-        params: &ColorSmudgeParams,
-        surface: &mut S,
-        smudge_color: &mut Option<Rgba>,
-        x: f32,
-        y: f32,
-        pressure: f32,
-    ) {
-        let radius = (params.size * pressure * 0.5).max(0.5);
-        let mask = AutoBrushMask::new(radius, params.hardness);
-        let deposit = Self::deposit_color(params, surface, smudge_color, x, y, radius);
-
-        let left = (x - mask.extent_x) as i32;
-        let top = (y - mask.extent_y) as i32;
-        for my in 0..mask.height {
-            for mx in 0..mask.width {
-                let px = left + mx as i32;
-                let py = top + my as i32;
-                if px < 0 || py < 0 || px >= surface.width() as i32 || py >= surface.height() as i32
-                {
-                    continue;
-                }
-                let w = mask.at(mx, my);
-                if w < 0.02 {
-                    continue;
-                }
-                let k = (w * params.opacity * params.deposit_rate).min(1.0);
-                if k <= f32::EPSILON {
-                    continue;
-                }
-                let dst = surface.get(px as usize, py as usize);
-                surface.set_pixel(px as usize, py as usize, mix(dst, deposit, k));
-            }
-        }
-    }
-
-    /// Stamps one dab at `(x, y)`: legacy deposit or the faithful Krita core.
+    /// Stamps one dab at `(x, y)` through the Color Smudge strategy pipeline.
     pub fn dab<S: ?Sized + Surface>(&mut self, surface: &mut S, x: f32, y: f32, pressure: f32) {
-        if self.params.krita_engine {
-            if self.params.overlay_mode && self.state.overlay_buf.is_none() {
-                self.state.overlay_buf = self
-                    .overlay_provider
-                    .take()
-                    .map(overlay::OverlayDevice::from_provider)
-                    .or_else(|| {
-                        self.overlay_source
-                            .take()
-                            .map(overlay::OverlayDevice::Dense)
-                    });
-            }
-            let sample = PenSample {
-                pressure,
-                ..PenSample::mouse(x, y)
-            };
-            let ColorSmudgeState {
-                last_pos,
-                blend_buf,
-                metrics,
-                dab_index,
-                mask_buf,
-                eff_buf,
-                tex_offset,
-                heightmap_buf,
-                color_only_buf,
-                light_color_rect,
-                light_height_rect,
-                overlay_buf,
-                ..
-            } = &mut self.state;
-            let input = metrics.register_dab(&sample);
-            let mut ctx = strategy::SmudgeDabCtx {
-                base: self.tip_base.as_deref(),
-                curves: self.curves.as_deref(),
-                input,
-                metrics: &mut *metrics,
-                dab_index: &mut *dab_index,
-                mask_buf: &mut *mask_buf,
-                blend_buf: &mut *blend_buf,
-                eff_buf: &mut *eff_buf,
-                tex_offset: &mut *tex_offset,
-                overlay_buf: overlay_buf.as_mut(),
-            };
-            let mut scratch = strategy::LightnessScratch {
-                heightmap: heightmap_buf,
-                color_only: color_only_buf,
-                last_pos,
-                color_rect: light_color_rect,
-                height_rect: light_height_rect,
-            };
-            strategy::paint_dab_dispatch(
-                &self.params,
-                surface,
-                x,
-                y,
-                pressure,
-                &mut ctx,
-                &mut scratch,
-            );
-        } else {
-            Self::dab_inner(
-                &self.params,
-                surface,
-                &mut self.state.smudge_color,
-                x,
-                y,
-                pressure,
-            );
+        if self.params.overlay_mode && self.state.overlay_buf.is_none() {
+            self.state.overlay_buf = self
+                .overlay_provider
+                .take()
+                .map(overlay::OverlayDevice::from_provider)
+                .or_else(|| {
+                    self.overlay_source
+                        .take()
+                        .map(overlay::OverlayDevice::Dense)
+                });
         }
+        let sample = PenSample {
+            pressure,
+            ..PenSample::mouse(x, y)
+        };
+        let ColorSmudgeState {
+            last_pos,
+            blend_buf,
+            metrics,
+            dab_index,
+            mask_buf,
+            eff_buf,
+            tex_offset,
+            heightmap_buf,
+            color_only_buf,
+            light_color_rect,
+            light_height_rect,
+            overlay_buf,
+            ..
+        } = &mut self.state;
+        let input = metrics.register_dab(&sample);
+        let mut ctx = strategy::SmudgeDabCtx {
+            base: self.tip_base.as_deref(),
+            curves: self.curves.as_deref(),
+            input,
+            metrics: &mut *metrics,
+            dab_index: &mut *dab_index,
+            mask_buf: &mut *mask_buf,
+            blend_buf: &mut *blend_buf,
+            eff_buf: &mut *eff_buf,
+            tex_offset: &mut *tex_offset,
+            overlay_buf: overlay_buf.as_mut(),
+        };
+        let mut scratch = strategy::LightnessScratch {
+            heightmap: heightmap_buf,
+            color_only: color_only_buf,
+            last_pos,
+            color_rect: light_color_rect,
+            height_rect: light_height_rect,
+        };
+        strategy::paint_dab_dispatch(
+            &self.params,
+            surface,
+            x,
+            y,
+            pressure,
+            &mut ctx,
+            &mut scratch,
+        );
     }
 }
 
@@ -346,131 +270,117 @@ impl PaintOp for ColorSmudgeBrush {
         let pressure = sample.pressure;
         let step = Self::step(&params, pressure);
         let (x, y) = sample.pos;
-        if params.krita_engine {
-            if params.overlay_mode && self.state.overlay_buf.is_none() {
-                self.state.overlay_buf = self
-                    .overlay_provider
-                    .take()
-                    .map(overlay::OverlayDevice::from_provider)
-                    .or_else(|| {
-                        self.overlay_source
-                            .take()
-                            .map(overlay::OverlayDevice::Dense)
-                    });
+        if params.overlay_mode && self.state.overlay_buf.is_none() {
+            self.state.overlay_buf = self
+                .overlay_provider
+                .take()
+                .map(overlay::OverlayDevice::from_provider)
+                .or_else(|| {
+                    self.overlay_source
+                        .take()
+                        .map(overlay::OverlayDevice::Dense)
+                });
+        }
+        let base = self.tip_base.as_deref();
+        let curves = self.curves.as_deref();
+        // Krita `KisPaintInformation::mix`: pressure (and tilt) are
+        // interpolated along the segment, so every dab sees its own
+        // pressure. With constant rates this only mattered for size; now
+        // that `SmudgeRate`/`ColorRate`/`SmudgeRadius` curves are live the
+        // segment-end pressure would otherwise be applied to the whole
+        // segment and the first/last ramps would paint wrong.
+        let seg_start = self.state.stroke.last().unwrap_or(sample.pos);
+        let seg_dx = x - seg_start.0;
+        let seg_dy = y - seg_start.1;
+        let seg_len = seg_dx.hypot(seg_dy);
+        let prev_sample = self.state.metrics.last_sample().unwrap_or(*sample);
+        // Krita `KisBrushBasedPaintOp::effectiveSpacing` uses the rotated tip
+        // AABB (`characteristicSize`) × `spacing` — anisotropic when
+        // `Spacing/Isotropic` is off. Probe `dynamics` on a cloned `metrics`
+        // so the live RNG/sensor accumulators are never advanced twice.
+        // Krita `KisBrushBasedPaintOp::effectiveSpacing` keeps `(sx, sy)` on
+        // the static brush-angle AABB and carries the dynamic Rotation angle
+        // separately in `KisSpacingInformation` (`line_to_aniso_rot`).
+        let aniso_step = base.map(|b| {
+            if crate::paintops::pixel::dynamics::distance_spacing_enabled(&b.airbrush) {
+                let mut peek = self.state.metrics.clone();
+                let input = peek.register_dab(sample);
+                let dyn_ = crate::paintops::pixel::dynamics::dynamics(b, &input, &mut peek);
+                crate::paintops::pixel::dynamics::spacing_and_rot_for(b, &dyn_, &input, &peek)
+            } else {
+                (1.0e9, 1.0e9, 0.0)
             }
-            let base = self.tip_base.as_deref();
-            let curves = self.curves.as_deref();
-            // Krita `KisPaintInformation::mix`: pressure (and tilt) are
-            // interpolated along the segment, so every dab sees its own
-            // pressure. With constant rates this only mattered for size; now
-            // that `SmudgeRate`/`ColorRate`/`SmudgeRadius` curves are live the
-            // segment-end pressure would otherwise be applied to the whole
-            // segment and the first/last ramps would paint wrong.
-            let seg_start = self.state.stroke.last().unwrap_or(sample.pos);
-            let seg_dx = x - seg_start.0;
-            let seg_dy = y - seg_start.1;
-            let seg_len = seg_dx.hypot(seg_dy);
-            let prev_sample = self.state.metrics.last_sample().unwrap_or(*sample);
-            // Krita `KisBrushBasedPaintOp::effectiveSpacing` uses the rotated tip
-            // AABB (`characteristicSize`) × `spacing` — anisotropic when
-            // `Spacing/Isotropic` is off. Probe `dynamics` on a cloned `metrics`
-            // so the live RNG/sensor accumulators are never advanced twice.
-            // Krita `KisBrushBasedPaintOp::effectiveSpacing` keeps `(sx, sy)` on
-            // the static brush-angle AABB and carries the dynamic Rotation angle
-            // separately in `KisSpacingInformation` (`line_to_aniso_rot`).
-            let aniso_step = base.map(|b| {
-                if crate::paintops::pixel::dynamics::distance_spacing_enabled(&b.airbrush) {
-                    let mut peek = self.state.metrics.clone();
-                    let input = peek.register_dab(sample);
-                    let dyn_ = crate::paintops::pixel::dynamics::dynamics(b, &input, &mut peek);
-                    crate::paintops::pixel::dynamics::spacing_and_rot_for(b, &dyn_, &input, &peek)
-                } else {
-                    (1.0e9, 1.0e9, 0.0)
-                }
-            });
-            let ColorSmudgeState {
-                stroke,
-                last_pos,
-                blend_buf,
-                metrics,
-                dab_index,
-                mask_buf,
-                eff_buf,
-                tex_offset,
-                heightmap_buf,
-                color_only_buf,
-                light_color_rect,
-                light_height_rect,
-                overlay_buf,
-                ..
-            } = &mut self.state;
-            let mut paint_dab_at = |dx: f32, dy: f32| {
-                let t = if seg_len > 1e-6 {
-                    ((dx - seg_start.0).hypot(dy - seg_start.1) / seg_len).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let dab_pressure =
-                    prev_sample.pressure + (sample.pressure - prev_sample.pressure) * t;
-                let dab_sample = PenSample {
-                    pos: (dx, dy),
-                    pressure: dab_pressure,
-                    tilt: (
-                        prev_sample.tilt.0 + (sample.tilt.0 - prev_sample.tilt.0) * t,
-                        prev_sample.tilt.1 + (sample.tilt.1 - prev_sample.tilt.1) * t,
-                    ),
-                    rotation: prev_sample.rotation + (sample.rotation - prev_sample.rotation) * t,
-                    tangential_pressure: prev_sample.tangential_pressure
-                        + (sample.tangential_pressure - prev_sample.tangential_pressure) * t,
-                    perspective: prev_sample.perspective
-                        + (sample.perspective - prev_sample.perspective) * t,
-                    ..*sample
-                };
-                let input = metrics.register_dab(&dab_sample);
-                let mut ctx = strategy::SmudgeDabCtx {
-                    base,
-                    curves,
-                    input,
-                    metrics: &mut *metrics,
-                    dab_index: &mut *dab_index,
-                    mask_buf: &mut *mask_buf,
-                    blend_buf: &mut *blend_buf,
-                    eff_buf: &mut *eff_buf,
-                    tex_offset: &mut *tex_offset,
-                    overlay_buf: overlay_buf.as_mut(),
-                };
-                let mut scratch = strategy::LightnessScratch {
-                    heightmap: heightmap_buf,
-                    color_only: color_only_buf,
-                    last_pos,
-                    color_rect: light_color_rect,
-                    height_rect: light_height_rect,
-                };
-                strategy::paint_dab_dispatch(
-                    &params,
-                    surface,
-                    dx,
-                    dy,
-                    dab_pressure,
-                    &mut ctx,
-                    &mut scratch,
-                );
+        });
+        let ColorSmudgeState {
+            stroke,
+            last_pos,
+            blend_buf,
+            metrics,
+            dab_index,
+            mask_buf,
+            eff_buf,
+            tex_offset,
+            heightmap_buf,
+            color_only_buf,
+            light_color_rect,
+            light_height_rect,
+            overlay_buf,
+            ..
+        } = &mut self.state;
+        let mut paint_dab_at = |dx: f32, dy: f32| {
+            let t = if seg_len > 1e-6 {
+                ((dx - seg_start.0).hypot(dy - seg_start.1) / seg_len).clamp(0.0, 1.0)
+            } else {
+                1.0
             };
-            match aniso_step {
-                Some((sx, sy, rot)) => {
-                    stroke.line_to_aniso_rot(sx, sy, rot, x, y, &mut paint_dab_at)
-                }
-                None => stroke.line_to(step, x, y, &mut paint_dab_at),
-            }
-        } else {
-            let ColorSmudgeState {
-                stroke,
-                smudge_color,
-                ..
-            } = &mut self.state;
-            stroke.line_to(step, x, y, |dx, dy| {
-                Self::dab_inner(&params, surface, smudge_color, dx, dy, pressure)
-            });
+            let dab_pressure = prev_sample.pressure + (sample.pressure - prev_sample.pressure) * t;
+            let dab_sample = PenSample {
+                pos: (dx, dy),
+                pressure: dab_pressure,
+                tilt: (
+                    prev_sample.tilt.0 + (sample.tilt.0 - prev_sample.tilt.0) * t,
+                    prev_sample.tilt.1 + (sample.tilt.1 - prev_sample.tilt.1) * t,
+                ),
+                rotation: prev_sample.rotation + (sample.rotation - prev_sample.rotation) * t,
+                tangential_pressure: prev_sample.tangential_pressure
+                    + (sample.tangential_pressure - prev_sample.tangential_pressure) * t,
+                perspective: prev_sample.perspective
+                    + (sample.perspective - prev_sample.perspective) * t,
+                ..*sample
+            };
+            let input = metrics.register_dab(&dab_sample);
+            let mut ctx = strategy::SmudgeDabCtx {
+                base,
+                curves,
+                input,
+                metrics: &mut *metrics,
+                dab_index: &mut *dab_index,
+                mask_buf: &mut *mask_buf,
+                blend_buf: &mut *blend_buf,
+                eff_buf: &mut *eff_buf,
+                tex_offset: &mut *tex_offset,
+                overlay_buf: overlay_buf.as_mut(),
+            };
+            let mut scratch = strategy::LightnessScratch {
+                heightmap: heightmap_buf,
+                color_only: color_only_buf,
+                last_pos,
+                color_rect: light_color_rect,
+                height_rect: light_height_rect,
+            };
+            strategy::paint_dab_dispatch(
+                &params,
+                surface,
+                dx,
+                dy,
+                dab_pressure,
+                &mut ctx,
+                &mut scratch,
+            );
+        };
+        match aniso_step {
+            Some((sx, sy, rot)) => stroke.line_to_aniso_rot(sx, sy, rot, x, y, &mut paint_dab_at),
+            None => stroke.line_to(step, x, y, &mut paint_dab_at),
         }
     }
 }
@@ -492,7 +402,6 @@ mod tests {
     fn krita_first_dab_only_sets_anchor() {
         let mut canvas = crate::surface::Image::new(64, 64, Rgba::WHITE);
         let mut params = ColorSmudgeParams {
-            krita_engine: true,
             size: 20.0,
             hardness: 1.0,
             opacity: 1.0,
@@ -524,7 +433,6 @@ mod tests {
             }
         }
         let params = ColorSmudgeParams {
-            krita_engine: true,
             size: 16.0,
             hardness: 1.0,
             opacity: 1.0,
@@ -594,7 +502,6 @@ mod tests {
     #[test]
     fn krita_smear_alpha_copy_vs_over() {
         let base = ColorSmudgeParams {
-            krita_engine: true,
             size: 20.0,
             hardness: 1.0,
             opacity: 1.0,
@@ -665,7 +572,6 @@ mod tests {
             // Yellow canvas; blue brush; color_rate 0.7.
             let mut canvas = crate::surface::Image::new(48, 48, Rgba::rgb(1.0, 1.0, 0.0));
             let params = ColorSmudgeParams {
-                krita_engine: true,
                 size: 16.0,
                 hardness: 1.0,
                 opacity: 1.0,
@@ -692,7 +598,6 @@ mod tests {
 
     #[test]
     fn krita_dulling_legacy_allows_radius_above_one() {
-        use crate::mask::AutoBrushMask;
         // Center 4x4 blue block on a red canvas.
         let mut canvas = crate::surface::Image::new(64, 64, Rgba::rgb(1.0, 0.0, 0.0));
         for y in 30..34 {
@@ -700,7 +605,7 @@ mod tests {
                 canvas.set_pixel(x, y, Rgba::rgb(0.0, 0.0, 1.0));
             }
         }
-        let mask = AutoBrushMask::new(2.0, 1.0);
+        let mask = crate::mask::AutoBrushMask::new(2.0, 1.0);
         // Legacy (weighted = false) needs the 3.0 cap to blow past the blue block.
         let avg1 = strategy::sample_dulling_color(&canvas, 30, 30, &mask, 1.0, false);
         let avg3 = strategy::sample_dulling_color(&canvas, 30, 30, &mask, 3.0, false);
@@ -720,7 +625,6 @@ mod tests {
         use crate::tip::{BrushType, GrayTile, SampledTip};
 
         let params = ColorSmudgeParams {
-            krita_engine: true,
             size: 32.0,
             opacity: 1.0,
             mode: SmudgeMode::Smearing,
@@ -811,7 +715,6 @@ mod tests {
             ..PixelBrushParams::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             size: 16.0,
             opacity: 1.0,
             mode: SmudgeMode::Smearing,
@@ -855,7 +758,6 @@ mod tests {
             ..PixelBrushParams::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             size: 16.0,
             opacity: 1.0,
             mode: SmudgeMode::Smearing,
@@ -926,7 +828,6 @@ mod tests {
                 }
             }
             let params = ColorSmudgeParams {
-                krita_engine: true,
                 mode: SmudgeMode::Smearing,
                 use_new_engine: true,
                 smear_alpha: true,
@@ -994,7 +895,6 @@ mod cs_curve_tests {
         };
 
         let params = ColorSmudgeParams {
-            krita_engine: true,
             size: 20.0,
             opacity: 1.0,
             spacing: 0.02,
@@ -1063,7 +963,6 @@ mod cs_curve_tests {
             ..ColorSmudgeCurves::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             smudge_rate: 0.0,
             color_rate: 0.0,
@@ -1105,7 +1004,6 @@ mod cs_curve_tests {
             ..ColorSmudgeCurves::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             smudge_rate: 0.0,
             color_rate: 0.2,
@@ -1124,7 +1022,6 @@ mod cs_curve_tests {
         // (matches Krita black-bg/white-fg core deposit 195.6/255).
         curves.color_rate.use_curve = false;
         let legacy_params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: false,
             smudge_rate: 1.0,
             max_smudge_rate: 1.0,
@@ -1147,7 +1044,6 @@ mod cs_curve_tests {
             ..ColorSmudgeCurves::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             color_rate: 1.0,
             ..Default::default()
@@ -1182,7 +1078,6 @@ mod cs_curve_tests {
         base.tip.ratio = 1.0;
         base.tip.auto_spacing = false;
         let cs = ColorSmudgeParams {
-            krita_engine: true,
             size,
             spacing,
             ..ColorSmudgeParams::default()

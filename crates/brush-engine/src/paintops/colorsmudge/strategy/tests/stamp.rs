@@ -44,7 +44,6 @@ mod stamp_strategy_tests {
             ..crate::paintops::PixelBrushParams::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             mode: SmudgeMode::Smearing,
             smear_alpha: true,
@@ -204,7 +203,6 @@ mod stamp_strategy_tests {
                 cr,
                 Some(ColorGradient::two_stop(red, red)),
             );
-            assert!(b_none.params.krita_engine);
             let mut img_none = Image::new(200, 200, Rgba::rgb(0.9, 0.85, 0.8));
             let mut img_red = Image::new(200, 200, Rgba::rgb(0.9, 0.85, 0.8));
             b_none.dab(&mut img_none, 100.0, 100.0, 1.0);

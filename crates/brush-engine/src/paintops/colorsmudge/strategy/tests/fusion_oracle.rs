@@ -408,7 +408,6 @@ mod fusion_oracle_tests {
                                 _ => None,
                             };
                             let params = ColorSmudgeParams {
-                                krita_engine: true,
                                 size: 50.0,
                                 opacity: 0.85,
                                 spacing: 0.1,

@@ -167,10 +167,6 @@ fn map_preset_xml_typed_dispatches_by_paintop_id() {
                 "spacing {}",
                 params.spacing
             );
-            assert!(
-                params.krita_engine,
-                "preset colorsmudge importado deve usar krita_engine"
-            );
             assert_eq!(base.size, cs_leg.size);
             assert_eq!(base.opacity, cs_leg.opacity);
         }
@@ -210,7 +206,6 @@ fn colorsmudge_maps_modes_engines_and_radius_versions() {
         <ColorMixMode>pbm</ColorMixMode>
     </Preset>"#;
     let (cs, rep) = extract(legacy_v1);
-    assert!(cs.krita_engine);
     assert_eq!(cs.mode, SmudgeMode::Dulling);
     assert!(!cs.use_new_engine);
     assert!(!cs.smear_alpha);

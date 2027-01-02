@@ -65,25 +65,26 @@ fn pixel_brush_nao_arrasta_tinta() {
 
 #[test]
 fn smudge_mistura_cor_do_canvas_e_do_pincel() {
-    // canvas vermelho, pincel azul com smudge: primeiro dab sobre vermelho
-    // deve depositar algo entre vermelho e azul (nunca cobrir de uma vez)
+    // canvas vermelho, pincel azul com smudge: o 1º dab ancora (m_firstRun) e o
+    // 2º deposita algo entre vermelho e azul (nunca cobrir de uma vez)
     let mut img = Image::new(64, 64, Rgba::rgb(0.9, 0.1, 0.1));
     let mut brush = ColorSmudgeBrush::new(ColorSmudgeParams {
         color: Rgba::rgb(0.1, 0.2, 0.9),
-        smudge: 0.7,
-        smudge_mix: 0.4,
+        smudge_rate: 0.7,
+        color_rate: 0.4,
         hardness: 1.0,
         ..Default::default()
     });
+    brush.dab(&mut img, 30.0, 32.0, 1.0);
     brush.dab(&mut img, 32.0, 32.0, 1.0);
     let c = img.get(32, 32);
     assert!(
-        c.r > 0.4 && c.b > 0.2,
-        "esperava mistura roxa (r e b altos), obteve {c:?}"
+        c.r < 0.9 && c.b > 0.1,
+        "esperava mistura do canvas vermelho com o pincel azul (não intocado), obteve {c:?}"
     );
     assert!(
-        c.r < 0.9,
-        "esperava que o vermelho original participasse (não cobre 100%), obteve {c:?}"
+        c.r > 0.1 && c.b < 0.9,
+        "esperava que o vermelho original continuasse presente (não cobre 100%), obteve {c:?}"
     );
 }
 

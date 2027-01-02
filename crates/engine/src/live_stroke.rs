@@ -366,7 +366,6 @@ mod tests {
                     Box::new(PixelBrush::new(brush(size, Rgba::rgb(0.9, 0.25, 0.15))))
                 } else {
                     Box::new(ColorSmudgeBrush::new(ColorSmudgeParams {
-                        krita_engine: true,
                         use_new_engine: true,
                         mode: SmudgeMode::Smearing,
                         color_mix_mode: ColorMixMode::Spectral,

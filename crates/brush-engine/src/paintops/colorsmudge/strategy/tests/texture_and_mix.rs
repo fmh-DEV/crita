@@ -70,7 +70,6 @@ mod texture_mode_coercion_tests {
             ..crate::paintops::PixelBrushParams::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: new_engine,
             mode: SmudgeMode::Smearing,
             smear_alpha: true,
@@ -258,7 +257,6 @@ fn colorsmudge_spectral_pbm_no_runaway_drift_200_dabs() {
                     let col = Rgba::rgb(bg[0], bg[1], bg[2]);
                     let mut img = Image::new(128, 128, col);
                     let params = ColorSmudgeParams {
-                        krita_engine: true,
                         use_new_engine: new_eng,
                         mode: smode,
                         smear_alpha: true,
@@ -314,7 +312,6 @@ fn colorsmudge_spectral_pbm_no_runaway_drift_200_dabs() {
             let col = Rgba::rgb(0.0, 1.0, 1.0);
             let mut img = Image::new(128, 128, Rgba::rgb(0.0, 0.0, 0.0));
             let params = ColorSmudgeParams {
-                krita_engine: true,
                 use_new_engine: true,
                 mode: smode,
                 smear_alpha: true,

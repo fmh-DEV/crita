@@ -475,7 +475,6 @@ mod tests {
 
         app.tools.engine_id = "colorsmudge".to_owned();
         app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
-            krita_engine: true,
             overlay_mode: true,
             ..Default::default()
         });

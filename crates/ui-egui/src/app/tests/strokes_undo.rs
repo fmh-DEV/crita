@@ -217,7 +217,6 @@ mod incremental_undo_tests {
             if engine == "colorsmudge" {
                 app.tools.engine_id = "colorsmudge".to_owned();
                 app.tools.colorsmudge = Some(ColorSmudgeParams {
-                    krita_engine: true,
                     use_new_engine: true,
                     color: Rgba::rgb(0.2, 0.75, 0.3),
                     ..ColorSmudgeParams::default()

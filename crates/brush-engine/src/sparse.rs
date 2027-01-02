@@ -1428,7 +1428,6 @@ mod tests {
 
         // 2. ColorSmudge Mask Smearing Spectral on top of non-uniform paint.
         let cs_params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             mode: SmudgeMode::Smearing,
             color_mix_mode: crate::ColorMixMode::Spectral,
@@ -1451,7 +1450,6 @@ mod tests {
         let base_img = patterned_img(w, h);
         let proj = patterned_img(w, h);
         let cs_params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             mode: SmudgeMode::Smearing,
             overlay_mode: true,

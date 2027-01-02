@@ -365,7 +365,6 @@ impl Default for BrushEditor {
             live_preview: false,
             is_colorsmudge: false,
             colorsmudge: crita_brush_engine::ColorSmudgeParams {
-                krita_engine: true,
                 ..Default::default()
             },
             colorsmudge_dirty: false,
@@ -527,7 +526,6 @@ impl BrushEditor {
             );
         });
         if changed {
-            self.colorsmudge.krita_engine = true;
             self.colorsmudge_dirty = true;
         }
     }

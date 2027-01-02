@@ -192,7 +192,6 @@ impl CritaApp {
             // and re-entering must keep the user's last smudge preset.
             if self.tools.colorsmudge.is_none() {
                 self.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
-                    krita_engine: true,
                     ..Default::default()
                 });
                 self.tools.colorsmudge_curves = None;

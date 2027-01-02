@@ -264,11 +264,7 @@ impl ToolState {
         // preset (`colorsmudge`), while size/opacity/spacing/colour/mix and
         // the real brush tip (`.kpp` `base`) come from the shared brush.
         let phys = self.physical_brush_params(dpi_scale);
-        let mut cs = self.colorsmudge.unwrap_or(ColorSmudgeParams {
-            krita_engine: true,
-            ..ColorSmudgeParams::default()
-        });
-        cs.krita_engine = true;
+        let mut cs = self.colorsmudge.unwrap_or_default();
         cs.size = phys.size;
         cs.opacity = phys.opacity;
         cs.spacing = phys.spacing;
@@ -571,7 +567,6 @@ mod colorsmudge_engine_tests {
             engine_id: "colorsmudge".to_string(),
             foreground: Rgba::rgb(0.0, 0.0, 1.0),
             colorsmudge: Some(ColorSmudgeParams {
-                krita_engine: true,
                 mode: SmudgeMode::Dulling,
                 use_new_engine: true,
                 smudge_rate: 0.0,

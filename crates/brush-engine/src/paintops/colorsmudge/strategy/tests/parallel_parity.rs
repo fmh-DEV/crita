@@ -164,7 +164,6 @@ mod parallel_parity_tests {
                         for color_rate in [0.0, 0.5] {
                             for comp_op in [BrushCompositeOp::Normal, BrushCompositeOp::Erase] {
                                 let params = ColorSmudgeParams {
-                                    krita_engine: true,
                                     mode,
                                     color_mix_mode: mix_mode,
                                     use_new_engine,
@@ -194,7 +193,6 @@ mod parallel_parity_tests {
             for use_new_engine in [false, true] {
                 for comp_op in [BrushCompositeOp::Normal, BrushCompositeOp::Erase] {
                     let params = ColorSmudgeParams {
-                        krita_engine: true,
                         mode,
                         color_mix_mode: ColorMixMode::None,
                         use_new_engine,
@@ -291,7 +289,6 @@ mod parallel_parity_tests {
             ..PixelBrushParams::default()
         };
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             mode: SmudgeMode::Smearing,
             smear_alpha: true,
@@ -401,7 +398,6 @@ mod parallel_parity_tests {
             dulling_avg: Some(Rgba::rgb(0.7, 0.3, 0.2)),
             rates: compute_rates(
                 &ColorSmudgeParams {
-                    krita_engine: true,
                     use_new_engine: true,
                     smudge_rate: 0.6,
                     color_rate: 0.5,
@@ -469,7 +465,6 @@ mod parallel_parity_tests {
         ] {
             for mode in [SmudgeMode::Smearing, SmudgeMode::Dulling] {
                 let params = ColorSmudgeParams {
-                    krita_engine: true,
                     use_new_engine: true,
                     mode,
                     color_mix_mode: mix_mode,
@@ -598,7 +593,6 @@ mod parallel_parity_tests {
         };
         base.size_option.is_checked = false;
         let params = ColorSmudgeParams {
-            krita_engine: true,
             use_new_engine: true,
             mode,
             color_mix_mode: mix_mode,

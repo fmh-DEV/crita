@@ -87,6 +87,14 @@ texture Lightness/Gradient — see the updated bullets and final follow-up):
   `krita_engine = true` for the UI. `ColorSmudgeParams::default().krita_engine`
   stays `false` to preserve that golden — switching the struct default is a v0.2
   cleanup.
+  - **Update (2027-01-02):** this cleanup landed early — the legacy seed was
+    retired (`krita_engine`, `smudge`, `smudge_mix` and `deposit_rate` fields and
+    the `dab_inner`/`deposit_color` branch removed from `ColorSmudgeBrush`), so
+    `ColorSmudgeParams::default()` and every `ColorSmudgeBrush` path now run only
+    the strategy pipeline (`colorsmudge/strategy.rs`). `tests/golden/stroke.ppm`
+    was intentionally regenerated (`UPDATE_GOLDEN=1`): the blue Color Smudge
+    stroke now exercises the real strategy engine, while the red `PixelBrush`
+    stroke outside the smudge's overlap is unchanged.
 
 **Out of scope (remaining known, documented limitations):**
 - Exact `KisRandomSource` draw sequence on `.gih` `sel1:random` ranks (Krita's PRNG

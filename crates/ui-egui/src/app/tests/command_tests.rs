@@ -78,7 +78,6 @@ fn colorsmudge_undo_redo_via_commands_is_pixel_exact() {
     app.pressure_sim = 100.0;
     app.tools.engine_id = "colorsmudge".to_owned();
     app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
-        krita_engine: true,
         ..crita_brush_engine::ColorSmudgeParams::default()
     });
     app.sync_cpu_canvas_mirror();
@@ -129,7 +128,6 @@ fn colorsmudge_sliders_reactivate_unchecked_color_rate_gate() {
     app.tools.engine_id = "colorsmudge".to_owned();
     app.tools.foreground = Rgba::rgb(0.0, 0.0, 1.0);
     let cs = ColorSmudgeParams {
-        krita_engine: true,
         use_new_engine: true,
         smudge_rate: 1.0,
         color_rate: 0.5,
@@ -307,7 +305,6 @@ fn colorsmudge_strategy_fallback_notice_and_pure_blender_hint() {
     let mut app = make();
     app.tools.engine_id = "colorsmudge".to_owned();
     app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
-        krita_engine: true,
         use_new_engine: true,
         color_rate: 1.0,
         ..Default::default()
@@ -469,7 +466,6 @@ fn current_brush_attaches_canvas_projection_only_when_overlay_mode_on() {
     let mut app = make();
     app.tools.engine_id = "colorsmudge".to_owned();
     let cs = crita_brush_engine::ColorSmudgeParams {
-        krita_engine: true,
         overlay_mode: true,
         mode: crita_brush_engine::SmudgeMode::Smearing,
         smear_alpha: true,
@@ -536,7 +532,6 @@ fn overlay_provider_matches_snapshot_and_is_frozen_against_layer_edits() {
     let mut app = make();
     app.tools.engine_id = "colorsmudge".to_owned();
     app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
-        krita_engine: true,
         overlay_mode: true,
         ..crita_brush_engine::ColorSmudgeParams::default()
     });
@@ -711,7 +706,6 @@ fn save_diagnostic_dump_flags_the_window_screenshot_and_flushes_once() {
 fn overlay_tools(app: &mut CritaApp) {
     app.tools.engine_id = "colorsmudge".to_owned();
     app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
-        krita_engine: true,
         overlay_mode: true,
         mode: crita_brush_engine::SmudgeMode::Smearing,
         ..crita_brush_engine::ColorSmudgeParams::default()

@@ -191,7 +191,6 @@ impl CritaApp {
                 self.tools
                     .colorsmudge
                     .unwrap_or(crita_brush_engine::ColorSmudgeParams {
-                        krita_engine: true,
                         ..Default::default()
                     });
         }

@@ -185,7 +185,6 @@ mod layers_review_fix_tests {
             app.tools.engine_id = engine.to_owned();
             if engine == "colorsmudge" {
                 app.tools.colorsmudge = Some(ColorSmudgeParams {
-                    krita_engine: true,
                     use_new_engine: new_engine,
                     smudge_rate: sr,
                     ..ColorSmudgeParams::default()

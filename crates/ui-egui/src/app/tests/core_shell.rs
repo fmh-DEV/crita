@@ -249,7 +249,6 @@ mod airbrush_app_tests {
         app.brush_editor.opts = app.tools.brush.clone();
         app.tools.engine_id = "colorsmudge".to_owned();
         app.tools.colorsmudge = Some(crita_brush_engine::ColorSmudgeParams {
-            krita_engine: true,
             ..crita_brush_engine::ColorSmudgeParams::default()
         });
 
