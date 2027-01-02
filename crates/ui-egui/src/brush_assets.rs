@@ -1383,3 +1383,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod gouache_builtin_tests {
+    use super::*;
+
+    #[test]
+    fn built_in_gouache_presets_are_scanned_and_have_png_thumbnails() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets")
+            .canonicalize()
+            .expect("repo assets dir");
+        let (cat, report) = crita_assets::Catalog::scan_builtin(&root);
+        assert!(
+            report.errors.is_empty(),
+            "scan_builtin errors: {:?}",
+            report.errors
+        );
+        let expected: [(&str, &str); 4] = [
+            ("Gouache Smudge (Spectral)", "colorsmudge"),
+            ("Gouache Smudge (PBM)", "colorsmudge"),
+            ("Gouache Dirty (Spectral)", "defaultbrush"),
+            ("Gouache Dirty (PBM)", "defaultbrush"),
+        ];
+        for (name, paintop) in expected {
+            let m = cat
+                .assets()
+                .iter()
+                .find(|m| m.name == name && m.kind == crita_assets::AssetKind::BrushPreset)
+                .unwrap_or_else(|| panic!("builtin BrushPreset {name} indexed"));
+            assert_eq!(m.paintop_id.as_deref(), Some(paintop), "{name} paintop_id");
+        }
+
+        // BrushAssets thumbnail path decodes the embedded 200x200 PNG preview.
+        let mut assets = BrushAssets::load_from(&root);
+        for (name, _) in expected {
+            let entry = assets
+                .catalog
+                .assets()
+                .iter()
+                .find(|m| m.name == name && m.kind == crita_assets::AssetKind::BrushPreset)
+                .cloned()
+                .expect("preset present in BrushAssets catalog");
+            let th = assets
+                .thumbnail(&entry.id, 96)
+                .unwrap_or_else(|| panic!("PNG preview decodes to thumbnail for {name}"));
+            assert!(th.side > 0 && th.rgba.len() == (th.side * th.side * 4) as usize);
+        }
+    }
+}

@@ -782,6 +782,21 @@ pub fn map_preset_xml_typed(
         };
         report.mapped_fields.push(format!("color_mix: {v}"));
     }
+    // Crita Pixel Engine "pincel sujo" extensions (optional; absent in Krita presets).
+    if let Some(on) = px.bool("MixPerDab").or_else(|| px.bool_of("MixPerDab")) {
+        p.mix_per_dab = on;
+        report.mapped_fields.push(format!("mix_per_dab: {on}"));
+    }
+    if let Some(amount) = px
+        .f32("ColorMixAmount")
+        .or_else(|| px.f32_of("ColorMixAmount"))
+    {
+        let amount = amount.clamp(0.0, 1.0);
+        p.color_mix_amount = amount;
+        report
+            .mapped_fields
+            .push(format!("color_mix_amount: {amount:.3}"));
+    }
 
     map_airbrush(&px, &mut p, &mut report);
 
